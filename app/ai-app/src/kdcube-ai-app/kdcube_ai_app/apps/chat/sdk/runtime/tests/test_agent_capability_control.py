@@ -1030,6 +1030,23 @@ def test_a_granted_action_carries_the_claims_that_action_needs() -> None:
     ]
 
 
+def test_a_saved_conversation_can_turn_the_users_own_connectors_off_and_on() -> None:
+    """kdcube#270 F11: the deny map's family id leaves the conversation selection."""
+
+    authority = _payload()["capability_authority"]
+    on = selected_capabilities_from_disabled(authority=authority, catalog=_catalog(), disabled={})
+    assert "user_external_mcp" in on["capabilities"].get("resource_families", [])
+
+    off = selected_capabilities_from_disabled(
+        authority=authority,
+        catalog=_catalog(),
+        disabled={"delegated_resource_families": ["user_external_mcp"]},
+    )
+    assert "user_external_mcp" not in off["capabilities"].get("resource_families", [])
+    assert disabled_from_projection(_catalog(), off)["delegated_resource_families"] == ["user_external_mcp"]
+    assert "delegated_resource_families" not in disabled_from_projection(_catalog(), on)
+
+
 def test_selected_exact_actions_keep_the_action_call_and_deny_the_rest():
     """A Card selects exact actions and never the bare
     `object.action`; with the parent in the descriptor the projection denied it,
