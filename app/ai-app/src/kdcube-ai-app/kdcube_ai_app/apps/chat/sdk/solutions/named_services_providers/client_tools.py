@@ -70,6 +70,30 @@ def denied_named_service_entries(namespace: str) -> frozenset[str]:
     return entries.get(ns) or frozenset()
 
 
+# The part of that deny-set the agent's Control decides (operations or actions
+# the Control excludes), as opposed to the user's own toggles. A denial's fix
+# follows its source: the Control's is the administrator's, and when both deny
+# the Control's wins. Set beside the deny-set in apply_user_agent_selection.
+_NAMED_SERVICE_CONTROL_DENY_CV: ContextVar[Mapping[str, frozenset[str]] | None] = ContextVar(
+    "kdcube_named_service_control_entry_deny", default=None
+)
+
+
+def set_control_denied_named_service_entries(entries: Mapping[str, Iterable[str]] | None) -> None:
+    normalized: dict[str, frozenset[str]] = {}
+    for namespace, keys in dict(entries or {}).items():
+        ns = str(namespace or "").strip().lower().rstrip(":")
+        clean = frozenset(str(key or "").strip() for key in (keys or ()) if str(key or "").strip())
+        if ns and clean:
+            normalized[ns] = clean
+    _NAMED_SERVICE_CONTROL_DENY_CV.set(normalized or None)
+
+
+def control_denied_named_service_entries(namespace: str) -> frozenset[str]:
+    entries = _NAMED_SERVICE_CONTROL_DENY_CV.get() or {}
+    return entries.get(str(namespace or "").strip().lower().rstrip(":")) or frozenset()
+
+
 def _get_path(data: Mapping[str, Any] | None, path: str, default: Any = None) -> Any:
     cur: Any = data
     for part in path.split("."):
