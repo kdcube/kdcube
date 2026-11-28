@@ -3137,7 +3137,9 @@ class BaseWorkflow():
                     effective_projection,
                 )
                 # What the Control alone excludes: those denials are the administrator's to fix.
-                # Only the fix hint depends on it, so it never changes what is denied.
+                # Only the fix hint depends on it, so it never changes what is denied. An agent's
+                # descriptor Control always composes with AND (Connection Hub refuses any other
+                # mode for it), so everything outside it is denied.
                 try:
                     control_disabled = disabled_from_projection(capability_catalog, capability_control["authority"])
                 except Exception:
