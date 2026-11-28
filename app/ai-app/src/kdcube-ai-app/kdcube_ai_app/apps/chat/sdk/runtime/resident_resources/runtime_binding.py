@@ -18,6 +18,7 @@ from kdcube_ai_app.apps.chat.sdk.runtime.resident_resources.models import (
     ResourceBinding,
 )
 from kdcube_ai_app.apps.chat.sdk.runtime.tool_config import AgentToolConfig
+from connection_hub.delegated_credentials.consent_denial import CONVERSATION_HEADER
 
 _CARD_UNBINDABLE = frozenset(
     {
@@ -267,9 +268,8 @@ class GatewayRuntimeHeadersProvider:
         return headers
 
 
-# The headers the delegated guard reads (surface_guard.TURN_TOKEN_HEADER, CONVERSATION_HEADER).
+# The header the delegated guard reads (surface_guard.TURN_TOKEN_HEADER); the conversation header is owned by the Hub.
 TURN_TOKEN_HEADER = "x-connection-hub-turn"
-CONVERSATION_HEADER = "x-connection-hub-conversation"
 
 
 @dataclass(frozen=True)
