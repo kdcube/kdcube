@@ -8,7 +8,7 @@ import logging
 import mimetypes
 import pathlib
 import sys
-from typing import Annotated, Any, Dict, Mapping
+from typing import Annotated, Any, Dict, Iterable, Mapping
 from urllib.parse import unquote, urlparse
 
 from kdcube_ai_app.apps.chat.sdk.event_identity import DEFAULT_REACT_AGENT_ID, normalize_agent_id
@@ -21,6 +21,7 @@ from kdcube_ai_app.apps.chat.sdk.runtime.harness.workspace.references import (
 from kdcube_ai_app.apps.chat.sdk.solutions.widgets.named_service_search import NamedServiceSearchResultsWidget
 
 from .client_tools import (
+    control_denied_named_service_entries,
     denied_named_service_entries,
     named_service_namespace_client_tools_config,
     named_service_namespace_provider_configs,
@@ -586,6 +587,17 @@ def _clean_text(value: Any) -> str:
     return str(value or "").strip()
 
 
+def _ceiling_allows(ceiling: Iterable[str], operation: str) -> bool:
+    """The configuration ceiling's answer for one operation, by the gate's rule.
+
+    Listed ``object.action.<name>`` entries imply the action call itself.
+    """
+    values = set(ceiling)
+    if "*" in values or operation in values:
+        return True
+    return operation == OBJECT_ACTION and any(str(value).startswith(f"{OBJECT_ACTION}.") for value in values)
+
+
 def _gate_unavailable(reason: str, namespace: str, operation: str) -> Dict[str, Any]:
     """Current authority could not be established: refuse, retryably.
 
@@ -872,8 +884,11 @@ async def _call(
         # AGENT to the alternative path; otherwise the admin change is the fix.
         _policy = _client_namespace_policy(base_ns)
         _ceiling = _allowed_values(_policy.get("allowed_operations"), _DEFAULT_READ_OPERATIONS)
-        config_allows = "*" in _ceiling or operation in _ceiling
-        user_denied = config_allows and operation in denied_named_service_entries(base_ns)
+        config_allows = _ceiling_allows(_ceiling, operation)
+        # The Control's denial is the administrator's to fix, and wins over the user's own.
+        control_denied = operation in control_denied_named_service_entries(base_ns)
+        user_denied = (config_allows and not control_denied
+                       and operation in denied_named_service_entries(base_ns))
         exclusion_note = {} if user_denied else _declared_exclusion_note(_policy, operation)
         if user_denied:
             fix = _user_toggle_fix(base_ns, f"'{tool_name}'")
@@ -910,12 +925,15 @@ async def _call(
             client_id=_client_id(),
         )
     if action and not _action_allowed(base_ns, action):
-        # Action-name denies exist only in the per-user selection (config
-        # expresses operations), so this one is always the user's own toggle.
+        # The deny-set carries both the user's own toggles and the agent's
+        # Control narrowing; the fix follows the source, the Control's first.
+        action_key = f"{OBJECT_ACTION}.{str(action).strip()}"
+        by_control = action_key in control_denied_named_service_entries(base_ns)
         return _error(
             "named_service_action_not_allowed_for_client",
             f"Client {_client_id()!r} is not configured to call action {action!r} on namespace {base_ns!r}.",
-            fix=_user_toggle_fix(base_ns, f"the '{action}' action"),
+            fix=(_admin_grant_fix(base_ns, action_key) if by_control
+                 else _user_toggle_fix(base_ns, f"the '{action}' action")),
             namespace=base_ns,
             requested_namespace=ns,
             action=action,
