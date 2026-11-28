@@ -76,3 +76,62 @@ async def test_the_parent_admits_every_action_with_or_without_a_list():
         listed, unlisted, calls = await _call(allowed)
         assert listed["ok"] is True and unlisted["ok"] is True, (allowed, listed, unlisted)
         assert calls == [("object.action", "send"), ("object.action", "download_attachments")]
+
+
+async def _send(allowed: list[str], *, user: list[str] = (), control: list[str] = ()):
+    from kdcube_ai_app.apps.chat.sdk.solutions.named_services_providers.client_tools import (
+        set_control_denied_named_service_entries,
+        set_denied_named_service_entries,
+    )
+
+    redis = FakeDiscoveryRedis()
+    discovery = RedisNamedServiceDiscovery(redis, tenant="tenant-a", project="project-a")
+    await discovery.register_provider(
+        NamedServiceProviderSpec(
+            provider_id="kdcube.mail", bundle_id="kdcube-services@1-0", namespace="mail",
+            refs=("mail:*",), object_kinds=("mail.message",),
+            operations={"object.list": {"transports": ["local"]}, "object.action": {"transports": ["local"]}},
+        ),
+        bundle_id="kdcube-services@1-0",
+    )
+    props = {"named_services": {"namespaces": {"mail": {"clients": {"main": {"tools": {"allowed_operations": allowed}}}}}}}
+
+    async def caller(call):
+        return BundleNamedServiceResult(NamedServiceResponse.ok_response(
+            provider={"provider_id": call.request.provider}, namespace=call.request.namespace))
+
+    named_service_client_tools.bind_registry({"bundle_props": props, "client_id": "main"})
+    # The deny-set holds every denial; the Control's part is named beside it.
+    set_denied_named_service_entries({"mail": [*user, *control]})
+    set_control_denied_named_service_entries({"mail": list(control)})
+    try:
+        with bind_named_service_discovery(discovery), bind_bundle_named_service_caller(caller):
+            return await named_service_client_tools.object_action(
+                namespace="mail", object_ref="mail:gmail:acct-1:message:m-1", action="send")
+    finally:
+        set_denied_named_service_entries(None)
+        set_control_denied_named_service_entries(None)
+
+
+@pytest.mark.asyncio
+async def test_an_action_the_control_excludes_is_the_administrators_fix_and_wins_over_the_users():
+    for denied in ({"control": ["object.action.send"]}, {"user": ["object.action.send"], "control": ["object.action.send"]}):
+        answer = await _send(["object.list", "object.action"], **denied)
+        assert answer["ok"] is False and answer["fix"]["actor"] == "admin", (denied, answer)
+    own = await _send(["object.list", "object.action"], user=["object.action.send"])
+    assert own["ok"] is False and own["fix"]["actor"] == "user", own
+
+
+@pytest.mark.asyncio
+async def test_an_operation_the_control_excludes_is_the_administrators_fix_even_if_the_user_unticked_it():
+    answer = await _send(["object.list", "object.action"], user=["object.action"], control=["object.action"])
+    assert answer["ok"] is False and answer["error"] == "named_service_tool_not_allowed_for_client"
+    assert answer["fix"]["actor"] == "admin", answer
+    own = await _send(["object.list", "object.action"], user=["object.action"])
+    assert own["fix"]["actor"] == "user", own
+
+
+@pytest.mark.asyncio
+async def test_in_a_list_only_namespace_the_users_own_untick_of_the_action_call_is_theirs_to_fix():
+    answer = await _send(["object.list", "object.action.send"], user=["object.action"])
+    assert answer["ok"] is False and answer["fix"]["actor"] == "user", answer
