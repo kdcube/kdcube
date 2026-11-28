@@ -283,6 +283,11 @@ class ConnectionsProviderBase(NamedServiceProvider):
                 selector["access_id"] = access_id
             if delegate_identity:
                 selector["delegate_identity"] = delegate_identity
+            # A call in a conversation names the conversation and its turn.
+            for key in ("conversation_id", "turn_id"):
+                value = str(payload.get(key) or "").strip()
+                if value:
+                    selector[key] = value
             state = await self.agent_grant_state(
                 ctx,
                 client_id=client_id,
@@ -454,6 +459,8 @@ class ConnectionsProviderBase(NamedServiceProvider):
         operation: str,
         access_id: str = "",
         delegate_identity: str = "",
+        conversation_id: str = "",
+        turn_id: str = "",
     ) -> dict[str, Any]:
         """Resolve delegated admission for one named-service invocation.
 

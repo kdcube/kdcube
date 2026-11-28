@@ -631,6 +631,30 @@ def _gate_unavailable(reason: str, namespace: str, operation: str) -> Dict[str, 
     return payload
 
 
+def _agent_call_turn(ctx: Any) -> Dict[str, str]:
+    """The conversation turn this agent call names, ``{}`` outside a conversation.
+
+    The ids come from the restored request context, in the host and in an
+    isolated runtime alike. A saved automation run names none (Card
+    defaults). A context that names a conversation but no turn is refused
+    rather than admitted with the Card's defaults.
+    """
+    from kdcube_ai_app.apps.chat.sdk.runtime.agent_capability_control import turn_is_automation_execution
+
+    routing = getattr(ctx, "routing", None)
+    conversation_id = _clean_text(getattr(routing, "conversation_id", ""))
+    turn_id = _clean_text(getattr(routing, "turn_id", ""))
+    if not conversation_id or turn_is_automation_execution():
+        return {}
+    if not turn_id:
+        raise _TurnUnnamed()
+    return {"conversation_id": conversation_id, "turn_id": turn_id}
+
+
+class _TurnUnnamed(RuntimeError):
+    code = "conversation_turn_incomplete"
+
+
 async def _agent_grant_admission(
     base_ns: str,
     operation: str,
@@ -684,11 +708,23 @@ async def _agent_grant_admission(
             )
 
         client_id = delegated_client_id_for_agent(bundle_id, agent_id)
+        try:
+            turn = _agent_call_turn(ctx)
+        except _TurnUnnamed as unnamed:
+            # A call made in a conversation is never admitted with the Card's wider defaults.
+            return None, _error(
+                unnamed.code,
+                "This call names a conversation but not its turn.",
+                namespace=base_ns,
+                operation=operation,
+                retryable=False,
+            )
         selector = native_agent_admission_selector(
             source_bundle_id=bundle_id,
             source_agent_id=agent_id,
             client_id=client_id,
             grantor_user_id=user_id,
+            **turn,
         )
         if get_current_bundle_named_service_caller() is None:
             return NamedServiceAdmission.delegated(selector=selector), None
@@ -702,6 +738,7 @@ async def _agent_grant_admission(
                     "client_id": client_id,
                     "namespace": base_ns,
                     "operation": operation,
+                    **turn,
                 },
             },
         )
@@ -713,6 +750,16 @@ async def _agent_grant_admission(
         unavailable = _clean_text(state.get("unavailable"))
         if unavailable:
             return None, _gate_unavailable(unavailable, base_ns, operation)
+        turn_error = _clean_text(state.get("turn_error"))
+        if turn_error:
+            # The conversation's narrowing could not be applied; consent cannot fix that.
+            return None, _error(
+                turn_error,
+                "This call's conversation turn could not be confirmed with Connection Hub.",
+                namespace=base_ns,
+                operation=operation,
+                retryable=state.get("retryable") is True,
+            )
         removed = state.get("removed")
         if isinstance(removed, Mapping):
             LOGGER.warning(

@@ -292,8 +292,14 @@ class ConnectionHubProvider(ConnectionsProviderBase):
         operation: str,
         access_id: str = "",
         delegate_identity: str = "",
+        conversation_id: str = "",
+        turn_id: str = "",
     ) -> dict[str, Any]:
         """Resolve one named-service invocation against current card/catalog state.
+
+        A call in a conversation passes its ``conversation_id`` and
+        ``turn_id`` through; the Hub verifies them in KDCube's conversation
+        registry and narrows the Card to that conversation.
 
         The namespace maps to its configured named-services resource. An exact
         ``access_id`` selects bearer authority; otherwise ``client_id`` selects
@@ -320,6 +326,8 @@ class ConnectionHubProvider(ConnectionsProviderBase):
                 operation=operation,
                 access_id=access_id,
                 delegate_identity=delegate_identity,
+                conversation_id=conversation_id,
+                turn_id=turn_id,
             )
         except CatalogUnavailable as exc:
             # Unknown current authority is unavailability, and the caller must
