@@ -44,6 +44,10 @@ from connection_hub.delegated_credentials.oauth.surface_policy import (
 )
 
 from connection_hub.authority_registry import CredentialEnvelope
+from connection_hub.delegated_credentials.consent_denial import (
+    CONVERSATION_HEADER,
+    request_conversation_id as _request_conversation_id,
+)
 from connection_hub.delegated_to_kdcube.public_base import connection_hub_public_base_url
 from connection_hub.delegated_credentials.credential_view import (
     DelegatedCredentialView,
@@ -163,16 +167,6 @@ def _extract_bearer(request: Request) -> str:
 TURN_TOKEN_HEADER = "x-connection-hub-turn"
 
 
-CONVERSATION_HEADER = "x-connection-hub-conversation"
-
-
-def _request_conversation_id(request: Any) -> str:
-    """The conversation a resident agent's call names beside its turn token (checked at approval)."""
-    headers = getattr(request, "headers", None)
-    try:
-        return str((headers or {}).get(CONVERSATION_HEADER) or "").strip()
-    except Exception:
-        return ""
 
 
 def _request_turn_token(request: Any) -> str:
