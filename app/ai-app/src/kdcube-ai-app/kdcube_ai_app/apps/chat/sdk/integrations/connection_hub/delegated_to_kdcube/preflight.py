@@ -17,7 +17,15 @@ _core = import_module("connection_hub.delegated_to_kdcube.preflight")
 
 CONSENT_NEEDED_CODE = _core.CONSENT_NEEDED_CODE
 PREFLIGHT_SCHEMA = _core.PREFLIGHT_SCHEMA
-connected_account_consent_payload = _core.connected_account_consent_payload
+def connected_account_consent_payload(**kwargs: Any) -> dict[str, Any]:
+    """The connected-account consent payload; a hosted agent's link names the demand's conversation."""
+    if str(kwargs.get("agent_client_id") or "").startswith("kdcube-agent:") and not kwargs.get("conversation_id"):
+        from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.mcp_consent import demand_conversation_id
+
+        kwargs["conversation_id"] = demand_conversation_id()
+    return _core.connected_account_consent_payload(**kwargs)
+
+
 consent_action_message = _core.consent_action_message
 unavailable_tools_by_provider = _core.unavailable_tools_by_provider
 unavailable_tools_message = _core.unavailable_tools_message
