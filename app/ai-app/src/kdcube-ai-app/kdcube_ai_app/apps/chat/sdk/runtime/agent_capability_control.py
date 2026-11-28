@@ -1574,6 +1574,11 @@ class TurnTokenProvider:
         self._clock = clock or time.monotonic
         self._issued_at = self._clock()
 
+    @property
+    def conversation_id(self) -> str:
+        """The conversation this turn's token names (an identifier, not a secret)."""
+        return self._conversation_id
+
     async def __call__(self) -> str:
         if self._clock() - self._issued_at >= self.TOKEN_SECONDS - self.RENEW_BEFORE_SECONDS:
             renewed = await request_agent_turn_token(

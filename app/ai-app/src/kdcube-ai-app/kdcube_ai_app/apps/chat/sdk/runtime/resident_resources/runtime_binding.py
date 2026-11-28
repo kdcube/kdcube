@@ -260,11 +260,16 @@ class GatewayRuntimeHeadersProvider:
                 # conversation's choice: refuse the call instead.
                 raise RuntimeError("gateway_runtime_turn_token_unavailable")
             headers[TURN_TOKEN_HEADER] = turn_token
+            # The conversation, in plain: a consent the guard asks for names it in its link.
+            conversation_id = str(getattr(self._turn_token_provider, "conversation_id", "") or "").strip()
+            if conversation_id and "\r" not in conversation_id and "\n" not in conversation_id:
+                headers[CONVERSATION_HEADER] = conversation_id
         return headers
 
 
-# The header the delegated guard reads (surface_guard.TURN_TOKEN_HEADER).
+# The headers the delegated guard reads (surface_guard.TURN_TOKEN_HEADER, CONVERSATION_HEADER).
 TURN_TOKEN_HEADER = "x-connection-hub-turn"
+CONVERSATION_HEADER = "x-connection-hub-conversation"
 
 
 @dataclass(frozen=True)
