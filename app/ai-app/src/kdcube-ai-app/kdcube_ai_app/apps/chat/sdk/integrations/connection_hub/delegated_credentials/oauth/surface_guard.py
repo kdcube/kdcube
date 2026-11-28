@@ -163,6 +163,18 @@ def _extract_bearer(request: Request) -> str:
 TURN_TOKEN_HEADER = "x-connection-hub-turn"
 
 
+CONVERSATION_HEADER = "x-connection-hub-conversation"
+
+
+def _request_conversation_id(request: Any) -> str:
+    """The conversation a resident agent's call names beside its turn token (checked at approval)."""
+    headers = getattr(request, "headers", None)
+    try:
+        return str((headers or {}).get(CONVERSATION_HEADER) or "").strip()
+    except Exception:
+        return ""
+
+
 def _request_turn_token(request: Any) -> str:
     """The turn token the SDK gateway attaches to a resident agent's call."""
     headers = getattr(request, "headers", None)
@@ -507,6 +519,8 @@ def _outer_operation_consent_payload(
         # URL the client consented at, which the declared resource above is not.
         access_id=str(ret.get("access_id") or "").strip(),
         agent_card_consent=hosted_agent,
+        # A resident agent's consent also joins the conversation it was asked in.
+        conversation_id=_request_conversation_id(request) if hosted_agent else "",
     )
     consent: dict[str, Any] = {
         "kind": "delegated_agent_grant",
