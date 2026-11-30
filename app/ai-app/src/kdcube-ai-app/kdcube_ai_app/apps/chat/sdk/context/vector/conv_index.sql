@@ -130,7 +130,7 @@ CREATE TABLE IF NOT EXISTS <SCHEMA>.conv_artifact_edges (
 CREATE INDEX IF NOT EXISTS idx_<SCHEMA>_edge_from_id ON <SCHEMA>.conv_artifact_edges (from_id);
 CREATE INDEX IF NOT EXISTS idx_<SCHEMA>_edge_to_id   ON <SCHEMA>.conv_artifact_edges (to_id);
 
--- W40: one conversation-state row per (user, conversation). The row registers a
+-- One conversation-state row per (user, conversation). The row registers a
 -- conversation (owner, application) for Connection Hub, and inserts use
 -- ON CONFLICT DO NOTHING against this index, so two first writers can no longer
 -- create two rows. Before the index exists, older duplicate state rows are
