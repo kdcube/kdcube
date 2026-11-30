@@ -1565,7 +1565,7 @@ async def _call_connection_hub(
         raise AgentCapabilityControlUnavailable("agent_capability_transport_unavailable") from None
 
 
-async def _conversation_deletion_gate(entrypoint: Any, *, user_id: str,
+async def conversation_deletion_gate(entrypoint: Any, *, user_id: str,
                                      conversation_id: str) -> tuple[dict[str, Any] | None, int]:
     """(a refusal when the conversation is being deleted or cannot be checked, its deletion epoch)."""
     getter = getattr(entrypoint, "get_ctx_client", None)
@@ -1605,7 +1605,7 @@ async def request_agent_turn_token(
     # No token while the conversation is being deleted. Every token path (turn start, per-call MCP tokens, renewal)
     # comes here, so a turn already running when the delete starts stops
     # getting tokens too. Fails closed when the index cannot be read.
-    frozen, epoch = await _conversation_deletion_gate(entrypoint, user_id=_text(identity.get("user_id")),
+    frozen, epoch = await conversation_deletion_gate(entrypoint, user_id=_text(identity.get("user_id")),
                                                       conversation_id=conversation_id)
     if frozen is not None:
         return frozen
@@ -1648,7 +1648,7 @@ async def write_conversation_capabilities(
     application = _text(identity.get("bundle_id"))
     if not tenant or not project or not application or not agent_id or not conversation_id:
         raise AgentCapabilityControlUnavailable("agent_capability_identity_missing", retryable=False, status=400)
-    frozen, epoch = await _conversation_deletion_gate(entrypoint, user_id=_text(identity.get("user_id")),
+    frozen, epoch = await conversation_deletion_gate(entrypoint, user_id=_text(identity.get("user_id")),
                                                       conversation_id=conversation_id)
     if frozen is not None:
         raise AgentCapabilityControlUnavailable(frozen["error"], retryable=bool(frozen.get("retryable")),
@@ -1793,6 +1793,7 @@ __all__ = [
     "AgentCapabilityControlUnavailable",
     "AUTOMATION_EXECUTION_KIND",
     "TurnTokenProvider",
+    "conversation_deletion_gate",
     "request_agent_turn_token",
     "turn_is_automation_execution",
     "write_conversation_capabilities",
