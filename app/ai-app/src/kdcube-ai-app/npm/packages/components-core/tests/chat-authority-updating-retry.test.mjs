@@ -2,7 +2,11 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { submitAgentSelectionUpdate, AUTHORITY_UPDATING } from '../dist/chat/index.js'
 
-const runtime = { baseUrl: 'https://kdcube.test', tenant: 't', project: 'p', bundleId: 'app@1-0', credentials: 'include' }
+const runtime = {
+  baseUrl: 'https://kdcube.test', tenant: 't', project: 'p', bundleId: 'app@1-0', credentials: 'include',
+  authHeaders: async (base) => new Headers(base),
+  clientTimezone: () => ({ tz: 'UTC', utcOffsetMin: 0 }),
+}
 
 function answers(...bodies) {
   const calls = []
