@@ -76,8 +76,8 @@ def _decode_value(packed: Any) -> Any:
     `snapshot._encode_value` stores JSON-safe values as they are. An older
     writer wrapped them as ``{"kind": ..., "data": ...}``; only that exact
     shape is unwrapped. Reading every dict as an envelope returned its missing
-    "data" and set dict-valued ContextVars to None in the child (W39: the
-    bundle call context lost the conversation's named-service denials).
+    "data" and set dict-valued ContextVars to None in the child (the bundle call
+    context then lost the conversation's named-service denials).
     """
     if (
         isinstance(packed, dict)
