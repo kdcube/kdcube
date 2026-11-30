@@ -391,6 +391,35 @@ def sniff_audio(data: bytes) -> Optional[str]:
     return None
 
 
+# A track handler of type "vide" in an ISO base media file (the hdlr box:
+# size, "hdlr", version and flags, pre_defined, then the handler type).
+_MP4_HDLR = b"hdlr"
+# Matroska CodecID element (ID 0x86, a one-byte size) naming a video codec.
+_MKV_VIDEO_CODEC = re.compile(rb"\x86[\x81-\xbf]V_")
+# The first Cluster (ID 0x1F43B675): Tracks precede it, so the search stops there.
+_MKV_CLUSTER = b"\x1f\x43\xb6\x75"
+
+
+def has_video_track(data: bytes, container: str) -> bool:
+    """Whether an MP4, WebM or OGG container also carries a video track (it is then a video, not a recording)."""
+
+    if container == "mp4":
+        start = data.find(_MP4_HDLR)
+        while start != -1:
+            if data[start + 12:start + 16] == b"vide":
+                return True
+            start = data.find(_MP4_HDLR, start + 4)
+        return False
+    if container == "webm":
+        cluster = data.find(_MKV_CLUSTER)
+        header = data if cluster == -1 else data[:cluster]
+        return _MKV_VIDEO_CODEC.search(header) is not None
+    if container == "ogg":
+        # A Theora stream's identification header sits in the first pages.
+        return b"\x80theora" in data[:65536]
+    return False
+
+
 def preflight_audio(data: bytes, cfg: PreflightConfig) -> PreflightResult:
     """Accept audio only in a supported container, recognized by its bytes, within the size cap."""
 
@@ -402,6 +431,10 @@ def preflight_audio(data: bytes, cfg: PreflightConfig) -> PreflightResult:
     container = sniff_audio(data)
     if container is None:
         return r.deny("Audio content is not a supported container (OGG, WebM, MP4, WAV)")
+    # MP4, WebM and OGG are general containers: video uses the same brands, DocType and pages.
+    # A file that carries a video track is a video, and video is not admitted here.
+    if has_video_track(data, container):
+        return r.deny(f"Audio container ({container}) carries a video track")
     r.meta.update({"container": container, "mime": _AUDIO_CONTAINER_MIME[container]})
     return r
 

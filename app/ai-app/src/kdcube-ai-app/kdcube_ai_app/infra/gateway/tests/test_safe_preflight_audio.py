@@ -91,3 +91,29 @@ def test_sniff_audio_recognizes_only_the_four_containers():
     assert [sniff_audio(x) for x in (OGG, WEBM, MP4, MP4_SAFARI, WAV)] == ["ogg", "webm", "mp4", "mp4", "wav"]
     assert sniff_audio(b"ID3\x03\x00" + PAD) is None  # MP3 is not admitted
     assert sniff_audio(b"") is None
+
+
+# A video track in each general container (the bytes a muxer writes for it).
+MP4_VIDEO = (b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2" + PAD
+             + b"\x00\x00\x00\x21hdlr\x00\x00\x00\x00\x00\x00\x00\x00vide" + b"\x00" * 12 + b"VideoHandler")
+MP4_AUDIO_TRACK = (b"\x00\x00\x00\x1cftypM4A \x00\x00\x02\x00M4A isommp42" + PAD
+                   + b"\x00\x00\x00\x21hdlr\x00\x00\x00\x00\x00\x00\x00\x00soun" + b"\x00" * 12 + b"SoundHandler")
+WEBM_VIDEO = WEBM + b"\x16\x54\xae\x6b\x8b\xae\x89\x86\x85V_VP8\x83\x81\x01" + b"\x1f\x43\xb6\x75" + PAD
+# Opus frame bytes after the first Cluster may contain anything, including "V_".
+WEBM_AUDIO_WITH_NOISE = WEBM + b"\x16\x54\xae\x6b\x88\xae\x86\x86\x86A_OPUS" + b"\x1f\x43\xb6\x75" + b"\x86\x85V_VP8" + PAD
+OGG_THEORA = b"OggS\x00\x02" + b"\x00" * 22 + b"\x80theora" + PAD
+
+
+@pytest.mark.parametrize("payload, name", [(MP4_VIDEO, "film.mp4"), (WEBM_VIDEO, "film.webm"), (OGG_THEORA, "film.ogv")])
+@pytest.mark.parametrize("hint", ["video/mp4", "video/webm", "application/octet-stream", "audio/mp4", "audio/webm", None])
+def test_a_container_with_a_video_track_is_refused_whatever_it_is_declared_as(payload, name, hint):
+    result = _check(payload, name, hint)
+    assert not result.allowed
+    assert any("carries a video track" in reason for reason in result.reasons), list(result.reasons)
+
+
+def test_an_audio_only_track_and_frame_noise_after_the_header_are_still_audio():
+    for payload, hint in ((MP4_AUDIO_TRACK, "audio/mp4"), (WEBM_AUDIO_WITH_NOISE, "audio/webm")):
+        result = _check(payload, "rec", hint)
+        assert result.allowed, list(result.reasons)
+        assert result.meta["type"] == "audio"
