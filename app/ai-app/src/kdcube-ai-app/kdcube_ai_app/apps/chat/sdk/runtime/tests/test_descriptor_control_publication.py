@@ -28,7 +28,7 @@ from kdcube_ai_app.apps.chat.sdk.runtime.agent_capability_control import (
     sync_agent_capability_projection,
 )
 from kdcube_ai_app.apps.chat.sdk.runtime.tests.test_agent_capability_control import (
-    AGENT, APPLICATION, PROJECT, TENANT, _catalog, _override_props, _props,
+    AGENT, APPLICATION, PROJECT, TENANT, _catalog, _props,
 )
 from kdcube_ai_app.apps.chat.sdk.solutions.named_services_providers.types import NamedServiceResponse
 
@@ -91,11 +91,19 @@ async def test_an_unpublished_descriptor_is_published_then_synced_once(authority
     assert published["descriptor_revision"] == calls[0]["payload"]["descriptor_revision"]
 
 
+def _newer_props() -> dict:
+    """The agent's props after an edit that changes its descriptor: the review action is gone."""
+    props = _props()
+    tools = props["delegated_catalog"]["named_service_namespaces"][0]["namespaces"]["work"]["tools"]
+    del tools["action"]
+    return props
+
+
 @pytest.mark.asyncio
 async def test_a_runtime_with_props_older_than_the_authority_never_publishes(authority) -> None:
-    # The authority already holds a newer descriptor for the agent (an
-    # administrator override); this runtime still runs the older props.
-    authority["props"] = _override_props()
+    # The authority already holds a newer descriptor for the agent; this
+    # runtime still runs the older props.
+    authority["props"] = _newer_props()
     calls, call = _hub("agent_descriptor_control_not_current")
     with bind_bundle_named_service_caller(call):
         with pytest.raises(AgentCapabilityControlUnavailable) as caught:
@@ -143,7 +151,7 @@ async def test_an_authority_that_moves_during_the_publication_stops_the_retry(au
 
     async def moving(**_kwargs):
         reads["n"] += 1
-        return copy.deepcopy(original if reads["n"] == 1 else _override_props())
+        return copy.deepcopy(original if reads["n"] == 1 else _newer_props())
 
     import kdcube_ai_app.infra.plugin.bundle_store as bundle_store
     bundle_store.get_bundle_props_from_authority, saved = moving, bundle_store.get_bundle_props_from_authority
