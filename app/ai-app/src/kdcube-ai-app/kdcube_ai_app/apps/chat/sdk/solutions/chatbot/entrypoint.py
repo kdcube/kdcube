@@ -469,12 +469,12 @@ class BaseEntrypoint:
         """
         from kdcube_ai_app.apps.chat.sdk.runtime.agent_capability_control import (
             AgentCapabilityControlUnavailable,
-            _conversation_deletion_gate,
+            conversation_deletion_gate,
         )
 
         # A conversation being deleted is never registered again: its state row
         # would outlive the deletion.
-        refused, _epoch = await _conversation_deletion_gate(
+        refused, _epoch = await conversation_deletion_gate(
             self, user_id=str(identity.get("user_id") or ""), conversation_id=conversation_id)
         if refused is not None:
             raise AgentCapabilityControlUnavailable(
