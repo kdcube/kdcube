@@ -382,6 +382,10 @@ async def prefetch_git_bundles(registry: Optional[Any] = None) -> dict[str, str]
     return errors
 
 
+# Pauses between tries to remove the state a dropped message left while the retention lock is busy.
+DROPPED_TASK_STATE_RETRY_DELAYS_S = (0.5, 1.0, 2.0)
+
+
 class EnhancedChatRequestProcessor:
     """
     Queue worker that:
@@ -1451,28 +1455,48 @@ class EnhancedChatRequestProcessor:
         and keeps it "in progress", so the next message under the id is refused.
         Only a state row naming this message's turn is removed, never a newer
         conversation that already took the id. Runs with the conversation lock held.
+
+        The removal does not wait for the retention lock, so a deletion or an
+        archive step holding it makes it busy; it is then tried again a few
+        times, checking the row again before each try. The deletion resume job
+        does not take it over: it deletes a conversation by id and would remove
+        a newer conversation that took the id in the meantime.
         """
+        from kdcube_ai_app.apps.chat.sdk.context.vector.conv_retention import ConversationDeleteBusy
+
         index = getattr(self.conversation_ctx, "idx", None)
-        try:
-            row = await index.get_conversation_state_row(user_id=payload.user.user_id,
-                                                         conversation_id=payload.routing.conversation_id)
-        except Exception:
-            logger.warning("Cannot read the state left by a dropped task", exc_info=True)
-            return
         turn_id = str(getattr(payload.routing, "turn_id", "") or "")
-        if not row or not turn_id or f"conv.turn:{turn_id}" not in (row.get("tags") or []):
-            return
-        try:
-            await self.conversation_ctx.delete_conversation(
-                tenant=payload.actor.tenant_id, project=payload.actor.project_id,
-                user_id=payload.user.user_id, conversation_id=payload.routing.conversation_id,
-                user_type=str(getattr(payload.user, "user_type", "") or "registered"),
-                bundle_id=payload.routing.bundle_id, actor="processor:dropped-task",
-                reason="state written by a message to a deleted conversation", lock_wait_s=0,
-            )
-        except Exception:
-            logger.warning("Could not remove the state a dropped task left for conversation %s",
-                           payload.routing.conversation_id, exc_info=True)
+        conversation_id = payload.routing.conversation_id
+        delays = DROPPED_TASK_STATE_RETRY_DELAYS_S
+        for attempt in range(len(delays) + 1):
+            try:
+                row = await index.get_conversation_state_row(user_id=payload.user.user_id,
+                                                             conversation_id=conversation_id)
+            except Exception:
+                logger.warning("Cannot read the state left by a dropped task", exc_info=True)
+                return
+            if not row or not turn_id or f"conv.turn:{turn_id}" not in (row.get("tags") or []):
+                return
+            try:
+                await self.conversation_ctx.delete_conversation(
+                    tenant=payload.actor.tenant_id, project=payload.actor.project_id,
+                    user_id=payload.user.user_id, conversation_id=conversation_id,
+                    user_type=str(getattr(payload.user, "user_type", "") or "registered"),
+                    bundle_id=payload.routing.bundle_id, actor="processor:dropped-task",
+                    reason="state written by a message to a deleted conversation", lock_wait_s=0,
+                )
+                return
+            except ConversationDeleteBusy:
+                if attempt < len(delays):
+                    await asyncio.sleep(delays[attempt])
+                    continue
+                logger.warning("The state a dropped task left for conversation %s stays: the retention lock "
+                               "stayed busy over %s tries", conversation_id, len(delays) + 1)
+                return
+            except Exception:
+                logger.warning("Could not remove the state a dropped task left for conversation %s",
+                               conversation_id, exc_info=True)
+                return
 
     async def _mark_task_interrupted(self, task_dict: Dict[str, Any], *, reason: str) -> None:
         try:

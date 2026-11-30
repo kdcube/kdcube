@@ -129,3 +129,54 @@ async def test_a_newer_conversation_under_the_id_is_never_removed(state_turn):
     proc, comm, events = _processor(_Index({"deletion_id": "del_1", "state": "completed"}, state_turn=state_turn))
     assert await _drop(proc, _payload()) is True
     assert proc.conversation_ctx.deletes == []
+
+
+def _busy_processor(index, *, busy_times, newer_after=None):
+    """Removal answers 'retention lock busy' ``busy_times`` times; ``newer_after`` tries in, a newer turn holds the id."""
+    from kdcube_ai_app.apps.chat.sdk.context.vector.conv_retention import ConversationDeleteBusy
+
+    proc, comm, events = _processor(index)
+    tries = []
+
+    async def delete_conversation(**kwargs):
+        tries.append(kwargs)
+        if newer_after is not None and len(tries) == newer_after:
+            index.state_turn = "turn-of-a-newer-conversation"
+        if len(tries) <= busy_times:
+            raise ConversationDeleteBusy("retention lock held")
+        return {"deletion_id": "del_again"}
+
+    proc.conversation_ctx.delete_conversation = delete_conversation
+    return proc, tries
+
+
+@pytest.fixture
+def no_pauses(monkeypatch):
+    import kdcube_ai_app.apps.chat.processor as processor
+
+    monkeypatch.setattr(processor, "DROPPED_TASK_STATE_RETRY_DELAYS_S", (0, 0, 0))
+
+
+@pytest.mark.asyncio
+async def test_a_busy_removal_is_tried_again_until_it_goes(no_pauses):
+    proc, tries = _busy_processor(_Index({"deletion_id": "del_1", "state": "completed"}, state_turn="turn-9"),
+                                  busy_times=2)
+    assert await _drop(proc, _payload()) is True
+    assert len(tries) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_removal_busy_on_every_try_stops_and_says_so(no_pauses, caplog):
+    proc, tries = _busy_processor(_Index({"deletion_id": "del_1", "state": "completed"}, state_turn="turn-9"),
+                                  busy_times=99)
+    assert await _drop(proc, _payload()) is True
+    assert len(tries) == 4
+    assert any("stayed busy over 4 tries" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_a_newer_conversation_that_takes_the_id_between_tries_is_left_alone(no_pauses):
+    proc, tries = _busy_processor(_Index({"deletion_id": "del_1", "state": "completed"}, state_turn="turn-9"),
+                                  busy_times=99, newer_after=1)
+    assert await _drop(proc, _payload()) is True
+    assert len(tries) == 1
