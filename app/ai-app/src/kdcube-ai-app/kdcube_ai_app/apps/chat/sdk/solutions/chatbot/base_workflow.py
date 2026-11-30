@@ -2935,6 +2935,7 @@ class BaseWorkflow():
         narrowed_skills = skill_config
         try:
             from kdcube_ai_app.apps.chat.sdk.solutions.named_services_providers.client_tools import (
+                set_control_denied_named_service_entries,
                 set_denied_named_service_entries,
                 set_denied_named_service_namespaces,
             )
@@ -2942,6 +2943,8 @@ class BaseWorkflow():
             # Reset any deny-sets left over from a previous turn on this task.
             set_denied_named_service_namespaces(None)
             set_denied_named_service_entries(None)
+            set_control_denied_named_service_entries(None)
+            control_disabled: Mapping[str, Any] = {}
 
             runtime_ctx = getattr(self, "runtime_ctx", None)
             user_id = str(getattr(runtime_ctx, "user_id", "") or "").strip()
@@ -3133,6 +3136,14 @@ class BaseWorkflow():
                     capability_catalog,
                     effective_projection,
                 )
+                # What the Control alone excludes: those denials are the administrator's to fix.
+                # Only the fix hint depends on it, so it never changes what is denied. An agent's
+                # descriptor Control always composes with AND (Connection Hub refuses any other
+                # mode for it), so everything outside it is denied.
+                try:
+                    control_disabled = disabled_from_projection(capability_catalog, capability_control["authority"])
+                except Exception:
+                    control_disabled = {}
                 card_preferences = capability_preferences_from_projection(
                     capability_catalog,
                     effective_projection,
@@ -3145,6 +3156,8 @@ class BaseWorkflow():
                     application=bundle_id,
                     agent_id=agent_id,
                 )
+                # Unknown current authority is not a choice the user can undo in the picker.
+                control_disabled = disabled
                 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.capability_errors import (
                     capability_failure_from_exception, capability_failure_log,
                 )
@@ -3171,6 +3184,7 @@ class BaseWorkflow():
             denied_namespaces, denied_entries = disabled_namespace_maps(disabled)
             set_denied_named_service_namespaces(denied_namespaces or None)
             set_denied_named_service_entries(denied_entries or None)
+            set_control_denied_named_service_entries(disabled_namespace_maps(control_disabled)[1] or None)
             if runtime_ctx is not None and "mem" in denied_namespaces:
                 runtime_ctx.memory_hotset = []
                 runtime_ctx.memory_hotset_error = None
