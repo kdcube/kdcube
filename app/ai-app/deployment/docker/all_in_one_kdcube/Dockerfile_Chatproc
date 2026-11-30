@@ -97,6 +97,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libmagic1 \
         libatomic1 \
         file \
+        ffmpeg \
         gosu \
         patch \
         procps \
