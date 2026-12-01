@@ -414,14 +414,16 @@ def start_compose_stack(
     repo_root: Path,
     workdir: Path,
     build: bool = False,
+    docker_maintenance: bool = True,
 ) -> None:
+    maintain = build and docker_maintenance
     target = LocalDeploymentTarget(
         DeploymentTargetRef.local(workdir),
         repo_root=repo_root,
         lock_file=CLI_LOCK_FILE,
         stream_process_output=True,
     )
-    if build:
+    if maintain:
         _maintain_docker_build_storage(console, phase="before")
     try:
         result = target.start(
@@ -431,7 +433,7 @@ def start_compose_stack(
     except KDCubeControlError as exc:
         raise SystemExit(exc.summary) from exc
     finally:
-        if build:
+        if maintain:
             _maintain_docker_build_storage(console, phase="after")
     if build:
         ctx = _build_paths_for_repo(repo_root, workdir)
@@ -6110,6 +6112,12 @@ def main() -> None:
     _sp.add_argument("--workdir", default=None, help="(Advanced) Fully-qualified namespaced runtime workdir to start")
     _sp.add_argument("--path", default=str(DEFAULT_DIR), help="Platform repo path")
     _sp.add_argument("--build", action="store_true", help="Build/rebuild images before starting")
+    _sp.add_argument(
+        "--no-docker-maintenance",
+        action="store_true",
+        help="With --build: skip the Docker storage maintenance around the build (KDCube's dangling images and "
+             "the bounded BuildKit cache prune). kdcube provision always passes it.",
+    )
 
     _sp = subparsers.add_parser(
         "init",
@@ -7635,7 +7643,8 @@ def main() -> None:
             _repo = _resolve_subcommand_repo(args.path, workdir=_resolved, path_provided=_arg_provided("--path"))
             _t, _p = _parse_workdir_namespace(_resolved)
             _check_before_start(console, tenant=_t, project=_p, workdir=_resolved)
-            start_compose_stack(console, repo_root=_repo, workdir=_resolved, build=args.build)
+            start_compose_stack(console, repo_root=_repo, workdir=_resolved, build=args.build,
+                                docker_maintenance=not getattr(args, "no_docker_maintenance", False))
             return
         if args.command == "refresh":
             # `kdcube refresh` is the re-init / pick-up-platform-changes

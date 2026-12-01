@@ -870,6 +870,18 @@ def test_cli_start_and_stop_adapters_use_public_local_target(monkeypatch, tmp_pa
     assert isinstance(calls[3][1], LocalStopRequest)
     assert calls[3][1].remove_volumes is True
     assert maintenance_phases == ["before", "after"]
+
+    # `kdcube start --build --no-docker-maintenance` (what provision runs) skips the maintenance entirely.
+    maintenance_phases.clear()
+    cli_mod.start_compose_stack(
+        console,
+        repo_root=tmp_path / "repo",
+        workdir=tmp_path / "runtime",
+        build=True,
+        docker_maintenance=False,
+    )
+    assert maintenance_phases == []
+    receipt_calls.pop()
     assert receipt_calls == [
         {
             "workdir": tmp_path / "runtime",
