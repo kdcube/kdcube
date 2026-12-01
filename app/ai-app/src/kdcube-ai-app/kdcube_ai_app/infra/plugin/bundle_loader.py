@@ -40,6 +40,7 @@ from kdcube_ai_app.apps.chat.sdk.protocol import (
 )
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.types import (
     DataBusHandlerSpec,
+    validate_handler_runtime_values,
     validate_handler_spec_values,
 )
 from kdcube_ai_app.infra.plugin.app_readiness import application_readiness_registry
@@ -1323,6 +1324,7 @@ def data_bus_handler(
         idempotency: str = "optional",
         user_types: List[str] | Tuple[str, ...] | None = None,
         roles: List[str] | Tuple[str, ...] | None = None,
+        max_concurrency: int = 1,
 ):
     """
     Mark a bundle method as a Data Bus subject handler.
@@ -1332,7 +1334,12 @@ def data_bus_handler(
     a handler needs serialized object mutation, use ``partition_by="object_ref"``
     with ``ordering="serial_per_partition"``. This is separate from conversation
     event lanes, which route agent-visible events by ``agent_id``.
+
+    ``max_concurrency`` (default 1) lets one application worker run up to that many of this handler's messages at
+    once; partition locks still keep same-partition messages serial. The handlers' time limit is the application's
+    ``data_bus.handler_timeout_seconds`` property (default ``DATA_BUS_HANDLER_TIMEOUT_SECONDS``).
     """
+    resolved_max_concurrency = validate_handler_runtime_values(max_concurrency=max_concurrency)
     resolved_subject, resolved_partition_by, resolved_ordering, resolved_idempotency = (
         validate_handler_spec_values(
             subject=subject,
@@ -1365,6 +1372,7 @@ def data_bus_handler(
                 idempotency=resolved_idempotency,
                 user_types=resolved_user_types,
                 roles=resolved_roles,
+                max_concurrency=resolved_max_concurrency,
             ),
         )
         return fn
@@ -2872,6 +2880,7 @@ def discover_bundle_interface_manifest(target: Any, *, bundle_id: str | None = N
                 idempotency=idempotency,
                 user_types=tuple(getattr(data_bus_spec, "user_types", ()) or ()),
                 roles=tuple(getattr(data_bus_spec, "roles", ()) or ()),
+                max_concurrency=int(getattr(data_bus_spec, "max_concurrency", 1) or 1),
             ))
 
         authority_spec = getattr(fn, AUTHORITY_PROVIDER_ATTR, None)
