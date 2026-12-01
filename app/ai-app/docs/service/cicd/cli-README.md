@@ -1255,6 +1255,20 @@ printed before the command exits nonzero; missing evidence is `UNKNOWN` and
 means the comparison is incomplete. This path is an operator diagnostic over
 the explicit bundle ID and local runtime evidence.
 
+To attest several apps at once, give them as `--apps` (with `--live --json`):
+
+```bash
+kdcube bundle status --apps <id>,<id> --live --json --workdir <workdir>
+```
+
+It answers `{"apps": {<id>: <the same status>}}` from **one** request to
+chat-proc's status endpoint, which takes explicit ids only and never lists
+the others. The in-container probe is an anonymous caller of the gateway, so
+one request per app can run into the anonymous burst limit (10 per 60 s by
+default). When that happens, or the probe fails for another reason, `live`
+reads `available: false` with the reason. `kdcube info --instance` uses this
+form.
+
 #### Apply changes
 
 After patching, apply the change with:
@@ -2296,7 +2310,7 @@ remotely: what only a local instance has sits in `local`.
 | `running.platform_source` | the platform source the running images were built from, as attestation names it (`git:<commit>`, `release:<namespace>@<ref>`, or a dirty-tree digest) |
 | `running.attestation` | `MATCH`, `MISMATCH` or `UNKNOWN` over all services |
 | `running.components[]` | per service: `service`, `image_id`, `source_version`, `attestation` |
-| `running.apps[]` | per app: `id`, `attestation` (`MATCH`, `MISMATCH`, `UNKNOWN` or `NOT_LOADED`) and its comparisons, as `kdcube bundle status <id> --live` reports. `NOT_LOADED` carries a `reason`: chat-proc answers for the process that served the call, and apps load lazily, per process, so an app that process has not loaded has no live source to compare yet |
+| `running.apps[]` | per app: `id`, `attestation` (`MATCH`, `MISMATCH`, `UNKNOWN`, `NOT_LOADED` or `PROBE_UNAVAILABLE`) and its comparisons, from one `kdcube bundle status --apps <ids> --live --json` call (one chat-proc request for all apps, so a receipt stays within the gateway's anonymous burst limit). `NOT_LOADED` carries a `reason`: chat-proc answers for the process that served the call, and apps load lazily, per process, so an app that process has not loaded has no live source to compare yet. `PROBE_UNAVAILABLE` means the live probe itself failed (for example the gateway refused it); it is retried once after 10 s and carries the failure as its `reason` |
 | `requested.refs` | the refs provision was asked for, kept apart from what runs |
 | `config_digest` | see below |
 | `health` | `ready` and the status of each readiness check |
@@ -2318,5 +2332,5 @@ with a secret value, the host, the ports or the folder.
 | Code | Meaning |
 | --- | --- |
 | 0 | done; for `info --instance` and `provision`, the instance is ready and every attestation that can be checked is `MATCH` (an app `NOT_LOADED` is reported, not a failure) |
-| 1 | the receipt fails: not ready, any `MISMATCH`, or `UNKNOWN` for the platform, a component or a loaded app |
+| 1 | the receipt fails: not ready, any `MISMATCH`, `UNKNOWN` for the platform, a component or a loaded app, or `PROBE_UNAVAILABLE` after its retry |
 | 2 | refused or not done (invalid name, taken port, another runtime, changed inputs, an unfinished deprovision, `deprovision` without `--yes`, a failed step); the message says why. A refusal creates and removes nothing. A failed step names its command and output, and what it already changed stays recorded so that the same command can be run again |

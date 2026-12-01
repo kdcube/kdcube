@@ -1620,7 +1620,8 @@ class BundleDeprovisionRequest(BaseModel):
 class BundleStatusRequest(BaseModel):
     tenant: Optional[str] = None
     project: Optional[str] = None
-    bundle_id: str
+    bundle_id: Optional[str] = None
+    bundle_ids: Optional[List[str]] = None  # explicit ids answered in one request (W48); never a listing
 
 
 class BundleCatalogCheckRequest(BaseModel):
@@ -2798,8 +2799,11 @@ async def internal_bundle_status(payload: BundleStatusRequest, request: Request)
     Localhost-only bundle status endpoint for CLI diagnostics.
 
     This is intentionally not a user-facing discovery API. It accepts one
-    explicit bundle id, never lists other bundles, and is guarded by the same
-    localhost-only check as the internal reload endpoint.
+    explicit bundle id (``bundle_id``), or several explicit ids (``bundle_ids``,
+    answered as ``{"bundles": {id: <the same per-bundle payload>}}`` in one
+    request, so a caller attesting every app stays within the gateway's
+    anonymous burst limit, W48). It never lists other bundles, and is guarded by
+    the same localhost-only check as the internal reload endpoint.
     """
     client_ip = request.client.host if request.client else ""
     if client_ip not in _LOCALHOST:
@@ -2808,9 +2812,32 @@ async def internal_bundle_status(payload: BundleStatusRequest, request: Request)
     settings = get_settings()
     tenant_id = payload.tenant or settings.TENANT
     project_id = payload.project or settings.PROJECT
+    many = list(dict.fromkeys(str(item or "").strip() for item in (payload.bundle_ids or []) if str(item or "").strip()))
+    if many:
+        if len(many) > MAX_STATUS_BUNDLE_IDS:
+            raise HTTPException(status_code=400, detail=f"at most {MAX_STATUS_BUNDLE_IDS} bundle_ids per request")
+        return {
+            "status": "ok",
+            "tenant": tenant_id,
+            "project": project_id,
+            "bundles": {
+                item: await _internal_bundle_status_one(request, tenant_id=tenant_id, project_id=project_id,
+                                                        bundle_id=item)
+                for item in many
+            },
+        }
     bundle_id = str(payload.bundle_id or "").strip()
     if not bundle_id:
-        raise HTTPException(status_code=400, detail="bundle_id is required")
+        raise HTTPException(status_code=400, detail="bundle_id or bundle_ids is required")
+    return await _internal_bundle_status_one(request, tenant_id=tenant_id, project_id=project_id, bundle_id=bundle_id)
+
+
+MAX_STATUS_BUNDLE_IDS = 64
+
+
+async def _internal_bundle_status_one(request: Request, *, tenant_id: str, project_id: str, bundle_id: str) -> dict:
+    """One bundle's status, for ``internal_bundle_status`` (single or batched)."""
+    settings = get_settings()
     preparation = _application_preparation_diagnostic(
         tenant=tenant_id,
         project=project_id,

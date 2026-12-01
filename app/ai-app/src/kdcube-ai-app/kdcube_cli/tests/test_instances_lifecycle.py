@@ -81,14 +81,23 @@ class FakeRunner:
         if verb.startswith("info"):
             return CommandResult(0, json.dumps(self.info))
         if verb == "bundle status":
-            app_id = command[5]
-            state = self.apps.get(app_id, "MATCH")
-            if state == "NOT_LOADED_LIVE":  # chat-proc answered from a process that has not loaded the app
-                return CommandResult(0, json.dumps({"attestation": {"status": "UNKNOWN"},
-                                                    "live": {"status": "ok", "loaded": False,
-                                                             "process": {"pid": 41}}}))
-            return CommandResult(0, json.dumps({"attestation": {"status": state}}))
+            app_ids = command[command.index("--apps") + 1].split(",")
+            self.status_calls = getattr(self, "status_calls", 0) + 1
+            return CommandResult(0, json.dumps({"apps": {app_id: self._status(app_id) for app_id in app_ids}}))
         return CommandResult(0, "")
+
+    def _status(self, app_id):
+        state = self.apps.get(app_id, "MATCH")
+        if isinstance(state, list):  # a state per call: the first answer, then the next
+            state = state[min(self.status_calls, len(state)) - 1]
+        if state == "NOT_LOADED_LIVE":  # chat-proc answered from a process that has not loaded the app
+            return {"attestation": {"status": "UNKNOWN"},
+                    "live": {"status": "ok", "loaded": False, "process": {"pid": 41}}}
+        if state == "PROBE_FAIL":  # the gateway refused the in-container probe
+            return {"attestation": {"status": "UNKNOWN"},
+                    "live": {"available": False, "reason": 'Docker command failed: ... {"detail":"Burst limit '
+                                                           'exceeded (11/10)","user_type":"anonymous"}'}}
+        return {"attestation": {"status": state}}
 
     def verbs(self):
         out = []
@@ -580,3 +589,36 @@ def test_a_component_unknown_fails_the_receipt(tmp_path, seed):
             "logs_dir": "/logs"}
     receipt, code = life.instance_info("kc-1", base=tmp_path / "instances", runner=FakeRunner(info=info), fetch=_ready)
     assert code == 1
+
+
+@pytest.fixture
+def no_probe_wait(monkeypatch):
+    monkeypatch.setattr(life, "PROBE_RETRY_SECONDS", 0.0)
+
+
+def test_the_receipt_asks_for_every_app_in_one_call(tmp_path, seed):
+    """Trial 6: one call per app tripped chat-proc's anonymous burst limit (10 per 60 s)."""
+    workdir = _with_app(tmp_path, seed)
+    (workdir / "config" / "bundles.yaml").write_text(yaml.safe_dump({"bundles": {"items": [
+        {"id": "news@1"}, {"id": "hub@1"}, {"id": "website@1"}]}}))
+    runner = FakeRunner()
+    receipt, code = life.instance_info("kc-1", base=tmp_path / "instances", runner=runner, fetch=_ready)
+    [call] = [c for c in runner.calls if c[3:5] == ["bundle", "status"]]
+    assert call[call.index("--apps") + 1] == "news@1,hub@1,website@1" and "--live" in call
+    assert [app["attestation"] for app in receipt["running"]["apps"]] == ["MATCH"] * 3 and code == 0
+
+
+def test_an_unavailable_probe_is_retried_once_then_fails(tmp_path, seed, no_probe_wait):
+    _with_app(tmp_path, seed)
+    runner = FakeRunner(apps={"news@1": "PROBE_FAIL"})
+    receipt, code = life.instance_info("kc-1", base=tmp_path / "instances", runner=runner, fetch=_ready)
+    [app] = receipt["running"]["apps"]
+    assert runner.status_calls == 2 and code == 1
+    assert app["attestation"] == "PROBE_UNAVAILABLE" and "Burst limit exceeded" in app["reason"]
+
+
+def test_a_probe_that_answers_on_the_retry_passes(tmp_path, seed, no_probe_wait):
+    _with_app(tmp_path, seed)
+    runner = FakeRunner(apps={"news@1": ["PROBE_FAIL", "MATCH"]})
+    receipt, code = life.instance_info("kc-1", base=tmp_path / "instances", runner=runner, fetch=_ready)
+    assert runner.status_calls == 2 and code == 0 and receipt["running"]["apps"][0]["attestation"] == "MATCH"

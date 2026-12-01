@@ -3337,7 +3337,32 @@ def _runtime_proc_status(ctx: installer_mod.PathsContext, env_main_path: Path) -
     }
 
 
-def _live_bundle_status(ctx: installer_mod.PathsContext, env_main_path: Path, *, bundle_id: str) -> dict[str, object]:
+def _live_bundles_status(
+    ctx: installer_mod.PathsContext, env_main_path: Path, *, bundle_ids: list[str]
+) -> dict[str, dict[str, object]]:
+    """Live status of several apps in ONE ``docker compose exec`` and ONE request (W48): the in-container probe
+    is an anonymous caller, and one request per app tripped the gateway's anonymous burst limit. A probe that
+    fails yields the same ``available: false`` answer for every id."""
+    batch = _live_bundle_status(ctx, env_main_path, bundle_id="", bundle_ids=bundle_ids)
+    answers = batch.get("bundles") if isinstance(batch, dict) else None
+    if not isinstance(answers, dict):
+        return {bundle_id: dict(batch) for bundle_id in bundle_ids}
+    result: dict[str, dict[str, object]] = {}
+    for bundle_id in bundle_ids:
+        answer = answers.get(bundle_id)
+        if isinstance(answer, dict):
+            answer.setdefault("available", True)
+            answer.setdefault("chat_proc_running", True)
+            result[bundle_id] = answer
+        else:
+            result[bundle_id] = {"available": False, "chat_proc_running": True,
+                                 "reason": "status endpoint returned no answer for this app"}
+    return result
+
+
+def _live_bundle_status(
+    ctx: installer_mod.PathsContext, env_main_path: Path, *, bundle_id: str, bundle_ids: list[str] | None = None
+) -> dict[str, object]:
     runtime = _runtime_proc_status(ctx, env_main_path)
     if not runtime.get("chat_proc_running"):
         return {
@@ -3346,7 +3371,7 @@ def _live_bundle_status(ctx: installer_mod.PathsContext, env_main_path: Path, *,
             "reason": "chat-proc is not running",
         }
 
-    payload = json.dumps({"bundle_id": bundle_id})
+    payload = json.dumps({"bundle_ids": list(bundle_ids)} if bundle_ids else {"bundle_id": bundle_id})
     script = "\n".join(
         [
             "import json,sys,urllib.request,urllib.error",
@@ -3413,6 +3438,8 @@ def _collect_bundle_status(
     bundle_id: str,
     include_live: bool = True,
     include_live_manifest: bool = False,
+    live: dict[str, object] | None = None,
+    runtime: dict[str, object] | None = None,
 ) -> dict[str, object]:
     ctx = _build_paths_for_repo(repo_root, workdir)
     env_main_path = ctx.config_dir / ".env"
@@ -3461,14 +3488,27 @@ def _collect_bundle_status(
                 "reason": f"runtime env file not found: {env_main_path}",
             }
         else:
-            result["runtime"] = _runtime_proc_status(ctx, env_main_path)
+            result["runtime"] = runtime if runtime is not None else _runtime_proc_status(ctx, env_main_path)
             if include_live_manifest:
-                result["live"] = _live_bundle_status(ctx, env_main_path, bundle_id=bundle_id)
+                result["live"] = live if live is not None else _live_bundle_status(ctx, env_main_path,
+                                                                                    bundle_id=bundle_id)
                 result["attestation"] = _bundle_source_attestation(
                     source,
                     result["live"] if isinstance(result["live"], dict) else None,
                 )
     return result
+
+
+def _collect_bundles_status(*, repo_root: Path, workdir: Path, bundle_ids: list[str]) -> dict[str, object]:
+    """``kdcube bundle status --apps a,b --live``: every app's status and attestation from one live request."""
+    ctx = _build_paths_for_repo(repo_root, workdir)
+    env_main_path = ctx.config_dir / ".env"
+    runtime = _runtime_proc_status(ctx, env_main_path) if env_main_path.exists() else None
+    live = _live_bundles_status(ctx, env_main_path, bundle_ids=bundle_ids) if runtime is not None else {}
+    return {"apps": {bundle_id: _collect_bundle_status(repo_root=repo_root, workdir=workdir, bundle_id=bundle_id,
+                                                       include_live=True, include_live_manifest=True,
+                                                       live=live.get(bundle_id), runtime=runtime)
+                     for bundle_id in bundle_ids}}
 
 
 def _format_bool(value: object) -> str:
@@ -5774,6 +5814,13 @@ def main() -> None:
         dest="live_status",
         help="With `bundle status`, ask local chat-proc to validate the explicit bundle id",
     )
+    _sp.add_argument(
+        "--apps",
+        dest="status_apps",
+        default="",
+        help="With `bundle status --live --json`: comma-separated app ids, attested from ONE chat-proc request "
+             "(`kdcube info --instance` uses it, so a receipt stays within the anonymous burst limit)",
+    )
     # Source mode (mutually exclusive)
     _src_grp = _sp.add_mutually_exclusive_group()
     _src_grp.add_argument(
@@ -6892,7 +6939,11 @@ def main() -> None:
                     _print_json(_result)
                 return
             if _bundle_arg == "status":
-                if not _status_bundle_arg:
+                _status_apps = [item.strip() for item in str(getattr(args, "status_apps", "") or "").split(",")
+                                if item.strip()]
+                if _status_apps and _status_bundle_arg:
+                    raise SystemExit("Give either a <bundle_id> or --apps, not both.")
+                if not _status_bundle_arg and not _status_apps:
                     raise SystemExit("Usage: kdcube bundle status <bundle_id> --workdir <workdir>")
                 if any(
                     [
@@ -6917,6 +6968,14 @@ def main() -> None:
                 ):
                     raise SystemExit("`kdcube bundle status` cannot be combined with mutation flags.")
                 _repo = _resolve_subcommand_repo(args.path, workdir=_resolved, path_provided=_arg_provided("--path"))
+                if _status_apps:
+                    if not (args.live_status and args.json_output):
+                        raise SystemExit("--apps needs --live and --json.")
+                    _all = _collect_bundles_status(repo_root=_repo, workdir=_resolved, bundle_ids=_status_apps)
+                    _print_json(_all)
+                    if any(_bundle_status_exit_code(item) for item in _all["apps"].values()):
+                        raise SystemExit(1)
+                    return
                 _status = _collect_bundle_status(
                     repo_root=_repo,
                     workdir=_resolved,

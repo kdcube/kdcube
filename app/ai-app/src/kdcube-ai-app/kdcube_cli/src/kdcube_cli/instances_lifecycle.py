@@ -38,6 +38,7 @@ from kdcube_cli.control.local_runtime import DEFAULT_RUNTIME_ROOT, discover_loca
 
 IMAGE_RECEIPT = Path(".kdcube") / "deployment-images.v1.json"
 NOT_LOADED = "NOT_LOADED"
+PROBE_UNAVAILABLE = "PROBE_UNAVAILABLE"
 OUTPUT_TAIL_LINES = 25
 # The images a KDCube build tags (compose services and the code-execution image): docker ``reference`` filters.
 KDCUBE_IMAGE_REFERENCES = ("kdcube-*", "py-code-exec", "proxylogin")
@@ -610,14 +611,21 @@ def _app_ids(workdir: Path) -> list[str]:
     return [str(item.get("id")) for item in items if isinstance(item, dict) and item.get("id")]
 
 
-def _app_attestation(runner: Runner, workdir: Path, app_id: str) -> dict[str, object]:
-    status = _json_or_empty(runner(kdcube_command("bundle", "status", app_id, "--workdir", str(workdir), "--live",
-                                                  "--json")))
+PROBE_RETRY_SECONDS = 10.0
+
+
+def _classify_app(app_id: str, status: Mapping[str, object]) -> dict[str, object]:
     attestation = dict(status.get("attestation") or {})
     state = str(attestation.get("status") or "UNKNOWN")
     entry: dict[str, object] = {"id": app_id, "attestation": state, "comparisons": attestation.get("comparisons") or []}
     live = status.get("live")
-    if state == "UNKNOWN" and isinstance(live, Mapping) and live.get("status") == "ok" and live.get("loaded") is False:
+    if state != "UNKNOWN" or not isinstance(live, Mapping):
+        return entry
+    if live.get("available") is False:
+        # The probe itself failed (a refused or failed exec, or the gateway's rate limit): nothing was checked.
+        entry["attestation"] = PROBE_UNAVAILABLE
+        entry["reason"] = str(live.get("reason") or "the live status probe was unavailable")[-300:]
+    elif live.get("status") == "ok" and live.get("loaded") is False:
         # chat-proc answers for the process that served the call, and apps load lazily per process: no live
         # source to compare yet. Reported, not a failure (W45 D5 as refined by the coordinator, 2026-12-01).
         pid = (live.get("process") or {}).get("pid") if isinstance(live.get("process"), Mapping) else None
@@ -625,6 +633,27 @@ def _app_attestation(runner: Runner, workdir: Path, app_id: str) -> dict[str, ob
         entry["reason"] = (f"not loaded in the chat-proc process that answered (pid {pid}); apps load lazily, "
                            "per process")
     return entry
+
+
+def _apps_attestation(runner: Runner, workdir: Path, app_ids: Sequence[str]) -> list[dict[str, object]]:
+    if not app_ids:
+        return []
+    command = kdcube_command("bundle", "status", "--apps", ",".join(app_ids), "--workdir", str(workdir), "--live",
+                             "--json")
+    answers = dict(_json_or_empty(runner(command)).get("apps") or {})
+    return [_classify_app(app_id, dict(answers.get(app_id) or {})) for app_id in app_ids]
+
+
+def apps_attestation(runner: Runner, workdir: Path, app_ids: Sequence[str], *,
+                     sleep: Callable[[float], None] = time.sleep) -> list[dict[str, object]]:
+    """Every app's attestation from ONE live request (W48 trial 6: one request per app tripped chat-proc's
+    anonymous burst limit, 10 per 60 s). A probe that was unavailable is retried once after a short wait; if it is
+    still unavailable the app stays PROBE_UNAVAILABLE, which fails the receipt."""
+    apps = _apps_attestation(runner, workdir, app_ids)
+    if any(app["attestation"] == PROBE_UNAVAILABLE for app in apps):
+        sleep(PROBE_RETRY_SECONDS)
+        apps = _apps_attestation(runner, workdir, app_ids)
+    return apps
 
 
 def build_receipt(record: inst.InstanceRecord, *, info: Mapping[str, object], apps: Sequence[Mapping[str, object]],
@@ -668,7 +697,7 @@ def build_receipt(record: inst.InstanceRecord, *, info: Mapping[str, object], ap
 def receipt_exit_code(receipt: Mapping[str, object]) -> int:
     """Nonzero when not ready, on any MISMATCH, or on UNKNOWN for the platform, a component or a loaded app.
     An app NOT_LOADED in the answering chat-proc process is reported, not a failure (W45 decision D5, refined by
-    the coordinator on 2026-12-01)."""
+    the coordinator on 2026-12-01). PROBE_UNAVAILABLE (still, after one retry) fails: nothing was checked."""
     running = dict(receipt.get("running") or {})
     statuses = [running.get("attestation")]
     statuses += [item.get("attestation") for item in running.get("components") or []]
@@ -677,10 +706,11 @@ def receipt_exit_code(receipt: Mapping[str, object]) -> int:
     return 0 if healthy and all(status == "MATCH" for status in statuses) else 1
 
 
-def instance_receipt(record: inst.InstanceRecord, *, runner: Runner, fetch: Fetch) -> dict[str, object]:
+def instance_receipt(record: inst.InstanceRecord, *, runner: Runner, fetch: Fetch,
+                     sleep: Callable[[float], None] = time.sleep) -> dict[str, object]:
     workdir = Path(record.workdir)
     info = _json_or_empty(runner(kdcube_command("info", "--workdir", record.workdir, "--json")))
-    apps = [_app_attestation(runner, workdir, app_id) for app_id in _app_ids(workdir)]
+    apps = apps_attestation(runner, workdir, _app_ids(workdir), sleep=sleep)
     return build_receipt(record, info=info, apps=apps, readiness=read_readiness(record.ports, fetch),
                          config_digest=inst.config_digest(workdir / "config"), observed_at=_now())
 
