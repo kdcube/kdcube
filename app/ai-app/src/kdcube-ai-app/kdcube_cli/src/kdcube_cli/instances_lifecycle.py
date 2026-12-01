@@ -412,8 +412,91 @@ def instance_info(name: str, *, base: Optional[Path] = None, runner: Runner = su
     return receipt, receipt_exit_code(receipt)
 
 
+# --- the CLI entry -----------------------------------------------------------------------------------------
+
+
+def _base(args: object) -> Optional[Path]:
+    raw = str(getattr(args, "instances_base", "") or "").strip()
+    return Path(raw).expanduser() if raw else None
+
+
+def _optional_path(raw: object) -> Optional[Path]:
+    text = str(raw or "").strip()
+    return Path(text).expanduser() if text else None
+
+
+def _print(console: object, args: object, payload: Mapping[str, object], summary: Iterable[str]) -> None:
+    if getattr(args, "json_output", False):
+        print(json.dumps(payload, indent=2, sort_keys=True, default=str))
+        return
+    for line in summary:
+        console.print(line)  # type: ignore[attr-defined]
+
+
+def _receipt_lines(receipt: Mapping[str, object]) -> list[str]:
+    running = dict(receipt.get("running") or {})
+    health = dict(receipt.get("health") or {})
+    local = dict(receipt.get("local") or {})
+    lines = [f"[bold]Instance {receipt.get('name')}[/bold] ({receipt.get('kind')})",
+             f"  URL:            {dict(receipt.get('endpoints') or {}).get('ui')}",
+             f"  Platform:       {running.get('platform_source')} (attestation {running.get('attestation')})",
+             f"  Requested refs: {dict(receipt.get('requested') or {}).get('refs')}",
+             f"  Config digest:  {receipt.get('config_digest')}",
+             f"  Ready:          {health.get('ready')} {health.get('checks')}",
+             f"  Logs:           {receipt.get('logs')}"]
+    for app in running.get("apps") or []:
+        lines.append(f"  App {app.get('id')}: {app.get('attestation')}")
+    if local:
+        lines.append(f"  Workdir:        {local.get('workdir')} (port base {local.get('port_base')}, "
+                     f"lease {local.get('lease_until') or 'none'})")
+    return lines
+
+
+def run_instances_command(args: object, console: object) -> int:
+    """``kdcube provision`` / ``deprovision`` / ``instances list`` / ``info --instance``; returns the exit code."""
+    command = str(getattr(args, "command", ""))
+    try:
+        if command == "provision":
+            report = provision(ProvisionRequest(
+                name=str(getattr(args, "instance")), seed=_optional_path(getattr(args, "seed", "")),
+                from_export=_optional_path(getattr(args, "from_export", "")), refs=str(getattr(args, "refs", "")),
+                port_base=int(getattr(args, "port_base")), lease_until=str(getattr(args, "lease_until", "") or ""),
+                platform_path=_optional_path(getattr(args, "platform_path", "")),
+                wait=bool(getattr(args, "wait", False)), timeout_seconds=float(getattr(args, "timeout", 900.0)),
+                base=_base(args)))
+            receipt = dict(report["receipt"])
+            _print(console, args, report,
+                   [("[green]Provisioned.[/green]" if report["changed"] else "[green]Already provisioned; no change.[/green]"),
+                    *_receipt_lines(receipt)])
+            return int(report["exit_code"])
+        if command == "deprovision":
+            report = deprovision(str(getattr(args, "instance")), yes=bool(getattr(args, "yes", False)),
+                                 base=_base(args))
+            lines = [str(report.get("message") or ("[green]Deprovisioned.[/green]" if report["changed"] else ""))]
+            lines += [f"  would remove: {item}" for item in report.get("plan") or []]
+            lines += [f"  removed: {item}" for item in report.get("removed") or []]
+            _print(console, args, report, [line for line in lines if line])
+            return 0 if report["ok"] else 2
+        if command == "instances":
+            rows = list_instances(_base(args))
+            _print(console, args, {"instances": rows},
+                   [f"{row['name']}  {row['state']}  port base {row['port_base']}  lease {row['lease_until'] or 'none'}"
+                    for row in rows] or ["No instances."])
+            return 0
+        receipt, exit_code = instance_info(str(getattr(args, "instance")), base=_base(args))
+        _print(console, args, receipt, _receipt_lines(receipt))
+        return exit_code
+    except inst.InstanceError as exc:
+        if getattr(args, "json_output", False):
+            print(json.dumps({"ok": False, "error": exc.code, "message": exc.message}, indent=2))
+        else:
+            console.print(f"[red]{exc.message}[/red]")  # type: ignore[attr-defined]
+        return 2
+
+
 __all__ = [
     "RECEIPT_SCHEMA",
+    "run_instances_command",
     "build_receipt",
     "receipt_exit_code",
     "CommandResult",

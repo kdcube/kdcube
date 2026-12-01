@@ -6046,6 +6046,38 @@ def main() -> None:
     _sp.add_argument("--aws-profile", default="", help="AWS profile for AWS SM export")
     _sp.add_argument("--aws-sm-prefix", default="", help="AWS SM prefix override")
 
+    _sp = subparsers.add_parser(
+        "provision",
+        help="Provision a KDCube instance from a prepared seed environment (one instance per host for now)",
+    )
+    _add_quiet_arg(_sp)
+    _sp.add_argument("--instance", required=True, help="Instance name: 1-40 lowercase letters, digits, hyphens")
+    _sp.add_argument("--from", dest="seed", default="", help="Seed workdir (secrets-file, all-in-one) to copy")
+    _sp.add_argument("--from-export", dest="from_export", default="",
+                     help="Or a directory `kdcube config export --include-platform-descriptors` wrote")
+    _sp.add_argument("--refs", required=True, help="kdcube=<ref>[,<app id>=<ref>...]")
+    _sp.add_argument("--port-base", dest="port_base", type=int, required=True, help="First host port of the instance")
+    _sp.add_argument("--lease-until", dest="lease_until", default="", help="UTC time the instance may be removed")
+    _sp.add_argument("--platform-path", dest="platform_path", default="",
+                     help="A clean tree of kdcube at the ref; without it, init uses --release <ref>")
+    _sp.add_argument("--wait", action="store_true", help="Wait until chat-proc and ingress report ready")
+    _sp.add_argument("--timeout", type=float, default=900.0, help="Seconds --wait waits (default 900)")
+    _sp.add_argument("--instances-base", dest="instances_base", default="", help="Where instances live")
+    _sp.add_argument("--json", action="store_true", dest="json_output", help="Print the receipt as JSON")
+
+    _sp = subparsers.add_parser("deprovision", help="Remove one instance: its stack, its own images, its folder")
+    _add_quiet_arg(_sp)
+    _sp.add_argument("instance", help="Instance name")
+    _sp.add_argument("--yes", action="store_true", help="Remove; without it, only list what would be removed")
+    _sp.add_argument("--instances-base", dest="instances_base", default="", help="Where instances live")
+    _sp.add_argument("--json", action="store_true", dest="json_output", help="Print machine-readable JSON")
+
+    _sp = subparsers.add_parser("instances", help="List the instances on this host")
+    _add_quiet_arg(_sp)
+    _sp.add_argument("instances_action", choices=["list"], help="list")
+    _sp.add_argument("--instances-base", dest="instances_base", default="", help="Where instances live")
+    _sp.add_argument("--json", action="store_true", dest="json_output", help="Print machine-readable JSON")
+
     _sp = subparsers.add_parser("info", help="Show CLI defaults and runtime info")
     _add_quiet_arg(_sp)
     _sp.add_argument("--workdir", default="", help="Initialized runtime workdir to inspect")
@@ -6053,6 +6085,8 @@ def main() -> None:
     _sp.add_argument("--tenant", default="", help="Tenant for workdir resolution or disambiguation")
     _sp.add_argument("--project", default="", help="Project for workdir resolution or disambiguation")
     _sp.add_argument("--show-defaults", action="store_true", help="Show stored CLI defaults")
+    _sp.add_argument("--instance", default="", help="Print an instance's receipt; exits nonzero on MISMATCH or not ready")
+    _sp.add_argument("--instances-base", dest="instances_base", default="", help="Where instances live")
     _sp.add_argument(
         "--show-current-running-runtime",
         action="store_true",
@@ -6300,6 +6334,13 @@ def main() -> None:
 
     def _arg_provided(name: str) -> bool:
         return any(arg == name or arg.startswith(f"{name}=") for arg in sys.argv[1:])
+
+    if args.command in ("provision", "deprovision", "instances") or (
+        args.command == "info" and str(getattr(args, "instance", "") or "").strip()
+    ):
+        from kdcube_cli.instances_lifecycle import run_instances_command
+
+        raise SystemExit(run_instances_command(args, console))
 
     if args.command == "init":
         args.interactive = _init_interactive_mode(
