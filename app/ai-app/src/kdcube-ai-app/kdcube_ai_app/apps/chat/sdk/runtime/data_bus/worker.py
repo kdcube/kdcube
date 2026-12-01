@@ -60,7 +60,11 @@ from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.locks import (
     RedisDataBusPartitionLocker,
     renew_lock_until_cancelled,
 )
-from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.stream import DataBusClaim, RedisDataBusStream
+from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.stream import (
+    DATA_BUS_AUTOCLAIM_IDLE_MS,
+    DataBusClaim,
+    RedisDataBusStream,
+)
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.timing import CAPTURE, CURRENT, Phase, Outcome, observe, drain_worker_timings
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.types import (
     DATA_BUS_IDEMPOTENCY_REQUIRED,
@@ -101,6 +105,12 @@ DATA_BUS_LOCK_RETRY_SLEEP_SECONDS = max(
     0.0,
     float(os.getenv("DATA_BUS_LOCK_RETRY_SLEEP_SECONDS", "0.05") or "0.05"),
 )
+# W1052: how often a message in progress is kept owned by its consumer: well under the autoclaim idle time, so
+# XAUTOCLAIM takes only messages whose worker really stopped.
+DATA_BUS_CLAIM_KEEP_INTERVAL_SECONDS = max(0.2, min(20.0, DATA_BUS_AUTOCLAIM_IDLE_MS / 1000.0 / 3.0))
+# W1052: on stop, how long a concurrent worker lets its in-flight messages finish before cancelling them (a
+# cancelled message stays pending and is reclaimed, as before).
+DATA_BUS_DRAIN_SECONDS = max(0.0, float(os.getenv("DATA_BUS_DRAIN_SECONDS", "30") or "30"))
 
 _USER_TYPE_VISIBILITY_ORDER: dict[str, int] = {
     "anonymous": 0,
@@ -528,17 +538,34 @@ class DataBusBundleWorker:
 
         CAPTURE.configure(get_settings().PLATFORM.SERVICE.DATA_BUS_TIMING)
 
+    @property
+    def capacity(self) -> int:
+        """W1052: how many messages this application's worker runs at once: the largest max_concurrency (default 1)."""
+        return max([1] + [int(getattr(spec, "max_concurrency", 1) or 1) for spec in self.handler_specs.values()])
+
+    def _subject_slot(self, subject: str) -> asyncio.Semaphore:
+        """Each handler runs at most its own max_concurrency messages at once."""
+        slots = self.__dict__.setdefault("_subject_slots", {})
+        if subject not in slots:
+            spec = self.handler_specs.get(subject)
+            slots[subject] = asyncio.Semaphore(max(1, int(getattr(spec, "max_concurrency", 1) or 1)))
+        return slots[subject]
+
     async def run(self) -> None:
         await self.stream.ensure_group()
         _log.info(
-            "[data_bus] Worker started: tenant=%s project=%s bundle=%s handlers=%s consumer=%s",
+            "[data_bus] Worker started: tenant=%s project=%s bundle=%s handlers=%s consumer=%s capacity=%s",
             self.tenant,
             self.project,
             self.bundle_id,
             sorted(self.handler_specs.keys()),
             self.consumer_name,
+            self.capacity,
         )
         try:
+            if self.capacity > 1:
+                await self._run_concurrent()
+                return
             while not self._stop_event.is_set():
                 drain_worker_timings()
                 try:
@@ -550,7 +577,7 @@ class DataBusBundleWorker:
                     if claim is None:
                         await asyncio.sleep(0)
                         continue
-                    await self._process_claim(claim)
+                    await self._process_owned_claim(claim)
                 except asyncio.CancelledError:
                     break
                 except Exception:
@@ -559,6 +586,104 @@ class DataBusBundleWorker:
         finally:
             drain_worker_timings(stopping=True)
             _log.info("[data_bus] Worker stopped: bundle=%s", self.bundle_id)
+
+    async def _run_concurrent(self) -> None:
+        """W1052: claim whenever fewer than ``capacity`` messages are in progress; each runs in its own task.
+
+        Partition locks still keep same-partition messages serial, and each handler keeps to its own
+        max_concurrency. On stop, in-flight messages get DATA_BUS_DRAIN_SECONDS to finish; on cancel (a reload or
+        shutdown) they are cancelled at once, as the serial loop's single message is. A cancelled message stays
+        pending and is reclaimed.
+        """
+        slots = asyncio.Semaphore(self.capacity)
+        in_flight: set[asyncio.Task] = set()
+        cancelled = False
+        try:
+            while not self._stop_event.is_set():
+                drain_worker_timings()
+                await slots.acquire()
+                if self._stop_event.is_set():
+                    slots.release()
+                    break
+                try:
+                    claim = await self.stream.claim_next(
+                        consumer_name=self.consumer_name,
+                        count=1,
+                        block_ms=DATA_BUS_CLAIM_BLOCK_MS,
+                    )
+                except asyncio.CancelledError:
+                    slots.release()
+                    raise
+                except Exception:
+                    slots.release()
+                    _log.warning("[data_bus] Worker loop failed: bundle=%s", self.bundle_id, exc_info=True)
+                    await asyncio.sleep(0.5)
+                    continue
+                if claim is None:
+                    slots.release()
+                    await asyncio.sleep(0)
+                    continue
+                task = asyncio.create_task(
+                    self._run_claim_task(claim, slots),
+                    name=f"data-bus-claim:{self.bundle_id}:{claim.stream_id}",
+                )
+                in_flight.add(task)
+                task.add_done_callback(in_flight.discard)
+        except asyncio.CancelledError:
+            cancelled = True
+        finally:
+            if in_flight and not cancelled and DATA_BUS_DRAIN_SECONDS > 0:
+                await asyncio.wait(set(in_flight), timeout=DATA_BUS_DRAIN_SECONDS)
+            for task in set(in_flight):
+                task.cancel()
+            if in_flight:
+                await asyncio.gather(*in_flight, return_exceptions=True)
+
+    async def _run_claim_task(self, claim: DataBusClaim, slots: asyncio.Semaphore) -> None:
+        try:
+            await self._process_owned_claim(claim, subject_slot=self._subject_slot(claim.message.subject))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _log.warning("[data_bus] Worker loop failed: bundle=%s", self.bundle_id, exc_info=True)
+        finally:
+            slots.release()
+
+    async def _process_owned_claim(self, claim: DataBusClaim, *, subject_slot: asyncio.Semaphore | None = None) -> None:
+        """W1052: process one claim while keeping it owned by this consumer, so XAUTOCLAIM never hands a message
+        that is still running to another worker (a handler running past DATA_BUS_AUTOCLAIM_IDLE_MS used to)."""
+        keeper = asyncio.create_task(self._keep_claim_owned(claim),
+                                     name=f"data-bus-keep:{self.bundle_id}:{claim.stream_id}")
+        try:
+            if subject_slot is None:
+                await self._process_claim(claim)
+            else:
+                async with subject_slot:
+                    await self._process_claim(claim)
+        finally:
+            keeper.cancel()
+            try:
+                await keeper
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                _log.debug("[data_bus] Claim keeper ended with error", exc_info=True)
+
+    async def _keep_claim_owned(self, claim: DataBusClaim) -> None:
+        while True:
+            await asyncio.sleep(DATA_BUS_CLAIM_KEEP_INTERVAL_SECONDS)
+            try:
+                kept = await self.stream.keep_claim(claim)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                _log.warning("[data_bus] Could not keep claim owned: bundle=%s stream_id=%s",
+                             self.bundle_id, claim.stream_id, exc_info=True)
+                continue
+            if not kept:
+                _log.warning("[data_bus] Claim no longer owned by this consumer: bundle=%s stream_id=%s consumer=%s",
+                             self.bundle_id, claim.stream_id, claim.consumer_name)
+                return
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -986,16 +1111,18 @@ class DataBusBundleWorker:
         ):
             observe(Phase.PREPARATION_END)
             observe(Phase.HANDLER_START)
+            # W1052: a handler's own timeout_seconds, else the platform default.
+            timeout = float(getattr(handler_spec, "timeout_seconds", None) or DATA_BUS_HANDLER_TIMEOUT_SECONDS)
             try:
                 if inspect.iscoroutinefunction(fn):
-                    result = await asyncio.wait_for(fn(ctx, message), timeout=DATA_BUS_HANDLER_TIMEOUT_SECONDS)
+                    result = await asyncio.wait_for(fn(ctx, message), timeout=timeout)
                 else:
                     result = await asyncio.wait_for(
                         asyncio.to_thread(fn, ctx, message),
-                        timeout=DATA_BUS_HANDLER_TIMEOUT_SECONDS,
+                        timeout=timeout,
                     )
                 if inspect.isawaitable(result):
-                    result = await asyncio.wait_for(result, timeout=DATA_BUS_HANDLER_TIMEOUT_SECONDS)
+                    result = await asyncio.wait_for(result, timeout=timeout)
             except asyncio.CancelledError:
                 observe(Phase.HANDLER_END, Outcome.CANCELLED)
                 raise
@@ -1131,6 +1258,7 @@ class DataBusRuntimeManager:
             bundle_allowed_roles = tuple(effective_manifest.allowed_roles or ())
             signature = "|".join(
                 f"{item.subject}:{item.operation_id}:{item.method_name}:{item.partition_by}:{item.ordering}:{item.idempotency}:{','.join(item.user_types)}:{','.join(item.roles)}"
+                f":{item.max_concurrency}:{item.timeout_seconds}"
                 for item in sorted(handler_specs.values(), key=lambda spec_item: spec_item.subject)
             )
             if bundle_allowed_roles:
