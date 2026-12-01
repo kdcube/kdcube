@@ -1,0 +1,181 @@
+from pathlib import Path
+
+import pytest
+import yaml
+
+from kdcube_cli import instances as inst
+
+
+def _seed_export(root: Path, *, tenant="t1", project="p1", git_app=True) -> Path:
+    """A staged seed export in the shape ``kdcube config export --include-platform-descriptors`` writes."""
+    staging = root / "seed-export"
+    (staging / "secrets" / "connection-hub@1-0").mkdir(parents=True)
+    (staging / "assembly.yaml").write_text(yaml.safe_dump({
+        "context": {"tenant": tenant, "project": project},
+        "ports": {"ingress": "8010", "proc": "8020", "ui": "80"},
+        "platform": {"repo": "git@github.com:kdcube/kdcube.git", "ref": "2026.09.01.110"},
+    }))
+    item = {"id": "connection-hub@1-0", "module": "entrypoint"}
+    if git_app:
+        item.update({"repo": "https://example.invalid/app-ecosystem.git", "ref": "main", "subdir": "apps/hub"})
+    else:
+        item.update({"path": "/bundles/app-ecosystem/apps/hub"})
+    (staging / "bundles.yaml").write_text(yaml.safe_dump({"bundles": {"version": "1", "items": [item]}}))
+    (staging / "gateway.yaml").write_text(yaml.safe_dump({"gateway": {}}))
+    (staging / "secrets.yaml").write_text(yaml.safe_dump({"platform": {"llm": {"openai_key": "value-a"}}}))
+    (staging / "bundles.secrets.yaml").write_text(yaml.safe_dump({"bundles": {"items": []}}))
+    (staging / "secrets" / "connection-hub@1-0" / "signing_secret.json").write_text('{"value": "value-b"}')
+    return staging
+
+
+@pytest.mark.parametrize("name", ["kc-7f3a", "a", "fold-baseline-1", "x" * 40])
+def test_valid_instance_names(name):
+    assert inst.validate_instance_name(name) == name
+
+
+@pytest.mark.parametrize("name", ["", "-lead", "Upper", "under_score", "x" * 41, "a/b", "a..b"])
+def test_invalid_instance_names_are_refused(name):
+    with pytest.raises(inst.InstanceError) as raised:
+        inst.validate_instance_name(name)
+    assert raised.value.code == "instance_name_invalid"
+
+
+def test_instance_paths_keep_the_tenant_project_workdir_contract(tmp_path):
+    paths = inst.instance_paths("kc-7f3a", base=tmp_path)
+    assert paths.root == tmp_path.resolve() / "kc-7f3a"
+    assert paths.record.name == "instance.json"
+    assert paths.workdir("t1", "p1").name == "t1__p1"
+
+
+def test_ports_derive_from_one_base():
+    assert inst.derive_ports(18000) == {"ui": 18000, "ui_ssl": 18001, "ingress": 18010, "proc": 18020,
+                                        "metrics": 18090}
+
+
+@pytest.mark.parametrize("base", [80, 70000, "abc", None])
+def test_a_port_base_out_of_range_is_refused(base):
+    with pytest.raises(inst.InstanceError) as raised:
+        inst.derive_ports(base)
+    assert raised.value.code == "port_base_invalid"
+
+
+def test_taken_ports_names_keyed_and_fixed_ports():
+    busy = {18010, 5432}
+    taken = inst.taken_ports(inst.derive_ports(18000), probe=lambda port: port not in busy)
+    assert taken == [("postgres", 5432), ("ingress", 18010)]
+    with pytest.raises(inst.InstanceError) as raised:
+        inst.refuse_taken_ports(inst.derive_ports(18000), probe=lambda port: port not in busy)
+    assert raised.value.code == "ports_taken"
+    assert "postgres 5432" in raised.value.message and "ingress 18010" in raised.value.message
+
+
+def test_free_ports_pass():
+    inst.refuse_taken_ports(inst.derive_ports(18000), probe=lambda port: True)
+
+
+def test_any_other_runtime_on_the_host_blocks_the_first_cut(tmp_path):
+    own = tmp_path / "instances" / "kc" / "t1__p1"
+    other = tmp_path / "kdcube-runtime" / "demo-tenant__demo-project"
+    blockers = inst.other_runtimes(local_workdirs=[other, own], running_projects=["all_in_one_kdcube", "unrelated"],
+                                   own_workdir=own)
+    assert blockers == [f"runtime workdir {other.resolve()}", "running compose project all_in_one_kdcube"]
+    with pytest.raises(inst.InstanceError) as raised:
+        inst.refuse_other_runtimes(blockers)
+    assert raised.value.code == "other_runtime_on_host"
+    inst.refuse_other_runtimes(inst.other_runtimes(local_workdirs=[own], running_projects=[], own_workdir=own))
+
+
+def test_refs_name_the_platform():
+    assert inst.parse_refs("kdcube=fix/x, connection-hub@1-0=main") == {"kdcube": "fix/x",
+                                                                       "connection-hub@1-0": "main"}
+    for raw in ("connection-hub@1-0=main", "kdcube", "kdcube=", "=x"):
+        with pytest.raises(inst.InstanceError) as raised:
+            inst.parse_refs(raw)
+        assert raised.value.code == "refs_invalid"
+
+
+def test_overrides_write_ports_and_refs_and_nothing_else(tmp_path):
+    staging = _seed_export(tmp_path)
+    before_gateway = (staging / "gateway.yaml").read_text()
+    inst.apply_overrides(staging, ports=inst.derive_ports(18000),
+                         refs={"kdcube": "fix/x", "connection-hub@1-0": "abc123"})
+    assembly = yaml.safe_load((staging / "assembly.yaml").read_text())
+    assert assembly["ports"]["ui"] == "18000" and assembly["ports"]["ingress"] == "18010"
+    assert assembly["platform"] == {"repo": "git@github.com:kdcube/kdcube.git", "ref": "fix/x"}
+    assert assembly["context"] == {"tenant": "t1", "project": "p1"}
+    [item] = yaml.safe_load((staging / "bundles.yaml").read_text())["bundles"]["items"]
+    assert item["ref"] == "abc123" and item["subdir"] == "apps/hub"
+    assert (staging / "gateway.yaml").read_text() == before_gateway
+
+
+def test_a_ref_for_a_local_path_app_or_an_unknown_app_is_refused(tmp_path):
+    staging = _seed_export(tmp_path, git_app=False)
+    with pytest.raises(inst.InstanceError) as raised:
+        inst.apply_overrides(staging, ports={}, refs={"kdcube": "main", "connection-hub@1-0": "x"})
+    assert raised.value.code == "app_ref_needs_git_app"
+    with pytest.raises(inst.InstanceError) as raised:
+        inst.apply_overrides(staging, ports={}, refs={"kdcube": "main", "news@1": "x"})
+    assert raised.value.code == "app_not_in_seed"
+
+
+def test_the_seed_context_comes_from_its_assembly(tmp_path):
+    assert inst.seed_context(_seed_export(tmp_path)) == ("t1", "p1")
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    (empty / "assembly.yaml").write_text("context: {}\n")
+    with pytest.raises(inst.InstanceError) as raised:
+        inst.seed_context(empty)
+    assert raised.value.code == "seed_context_missing"
+
+
+def test_a_managed_infra_seed_is_refused(tmp_path):
+    seed = tmp_path / "seed"
+    (seed / "config").mkdir(parents=True)
+    (seed / "config" / ".env").write_text("KDCUBE_COMPOSE_MODE=custom-ui-managed-infra\n")
+    with pytest.raises(inst.InstanceError) as raised:
+        inst.refuse_non_all_in_one(seed)
+    assert raised.value.code == "seed_not_all_in_one"
+    (seed / "config" / ".env").write_text("KDCUBE_COMPOSE_MODE=all-in-one\n")
+    inst.refuse_non_all_in_one(seed)
+
+
+def test_the_fingerprint_counts_secret_names_not_values(tmp_path):
+    staging = _seed_export(tmp_path)
+    first = inst.inputs_fingerprint(staging)
+    assert inst.inputs_fingerprint(staging) == first
+
+    # A changed secret value does not change it.
+    (staging / "secrets.yaml").write_text(yaml.safe_dump({"platform": {"llm": {"openai_key": "value-z"}}}))
+    (staging / "secrets" / "connection-hub@1-0" / "signing_secret.json").write_text('{"value": "value-y"}')
+    assert inst.inputs_fingerprint(staging) == first
+
+    # A new secret name does.
+    (staging / "secrets.yaml").write_text(yaml.safe_dump({"platform": {"llm": {"openai_key": "v", "other": "w"}}}))
+    second = inst.inputs_fingerprint(staging)
+    assert second != first
+
+    # A descriptor change does.
+    inst.apply_overrides(staging, ports=inst.derive_ports(19000), refs={"kdcube": "main"})
+    assert inst.inputs_fingerprint(staging) != second
+
+
+def test_records_round_trip_and_list(tmp_path):
+    paths = inst.instance_paths("kc-1", base=tmp_path)
+    record = inst.InstanceRecord(name="kc-1", seed="/seed", inputs_fingerprint="f", tenant="t1", project="p1",
+                                 workdir=str(paths.workdir("t1", "p1")), port_base=18000,
+                                 ports=inst.derive_ports(18000), refs={"kdcube": "main"}, lease_until="2026-12-02T23:00Z")
+    inst.save_record(paths, record)
+    assert inst.load_record(paths) == record
+    (tmp_path / "not-an-instance").mkdir()
+    (tmp_path / "Upper").mkdir()
+    assert [item.name for item in inst.list_records(tmp_path)] == ["kc-1"]
+    assert inst.load_record(inst.instance_paths("absent", base=tmp_path)) is None
+
+
+def test_an_unknown_record_schema_is_refused(tmp_path):
+    paths = inst.instance_paths("kc-2", base=tmp_path)
+    paths.root.mkdir(parents=True)
+    paths.record.write_text('{"schema": "other"}')
+    with pytest.raises(inst.InstanceError) as raised:
+        inst.load_record(paths)
+    assert raised.value.code == "instance_record_invalid"
