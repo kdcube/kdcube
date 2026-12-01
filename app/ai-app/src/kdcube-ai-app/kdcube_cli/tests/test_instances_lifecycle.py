@@ -93,11 +93,21 @@ class FakeRunner:
         if state == "NOT_LOADED_LIVE":  # chat-proc answered from a process that has not loaded the app
             return {"attestation": {"status": "UNKNOWN"},
                     "live": {"status": "ok", "loaded": False, "process": {"pid": 41}}}
+        if state == "NOT_PROBED":  # beyond the per-app cap on an older chat-proc
+            return {"attestation": {"status": "UNKNOWN"},
+                    "live": {"available": False, "not_probed": True, "probe": "per_app",
+                             "reason": "not probed: this chat-proc predates batched status"}}
+        if state == "PROBE_FAIL_PER_APP":  # a per-app call the gateway refused
+            return {"attestation": {"status": "UNKNOWN"},
+                    "live": {"available": False, "probe": "per_app", "reason": "Burst limit exceeded (11/10)"}}
         if state == "PROBE_FAIL":  # the gateway refused the in-container probe
             return {"attestation": {"status": "UNKNOWN"},
                     "live": {"available": False, "reason": 'Docker command failed: ... {"detail":"Burst limit '
                                                            'exceeded (11/10)","user_type":"anonymous"}'}}
-        return {"attestation": {"status": state}, "live": {"status": "ok", "loaded": True, "probe": self.probe}}
+        live = {"status": "ok", "loaded": True, "probe": self.probe}
+        if self.probe == "per_app":
+            live["probe_windows"] = 2
+        return {"attestation": {"status": state}, "live": live}
 
     probe = "batched"
 
@@ -632,4 +642,30 @@ def test_the_receipt_names_the_probe_form(tmp_path, seed):
     runner = FakeRunner()
     runner.probe = "per_app"  # a chat-proc from a platform before batched status
     receipt, code = life.instance_info("kc-1", base=tmp_path / "instances", runner=runner, fetch=_ready)
-    assert receipt["running"]["apps"][0]["probe"] == "per_app" and code == 0
+    assert receipt["running"]["apps"][0]["probe"] == "per_app" and receipt["running"]["apps"][0]["probe_windows"] == 2
+    assert code == 0
+
+
+def _apps_workdir(tmp_path, seed, ids):
+    workdir = _with_app(tmp_path, seed)
+    (workdir / "config" / "bundles.yaml").write_text(yaml.safe_dump({"bundles": {"items": [{"id": i} for i in ids]}}))
+
+
+def test_a_batched_retry_re_asks_only_the_apps_left_unanswered(tmp_path, seed, no_probe_wait):
+    """Review of 4bbf64b6f: the retry re-asked every app and its answers replaced the good ones."""
+    _apps_workdir(tmp_path, seed, ["news@1", "hub@1"])
+    runner = FakeRunner(apps={"news@1": "MATCH", "hub@1": ["PROBE_FAIL", "MATCH"]})
+    receipt, code = life.instance_info("kc-1", base=tmp_path / "instances", runner=runner, fetch=_ready)
+    calls = [c for c in runner.calls if c[3:5] == ["bundle", "status"]]
+    assert [c[c.index("--apps") + 1] for c in calls] == ["news@1,hub@1", "hub@1"]
+    assert [a["attestation"] for a in receipt["running"]["apps"]] == ["MATCH", "MATCH"] and code == 0
+
+
+def test_a_per_app_round_is_never_retried_and_capped_apps_are_not_probed(tmp_path, seed, no_probe_wait):
+    _apps_workdir(tmp_path, seed, ["news@1", "hub@1", "late@1"])
+    runner = FakeRunner(apps={"news@1": "MATCH", "hub@1": "PROBE_FAIL_PER_APP", "late@1": "NOT_PROBED"})
+    runner.probe = "per_app"
+    receipt, code = life.instance_info("kc-1", base=tmp_path / "instances", runner=runner, fetch=_ready)
+    assert runner.status_calls == 1 and code == 1
+    states = {a["id"]: a["attestation"] for a in receipt["running"]["apps"]}
+    assert states == {"news@1": "MATCH", "hub@1": "PROBE_UNAVAILABLE", "late@1": "NOT_PROBED"}

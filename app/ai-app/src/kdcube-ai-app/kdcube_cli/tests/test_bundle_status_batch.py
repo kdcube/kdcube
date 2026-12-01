@@ -85,17 +85,6 @@ def test_an_older_chat_proc_without_the_batch_form_is_asked_per_app(monkeypatch,
     assert live["a@1"]["probe"] == live["b@1"]["probe"] == "per_app"
 
 
-def test_the_per_app_path_asks_at_most_its_limit_and_names_the_rest(monkeypatch, tmp_path):
-    ok = {"status": "ok", "loaded": True}
-    ids = [f"a{i}@1" for i in range(10)]
-    ctx, calls = _wire_old_platform(monkeypatch, tmp_path, {app_id: ok for app_id in ids})
-    live = cli._live_bundles_status(ctx, Path(tmp_path / ".env"), bundle_ids=ids)
-    assert len(calls) == 1 + cli.PER_APP_STATUS_LIMIT  # the batch, then at most the limit
-    skipped = [app_id for app_id in ids if live[app_id].get("available") is False]
-    assert skipped == ids[cli.PER_APP_STATUS_LIMIT:]
-    assert all("not probed" in live[app_id]["reason"] for app_id in skipped)
-
-
 def test_the_batched_path_names_its_form(monkeypatch, tmp_path):
     ctx, _ = _wire(monkeypatch, tmp_path, {"status": "ok", "bundles": {"a@1": {"status": "ok", "loaded": True}}})
     assert cli._live_bundles_status(ctx, Path(tmp_path / ".env"), bundle_ids=["a@1"])["a@1"]["probe"] == "batched"
@@ -106,3 +95,64 @@ def test_a_refused_batch_is_not_mistaken_for_an_older_platform(monkeypatch, tmp_
     ctx, calls = _wire(monkeypatch, tmp_path, refused)
     live = cli._live_bundles_status(ctx, Path(tmp_path / ".env"), bundle_ids=["a@1", "b@1"])
     assert len(calls) == 1 and all(item["available"] is False for item in live.values())
+
+
+class _Gateway:
+    """A fake clock and an anonymous burst limit of 10 requests per 60 s, as chat-proc's gateway enforces."""
+
+    def __init__(self):
+        self.now, self.sent, self.slept = 0.0, [], []
+
+    def clock(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.now += seconds
+
+    def admit(self):
+        recent = [t for t in self.sent if t > self.now - 60]
+        self.sent = recent
+        if len(recent) >= 10:
+            return False
+        self.sent.append(self.now)
+        self.now += 0.5  # each call takes a moment
+        return True
+
+
+def _wire_paced(monkeypatch, tmp_path, ids):
+    gateway, asked = _Gateway(), []
+
+    def docker_output(cmd, **kwargs):
+        if not gateway.admit():
+            raise SystemExit('Docker command failed: ... {"detail":"Burst limit exceeded (11/10)"}')
+        if '"bundle_ids"' in cmd[-1]:
+            raise UNSUPPORTED
+        bundle_id = json.loads(cmd[-1].split("data=", 1)[1].split(".encode", 1)[0].strip("'\""))["bundle_id"]
+        asked.append(bundle_id)
+        return json.dumps({"status": "ok", "loaded": True})
+
+    monkeypatch.setattr(cli, "_runtime_proc_status", lambda ctx, env: {"chat_proc_running": True})
+    monkeypatch.setattr(cli, "_docker_output", docker_output)
+    live = cli._live_bundles_status(SimpleNamespace(docker_dir=tmp_path), Path(tmp_path / ".env"), bundle_ids=ids,
+                                    sleep=gateway.sleep, clock=gateway.clock)
+    return live, gateway, asked
+
+
+def test_ten_apps_on_an_older_chat_proc_are_paced_and_all_checked(monkeypatch, tmp_path):
+    """Review of 4bbf64b6f and the coordinator's policy: every app is checked; per-app calls are paced across
+    burst windows instead of capped, and no request is ever refused."""
+    ids = [f"a{i}@1" for i in range(10)]
+    live, gateway, asked = _wire_paced(monkeypatch, tmp_path, ids)
+    assert asked == ids and all(live[i]["loaded"] is True for i in ids)
+    assert all(live[i]["probe"] == "per_app" and live[i]["probe_windows"] == 2 for i in ids)
+    assert len(gateway.slept) == 1 and gateway.slept[0] <= cli.BURST_WINDOW_SECONDS
+
+
+def test_the_pacing_stops_at_its_wait_bound_and_names_the_rest_not_probed(monkeypatch, tmp_path):
+    ids = [f"a{i}@1" for i in range(30)]
+    live, gateway, asked = _wire_paced(monkeypatch, tmp_path, ids)
+    assert sum(gateway.slept) <= cli.PER_APP_MAX_EXTRA_WAIT_SECONDS
+    assert asked == ids[:len(asked)] and 20 <= len(asked) < 30  # about 23 apps fit in three windows
+    unprobed = [i for i in ids if live[i].get("not_probed")]
+    assert unprobed == ids[len(asked):] and all("bound" in live[i]["reason"] for i in unprobed)

@@ -39,6 +39,7 @@ from kdcube_cli.control.local_runtime import DEFAULT_RUNTIME_ROOT, discover_loca
 IMAGE_RECEIPT = Path(".kdcube") / "deployment-images.v1.json"
 NOT_LOADED = "NOT_LOADED"
 PROBE_UNAVAILABLE = "PROBE_UNAVAILABLE"
+NOT_PROBED = "NOT_PROBED"
 OUTPUT_TAIL_LINES = 25
 # The images a KDCube build tags (compose services and the code-execution image): docker ``reference`` filters.
 KDCUBE_IMAGE_REFERENCES = ("kdcube-*", "py-code-exec", "proxylogin")
@@ -621,9 +622,16 @@ def _classify_app(app_id: str, status: Mapping[str, object]) -> dict[str, object
     live = status.get("live")
     if isinstance(live, Mapping) and live.get("probe"):
         entry["probe"] = str(live.get("probe"))  # batched, or per_app on a chat-proc before batched status
+        if live.get("probe_windows"):
+            entry["probe_windows"] = int(live.get("probe_windows"))  # burst windows a per-app round used
     if state != "UNKNOWN" or not isinstance(live, Mapping):
         return entry
-    if live.get("available") is False:
+    if live.get("not_probed"):
+        # Not asked: an older chat-proc has no batched status, and the paced per-app calls reached their wait
+        # bound. Unchecked is not attested, so it fails the receipt (coordinator, 2026-12-01).
+        entry["attestation"] = NOT_PROBED
+        entry["reason"] = str(live.get("reason") or "not probed")[-300:]
+    elif live.get("available") is False:
         # The probe itself failed (a refused or failed exec, or the gateway's rate limit): nothing was checked.
         entry["attestation"] = PROBE_UNAVAILABLE
         entry["reason"] = str(live.get("reason") or "the live status probe was unavailable")[-300:]
@@ -649,12 +657,18 @@ def _apps_attestation(runner: Runner, workdir: Path, app_ids: Sequence[str]) -> 
 def apps_attestation(runner: Runner, workdir: Path, app_ids: Sequence[str], *,
                      sleep: Callable[[float], None] = time.sleep) -> list[dict[str, object]]:
     """Every app's attestation from ONE live request (W48 trial 6: one request per app tripped chat-proc's
-    anonymous burst limit, 10 per 60 s). A probe that was unavailable is retried once after a short wait; if it is
-    still unavailable the app stays PROBE_UNAVAILABLE, which fails the receipt."""
+    anonymous burst limit, 10 per 60 s).
+
+    Only a failed **batched** probe is retried, once, after a short wait, and only for the apps it left
+    unanswered; every answer of the first round is kept. A per-app round (an older chat-proc) is never retried:
+    it has already used the burst budget, so a retry would only be refused. An app still unavailable stays
+    PROBE_UNAVAILABLE, which fails the receipt."""
     apps = _apps_attestation(runner, workdir, app_ids)
-    if any(app["attestation"] == PROBE_UNAVAILABLE for app in apps):
+    retry = [app["id"] for app in apps if app["attestation"] == PROBE_UNAVAILABLE and app.get("probe") != "per_app"]
+    if retry:
         sleep(PROBE_RETRY_SECONDS)
-        apps = _apps_attestation(runner, workdir, app_ids)
+        again = {app["id"]: app for app in _apps_attestation(runner, workdir, retry)}
+        apps = [again.get(str(app["id"]), app) for app in apps]
     return apps
 
 

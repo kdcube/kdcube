@@ -3338,10 +3338,13 @@ def _runtime_proc_status(ctx: installer_mod.PathsContext, env_main_path: Path) -
     }
 
 
-# The gateway's default anonymous burst is 10 requests per 60 s. On a chat-proc without the batched form, at
-# most this many apps are asked one by one per call (leaving room for a retry); the rest are reported as not
-# probed, never asked into a refusal.
-PER_APP_STATUS_LIMIT = 8
+# The gateway's default anonymous burst is 10 requests per 60 s (W48). On a chat-proc without the batched form,
+# per-app calls are paced across burst windows: at most this many requests per window (the rejected batch counts
+# in the first), then the rest of the window is waited out, and the total extra wait is bounded. An app still not
+# asked when the bound is reached is reported as not probed (coordinator, 2026-12-01: nothing passes unchecked).
+PER_APP_REQUESTS_PER_WINDOW = 8
+BURST_WINDOW_SECONDS = 60.0
+PER_APP_MAX_EXTRA_WAIT_SECONDS = 120.0
 
 
 def _batch_status_unsupported(answer: object) -> bool:
@@ -3354,37 +3357,73 @@ def _batch_status_unsupported(answer: object) -> bool:
     return '"bundle_id"' in text and ('"missing"' in text or "field required" in text.lower())
 
 
+def _refused_by_burst_limit(answer: object) -> bool:
+    return isinstance(answer, dict) and answer.get("available") is False and "Burst limit" in str(answer.get("reason"))
+
+
+def _paced_per_app_status(
+    ctx: installer_mod.PathsContext,
+    env_main_path: Path,
+    bundle_ids: list[str],
+    *,
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
+) -> dict[str, dict[str, object]]:
+    """Ask each app on its own, paced across burst windows (see PER_APP_REQUESTS_PER_WINDOW)."""
+    result: dict[str, dict[str, object]] = {}
+    pending = list(bundle_ids)
+    window_start, used, windows, waited = clock(), 1, 1, 0.0  # the rejected batch used one request
+    attempts_left = len(bundle_ids) + 4  # refusals never loop: each costs an attempt
+    while pending and attempts_left > 0:
+        attempts_left -= 1
+        if used >= PER_APP_REQUESTS_PER_WINDOW:
+            wait = max(0.0, BURST_WINDOW_SECONDS - (clock() - window_start))
+            if waited + wait > PER_APP_MAX_EXTRA_WAIT_SECONDS:
+                break
+            sleep(wait)
+            waited += wait
+            window_start, used, windows = clock(), 0, windows + 1
+        bundle_id = pending[0]
+        single = _live_bundle_status(ctx, env_main_path, bundle_id=bundle_id)
+        used += 1
+        if _refused_by_burst_limit(single):
+            used = PER_APP_REQUESTS_PER_WINDOW  # the window is spent: wait it out, then ask this app again
+            continue
+        pending.pop(0)
+        result[bundle_id] = single
+    for bundle_id in pending:
+        result[bundle_id] = {
+            "available": False, "chat_proc_running": True, "not_probed": True,
+            "reason": (f"not probed: this chat-proc predates batched status, and per-app calls paced across "
+                       f"{windows} burst window(s) reached the {PER_APP_MAX_EXTRA_WAIT_SECONDS:g} s bound"),
+        }
+    for answer in result.values():
+        if isinstance(answer, dict):
+            answer["probe"] = "per_app"
+            answer["probe_windows"] = windows
+    return result
+
+
 def _live_bundles_status(
     ctx: installer_mod.PathsContext,
     env_main_path: Path,
     *,
     bundle_ids: list[str],
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, dict[str, object]]:
     """Live status of several apps in ONE ``docker compose exec`` and ONE request (W48): the in-container probe
     is an anonymous caller, and one request per app tripped the gateway's anonymous burst limit. A probe that
     fails yields the same ``available: false`` answer for every id.
 
     A chat-proc built from a platform that predates the batched form rejects it (422, ``bundle_id`` required);
-    then each app is asked on its own, as before, up to ``PER_APP_STATUS_LIMIT`` apps (the rest are reported as
-    not probed). Every answer names the form used as ``probe``: ``batched`` or ``per_app``."""
+    then each app is asked on its own, as before, paced across burst windows with a bounded extra wait (any app
+    still not asked is reported as not probed). Every answer names the form used as ``probe``: ``batched`` or
+    ``per_app`` (with ``probe_windows``)."""
     batch = _live_bundle_status(ctx, env_main_path, bundle_id="", bundle_ids=bundle_ids)
     answers = batch.get("bundles") if isinstance(batch, dict) else None
     if not isinstance(answers, dict) and _batch_status_unsupported(batch):
-        result_single: dict[str, dict[str, object]] = {}
-        for index, bundle_id in enumerate(bundle_ids):
-            if index >= PER_APP_STATUS_LIMIT:
-                result_single[bundle_id] = {
-                    "available": False, "chat_proc_running": True, "probe": "per_app",
-                    "reason": (f"not probed: this chat-proc predates batched status, and at most "
-                               f"{PER_APP_STATUS_LIMIT} apps are asked one by one per call to stay inside the "
-                               "gateway's anonymous burst limit"),
-                }
-                continue
-            single = _live_bundle_status(ctx, env_main_path, bundle_id=bundle_id)
-            if isinstance(single, dict):
-                single["probe"] = "per_app"
-            result_single[bundle_id] = single
-        return result_single
+        return _paced_per_app_status(ctx, env_main_path, bundle_ids, sleep=sleep, clock=clock)
     if not isinstance(answers, dict):
         return {bundle_id: {**dict(batch), "probe": "batched"} for bundle_id in bundle_ids}
     result: dict[str, dict[str, object]] = {}

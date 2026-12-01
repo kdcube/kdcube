@@ -1270,10 +1270,17 @@ reads `available: false` with the reason. `kdcube info --instance` uses this
 form.
 
 A chat-proc built from a platform before this form rejects the batch (422,
-`bundle_id` required). The CLI then asks each app on its own, as before, at
-most 8 apps per call so that it stays inside the burst limit. Any further app
-reads `available: false`, "not probed", with the reason. Every answer names
-the form it came from as `live.probe`: `batched` or `per_app`.
+`bundle_id` required). The CLI then asks each app on its own, as before:
+
+- **Paced:** at most 8 requests per burst window, after which it waits for the
+  window to clear, so no request is refused.
+- **Bounded:** the extra wait is at most 2 minutes, enough for about 23 apps.
+  **On an older platform a receipt can therefore take up to 2 minutes longer.**
+- **Never unchecked:** an app still not asked at the bound reads
+  `not_probed`, with the reason.
+
+Every answer names the form it came from as `live.probe` (`batched` or
+`per_app`), and a per-app answer also gives `live.probe_windows`.
 
 #### Apply changes
 
@@ -2316,7 +2323,7 @@ remotely: what only a local instance has sits in `local`.
 | `running.platform_source` | the platform source the running images were built from, as attestation names it (`git:<commit>`, `release:<namespace>@<ref>`, or a dirty-tree digest) |
 | `running.attestation` | `MATCH`, `MISMATCH` or `UNKNOWN` over all services |
 | `running.components[]` | per service: `service`, `image_id`, `source_version`, `attestation` |
-| `running.apps[]` | per app: `id`, `attestation` (`MATCH`, `MISMATCH`, `UNKNOWN`, `NOT_LOADED` or `PROBE_UNAVAILABLE`) and its comparisons, from one `kdcube bundle status --apps <ids> --live --json` call (one chat-proc request for all apps, so a receipt stays within the gateway's anonymous burst limit). `NOT_LOADED` carries a `reason`: chat-proc answers for the process that served the call, and apps load lazily, per process, so an app that process has not loaded has no live source to compare yet. `PROBE_UNAVAILABLE` means the live probe itself failed (for example the gateway refused it), or the app was beyond the 8 apps a per-app probe asks on an older chat-proc. It is retried once after 10 s and carries the failure as its `reason`. Each app also names its `probe`: `batched`, or `per_app` on a chat-proc from a platform before batched status |
+| `running.apps[]` | per app: `id`, `attestation` (`MATCH`, `MISMATCH`, `UNKNOWN`, `NOT_LOADED` or `PROBE_UNAVAILABLE`) and its comparisons, from one `kdcube bundle status --apps <ids> --live --json` call (one chat-proc request for all apps, so a receipt stays within the gateway's anonymous burst limit). `NOT_LOADED` carries a `reason`: chat-proc answers for the process that served the call, and apps load lazily, per process, so an app that process has not loaded has no live source to compare yet. `PROBE_UNAVAILABLE` means the live probe itself failed (for example the gateway refused it). A failed batched probe is retried once after 10 s, for the apps it left unanswered only; a per-app round is not retried. It carries the failure as its `reason`. `NOT_PROBED` means an older chat-proc's paced per-app round reached its 2-minute bound before asking this app. Each app also names its `probe` (`batched`, or `per_app` on a chat-proc from a platform before batched status), and per-app answers give `probe_windows` |
 | `requested.refs` | the refs provision was asked for, kept apart from what runs |
 | `config_digest` | see below |
 | `health` | `ready` and the status of each readiness check |
@@ -2338,5 +2345,5 @@ with a secret value, the host, the ports or the folder.
 | Code | Meaning |
 | --- | --- |
 | 0 | done; for `info --instance` and `provision`, the instance is ready and every attestation that can be checked is `MATCH` (an app `NOT_LOADED` is reported, not a failure) |
-| 1 | the receipt fails: not ready, any `MISMATCH`, `UNKNOWN` for the platform, a component or a loaded app, or `PROBE_UNAVAILABLE` after its retry |
+| 1 | the receipt fails: not ready, any `MISMATCH`, `UNKNOWN` for the platform, a component or a loaded app, `PROBE_UNAVAILABLE` after its retry, or `NOT_PROBED` (an unchecked app is not attested) |
 | 2 | refused or not done (invalid name, taken port, another runtime, changed inputs, an unfinished deprovision, `deprovision` without `--yes`, a failed step); the message says why. A refusal creates and removes nothing. A failed step names its command and output, and what it already changed stays recorded so that the same command can be run again |
