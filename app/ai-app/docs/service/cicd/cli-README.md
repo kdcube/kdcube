@@ -1832,6 +1832,12 @@ Docker storage maintenance before and after the build:
 `kdcube start --build --no-docker-maintenance` skips both. `kdcube provision`
 (section 12) always passes it.
 
+On Linux, when the user running `kdcube` is neither root nor uid 1000,
+`kdcube start` (and `refresh`) writes `KDCUBE_RUN_UID`, `KDCUBE_RUN_GID` and
+`KDCUBE_RUN_HOME` into `config/.env`, so the containers run as that user and
+can read the files the CLI created. See
+[secrets-service-README.md](../secrets/secrets-service-README.md#linux-hosts-whose-user-is-not-uid-1000).
+
 Patch staged bundle config or secrets without editing YAML by hand:
 
 ```bash
