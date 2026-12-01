@@ -28,8 +28,8 @@ services:
 
   clamav:
     logging: *kdcube-logging
-    image: clamav/clamav:stable
-    platform: linux/amd64
+    # W54: ClamAV's official multi-arch image (amd64, arm64, ppc64le); clamav/clamav is amd64-only.
+    image: clamav/clamav-debian:stable
     restart: unless-stopped
     networks:
       - kdcube-internal
