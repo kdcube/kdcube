@@ -22,11 +22,14 @@ def _write_export(target: Path) -> None:
 class FakeRunner:
     """Records every command; `config export` writes an export, `init` makes the workdir."""
 
-    def __init__(self, *, projects=(), fail=None, info=None, apps=None, images=(), in_use=(), outputs=None):
+    def __init__(self, *, projects=(), fail=None, info=None, apps=None, images=(), in_use=(), outputs=None,
+                 containers=None):
         self.apps = apps or {}
         self.images = set(images)        # image IDs present on the "host"
         self.in_use = set(in_use)        # image IDs a container uses
         self.outputs = outputs or {}     # verb -> CommandResult
+        self.containers = dict(containers or {})  # container id -> its volume names (the instance's stack)
+        self.volumes = {name for names in self.containers.values() for name in names}
         self.calls = []
         self.projects = list(projects)
         self.fail = fail or set()
@@ -44,6 +47,12 @@ class FakeRunner:
             return CommandResult(0, "".join(f"{image}\n" for image in sorted(self.images)))
         if command[:3] == ["docker", "image", "inspect"]:
             return CommandResult(0 if command[-1] in self.images else 1, "")
+        if command[:2] == ["docker", "ps"] and "com.docker.compose.project.working_dir=" in command[-1]:
+            return CommandResult(0, "".join(f"{c}\n" for c in self.containers))
+        if command[:2] == ["docker", "inspect"]:
+            return CommandResult(0, " ".join(self.containers.get(command[-1], [])))
+        if command[:3] == ["docker", "volume", "inspect"]:
+            return CommandResult(0 if command[-1] in self.volumes else 1, "")
         if command[:2] == ["docker", "ps"]:
             ancestor = command[-1].split("=", 1)[1]
             return CommandResult(0, "c1\n" if ancestor in self.in_use else "")
@@ -66,6 +75,9 @@ class FakeRunner:
             base = Path(command[command.index("--workdir-base") + 1])
             (base / "t1__p1" / "config").mkdir(parents=True, exist_ok=True)
             (base / "t1__p1" / "config" / ".env").write_text("KDCUBE_COMPOSE_MODE=all-in-one\n")
+        if verb.startswith("stop"):
+            self.containers.clear()  # compose down -v: containers and their volumes go, unless kept on purpose
+            self.volumes = set(getattr(self, "keep_volumes", set()))
         if verb.startswith("info"):
             return CommandResult(0, json.dumps(self.info))
         if verb == "bundle status":
@@ -199,8 +211,8 @@ def test_deprovision_without_yes_removes_nothing(tmp_path, seed):
     life.provision(_request(tmp_path, seed), runner=FakeRunner(), fetch=_ready, port_probe=lambda p: True)
     runner = FakeRunner()
     report = life.deprovision("kc-1", yes=False, base=tmp_path / "instances", runner=runner)
-    # Without --yes only read-only listing runs (to name the instance's own images).
-    assert report["ok"] is False and runner.verbs() == ["docker images --no-trunc"]
+    # Without --yes only read-only listing runs (to name the instance's own images and volumes).
+    assert report["ok"] is False and runner.verbs() == ["docker images --no-trunc", "docker ps -a"]
     assert (tmp_path / "instances" / "kc-1").exists()
 
 
@@ -457,3 +469,27 @@ def test_the_cli_entry_lists_and_deprovisions_without_yes(tmp_path, seed):
                                                              instances_base=base, json_output=False), console)
     assert report_code == 2 and any(line.startswith("  would remove:") for line in console.lines)
     assert (tmp_path / "instances" / "kc-1").exists()
+
+
+def test_deprovision_names_the_instances_volumes_and_checks_they_went_with_the_stack(tmp_path, seed):
+    """Trial 3: pgadmin's anonymous volume was removed by `compose down -v`, but the plan did not name it."""
+    life.provision(_request(tmp_path, seed), runner=FakeRunner(), fetch=_ready, port_probe=lambda p: True)
+    paths = inst.instance_paths("kc-1", tmp_path / "instances")
+    stack = {"c-pgadmin": ["8f0c6c1e"], "c-proc": []}
+    plan = life.deprovision("kc-1", yes=False, base=tmp_path / "instances", runner=FakeRunner(containers=stack))
+    assert "remove its volume 8f0c6c1e (with the stack)" in plan["plan"]
+    host = FakeRunner(containers=stack)
+    report = life.deprovision("kc-1", yes=True, base=tmp_path / "instances", runner=host)
+    label = next(c for c in host.calls if c[:2] == ["docker", "ps"] and "working_dir=" in c[-1])[-1]
+    assert label.endswith(str(paths.workdir("t1", "p1") / "repo" / "app" / "ai-app" / "deployment" / "docker"
+                              / "all_in_one_kdcube"))
+    assert "volume 8f0c6c1e" in report["removed"] and "kept" not in report
+
+
+def test_a_volume_left_after_the_stop_is_reported_not_removed_by_hand(tmp_path, seed):
+    life.provision(_request(tmp_path, seed), runner=FakeRunner(), fetch=_ready, port_probe=lambda p: True)
+    host = FakeRunner(containers={"c-pgadmin": ["8f0c6c1e"]})
+    host.keep_volumes = {"8f0c6c1e"}
+    report = life.deprovision("kc-1", yes=True, base=tmp_path / "instances", runner=host)
+    assert report["kept"] == ["volume 8f0c6c1e (still present after the stop)"]
+    assert not any(c[:3] == ["docker", "volume", "rm"] for c in host.calls)
