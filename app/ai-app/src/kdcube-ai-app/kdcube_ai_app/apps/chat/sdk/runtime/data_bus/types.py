@@ -108,28 +108,41 @@ class DataBusHandlerSpec:
     roles: tuple[str, ...] = ()
     # How many of this handler's messages one application worker runs at once (opt-in; 1 keeps the serial loop).
     max_concurrency: int = 1
-    # This handler's own time limit; None uses DATA_BUS_HANDLER_TIMEOUT_SECONDS.
-    timeout_seconds: float | None = None
 
 
 DATA_BUS_MAX_CONCURRENCY_LIMIT = 64
+# The application property that sets its handlers' time limit (the operator: "then lets have the bus timeout
+# configureable per app"); without it DATA_BUS_HANDLER_TIMEOUT_SECONDS applies.
+DATA_BUS_HANDLER_TIMEOUT_PROPERTY = "data_bus.handler_timeout_seconds"
 DATA_BUS_HANDLER_TIMEOUT_LIMIT_SECONDS = 24 * 3600
 
 
-def validate_handler_runtime_values(*, max_concurrency: Any = 1, timeout_seconds: Any = None) -> tuple[int, float | None]:
-    """The two per-handler runtime settings, checked: 1 <= max_concurrency <= 64, 0 < timeout_seconds <= 1 day."""
+def validate_handler_runtime_values(*, max_concurrency: Any = 1) -> int:
+    """A handler's max_concurrency, checked: an integer from 1 to 64."""
 
     if isinstance(max_concurrency, bool) or not isinstance(max_concurrency, int):
         raise ValueError("max_concurrency must be an integer")
     if not 1 <= max_concurrency <= DATA_BUS_MAX_CONCURRENCY_LIMIT:
         raise ValueError(f"max_concurrency must be between 1 and {DATA_BUS_MAX_CONCURRENCY_LIMIT}")
-    if timeout_seconds is None:
-        return max_concurrency, None
-    if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)):
-        raise ValueError("timeout_seconds must be a number of seconds")
-    if not 0 < float(timeout_seconds) <= DATA_BUS_HANDLER_TIMEOUT_LIMIT_SECONDS:
-        raise ValueError(f"timeout_seconds must be above 0 and at most {DATA_BUS_HANDLER_TIMEOUT_LIMIT_SECONDS}")
-    return max_concurrency, float(timeout_seconds)
+    return max_concurrency
+
+
+def application_handler_timeout(value: Any) -> float | None:
+    """The application's handler timeout from its property: seconds above 0 and at most a day, else None.
+
+    A number or a numeric string (descriptor values arrive as text). None means the platform default applies; the
+    caller logs a value it could not use.
+    """
+
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not 0 < seconds <= DATA_BUS_HANDLER_TIMEOUT_LIMIT_SECONDS:
+        return None
+    return seconds
 
 
 @dataclass(frozen=True)

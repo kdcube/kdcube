@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""W1052: opt-in concurrent messages per application, a per-handler timeout, and in-progress messages kept owned.
+"""W1052: opt-in concurrent messages per application, a per-application timeout, and in-progress messages kept owned.
 
 The real-Redis tests need a disposable Redis: DATA_BUS_TEST_REDIS_URL, or KDCUBE_TEST_REDIS_URL as exported by the
 source test runner (each test flushes its database). The others run anywhere.
@@ -20,6 +20,7 @@ from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.stream import DataBusClaim, Re
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.types import (
     DataBusHandlerSpec,
     DataBusMessage,
+    application_handler_timeout,
     validate_handler_runtime_values,
 )
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.worker import DataBusBundleWorker
@@ -104,24 +105,35 @@ async def _until(predicate, timeout: float = 3.0) -> None:
 # ---------------------------------------------------------------- settings
 
 
-def test_the_decorator_carries_max_concurrency_and_timeout_and_checks_them():
-    @data_bus_handler(subject="work.run", max_concurrency=4, timeout_seconds=900)
+def test_the_decorator_carries_max_concurrency_and_checks_it():
+    @data_bus_handler(subject="work.run", max_concurrency=4)
     async def handle(self, ctx, message):
         return None
 
-    spec = getattr(handle, DATA_BUS_HANDLER_ATTR)
-    assert (spec.max_concurrency, spec.timeout_seconds) == (4, 900.0)
+    assert getattr(handle, DATA_BUS_HANDLER_ATTR).max_concurrency == 4
 
     @data_bus_handler(subject="work.default")
     async def default(self, ctx, message):
         return None
 
-    spec = getattr(default, DATA_BUS_HANDLER_ATTR)
-    assert (spec.max_concurrency, spec.timeout_seconds) == (1, None)  # today's behaviour unless asked
-    for bad in ({"max_concurrency": 0}, {"max_concurrency": 65}, {"max_concurrency": True},
-                {"timeout_seconds": 0}, {"timeout_seconds": -1}, {"timeout_seconds": "60"}):
+    assert getattr(default, DATA_BUS_HANDLER_ATTR).max_concurrency == 1  # today's behaviour unless asked
+    for bad in (0, 65, True, "4"):
         with pytest.raises(ValueError):
-            validate_handler_runtime_values(**bad)
+            validate_handler_runtime_values(max_concurrency=bad)
+    with pytest.raises(TypeError):
+        data_bus_handler(subject="work.run", timeout_seconds=900)  # the timeout is per application, not per handler
+
+
+def test_the_application_timeout_property_is_read_and_checked():
+    """The operator: "then lets have the bus timeout configureable per app"."""
+
+    read = worker_module._application_handler_timeout
+    assert read("b@1", {"data_bus": {"handler_timeout_seconds": 900}}) == 900.0
+    assert read("b@1", {"data_bus": {"handler_timeout_seconds": "1800"}}) == 1800.0  # descriptor text
+    assert read("b@1", {}) is None and read("b@1", None) is None  # no property: the platform default
+    for bad in (0, -5, "soon", True, 90000):
+        assert application_handler_timeout(bad) is None
+        assert read("b@1", {"data_bus": {"handler_timeout_seconds": bad}}) is None  # logged, default applies
 
 
 # ---------------------------------------------------------------- concurrency
@@ -207,11 +219,11 @@ async def test_on_stop_in_flight_messages_finish_and_on_cancel_they_are_cancelle
     assert stream.acked == [] and handler.total_active == 0  # left pending for reclaim
 
 
-# ---------------------------------------------------------------- per-handler timeout
+# ---------------------------------------------------------------- per-application timeout
 
 
 @pytest.mark.asyncio
-async def test_a_handlers_own_timeout_is_honoured(monkeypatch):
+async def test_the_applications_timeout_is_honoured(monkeypatch):
     class Comm:
         def service_event(self, **kwargs):
             return None
@@ -246,11 +258,12 @@ async def test_a_handlers_own_timeout_is_honoured(monkeypatch):
     worker.redis, worker.relay = object(), None
     claim = DataBusClaim("messages", "1-0", _message(1), {}, "c")
 
+    worker.handler_timeout_seconds = 0.2  # the application's data_bus.handler_timeout_seconds
     with pytest.raises(asyncio.TimeoutError):
-        await worker._invoke_handler(claim, DataBusHandlerSpec(method_name="slow", subject="work.run",
-                                                                timeout_seconds=0.2))
-    result, _ = await worker._invoke_handler(claim, DataBusHandlerSpec(method_name="quick", subject="work.run"))
-    assert result.status == "ok"  # no own timeout: the platform default applies
+        await worker._invoke_handler(claim, DataBusHandlerSpec(method_name="slow", subject="work.run"))
+    worker.handler_timeout_seconds = None  # no property: the platform default (120 s) applies
+    result, _ = await worker._invoke_handler(claim, DataBusHandlerSpec(method_name="slow", subject="work.run"))
+    assert result.status == "ok"
 
 
 # ---------------------------------------------------------------- claim ownership (real Redis)

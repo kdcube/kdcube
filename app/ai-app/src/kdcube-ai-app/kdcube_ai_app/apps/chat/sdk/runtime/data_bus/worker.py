@@ -67,6 +67,7 @@ from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.stream import (
 )
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.timing import CAPTURE, CURRENT, Phase, Outcome, observe, drain_worker_timings
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.types import (
+    DATA_BUS_HANDLER_TIMEOUT_PROPERTY,
     DATA_BUS_IDEMPOTENCY_REQUIRED,
     DATA_BUS_ORDERING_SERIAL_PER_PARTITION,
     DATA_BUS_PARTITION_OBJECT_REF,
@@ -75,6 +76,7 @@ from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.types import (
     DataBusMessage,
     DataBusReply,
     DataBusResult,
+    application_handler_timeout,
     coerce_data_bus_result,
     now_ms,
 )
@@ -513,6 +515,7 @@ class DataBusBundleWorker:
         handler_specs: Mapping[str, DataBusHandlerSpec],
         bundle_allowed_roles: tuple[str, ...] = (),
         instance_id: str,
+        handler_timeout_seconds: float | None = None,
     ) -> None:
         self.redis = redis
         self.redis_url = redis_url
@@ -524,6 +527,8 @@ class DataBusBundleWorker:
         self.handler_specs = dict(handler_specs or {})
         self.bundle_allowed_roles = tuple(bundle_allowed_roles or ())
         self.instance_id = instance_id
+        # W1052: the application's handler time limit (property data_bus.handler_timeout_seconds), else the default.
+        self.handler_timeout_seconds = handler_timeout_seconds
         self.consumer_name = f"{instance_id or os.getpid()}:{os.getpid()}:{bundle_id}"
         self.stream = RedisDataBusStream(
             redis,
@@ -1111,8 +1116,8 @@ class DataBusBundleWorker:
         ):
             observe(Phase.PREPARATION_END)
             observe(Phase.HANDLER_START)
-            # W1052: a handler's own timeout_seconds, else the platform default.
-            timeout = float(getattr(handler_spec, "timeout_seconds", None) or DATA_BUS_HANDLER_TIMEOUT_SECONDS)
+            # W1052: the application's own timeout (data_bus.handler_timeout_seconds), else the platform default.
+            timeout = float(getattr(self, "handler_timeout_seconds", None) or DATA_BUS_HANDLER_TIMEOUT_SECONDS)
             try:
                 if inspect.iscoroutinefunction(fn):
                     result = await asyncio.wait_for(fn(ctx, message), timeout=timeout)
@@ -1149,6 +1154,22 @@ class DataBusBundleWorker:
                 str(result.error.get("message") or "Data Bus handler failed"),
                 result.error.get("details") if isinstance(result.error.get("details"), Mapping) else None,
             )
+
+
+def _application_handler_timeout(bundle_id: str, props: Mapping[str, Any] | None) -> float | None:
+    """W1052: the application's data_bus.handler_timeout_seconds property, or None for the platform default."""
+
+    from kdcube_ai_app.infra.plugin.bundle_store import resolve_dot_path
+
+    raw = resolve_dot_path(dict(props or {}), DATA_BUS_HANDLER_TIMEOUT_PROPERTY)
+    if raw is None:
+        return None
+    seconds = application_handler_timeout(raw)
+    if seconds is None:
+        _log.warning("[data_bus] Ignoring %s=%r for bundle=%s: seconds above 0 and at most a day are accepted; "
+                     "the default %ss applies", DATA_BUS_HANDLER_TIMEOUT_PROPERTY, raw, bundle_id,
+                     DATA_BUS_HANDLER_TIMEOUT_SECONDS)
+    return seconds
 
 
 class DataBusRuntimeManager:
@@ -1258,11 +1279,15 @@ class DataBusRuntimeManager:
             bundle_allowed_roles = tuple(effective_manifest.allowed_roles or ())
             signature = "|".join(
                 f"{item.subject}:{item.operation_id}:{item.method_name}:{item.partition_by}:{item.ordering}:{item.idempotency}:{','.join(item.user_types)}:{','.join(item.roles)}"
-                f":{item.max_concurrency}:{item.timeout_seconds}"
+                f":{item.max_concurrency}"
                 for item in sorted(handler_specs.values(), key=lambda spec_item: spec_item.subject)
             )
             if bundle_allowed_roles:
                 signature = f"{signature}|bundle_roles={','.join(bundle_allowed_roles)}"
+            handler_timeout = _application_handler_timeout(bundle_id, props)
+            if handler_timeout is not None:
+                # A changed timeout restarts this application's worker with it.
+                signature = f"{signature}|handler_timeout={handler_timeout}"
             bundle_config = _make_headless_config(
                 tenant=self._tenant,
                 project=self._project,
@@ -1279,6 +1304,7 @@ class DataBusRuntimeManager:
                 bundle_config,
                 handler_specs,
                 bundle_allowed_roles,
+                handler_timeout,
             )
 
         for key in list(self._workers.keys()):
@@ -1294,7 +1320,7 @@ class DataBusRuntimeManager:
                 task.cancel()
                 del self._workers[key]
 
-        for key, (signature, spec, bundle_config, handler_specs, bundle_allowed_roles) in desired.items():
+        for key, (signature, spec, bundle_config, handler_specs, bundle_allowed_roles, handler_timeout) in desired.items():
             if key in self._workers:
                 continue
             worker = DataBusBundleWorker(
@@ -1308,6 +1334,7 @@ class DataBusRuntimeManager:
                 handler_specs=handler_specs,
                 bundle_allowed_roles=bundle_allowed_roles,
                 instance_id=self._instance_id,
+                handler_timeout_seconds=handler_timeout,
             )
             task = asyncio.create_task(worker.run(), name=f"data-bus:{key.bundle_id}")
             self._workers[key] = (task, signature, worker)

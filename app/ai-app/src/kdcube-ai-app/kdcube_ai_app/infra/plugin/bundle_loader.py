@@ -1325,7 +1325,6 @@ def data_bus_handler(
         user_types: List[str] | Tuple[str, ...] | None = None,
         roles: List[str] | Tuple[str, ...] | None = None,
         max_concurrency: int = 1,
-        timeout_seconds: float | None = None,
 ):
     """
     Mark a bundle method as a Data Bus subject handler.
@@ -1337,12 +1336,10 @@ def data_bus_handler(
     event lanes, which route agent-visible events by ``agent_id``.
 
     ``max_concurrency`` (default 1) lets one application worker run up to that many of this handler's messages at
-    once; partition locks still keep same-partition messages serial. ``timeout_seconds`` is this handler's own time
-    limit (default ``DATA_BUS_HANDLER_TIMEOUT_SECONDS``).
+    once; partition locks still keep same-partition messages serial. The handlers' time limit is the application's
+    ``data_bus.handler_timeout_seconds`` property (default ``DATA_BUS_HANDLER_TIMEOUT_SECONDS``).
     """
-    resolved_max_concurrency, resolved_timeout = validate_handler_runtime_values(
-        max_concurrency=max_concurrency, timeout_seconds=timeout_seconds,
-    )
+    resolved_max_concurrency = validate_handler_runtime_values(max_concurrency=max_concurrency)
     resolved_subject, resolved_partition_by, resolved_ordering, resolved_idempotency = (
         validate_handler_spec_values(
             subject=subject,
@@ -1376,7 +1373,6 @@ def data_bus_handler(
                 user_types=resolved_user_types,
                 roles=resolved_roles,
                 max_concurrency=resolved_max_concurrency,
-                timeout_seconds=resolved_timeout,
             ),
         )
         return fn
@@ -2885,7 +2881,6 @@ def discover_bundle_interface_manifest(target: Any, *, bundle_id: str | None = N
                 user_types=tuple(getattr(data_bus_spec, "user_types", ()) or ()),
                 roles=tuple(getattr(data_bus_spec, "roles", ()) or ()),
                 max_concurrency=int(getattr(data_bus_spec, "max_concurrency", 1) or 1),
-                timeout_seconds=getattr(data_bus_spec, "timeout_seconds", None),
             ))
 
         authority_spec = getattr(fn, AUTHORITY_PROVIDER_ATTR, None)

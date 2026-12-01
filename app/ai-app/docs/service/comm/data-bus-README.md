@@ -524,11 +524,16 @@ next only after the current one finishes. A handler may ask for more:
     subject="speech.transcribe",
     operation_id="speech.transcribe",
     max_concurrency=4,        # up to 4 of this handler's messages at once
-    timeout_seconds=900,      # this handler's own time limit
 )
 async def transcribe(ctx, message):
     ...
 ```
+
+The time limit of an application's handlers is an application property,
+`data_bus.handler_timeout_seconds` (for example 900); without it
+`DATA_BUS_HANDLER_TIMEOUT_SECONDS` (120) applies. A value that is not a number
+of seconds above 0 and at most one day is logged and ignored. Changing it
+restarts that application's worker.
 
 - The worker's capacity is the largest `max_concurrency` among the
   application's handlers. With capacity 1 (every handler at the default) the
@@ -542,8 +547,7 @@ async def transcribe(ctx, message):
 - On stop, in-flight messages get `DATA_BUS_DRAIN_SECONDS` (30) to finish. On
   cancel (a reload or shutdown) they are cancelled at once, as the serial
   loop's message is. A cancelled message stays pending and is reclaimed.
-- `max_concurrency` is between 1 and 64. `timeout_seconds` is above 0 and at
-  most one day; without it, `DATA_BUS_HANDLER_TIMEOUT_SECONDS` (120) applies.
+- `max_concurrency` is between 1 and 64.
 
 The application's work must tolerate the concurrency it asks for: storage
 idempotency and optimistic concurrency checks stay required.
@@ -782,7 +786,7 @@ Processing flow:
 time passes `DATA_BUS_AUTOCLAIM_IDLE_MS` (60 s) is taken by another worker
 with `XAUTOCLAIM`. That recovers the messages of a worker that stopped, but
 before W1052 nothing reset the idle time while a handler ran, so a handler
-running past it (the handler timeout is 120 s) could be claimed and run a
+running past it (the default handler timeout is 120 s) could be claimed and run a
 second time; with a partition lock, the second worker requeued a copy that ran
 again later. Now, while a message is processed, the worker resets its idle
 time every `min(20, DATA_BUS_AUTOCLAIM_IDLE_MS / 3)` seconds. It uses one
@@ -1044,7 +1048,8 @@ Core tests should cover:
   handler requests `serial_per_partition`;
 - default `max_concurrency` 1 running one message at a time, N running up to N
   at once, each handler keeping to its own limit, and drain or cancel on stop;
-- a handler's own `timeout_seconds` being honoured;
+- the application's `data_bus.handler_timeout_seconds` being read, checked and
+  honoured;
 - a message running past the autoclaim idle time not being taken by a second
   worker, and a late refresh never taking back a message another worker took;
 - stale `base_revision` returning conflict;
