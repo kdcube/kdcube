@@ -38,10 +38,12 @@ services:
 
   pgadmin:
     logging: *kdcube-logging
-    image: dpage/pgadmin4:latest
+    image: dpage/pgadmin4:9  # W54: a tested major, not a floating latest
     restart: unless-stopped
     environment:
       PGADMIN_LISTEN_PORT: 80
+      # W54: pgAdmin rejects special-use email domains unless listed; the default login is admin@kdcube.local.
+      PGADMIN_CONFIG_ALLOW_SPECIAL_EMAIL_DOMAINS: "['local']"
     env_file:
       - path: ${KDCUBE_CONFIG_DIR:-./config}/.env.postgres.setup
         required: false
@@ -185,8 +187,8 @@ services:
 
   clamav:
     logging: *kdcube-logging
-    image: clamav/clamav:stable
-    platform: linux/amd64
+    # W54: ClamAV's official multi-arch image (amd64, arm64, ppc64le); clamav/clamav is amd64-only.
+    image: clamav/clamav-debian:stable
     restart: unless-stopped
     networks:
       - kdcube-internal
