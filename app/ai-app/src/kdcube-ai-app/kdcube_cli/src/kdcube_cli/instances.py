@@ -395,8 +395,62 @@ def inputs_fingerprint(staging: Path) -> str:
     return digest.hexdigest()
 
 
+# --- the host-independent configuration digest (the receipt's config_digest) ---------------------------
+
+CONFIG_DIGEST_SCHEME = "kdcube.config-digest.v1"
+# assembly.yaml keys that only say where this deployment runs, never what it is.
+HOST_SPECIFIC_ASSEMBLY_KEYS = ("ports", "paths", "domain", "cors")
+_URL_AUTHORITY = re.compile(r"^([a-z][a-z0-9+.-]*://)[^/?#]+", re.IGNORECASE)
+
+
+def _host_independent(node: object, *, key: str = "") -> object:
+    """Drop the refs (recorded apart) and reduce URL hosts and absolute paths to placeholders."""
+    if isinstance(node, Mapping):
+        return {name: _host_independent(value, key=str(name)) for name, value in node.items() if str(name) != "ref"}
+    if isinstance(node, list):
+        return [_host_independent(item, key=key) for item in node]
+    if isinstance(node, str):
+        text = _URL_AUTHORITY.sub(lambda match: f"{match.group(1)}<host>", node)
+        if text.startswith(("/", "~/")) and key not in ("module", "subdir"):
+            return "<path>"
+        return text
+    return node
+
+
+def config_digest(directory: Path) -> str:
+    """sha256 of a deployment's effective configuration, the same for one configuration on any host.
+
+    It reads a descriptor directory (a runtime's ``config/`` or a configuration export) and hashes, in this order
+    and as canonical YAML (sorted keys): ``assembly.yaml`` without ``ports``, ``paths``, ``domain`` and ``cors``;
+    ``bundles.yaml``, ``gateway.yaml`` and ``economics.yaml``; with every ``ref`` removed (the requested refs are in
+    the receipt apart from it), every URL's host reduced to ``<host>`` and every absolute path to ``<path>``. Secrets
+    count by key name only: the key paths of ``secrets.yaml`` and ``bundles.secrets.yaml`` and the relative names in
+    ``secrets/``. So the digest changes when, and only when, the configuration changes, and never with the host,
+    the ports or the folder it runs from (W45 decision D6; the operator's remote-ready receipt, W48).
+    """
+    digest = hashlib.sha256(f"{CONFIG_DIGEST_SCHEME}\n".encode("utf-8"))
+    for name in DESCRIPTOR_FILES:
+        document = _load_yaml(Path(directory) / name)
+        if name == "assembly.yaml":
+            document = {key: value for key, value in document.items() if key not in HOST_SPECIFIC_ASSEMBLY_KEYS}
+        digest.update(f"\0file:{name}\0".encode("utf-8"))
+        digest.update(yaml.safe_dump(_host_independent(document), sort_keys=True).encode("utf-8"))
+    for name in SECRET_DESCRIPTOR_FILES:
+        digest.update(f"\0keys:{name}\0".encode("utf-8"))
+        for path in _key_paths(_load_yaml(Path(directory) / name)):
+            digest.update(path.encode("utf-8") + b"\n")
+    folder = Path(directory) / SECRETS_FOLDER
+    digest.update(b"\0folder:secrets\0")
+    if folder.is_dir():
+        for path in sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file()):
+            digest.update(path.encode("utf-8") + b"\n")
+    return f"sha256:{digest.hexdigest()}"
+
+
 __all__ = [
     "ALL_IN_ONE_MODE",
+    "CONFIG_DIGEST_SCHEME",
+    "config_digest",
     "DEFAULT_INSTANCES_BASE",
     "FIXED_HOST_PORTS",
     "InstanceError",
