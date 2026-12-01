@@ -239,13 +239,34 @@ request, is refused before the method runs: HTTP 403 with detail
 `{"code": "bundle_operation_caller_not_allowed", "caller": "<caller app id>"}`
 (the caller is `""` for a direct request), or
 `BundleOperationCallerNotAllowed` on the local bridge. An operation that does
-not declare `peer_callers` behaves as before. `peer_callers` is a decorator
-declaration only; descriptor props cannot widen it.
+not declare `peer_callers` behaves as before.
+
+The deployment can name the callers instead of the code (W1053):
+
+```python
+@api(alias="transcription_done", peer_callers_config="hooks.transcription_done.peer_callers")
+async def transcription_done(self, **kwargs): ...
+```
+
+- `peer_callers_config` is a dot path into the application's props whose
+  value is a list of application ids. Both enforcement points read it from the
+  current props on every call, after the descriptor overrides are applied.
+- Declaring it makes the operation peer-only whatever the props hold. A
+  missing, empty or invalid value admits nobody: fail closed, never open to
+  everyone.
+- With a literal `peer_callers` too, the allowed callers are the union of
+  both.
+- Props add callers only where the code declared `peer_callers_config`. A
+  literal-only `peer_callers` still cannot be widened by props, and a
+  `peer_callers` key in a `surfaces.as_provider.api` node is not read.
 
 Threat model: this stops external and direct-HTTP callers, spoofed payload or
 header values, and accidental calls from other apps through platform paths. It
 does not protect against malicious code running in the same process, which can
-build its own local caller. Shared-secret checks between apps (for example an
+build its own local caller. With `peer_callers_config`, whoever can change the
+application's props can also change who may call the operation. That is the
+deployment's own configuration authority, the same authority that already
+sets the operation's `user_types` and `roles`. Shared-secret checks between apps (for example an
 HMAC) remain until the operator decides to retire them for a runtime.
 
 ### 2. Named Services

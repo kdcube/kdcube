@@ -126,11 +126,15 @@ def _patch_bundle_runtime(monkeypatch):
     monkeypatch.setattr(integrations, "create_workflow_config", _create_workflow_config)
     monkeypatch.setattr(integrations, "get_workflow_instance_async", _get_workflow_instance)
     monkeypatch.setattr(
-        integrations, "store_get_bundle_props_from_authority", lambda **kwargs: {}
+        integrations, "store_get_bundle_props_from_authority", lambda **kwargs: PROPS
     )
 
 HUB = "connection-hub@1-0"
+BOARD = "problem-board@1-0"
 SEEN: list[tuple[str, str]] = []
+# W1053: the target application's props, as each call reads them (a test changes them between calls).
+PROPS: dict = {}
+HOOK_PATH = "hooks.transcription_done.peer_callers"
 
 
 class _Workflow:
@@ -142,6 +146,16 @@ class _Workflow:
     @api(alias="hub_only", peer_callers=(HUB,))
     async def hub_only(self, **kwargs):
         SEEN.append(("hub_only", current_peer_caller_bundle_id()))
+        return {"ok": True}
+
+    @api(alias="hook", peer_callers_config=HOOK_PATH)
+    async def hook(self, **kwargs):
+        SEEN.append(("hook", current_peer_caller_bundle_id()))
+        return {"ok": True}
+
+    @api(alias="hook_and_hub", peer_callers=(HUB,), peer_callers_config=HOOK_PATH)
+    async def hook_and_hub(self, **kwargs):
+        SEEN.append(("hook_and_hub", current_peer_caller_bundle_id()))
         return {"ok": True}
 
     @api(alias="relay")
@@ -163,6 +177,7 @@ def _patch(monkeypatch):
 
     monkeypatch.setattr(integrations, "get_workflow_instance_async", _get_workflow_instance)
     SEEN.clear()
+    PROPS.clear()
 
 
 async def _rest(operation, *, bundle="b@1", data=None, headers_token="", peer_caller=None):
@@ -248,7 +263,7 @@ def _patch_local(monkeypatch):
         return SimpleNamespace(id=bundle_id, path="/tmp/demo", module="entrypoint", singleton=False)
 
     async def props(redis, *, tenant, project, bundle_id):
-        return {}
+        return PROPS
 
     async def secrets(cfg_req, *, bundle_id):
         return cfg_req
@@ -266,6 +281,7 @@ def _patch_local(monkeypatch):
     monkeypatch.setattr(bundle_loader, "get_workflow_instance_async", workflow)
     monkeypatch.setattr(operations, "_session_for_comm_context", session)
     SEEN.clear()
+    PROPS.clear()
 
 
 async def _local(operation, *, source_bundle, target_bundle="b@1", data=None):
@@ -299,3 +315,101 @@ def test_peer_callers_is_a_decorator_declaration_of_bundle_ids():
         api(alias="x", peer_callers=HUB)  # one string, not a list
     assert getattr(_Workflow.hub_only, API_METHOD_ATTR).peer_callers == (HUB,)
     assert getattr(_Workflow.open_op, API_METHOD_ATTR).peer_callers == ()
+
+
+
+# ---- W1053: peer callers named by the application's configuration ----
+# The operator: "yes. we will need this anyway." First user: a completion hook only the configured provider apps call.
+
+
+def _configure(callers):
+    PROPS.clear()
+    if callers is not ...:
+        PROPS.update({"hooks": {"transcription_done": {"peer_callers": callers}}})
+
+
+@pytest.mark.asyncio
+async def test_a_configured_caller_is_admitted_and_others_and_direct_requests_are_refused(monkeypatch):
+    _patch(monkeypatch)
+    _configure([BOARD])
+    assert (await _rest("hook", peer_caller=BOARD))["hook"] == {"ok": True}
+    with pytest.raises(HTTPException) as other:
+        await _rest("hook", peer_caller="other@1")
+    _refused(other, "other@1")
+    with pytest.raises(HTTPException) as direct:
+        await _rest("hook")
+    _refused(direct, "")
+    assert SEEN == [("hook", BOARD)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("callers", [..., [], "", 5, [5]], ids=["missing", "empty", "blank", "number", "non-string"])
+async def test_a_configured_source_with_no_usable_value_admits_nobody(monkeypatch, callers):
+    """Fail closed: declaring the source makes the operation peer-only, whatever the props hold."""
+    _patch(monkeypatch)
+    _configure(callers)
+    for caller in (BOARD, "other@1", None):
+        with pytest.raises(HTTPException) as refused:
+            await _rest("hook", peer_caller=caller)
+        _refused(refused, caller or "")
+    assert SEEN == []
+
+
+@pytest.mark.asyncio
+async def test_a_configuration_change_applies_on_the_next_call(monkeypatch):
+    _patch(monkeypatch)
+    _configure([BOARD])
+    await _rest("hook", peer_caller=BOARD)
+    _configure(["other@1"])  # the props reload: the board is no longer listed
+    with pytest.raises(HTTPException) as refused:
+        await _rest("hook", peer_caller=BOARD)
+    _refused(refused, BOARD)
+    await _rest("hook", peer_caller="other@1")
+    assert SEEN == [("hook", BOARD), ("hook", "other@1")]
+
+
+@pytest.mark.asyncio
+async def test_the_literal_list_and_the_configured_list_are_combined(monkeypatch):
+    _patch(monkeypatch)
+    _configure(...)
+    await _rest("hook_and_hub", peer_caller=HUB)  # the code's own caller, with nothing configured
+    with pytest.raises(HTTPException):
+        await _rest("hook_and_hub", peer_caller=BOARD)
+    _configure([BOARD])
+    await _rest("hook_and_hub", peer_caller=BOARD)
+    await _rest("hook_and_hub", peer_caller=HUB)
+    assert SEEN == [("hook_and_hub", HUB), ("hook_and_hub", BOARD), ("hook_and_hub", HUB)]
+
+
+@pytest.mark.asyncio
+async def test_props_cannot_widen_a_literal_list_without_a_configured_source(monkeypatch):
+    _patch(monkeypatch)
+    PROPS.update({"hooks": {"transcription_done": {"peer_callers": ["other@1"]}},
+                  "surfaces": {"as_provider": {"api": {"hub_only": {"peer_callers": ["other@1"]}}}}})
+    with pytest.raises(HTTPException) as refused:
+        await _rest("hub_only", peer_caller="other@1")
+    _refused(refused, "other@1")
+    assert (await _rest("open_op"))["open_op"] == {"ok": True}  # an undeclared operation is still open
+
+
+@pytest.mark.asyncio
+async def test_the_local_path_reads_the_configured_callers_too(monkeypatch):
+    _patch_local(monkeypatch)
+    _configure([BOARD])
+    await _local("hook", source_bundle=BOARD)
+    with pytest.raises(BundleOperationCallerNotAllowed) as refused:
+        await _local("hook", source_bundle="job@1")
+    assert refused.value.caller == "job@1"
+    _configure(...)
+    with pytest.raises(BundleOperationCallerNotAllowed):
+        await _local("hook", source_bundle=BOARD)
+    assert SEEN == [("hook", BOARD)]
+
+
+def test_peer_callers_config_is_a_dot_path():
+    spec = getattr(_Workflow.hook, API_METHOD_ATTR)
+    assert spec.peer_callers_config == HOOK_PATH and spec.peer_only and spec.peer_callers == ()
+    assert not getattr(_Workflow.open_op, API_METHOD_ATTR).peer_only
+    for bad in ("", "   ", 5):
+        with pytest.raises(ValueError):
+            api(alias="x", peer_callers_config=bad)
