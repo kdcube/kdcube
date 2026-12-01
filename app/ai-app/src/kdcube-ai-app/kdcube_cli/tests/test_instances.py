@@ -100,7 +100,13 @@ def test_overrides_write_ports_and_refs_and_nothing_else(tmp_path):
     inst.apply_overrides(staging, ports=inst.derive_ports(18000),
                          refs={"kdcube": "fix/x", "connection-hub@1-0": "abc123"})
     assembly = yaml.safe_load((staging / "assembly.yaml").read_text())
-    assert assembly["ports"]["ui"] == "18000" and assembly["ports"]["ingress"] == "18010"
+    # ui / ui_ssl are host-only; ingress / proc / metrics are the in-container listen ports, pinned to the compose
+    # container side (their host side goes to config/.env, see host_port_env).
+    assert assembly["ports"]["ui"] == "18000" and assembly["ports"]["ui_ssl"] == "18001"
+    assert (assembly["ports"]["ingress"], assembly["ports"]["proc"], assembly["ports"]["metrics"]) == \
+        ("8010", "8020", "8090")
+    assert inst.host_port_env(inst.derive_ports(18000)) == {"CHAT_APP_PORT": "18010", "CHAT_PROCESSOR_PORT": "18020",
+                                                            "METRICS_PORT": "18090"}
     assert assembly["platform"] == {"repo": "git@github.com:kdcube/kdcube.git", "ref": "fix/x"}
     assert assembly["context"] == {"tenant": "t1", "project": "p1"}
     [item] = yaml.safe_load((staging / "bundles.yaml").read_text())["bundles"]["items"]
@@ -137,6 +143,9 @@ def test_a_managed_infra_seed_is_refused(tmp_path):
     assert raised.value.code == "seed_not_all_in_one"
     (seed / "config" / ".env").write_text("KDCUBE_COMPOSE_MODE=all-in-one\n")
     inst.refuse_non_all_in_one(seed)
+    (seed / "config" / ".env").write_text("KDCUBE_COMPOSE_MODE=all-in-onee\n")  # an allow-list, not a deny-list
+    with pytest.raises(inst.InstanceError):
+        inst.refuse_non_all_in_one(seed)
 
 
 def test_the_fingerprint_counts_secret_names_not_values(tmp_path):
@@ -210,3 +219,39 @@ def test_the_config_digest_changes_with_the_configuration(tmp_path):
     root = _config_dir(tmp_path / "c")
     (root / "secrets" / "app@1" / "another.json").write_text('{"value": "z"}')
     assert inst.config_digest(root) != first
+
+
+COMPOSE = Path(__file__).resolve().parents[4] / "deployment" / "docker" / "all_in_one_kdcube" / "docker-compose.yaml"
+
+
+def _interpolate(text: str, env: dict) -> str:
+    """Compose's ${VAR:-default} interpolation, nested defaults included, for the variables a test sets."""
+    import re
+    pattern = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^${}]*|\$\{[^}]*\}))?\}")
+    while True:
+        new = pattern.sub(lambda m: env.get(m.group(1)) or (m.group(2) or ""), text)
+        if new == text:
+            return new
+        text = new
+
+
+def test_the_port_base_moves_only_host_ports_and_the_containers_still_listen_where_compose_maps(tmp_path):
+    """Trial 4: the services listened on 18010/18020 inside while compose mapped host 18010 to container 8010."""
+    staging = _seed_export(tmp_path)
+    ports = inst.derive_ports(18000)
+    inst.apply_overrides(staging, ports=ports, refs={"kdcube": "main"})
+    assembly_ports = yaml.safe_load((staging / "assembly.yaml").read_text())["ports"]
+    env = {**inst.host_port_env(ports), "KDCUBE_UI_PORT": assembly_ports["ui"]}
+    services = yaml.safe_load(COMPOSE.read_text())["services"]
+
+    def mapping(service):
+        [entry] = services[service]["ports"]
+        parts = _interpolate(entry, env).split(":")
+        return int(parts[-2]), int(parts[-1])  # host, container
+
+    for service, port_key in (("chat-ingress", "ingress"), ("chat-proc", "proc"), ("metrics", "metrics")):
+        host, container = mapping(service)
+        assert host == ports[port_key], service                       # the host side moved
+        assert container == int(assembly_ports[port_key]), service    # the service listens where compose maps
+    assert mapping("web-proxy") == (ports["ui"], 80)
+    assert "127.0.0.1:8020/" in " ".join(services["chat-proc"]["healthcheck"]["test"])

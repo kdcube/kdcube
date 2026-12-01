@@ -53,6 +53,16 @@ FIXED_HOST_PORTS: Mapping[str, int] = {
     "clamav": 3310,
     "pgadmin": 5050,
 }
+# How each derived port reaches Compose (trial 4 on spark1). assembly.yaml's ports.ingress / ports.proc /
+# ports.metrics are the services' IN-CONTAINER listen ports (sdk config reads them), and compose maps
+# "${CHAT_APP_PORT}:8010" etc. with a fixed container side that the web proxy's upstreams also use
+# (chat-ingress:8010, chat-proc:8020). So an instance pins those three to the container ports in assembly.yaml
+# and moves only the host side, through the host-only config/.env variables below. ports.ui / ports.ui_ssl are
+# host-only already (the proxy listens on 80 inside), so they stay in assembly.yaml.
+CONTAINER_LISTEN_PORTS: Mapping[str, int] = {"ingress": 8010, "proc": 8020, "metrics": 8090}
+HOST_PORT_ENV: Mapping[str, str] = {"ingress": "CHAT_APP_PORT", "proc": "CHAT_PROCESSOR_PORT",
+                                    "metrics": "METRICS_PORT"}
+ASSEMBLY_HOST_PORTS = ("ui", "ui_ssl")
 PORT_BASE_MIN = 1024
 PORT_BASE_MAX = 65535 - max(PORT_OFFSETS.values())
 
@@ -302,13 +312,18 @@ def parse_refs(raw: str) -> dict[str, str]:
 def apply_overrides(staging: Path, *, ports: Mapping[str, int], refs: Mapping[str, str]) -> None:
     """Write the instance's own values into the staged descriptors, and nothing else.
 
-    ``assembly.yaml``: ``ports.*`` and ``platform.ref``. ``bundles.yaml``: the ``ref`` of each named app, which
-    must be a git app (an app given by a local path has no ref to pin; W45 decision D9 is a later step).
+    ``assembly.yaml``: the host-only ports (``ui``, ``ui_ssl``), the in-container listen ports pinned to the
+    compose container side (``ingress``, ``proc``, ``metrics``; their host side goes to ``config/.env`` after init,
+    see ``host_port_env``), and ``platform.ref``. ``bundles.yaml``: the ``ref`` of each named app, which must be a
+    git app (an app given by a local path has no ref to pin; W45 decision D9 is a later step).
     """
     assembly_path = staging / "assembly.yaml"
     assembly = _load_yaml(assembly_path)
     ports_block = dict(assembly.get("ports") or {})
     for name, port in ports.items():
+        if name in ASSEMBLY_HOST_PORTS:
+            ports_block[name] = str(port)
+    for name, port in CONTAINER_LISTEN_PORTS.items():
         ports_block[name] = str(port)
     assembly["ports"] = ports_block
     platform = dict(assembly.get("platform") or {})
@@ -337,6 +352,11 @@ def apply_overrides(staging: Path, *, ports: Mapping[str, int], refs: Mapping[st
     _write_yaml(bundles_path, bundles)
 
 
+def host_port_env(ports: Mapping[str, int]) -> dict[str, str]:
+    """The config/.env values that move only the host side of the ingress, proc and metrics mappings."""
+    return {HOST_PORT_ENV[name]: str(port) for name, port in ports.items() if name in HOST_PORT_ENV}
+
+
 def compose_mode_of(seed_workdir: Path) -> str:
     """The seed's compose mode, read as the CLI reads it (``KDCUBE_COMPOSE_MODE`` in ``config/.env``)."""
     env_path = Path(seed_workdir) / "config" / ".env"
@@ -351,11 +371,11 @@ def compose_mode_of(seed_workdir: Path) -> str:
 
 def refuse_non_all_in_one(seed_workdir: Path) -> None:
     mode = compose_mode_of(seed_workdir)
-    if mode == "custom-ui-managed-infra":
+    if mode != ALL_IN_ONE_MODE:
         raise InstanceError(
             "seed_not_all_in_one",
-            "The seed uses custom-ui-managed-infra, whose Postgres and Redis live outside the stack. An instance "
-            "must bring its own (W45 decision D8): prepare an all-in-one seed.",
+            f"The seed's KDCUBE_COMPOSE_MODE is {mode!r}; an instance needs an all-in-one seed, which brings its "
+            "own Postgres and Redis (W45 decision D8).",
         )
 
 

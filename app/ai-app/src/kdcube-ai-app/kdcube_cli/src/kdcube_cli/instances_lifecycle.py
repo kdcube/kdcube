@@ -310,6 +310,9 @@ def provision(request: ProvisionRequest, *, runner: Runner = subprocess_runner, 
                 f"Instance {paths.name} exists with different {', '.join(changed)}. Deprovision it first, "
                 "or provision under another name.",
             )
+        if existing.state == "provisioning":
+            # An earlier run stopped part-way (init or start failed, or it was interrupted): finish its steps.
+            return _complete_provisioning(paths, existing, request, runner=runner, fetch=fetch)
         return _ensure_running(paths, existing, request, runner=runner, fetch=fetch, changed=False)
 
     try:
@@ -337,26 +340,53 @@ def provision(request: ProvisionRequest, *, runner: Runner = subprocess_runner, 
     )
     inst.save_record(paths, record)
 
-    init = ["init", "--workdir-base", str(paths.root), "--tenant", tenant, "--project", project,
-            "--descriptors-location", str(paths.staging)]
-    if request.platform_path is not None:
-        init += ["--path", str(Path(request.platform_path).expanduser().resolve())]
-    else:
-        init += ["--release", refs["kdcube"]]
-    _run(runner, kdcube_command(*init), code="init_failed", what="kdcube init", log=provision_log(paths),
-         secrets=secret_values(paths.staging))
-    record.extra["secrets_placed"] = _place_secrets(paths.staging, workdir)
-    # Recorded before the first build, so deprovision can tell the images this instance's build made even when the
-    # build stops before the image receipt is written.
-    record.extra["preexisting_images"] = kdcube_image_ids(runner)
-    inst.save_record(paths, record)
+    return _complete_provisioning(paths, record, request, runner=runner, fetch=fetch)
+
+
+def _set_host_ports(workdir: Path, ports: Mapping[str, int]) -> None:
+    """Move only the host side of the ingress, proc and metrics mappings (``config/.env`` feeds only Compose's
+    interpolation; no service reads it), after init has written that file from assembly.yaml."""
+    from kdcube_cli import installer
+
+    env = installer.load_env_file(workdir / "config" / ".env")
+    for key, value in inst.host_port_env(ports).items():
+        installer.update_env_value(env, key, value)
+    installer.save_env_file(env)
+
+
+def _complete_provisioning(paths: inst.InstancePaths, record: inst.InstanceRecord, request: ProvisionRequest, *,
+                           runner: Runner, fetch: Fetch) -> dict[str, object]:
+    """The steps after the record is written, each skipped when an earlier run already did it, so the same
+    provision command finishes an instance whose first run stopped part-way. The record says ``running`` only
+    after ``start --build`` succeeded."""
+    workdir = Path(record.workdir)
+    if not record.extra.get("init_done"):
+        init = ["init", "--workdir-base", str(paths.root), "--tenant", record.tenant, "--project", record.project,
+                "--descriptors-location", str(paths.staging)]
+        if request.platform_path is not None:
+            init += ["--path", str(Path(request.platform_path).expanduser().resolve())]
+        else:
+            init += ["--release", record.refs["kdcube"]]
+        _run(runner, kdcube_command(*init), code="init_failed", what="kdcube init", log=provision_log(paths),
+             secrets=secret_values(paths.staging))
+        record.extra["init_done"] = True
+        inst.save_record(paths, record)
+    _set_host_ports(workdir, record.ports)
+    if "secrets_placed" not in record.extra:
+        record.extra["secrets_placed"] = _place_secrets(paths.staging, workdir)
+        inst.save_record(paths, record)
+    if "preexisting_images" not in record.extra:
+        # Recorded before the first build, so deprovision can tell the images this instance's build made even
+        # when the build stops before the image receipt is written.
+        record.extra["preexisting_images"] = kdcube_image_ids(runner)
+        inst.save_record(paths, record)
     return _ensure_running(paths, record, request, runner=runner, fetch=fetch, changed=True, build=True)
 
 
 def _ensure_running(paths: inst.InstancePaths, record: inst.InstanceRecord, request: ProvisionRequest, *,
                     runner: Runner, fetch: Fetch, changed: bool, build: bool = False) -> dict[str, object]:
     readiness = read_readiness(record.ports, fetch)
-    if not readiness["ready"]:
+    if build or not readiness["ready"]:
         # --no-docker-maintenance: an instance never runs a host-wide prune (a shared host's images and build
         # cache belong to others too).
         command = ["start", "--workdir", record.workdir] + (["--build", "--no-docker-maintenance"] if build else [])
@@ -401,13 +431,18 @@ def _receipt_image_ids(workdir: Path) -> list[str]:
 
 
 def own_image_ids(record: inst.InstanceRecord, runner: Runner) -> list[str]:
-    """The images this instance's build made: those its image receipt records, plus, when the record knows which
-    KDCube images existed before its first build, every KDCube image that did not."""
-    own = set(_receipt_image_ids(Path(record.workdir)))
+    """The images this instance's build made: those its image receipt records; without a receipt (a build that
+    stopped before writing it), the KDCube images that did not exist before its first build."""
+    receipt = set(_receipt_image_ids(Path(record.workdir)))
+    if receipt:
+        return sorted(receipt)
+    # No receipt: the build stopped before writing it. Fall back to the KDCube images that did not exist before
+    # the first build; one another runtime built on this host since then would be counted too, which is why the
+    # plan lists every image before --yes.
     before = record.extra.get("preexisting_images")
-    if isinstance(before, list):
-        own.update(set(kdcube_image_ids(runner)) - {str(item) for item in before})
-    return sorted(own)
+    if not isinstance(before, list):
+        return []
+    return sorted(set(kdcube_image_ids(runner)) - {str(item) for item in before})
 
 
 def compose_dir(workdir: Path) -> Path:

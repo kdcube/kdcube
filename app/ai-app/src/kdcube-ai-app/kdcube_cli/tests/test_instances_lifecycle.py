@@ -493,3 +493,50 @@ def test_a_volume_left_after_the_stop_is_reported_not_removed_by_hand(tmp_path, 
     report = life.deprovision("kc-1", yes=True, base=tmp_path / "instances", runner=host)
     assert report["kept"] == ["volume 8f0c6c1e (still present after the stop)"]
     assert not any(c[:3] == ["docker", "volume", "rm"] for c in host.calls)
+
+
+def test_provision_writes_the_host_ports_into_the_instance_env(tmp_path, seed):
+    life.provision(_request(tmp_path, seed), runner=FakeRunner(), fetch=_ready, port_probe=lambda p: True)
+    env = (inst.instance_paths("kc-1", tmp_path / "instances").workdir("t1", "p1") / "config" / ".env").read_text()
+    assert "CHAT_APP_PORT=18010" in env and "CHAT_PROCESSOR_PORT=18020" in env and "METRICS_PORT=18090" in env
+
+
+def test_provision_again_after_a_failed_init_finishes_every_step(tmp_path, seed):
+    """Review of b2cb346f0: a re-run after init_failed skipped init, the secrets and --build."""
+    with pytest.raises(inst.InstanceError) as raised:
+        life.provision(_request(tmp_path, seed), runner=FakeRunner(fail={"init"}), fetch=lambda url: 0,
+                       port_probe=lambda p: True)
+    assert raised.value.code == "init_failed"
+    paths = inst.instance_paths("kc-1", tmp_path / "instances")
+    assert inst.load_record(paths).state == "provisioning"
+    runner = FakeRunner()
+    report = life.provision(_request(tmp_path, seed), runner=runner, fetch=_ready, port_probe=lambda p: True)
+    verbs = runner.verbs()
+    assert "init --workdir-base" in verbs and "docker images --no-trunc" in verbs
+    [start] = [c for c in runner.calls if c[3:4] == ["start"]]
+    assert "--build" in start and "--no-docker-maintenance" in start
+    record = inst.load_record(paths)
+    assert record.state == "running" and record.extra["init_done"] is True and "secrets_placed" in record.extra
+    assert report["changed"] is True
+
+
+def test_provision_again_after_a_failed_start_builds_again_without_a_second_init(tmp_path, seed):
+    with pytest.raises(inst.InstanceError):
+        life.provision(_request(tmp_path, seed), runner=FakeRunner(fail={"start"}), fetch=lambda url: 0,
+                       port_probe=lambda p: True)
+    runner = FakeRunner()
+    life.provision(_request(tmp_path, seed), runner=runner, fetch=_ready, port_probe=lambda p: True)
+    assert "init --workdir-base" not in runner.verbs() and "docker images --no-trunc" not in runner.verbs()
+    [start] = [c for c in runner.calls if c[3:4] == ["start"]]
+    assert "--build" in start and "--no-docker-maintenance" in start
+    assert inst.load_record(inst.instance_paths("kc-1", tmp_path / "instances")).state == "running"
+
+
+def test_with_an_image_receipt_only_its_images_are_the_instances(tmp_path, seed):
+    """Review: an image another runtime built after provision must not count as the instance's."""
+    life.provision(_request(tmp_path, seed), runner=FakeRunner(images={"sha256:old"}), fetch=_ready,
+                   port_probe=lambda p: True)
+    _receipt(tmp_path, "sha256:aaa")
+    record = inst.load_record(inst.instance_paths("kc-1", tmp_path / "instances"))
+    host = FakeRunner(images={"sha256:old", "sha256:aaa", "sha256:other-runtime-later"})
+    assert life.own_image_ids(record, host) == ["sha256:aaa"]

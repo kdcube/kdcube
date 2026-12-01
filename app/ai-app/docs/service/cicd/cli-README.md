@@ -2195,6 +2195,14 @@ kdcube provision --instance kc-7f3a --from ~/seeds/minimal/t1__p1 \
 - Host ports derive from `--port-base`: `ui` +0, `ui_ssl` +1, `ingress` +10,
   `proc` +20, `metrics` +90. Every derived port, and the fixed all-in-one ports
   5432, 6379, 3310 and 5050, is checked before anything is created.
+- Only the host side of each mapping moves:
+  - `ui` and `ui_ssl` go into the instance's `assembly.yaml` `ports`. They are
+    host-only, because the proxy listens on 80 inside.
+  - `ingress`, `proc` and `metrics` stay at 8010, 8020 and 8090 in
+    `assembly.yaml`. Those are the services' listen ports inside their
+    containers, where compose maps and the web proxy connects.
+  - Their host ports go into the instance's `config/.env` (`CHAT_APP_PORT`,
+    `CHAT_PROCESSOR_PORT`, `METRICS_PORT`), which only Compose reads.
 
 What is copied is what the configuration export copies without
 `--include-user-data`: the descriptors, the platform secrets and the app secrets.
@@ -2213,6 +2221,19 @@ until both answer 200. The instance lives in `~/.kdcube/instances/<name>/`
 Provision is idempotent: the same seed, refs and port base again change nothing
 (the stack is started if it is not running). Different inputs for an existing
 name are refused; deprovision first.
+
+A provision that stopped part-way (init or start failed, or it was
+interrupted) leaves the record in state `provisioning`. The same command
+finishes it:
+
+- it runs each step an earlier run did not complete: init, the host ports,
+  placing the secrets, the image baseline;
+- then it runs `start --build --no-docker-maintenance`;
+- the record says `running` only after that start succeeds.
+
+The seed must be in all-in-one mode (`KDCUBE_COMPOSE_MODE` unset or
+`all-in-one`). Any other value is refused. A `--from-export` directory carries
+no compose mode, so it is not checked.
 
 ### Deprovision and list
 
@@ -2239,10 +2260,12 @@ With `--yes`, deprovision runs these steps:
    on the host), mounted on that folder only.
 4. **Remove the images.** It removes the instance's own images, skipping any
    image a container still uses. Its own images are those its image receipt
-   (`.kdcube/deployment-images.v1.json`) records, plus every `kdcube-*`,
-   `py-code-exec` or `proxylogin` image that did not exist before its first
-   build. Provision records that list, so a build that stopped before writing
-   its receipt is still cleaned up.
+   (`.kdcube/deployment-images.v1.json`) records. Without a receipt (a build
+   that stopped before writing it), they are the `kdcube-*`, `py-code-exec` or
+   `proxylogin` images that did not exist before its first build; provision
+   records that list. An image another runtime built on the host since then
+   would be counted too, which is why the plan lists every image before
+   `--yes`.
 
 It runs no host-wide cleanup: no `prune`, no `kdcube clean`. An absent instance
 is success with nothing to do. A removal that stopped part-way leaves
