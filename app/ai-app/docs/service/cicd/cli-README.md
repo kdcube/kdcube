@@ -2135,3 +2135,109 @@ Before stopping, the CLI checks:
 `kdcube info` verifies the recorded lock via
 `docker compose ps`. If the recorded deployment is no longer running, the lock
 is considered stale, reported as such, and cleared automatically.
+
+## 12) Instances (`kdcube provision`, `deprovision`, `instances list`, `info --instance`)
+
+An **instance** is a copy of a prepared **seed environment**: a runtime workdir a
+person set up with `kdcube init` / `kdcube config`. Provision copies the seed's
+configuration and changes only what makes the instance separate and pinned: its
+name, its host ports (from one base), the platform ref and app refs, and its
+lease. Where seed environments live, and what a fold adds to them, is agreed by
+the team that runs the experiments; the CLI takes a path.
+
+This version runs **one instance per host**: it still uses the host-wide compose
+project name, image tags and `cli-lock.json` (section 11), so `provision`
+refuses while any other KDCube runtime exists on the host. Several instances per
+host come next.
+
+### Provision
+
+```bash
+kdcube provision --instance kc-7f3a --from ~/seeds/minimal/t1__p1 \
+  --refs kdcube=2026.08.19.120 --port-base 18000 \
+  [--lease-until 2026-12-03T23:00:00Z] [--wait --timeout 900] [--json]
+```
+
+- `--from` is a seed workdir with the `secrets-file` provider in all-in-one mode
+  (its own Postgres, Redis and ClamAV). A seed in `custom-ui-managed-infra` mode
+  is refused. `--from-export <dir>` takes a directory that
+  `kdcube config export --include-platform-descriptors` wrote instead, for a seed
+  on another provider.
+- `--refs` names the platform (`kdcube=<ref>`) and optionally git apps
+  (`<app id>=<ref>`). An app given by a local `path` has no ref to pin and is
+  refused when named. Without `--platform-path <clean tree>`, init uses
+  `--release <ref>`.
+- Host ports derive from `--port-base`: `ui` +0, `ui_ssl` +1, `ingress` +10,
+  `proc` +20, `metrics` +90. Every derived port, and the fixed all-in-one ports
+  5432, 6379, 3310 and 5050, is checked before anything is created.
+
+What is copied is what the configuration export copies without
+`--include-user-data`: the descriptors, the platform secrets and the app secrets.
+**Never copied:** the seed's `data/` (an instance starts with empty data), its
+per-user secrets, tokens Connection Hub acquired, and runtime-record folders such
+as `card-credentials` (see
+[config-export-README.md](config-export-README.md)).
+
+The steps: export the seed, write the instance values into the export,
+`kdcube init --workdir-base ~/.kdcube/instances/<name> --descriptors-location
+<export>`, place the exported `secrets/` into `config/secrets/`, `kdcube start
+--build`, then (with `--wait`) poll chat-proc `/health` and ingress `/health`
+until both answer 200. The instance lives in `~/.kdcube/instances/<name>/`
+(`--instances-base` to change it), with its record in `instance.json`.
+
+Provision is idempotent: the same seed, refs and port base again change nothing
+(the stack is started if it is not running). Different inputs for an existing
+name are refused; deprovision first.
+
+### Deprovision and list
+
+```bash
+kdcube deprovision kc-7f3a          # lists what it would remove; removes nothing
+kdcube deprovision kc-7f3a --yes    # removes it
+kdcube instances list [--json]
+```
+
+With `--yes`, deprovision stops the instance's stack and removes only the images
+its own image receipt (`.kdcube/deployment-images.v1.json`) records, and its
+folder. It runs no host-wide cleanup. An absent instance is success with nothing
+to do.
+
+### The receipt (`kdcube.instance-receipt.v1`)
+
+`kdcube info --instance <name> --json` prints the receipt; `provision --json`
+includes it. One shape serves a local instance and, later, a deployment read
+remotely: what only a local instance has sits in `local`.
+
+| Field | Meaning |
+| --- | --- |
+| `schema` | `kdcube.instance-receipt.v1` |
+| `kind` | `local` (a remote reading would say `remote`) |
+| `name` | instance or deployment name |
+| `endpoints` | `ui`, `ingress` URLs |
+| `running.platform_source` | the platform source the running images were built from, as attestation names it (`git:<commit>`, `release:<namespace>@<ref>`, or a dirty-tree digest) |
+| `running.attestation` | `MATCH`, `MISMATCH` or `UNKNOWN` over all services |
+| `running.components[]` | per service: `service`, `image_id`, `source_version`, `attestation` |
+| `running.apps[]` | per app: `id`, `attestation` and its comparisons, as `kdcube bundle status <id> --live` reports |
+| `requested.refs` | the refs provision was asked for, kept apart from what runs |
+| `config_digest` | see below |
+| `health` | `ready` and the status of each readiness check |
+| `logs` | the log folder |
+| `created_at`, `observed_at` | UTC timestamps |
+| `local` | `workdir`, `port_base`, `ports`, `compose_project`, `lease_until`, `state` |
+
+**`config_digest`** (`kdcube.config-digest.v1`) is `sha256:` over the effective
+configuration, identical for one configuration on any host: canonical YAML
+(sorted keys) of `assembly.yaml` without `ports`, `paths`, `domain` and `cors`,
+then `bundles.yaml`, `gateway.yaml` and `economics.yaml`; every `ref` removed;
+every URL host reduced to `<host>` and every absolute path to `<path>`; secrets
+by key name only (the key paths of `secrets.yaml` and `bundles.secrets.yaml`, the
+relative names in `secrets/`). It changes when the configuration changes, never
+with a secret value, the host, the ports or the folder.
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | done; for `info --instance` and `provision`, every attestation is `MATCH` and the instance is ready |
+| 1 | the receipt fails: a `MISMATCH` or `UNKNOWN` attestation (platform or app), or not ready |
+| 2 | refused or not done (invalid name, taken port, another runtime, changed inputs, `deprovision` without `--yes`); the message says why, and nothing was created or removed |

@@ -258,3 +258,59 @@ def test_the_receipt_keeps_running_facts_requested_refs_and_local_facts_apart(tm
     assert receipt["local"]["compose_project"] == "all_in_one_kdcube"
     assert "port_base" not in receipt and "workdir" not in receipt
     assert receipt["config_digest"].startswith("sha256:")
+
+
+@pytest.mark.parametrize("argv,command", [
+    (["-q", "provision", "--instance", "kc-1", "--from", "/seed", "--refs", "kdcube=main", "--port-base", "18000"],
+     "provision"),
+    (["-q", "deprovision", "kc-1", "--yes"], "deprovision"),
+    (["-q", "instances", "list", "--json"], "instances"),
+    (["-q", "info", "--instance", "kc-1", "--json"], "info"),
+])
+def test_the_cli_dispatches_instance_commands_before_any_runtime_setup(monkeypatch, argv, command):
+    from kdcube_cli import cli as cli_mod
+
+    seen = []
+
+    def fake(args, console):
+        seen.append(args.command)
+        return 0
+
+    monkeypatch.setattr(life, "run_instances_command", fake)
+    monkeypatch.setattr("sys.argv", ["kdcube", *argv])
+    with pytest.raises(SystemExit) as raised:
+        cli_mod.main()
+    assert raised.value.code == 0 and seen == [command]
+
+
+class _Console:
+    def __init__(self):
+        self.lines = []
+
+    def print(self, line):
+        self.lines.append(str(line))
+
+
+def test_the_cli_entry_returns_2_on_a_refusal_and_prints_its_message(tmp_path, capsys):
+    from types import SimpleNamespace
+
+    args = SimpleNamespace(command="provision", instance="Bad Name", seed="/seed", from_export="", refs="kdcube=main",
+                           port_base=18000, lease_until="", platform_path="", wait=False, timeout=1.0,
+                           instances_base=str(tmp_path), json_output=True)
+    assert life.run_instances_command(args, _Console()) == 2
+    assert json.loads(capsys.readouterr().out)["error"] == "instance_name_invalid"
+
+
+def test_the_cli_entry_lists_and_deprovisions_without_yes(tmp_path, seed):
+    from types import SimpleNamespace
+
+    life.provision(_request(tmp_path, seed), runner=FakeRunner(), fetch=_ready, port_probe=lambda p: True)
+    console = _Console()
+    base = str(tmp_path / "instances")
+    assert life.run_instances_command(SimpleNamespace(command="instances", instances_action="list",
+                                                      instances_base=base, json_output=False), console) == 0
+    assert console.lines[0].startswith("kc-1  running  port base 18000")
+    report_code = life.run_instances_command(SimpleNamespace(command="deprovision", instance="kc-1", yes=False,
+                                                             instances_base=base, json_output=False), console)
+    assert report_code == 2 and any(line.startswith("  would remove:") for line in console.lines)
+    assert (tmp_path / "instances" / "kc-1").exists()
