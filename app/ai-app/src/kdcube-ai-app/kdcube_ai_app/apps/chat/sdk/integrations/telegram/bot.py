@@ -54,9 +54,18 @@ class TelegramMessage:
     text: str
     files: tuple[dict[str, Any], ...] = ()
     parse_mode: str = ""
+    # A text message only: answer this message (Bot API reply_parameters), and attach this inline
+    # keyboard (reply_markup, for example a copy_text button).
+    reply_to_message_id: int | None = None
+    reply_markup: Mapping[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
-        return {"kind": self.kind, "text": self.text, "files": list(self.files), "parse_mode": self.parse_mode}
+        value = {"kind": self.kind, "text": self.text, "files": list(self.files), "parse_mode": self.parse_mode}
+        if self.reply_to_message_id:
+            value["reply_to_message_id"] = int(self.reply_to_message_id)
+        if self.reply_markup:
+            value["reply_markup"] = dict(self.reply_markup)
+        return value
 
 
 def summarize_telegram_update(update: Mapping[str, Any]) -> dict[str, Any]:
@@ -492,6 +501,14 @@ async def send_telegram_messages(
                         if part
                     )
                 )
+        if method == "sendMessage":
+            if getattr(message, "reply_to_message_id", None):
+                # The reply survives a deleted original: the text is still sent, without the quote.
+                data["reply_parameters"] = json.dumps(
+                    {"message_id": int(message.reply_to_message_id), "allow_sending_without_reply": True}
+                )
+            if getattr(message, "reply_markup", None):
+                data["reply_markup"] = json.dumps(dict(message.reply_markup))
         try:
             response = await asyncio.to_thread(
                 _post_telegram_form,
@@ -521,6 +538,7 @@ async def edit_telegram_text_message(
     message_id: str | int,
     text: str,
     parse_mode: str = "",
+    reply_markup: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     if not str(bot_token or "").strip():
         return {"ok": False, "error": "telegram bot token is not configured"}
@@ -537,6 +555,8 @@ async def edit_telegram_text_message(
     parse_mode = str(parse_mode or "").strip()
     if parse_mode:
         payload["parse_mode"] = parse_mode
+    if reply_markup:
+        payload["reply_markup"] = json.dumps(dict(reply_markup))
     try:
         response = await asyncio.to_thread(
             _post_telegram_form,
