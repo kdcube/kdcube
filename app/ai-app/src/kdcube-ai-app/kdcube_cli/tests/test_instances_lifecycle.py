@@ -21,7 +21,8 @@ def _write_export(target: Path) -> None:
 class FakeRunner:
     """Records every command; `config export` writes an export, `init` makes the workdir."""
 
-    def __init__(self, *, projects=(), fail=None, info=None):
+    def __init__(self, *, projects=(), fail=None, info=None, apps=None):
+        self.apps = apps or {}
         self.calls = []
         self.projects = list(projects)
         self.fail = fail or set()
@@ -42,6 +43,9 @@ class FakeRunner:
             (base / "t1__p1" / "config").mkdir(parents=True, exist_ok=True)
         if verb.startswith("info"):
             return CommandResult(0, json.dumps(self.info))
+        if verb == "bundle status":
+            app_id = command[5]
+            return CommandResult(0, json.dumps({"attestation": {"status": self.apps.get(app_id, "MATCH")}}))
         return CommandResult(0, "")
 
     def verbs(self):
@@ -92,7 +96,8 @@ def test_provision_exports_inits_places_secrets_starts_and_records(tmp_path, see
 
     report = life.provision(_request(tmp_path, seed, wait=True), runner=run, fetch=fetch, port_probe=lambda p: True)
 
-    assert runner.verbs() == ["config export", "docker compose ls", "init --workdir-base", "start --workdir"]
+    assert runner.verbs() == ["config export", "docker compose ls", "init --workdir-base", "start --workdir",
+                             "info --workdir"]
     init = runner.calls[2]
     assert init[init.index("--release") + 1] == "2026.08.19.120"
     assert "--build" in runner.calls[3]
@@ -101,7 +106,8 @@ def test_provision_exports_inits_places_secrets_starts_and_records(tmp_path, see
     assert record.state == "running" and record.workdir == str(paths.workdir("t1", "p1"))
     placed = paths.workdir("t1", "p1") / "config" / "secrets" / "connection-hub@1-0" / "signing_secret.json"
     assert placed.exists() and (placed.stat().st_mode & 0o777) == 0o600
-    assert report["changed"] is True and report["readiness"]["ready"] is True
+    assert report["changed"] is True and report["receipt"]["health"]["ready"] is True
+    assert report["receipt"]["schema"] == "kdcube.instance-receipt.v1" and report["receipt"]["kind"] == "local"
     assert yaml.safe_load((paths.staging / "assembly.yaml").read_text())["ports"]["ui"] == "18000"
 
 
@@ -208,7 +214,7 @@ def test_info_exits_nonzero_on_mismatch_or_not_ready(tmp_path, seed, status, rea
     runner = FakeRunner(info={"deployment": {"status": status, "services": []}, "logs_dir": "/logs"})
     receipt, exit_code = life.instance_info("kc-1", base=tmp_path / "instances", runner=runner,
                                             fetch=lambda url: 200 if ready else 503)
-    assert exit_code == code and receipt["platform"]["attestation"] == status
+    assert exit_code == code and receipt["running"]["attestation"] == status
 
 
 def test_wait_ready_names_the_failing_check_on_timeout():
@@ -218,3 +224,37 @@ def test_wait_ready_names_the_failing_check_on_timeout():
                         fetch=lambda url: 200 if "18010" in url else 503,
                         sleep=lambda s: None, clock=lambda: next(clock))
     assert raised.value.code == "not_ready" and "chat-proc 503" in raised.value.message
+
+
+def _with_app(tmp_path, seed):
+    life.provision(_request(tmp_path, seed), runner=FakeRunner(), fetch=_ready, port_probe=lambda p: True)
+    workdir = inst.instance_paths("kc-1", tmp_path / "instances").workdir("t1", "p1")
+    (workdir / "config" / "bundles.yaml").write_text(yaml.safe_dump({"bundles": {"items": [{"id": "news@1"}]}}))
+    return workdir
+
+
+def test_an_app_mismatch_fails_the_receipt(tmp_path, seed):
+    _with_app(tmp_path, seed)
+    receipt, exit_code = life.instance_info("kc-1", base=tmp_path / "instances",
+                                            runner=FakeRunner(apps={"news@1": "MISMATCH"}), fetch=_ready)
+    assert exit_code == 1
+    assert receipt["running"]["apps"] == [{"id": "news@1", "attestation": "MISMATCH", "comparisons": []}]
+
+
+def test_the_receipt_keeps_running_facts_requested_refs_and_local_facts_apart(tmp_path, seed):
+    _with_app(tmp_path, seed)
+    info = {"deployment": {"status": "MATCH", "selected_source": {"version": "git:abc"},
+                           "services": [{"service": "chat-proc", "image_id": "sha256:1",
+                                         "source": {"version": "git:abc"}, "status": "MATCH"}]},
+            "logs_dir": "/logs", "docker_dir": "/repo/app/ai-app/deployment/docker/all_in_one_kdcube"}
+    receipt, exit_code = life.instance_info("kc-1", base=tmp_path / "instances", runner=FakeRunner(info=info),
+                                            fetch=_ready)
+    assert exit_code == 0
+    assert receipt["running"]["platform_source"] == "git:abc"
+    assert receipt["running"]["components"] == [{"service": "chat-proc", "image_id": "sha256:1",
+                                                 "source_version": "git:abc", "attestation": "MATCH"}]
+    assert receipt["requested"] == {"refs": {"kdcube": "2026.08.19.120"}}
+    assert set(receipt["local"]) == {"workdir", "port_base", "ports", "compose_project", "lease_until", "state"}
+    assert receipt["local"]["compose_project"] == "all_in_one_kdcube"
+    assert "port_base" not in receipt and "workdir" not in receipt
+    assert receipt["config_digest"].startswith("sha256:")

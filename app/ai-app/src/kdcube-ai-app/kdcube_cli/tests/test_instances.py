@@ -179,3 +179,34 @@ def test_an_unknown_record_schema_is_refused(tmp_path):
     with pytest.raises(inst.InstanceError) as raised:
         inst.load_record(paths)
     assert raised.value.code == "instance_record_invalid"
+
+
+def _config_dir(root: Path, *, host="demo.example.com", port="8010", path="/srv/a", secret="v1", extra="x") -> Path:
+    root.mkdir(parents=True)
+    (root / "secrets" / "app@1").mkdir(parents=True)
+    (root / "assembly.yaml").write_text(yaml.safe_dump({
+        "context": {"tenant": "t1", "project": "p1"}, "domain": host, "ports": {"ingress": port},
+        "paths": {"host_bundles_path": path}, "cors": {"allow_origins": [f"https://{host}"]},
+        "platform": {"ref": "2026.08.19.120"}, "auth": {"type": "bundle", "extra": extra}}))
+    (root / "bundles.yaml").write_text(yaml.safe_dump({"bundles": {"items": [
+        {"id": "app@1", "repo": "https://github.com/x/y.git", "ref": "main", "subdir": "src/app",
+         "config": {"public_base_url": f"https://{host}:443/app", "local": f"{path}/data"}}]}}))
+    (root / "secrets.yaml").write_text(yaml.safe_dump({"platform": {"key": secret}}))
+    (root / "secrets" / "app@1" / "token.json").write_text(f'{{"value": "{secret}"}}')
+    return root
+
+
+def test_the_config_digest_ignores_host_ports_paths_refs_and_secret_values(tmp_path):
+    first = inst.config_digest(_config_dir(tmp_path / "a"))
+    assert first.startswith("sha256:")
+    other_host = inst.config_digest(_config_dir(tmp_path / "b", host="new.example.org", port="18010",
+                                                path="/home/lena/w", secret="v2"))
+    assert other_host == first
+
+
+def test_the_config_digest_changes_with_the_configuration(tmp_path):
+    first = inst.config_digest(_config_dir(tmp_path / "a"))
+    assert inst.config_digest(_config_dir(tmp_path / "b", extra="y")) != first
+    root = _config_dir(tmp_path / "c")
+    (root / "secrets" / "app@1" / "another.json").write_text('{"value": "z"}')
+    assert inst.config_digest(root) != first

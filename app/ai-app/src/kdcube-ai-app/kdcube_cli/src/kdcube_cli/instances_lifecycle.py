@@ -261,8 +261,8 @@ def _ensure_running(paths: inst.InstancePaths, record: inst.InstanceRecord, requ
     record.state = "running"
     record.updated_at = _now()
     inst.save_record(paths, record)
-    return {"ok": True, "changed": changed, "instance": record.to_json(), "readiness": readiness,
-            "url": f"http://127.0.0.1:{record.ports['ui']}"}
+    receipt = instance_receipt(record, runner=runner, fetch=fetch)
+    return {"ok": True, "changed": changed, "receipt": receipt, "exit_code": receipt_exit_code(receipt)}
 
 
 # --- deprovision -----------------------------------------------------------------------------------------
@@ -320,34 +320,102 @@ def list_instances(base: Optional[Path] = None) -> list[dict[str, object]]:
             for record in inst.list_records(base)]
 
 
+RECEIPT_SCHEMA = "kdcube.instance-receipt.v1"
+
+
+def _json_or_empty(result: CommandResult) -> dict:
+    if result.returncode not in (0, 1) or not result.stdout.strip():
+        return {}
+    try:
+        data = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _app_ids(workdir: Path) -> list[str]:
+    bundles = inst._load_yaml(workdir / "config" / "bundles.yaml")
+    items = ((bundles.get("bundles") or {}).get("items")) or []
+    return [str(item.get("id")) for item in items if isinstance(item, dict) and item.get("id")]
+
+
+def _app_attestation(runner: Runner, workdir: Path, app_id: str) -> dict[str, object]:
+    status = _json_or_empty(runner(kdcube_command("bundle", "status", app_id, "--workdir", str(workdir), "--live",
+                                                  "--json")))
+    attestation = dict(status.get("attestation") or {})
+    return {"id": app_id, "attestation": str(attestation.get("status") or "UNKNOWN"),
+            "comparisons": attestation.get("comparisons") or []}
+
+
+def build_receipt(record: inst.InstanceRecord, *, info: Mapping[str, object], apps: Sequence[Mapping[str, object]],
+                  readiness: Mapping[str, object], config_digest: str, observed_at: str) -> dict[str, object]:
+    """One receipt shape for a local instance and, later, a remote deployment (operator, 2026-12-01).
+
+    Running facts come from attestation (what the running images and apps report); the requested refs are
+    recorded apart. Everything only a local instance has is in ``local``, which a remote receipt leaves out.
+    """
+    deployment = dict(info.get("deployment") or {})
+    selected = dict(deployment.get("selected_source") or {})
+    components = [
+        {"service": item.get("service"), "image_id": item.get("image_id"),
+         "source_version": (item.get("source") or {}).get("version") if isinstance(item.get("source"), Mapping)
+         else None,
+         "attestation": item.get("status") or "UNKNOWN"}
+        for item in (deployment.get("services") or []) if isinstance(item, Mapping)
+    ]
+    return {
+        "schema": RECEIPT_SCHEMA,
+        "kind": "local",
+        "name": record.name,
+        "endpoints": {"ui": f"http://127.0.0.1:{record.ports['ui']}",
+                      "ingress": f"http://127.0.0.1:{record.ports['ingress']}"},
+        "running": {"platform_source": selected.get("version"),
+                    "attestation": str(deployment.get("status") or "UNKNOWN"),
+                    "components": components,
+                    "apps": list(apps)},
+        "requested": {"refs": dict(record.refs)},
+        "config_digest": config_digest,
+        "health": dict(readiness),
+        "logs": info.get("logs_dir"),
+        "created_at": record.created_at,
+        "observed_at": observed_at,
+        "local": {"workdir": record.workdir, "port_base": record.port_base, "ports": dict(record.ports),
+                  "compose_project": Path(str(info["docker_dir"])).name if info.get("docker_dir") else None,
+                  "lease_until": record.lease_until, "state": record.state},
+    }
+
+
+def receipt_exit_code(receipt: Mapping[str, object]) -> int:
+    """Nonzero on any MISMATCH or UNKNOWN attestation (platform or app) or when not ready (W45 decision D5)."""
+    running = dict(receipt.get("running") or {})
+    statuses = [running.get("attestation")] + [app.get("attestation") for app in running.get("apps") or []]
+    healthy = bool(dict(receipt.get("health") or {}).get("ready"))
+    return 0 if healthy and all(status == "MATCH" for status in statuses) else 1
+
+
+def instance_receipt(record: inst.InstanceRecord, *, runner: Runner, fetch: Fetch) -> dict[str, object]:
+    workdir = Path(record.workdir)
+    info = _json_or_empty(runner(kdcube_command("info", "--workdir", record.workdir, "--json")))
+    apps = [_app_attestation(runner, workdir, app_id) for app_id in _app_ids(workdir)]
+    return build_receipt(record, info=info, apps=apps, readiness=read_readiness(record.ports, fetch),
+                         config_digest=inst.config_digest(workdir / "config"), observed_at=_now())
+
+
 def instance_info(name: str, *, base: Optional[Path] = None, runner: Runner = subprocess_runner,
                   fetch: Fetch = http_status) -> tuple[dict[str, object], int]:
-    """The minimal receipt (W45 D5) and its exit code: nonzero on MISMATCH, on an unknown attestation or not ready."""
+    """The instance receipt and its exit code."""
     paths = inst.instance_paths(name, base)
     record = inst.load_record(paths)
     if record is None:
         raise inst.InstanceError("instance_not_found", f"No instance {paths.name}.")
-    result = runner(kdcube_command("info", "--workdir", record.workdir, "--json"))
-    try:
-        info = json.loads(result.stdout) if result.returncode == 0 else {}
-    except json.JSONDecodeError:
-        info = {}
-    deployment = dict(info.get("deployment") or {})
-    status = str(deployment.get("status") or "UNKNOWN")
-    readiness = read_readiness(record.ports, fetch)
-    receipt = {
-        "instance": record.to_json(),
-        "platform": {"requested_ref": record.refs.get("kdcube"), "attestation": status,
-                     "services": deployment.get("services") or []},
-        "url": f"http://127.0.0.1:{record.ports['ui']}",
-        "logs": info.get("logs_dir"),
-        "readiness": readiness,
-    }
-    exit_code = 0 if status == "MATCH" and readiness["ready"] else 1
-    return receipt, exit_code
+    receipt = instance_receipt(record, runner=runner, fetch=fetch)
+    return receipt, receipt_exit_code(receipt)
 
 
 __all__ = [
+    "RECEIPT_SCHEMA",
+    "build_receipt",
+    "receipt_exit_code",
     "CommandResult",
     "ProvisionRequest",
     "deprovision",
