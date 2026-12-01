@@ -1821,6 +1821,9 @@ Docker storage maintenance before and after the build:
   `custom-ui-managed-infra`). This removes only the dangling images KDCube's own
   builds left; Compose labels every image it builds with its project. A dangling
   image that another project left on the host is never touched.
+  `py-code-exec:latest` is built with plain `docker build`, without a Compose
+  label, so its old dangling copies are no longer pruned. Remove them by ID
+  (`docker images --filter dangling=true`) when they matter.
 - `docker builder prune -f` bounded to 12GB of cache with 8GB kept free (or
   `--keep-storage`/`until` on older Docker). BuildKit's cache carries no
   labels, so this prune cannot be scoped. On a host shared with other Docker
