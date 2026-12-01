@@ -101,7 +101,7 @@ class _Gateway:
     """A fake clock and an anonymous burst limit of 10 requests per 60 s, as chat-proc's gateway enforces."""
 
     def __init__(self):
-        self.now, self.sent, self.slept = 0.0, [], []
+        self.now, self.sent, self.slept, self.refused = 0.0, [], [], 0
 
     def clock(self):
         return self.now
@@ -114,6 +114,7 @@ class _Gateway:
         recent = [t for t in self.sent if t > self.now - 60]
         self.sent = recent
         if len(recent) >= 10:
+            self.refused += 1
             return False
         self.sent.append(self.now)
         self.now += 0.5  # each call takes a moment
@@ -147,6 +148,7 @@ def test_ten_apps_on_an_older_chat_proc_are_paced_and_all_checked(monkeypatch, t
     assert asked == ids and all(live[i]["loaded"] is True for i in ids)
     assert all(live[i]["probe"] == "per_app" and live[i]["probe_windows"] == 2 for i in ids)
     assert len(gateway.slept) == 1 and gateway.slept[0] <= cli.BURST_WINDOW_SECONDS
+    assert gateway.refused == 0  # pacing, not the refusal path, kept it inside the burst limit
 
 
 def test_the_pacing_stops_at_its_wait_bound_and_names_the_rest_not_probed(monkeypatch, tmp_path):
