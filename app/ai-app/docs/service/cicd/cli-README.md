@@ -2201,8 +2201,11 @@ kdcube provision --instance kc-7f3a --from ~/seeds/minimal/t1__p1 \
   - `ingress`, `proc` and `metrics` stay at 8010, 8020 and 8090 in
     `assembly.yaml`. Those are the services' listen ports inside their
     containers, where compose maps and the web proxy connects.
-  - Their host ports go into the instance's `config/.env` (`CHAT_APP_PORT`,
-    `CHAT_PROCESSOR_PORT`, `METRICS_PORT`), which only Compose reads.
+  - Their host ports go into `assembly.yaml` as `ports.ingress_host`,
+    `ports.proc_host` and `ports.metrics_host`. The installer writes them into
+    `config/.env` (`CHAT_APP_PORT`, `CHAT_PROCESSOR_PORT`, `METRICS_PORT`),
+    which only Compose reads, so `config apply` and `refresh` keep them (see
+    [assembly-descriptor-README](../../configuration/assembly-descriptor-README.md)).
 
 What is copied is what the configuration export copies without
 `--include-user-data`: the descriptors, the platform secrets and the app secrets.
@@ -2293,7 +2296,7 @@ remotely: what only a local instance has sits in `local`.
 | `running.platform_source` | the platform source the running images were built from, as attestation names it (`git:<commit>`, `release:<namespace>@<ref>`, or a dirty-tree digest) |
 | `running.attestation` | `MATCH`, `MISMATCH` or `UNKNOWN` over all services |
 | `running.components[]` | per service: `service`, `image_id`, `source_version`, `attestation` |
-| `running.apps[]` | per app: `id`, `attestation` and its comparisons, as `kdcube bundle status <id> --live` reports |
+| `running.apps[]` | per app: `id`, `attestation` (`MATCH`, `MISMATCH`, `UNKNOWN` or `NOT_LOADED`) and its comparisons, as `kdcube bundle status <id> --live` reports. `NOT_LOADED` carries a `reason`: chat-proc answers for the process that served the call, and apps load lazily, per process, so an app that process has not loaded has no live source to compare yet |
 | `requested.refs` | the refs provision was asked for, kept apart from what runs |
 | `config_digest` | see below |
 | `health` | `ready` and the status of each readiness check |
@@ -2314,6 +2317,6 @@ with a secret value, the host, the ports or the folder.
 
 | Code | Meaning |
 | --- | --- |
-| 0 | done; for `info --instance` and `provision`, every attestation is `MATCH` and the instance is ready |
-| 1 | the receipt fails: a `MISMATCH` or `UNKNOWN` attestation (platform or app), or not ready |
+| 0 | done; for `info --instance` and `provision`, the instance is ready and every attestation that can be checked is `MATCH` (an app `NOT_LOADED` is reported, not a failure) |
+| 1 | the receipt fails: not ready, any `MISMATCH`, or `UNKNOWN` for the platform, a component or a loaded app |
 | 2 | refused or not done (invalid name, taken port, another runtime, changed inputs, an unfinished deprovision, `deprovision` without `--yes`, a failed step); the message says why. A refusal creates and removes nothing. A failed step names its command and output, and what it already changed stays recorded so that the same command can be run again |

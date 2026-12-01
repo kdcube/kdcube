@@ -92,9 +92,9 @@ These env vars are the direct runtime surface for assembly-backed settings.
 | `AUTH_TOKEN_COOKIE_NAME` | selected Connection Hub entry `authenticator.cookie.auth_token_cookie_name` or `issuer.cookie.auth_token_cookie_name` | `get_settings()` / web-proxy env | CLI local compose, AWS deployment |
 | `ID_TOKEN_COOKIE_NAME` | selected Connection Hub authenticator `authenticator.cookie.id_token_cookie_name` | `get_settings()` / web-proxy env | CLI local compose, AWS deployment |
 | `JWKS_CACHE_TTL_SECONDS` | selected Connection Hub authenticator `authenticator.jwks_cache_ttl_seconds` | `get_settings()` | CLI local compose, AWS deployment |
-| `CHAT_APP_PORT` | `ports.ingress` | `get_settings()` | CLI local compose |
-| `CHAT_PROCESSOR_PORT` | `ports.proc` | `get_settings()` | CLI local compose |
-| `METRICS_PORT` | `ports.metrics` | `get_settings()` | CLI local compose |
+| `CHAT_APP_PORT` | `ports.ingress` (in-container listen port); host side `ports.ingress_host` when set | `get_settings()`; Compose host mapping | CLI local compose |
+| `CHAT_PROCESSOR_PORT` | `ports.proc` (in-container listen port); host side `ports.proc_host` when set | `get_settings()`; Compose host mapping | CLI local compose |
+| `METRICS_PORT` | `ports.metrics` (in-container listen port); host side `ports.metrics_host` when set | `get_settings()`; Compose host mapping | CLI local compose |
 | `KDCUBE_UI_PORT` | `ports.ui` | `get_settings()` | CLI local compose |
 | `KDCUBE_UI_SSL_PORT` | `ports.ui_ssl` | `get_settings()` | CLI local compose |
 | `KDCUBE_PROXY_HTTP_PORT` | `ports.proxy_http` | `get_settings()` | CLI local compose |
@@ -126,6 +126,12 @@ These env vars are the direct runtime surface for assembly-backed settings.
 | `APPLICATION_PREPARATION_RETRY_INITIAL_SECONDS` | `platform.services.proc.bundles.application_preparation_retry_initial_seconds` | `get_settings().PLATFORM.APPLICATIONS` | proc in all modes |
 | `APPLICATION_PREPARATION_RETRY_MAX_SECONDS` | `platform.services.proc.bundles.application_preparation_retry_max_seconds` | `get_settings().PLATFORM.APPLICATIONS` | proc in all modes |
 | `BUNDLE_SCHEDULER_RECONCILE_INTERVAL_SECONDS` | `platform.services.proc.bundles.bundle_scheduler_reconcile_interval_seconds` | `get_settings().PLATFORM.APPLICATIONS` | proc in all modes |
+
+In the local compose stacks, `ports.ingress`, `ports.proc` and `ports.metrics` are the services' listen ports
+**inside** their containers. Compose maps a fixed container side (8010, 8020, 8090) that the web proxy also
+connects to, so keep them at those values. To bind other host ports, set `ports.ingress_host`, `ports.proc_host`
+and `ports.metrics_host`. The CLI writes them into `config/.env` as the host side of each mapping, and `init`,
+`config apply` and `refresh` all keep them. A `kdcube provision` instance sets them from its port base.
 
 ## Secrets service and runtime custody
 

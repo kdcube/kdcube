@@ -101,12 +101,12 @@ def test_overrides_write_ports_and_refs_and_nothing_else(tmp_path):
                          refs={"kdcube": "fix/x", "connection-hub@1-0": "abc123"})
     assembly = yaml.safe_load((staging / "assembly.yaml").read_text())
     # ui / ui_ssl are host-only; ingress / proc / metrics are the in-container listen ports, pinned to the compose
-    # container side (their host side goes to config/.env, see host_port_env).
+    # container side, with their host side as <name>_host.
     assert assembly["ports"]["ui"] == "18000" and assembly["ports"]["ui_ssl"] == "18001"
     assert (assembly["ports"]["ingress"], assembly["ports"]["proc"], assembly["ports"]["metrics"]) == \
         ("8010", "8020", "8090")
-    assert inst.host_port_env(inst.derive_ports(18000)) == {"CHAT_APP_PORT": "18010", "CHAT_PROCESSOR_PORT": "18020",
-                                                            "METRICS_PORT": "18090"}
+    assert (assembly["ports"]["ingress_host"], assembly["ports"]["proc_host"], assembly["ports"]["metrics_host"]) == \
+        ("18010", "18020", "18090")
     assert assembly["platform"] == {"repo": "git@github.com:kdcube/kdcube.git", "ref": "fix/x"}
     assert assembly["context"] == {"tenant": "t1", "project": "p1"}
     [item] = yaml.safe_load((staging / "bundles.yaml").read_text())["bundles"]["items"]
@@ -241,7 +241,7 @@ def test_the_port_base_moves_only_host_ports_and_the_containers_still_listen_whe
     ports = inst.derive_ports(18000)
     inst.apply_overrides(staging, ports=ports, refs={"kdcube": "main"})
     assembly_ports = yaml.safe_load((staging / "assembly.yaml").read_text())["ports"]
-    env = {**inst.host_port_env(ports), "KDCUBE_UI_PORT": assembly_ports["ui"]}
+    env = {**_installer_env(assembly_ports), "KDCUBE_UI_PORT": assembly_ports["ui"]}
     services = yaml.safe_load(COMPOSE.read_text())["services"]
 
     def mapping(service):
@@ -255,3 +255,35 @@ def test_the_port_base_moves_only_host_ports_and_the_containers_still_listen_whe
         assert container == int(assembly_ports[port_key]), service    # the service listens where compose maps
     assert mapping("web-proxy") == (ports["ui"], 80)
     assert "127.0.0.1:8020/" in " ".join(services["chat-proc"]["healthcheck"]["test"])
+
+
+def _installer_env(ports_block: dict, env_text: str = "") -> dict:
+    """What the installer's port step writes into config/.env from assembly ports (init and config apply)."""
+    import tempfile
+    from kdcube_cli import installer
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / ".env"
+        path.write_text(env_text)
+        env = installer.load_env_file(path)
+        installer.apply_service_host_ports(env, ports_block)
+        return {key: value for key, (_, value) in env.entries.items()}
+
+
+def test_config_apply_then_refresh_keep_the_instance_host_ports(tmp_path):
+    """Review of d9954abcd: config apply re-ran the installer's port step from ports.ingress (now 8010) and moved
+    the instance back to the default host ports."""
+    staging = _seed_export(tmp_path)
+    inst.apply_overrides(staging, ports=inst.derive_ports(18000), refs={"kdcube": "main"})
+    ports_block = dict(yaml.safe_load((staging / "assembly.yaml").read_text())["ports"])
+    first = _installer_env(ports_block)                                   # init
+    again = _installer_env(ports_block, "CHAT_APP_PORT=8010\n")          # config apply over an existing .env
+    for env in (first, again):
+        assert (env["CHAT_APP_PORT"], env["CHAT_PROCESSOR_PORT"], env["METRICS_PORT"]) == ("18010", "18020", "18090")
+    assert (ports_block["ingress"], ports_block["ingress_host"]) == ("8010", "18010")  # the listen port never moves
+
+
+def test_without_host_keys_the_installer_behaves_as_before():
+    ports_block = {"ingress": "9010", "proc": "9020"}
+    env = _installer_env(ports_block)
+    assert (env["CHAT_APP_PORT"], env["CHAT_PROCESSOR_PORT"], env["METRICS_PORT"]) == ("9010", "9020", "8090")
+    assert ports_block == {"ingress": "9010", "proc": "9020", "metrics": "8090"}

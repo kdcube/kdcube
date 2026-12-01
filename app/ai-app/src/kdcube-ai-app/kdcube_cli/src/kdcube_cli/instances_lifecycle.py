@@ -37,6 +37,7 @@ from kdcube_cli import instances as inst
 from kdcube_cli.control.local_runtime import DEFAULT_RUNTIME_ROOT, discover_local_targets
 
 IMAGE_RECEIPT = Path(".kdcube") / "deployment-images.v1.json"
+NOT_LOADED = "NOT_LOADED"
 OUTPUT_TAIL_LINES = 25
 # The images a KDCube build tags (compose services and the code-execution image): docker ``reference`` filters.
 KDCUBE_IMAGE_REFERENCES = ("kdcube-*", "py-code-exec", "proxylogin")
@@ -343,22 +344,12 @@ def provision(request: ProvisionRequest, *, runner: Runner = subprocess_runner, 
     return _complete_provisioning(paths, record, request, runner=runner, fetch=fetch)
 
 
-def _set_host_ports(workdir: Path, ports: Mapping[str, int]) -> None:
-    """Move only the host side of the ingress, proc and metrics mappings (``config/.env`` feeds only Compose's
-    interpolation; no service reads it), after init has written that file from assembly.yaml."""
-    from kdcube_cli import installer
-
-    env = installer.load_env_file(workdir / "config" / ".env")
-    for key, value in inst.host_port_env(ports).items():
-        installer.update_env_value(env, key, value)
-    installer.save_env_file(env)
-
-
 def _complete_provisioning(paths: inst.InstancePaths, record: inst.InstanceRecord, request: ProvisionRequest, *,
                            runner: Runner, fetch: Fetch) -> dict[str, object]:
     """The steps after the record is written, each skipped when an earlier run already did it, so the same
     provision command finishes an instance whose first run stopped part-way. The record says ``running`` only
-    after ``start --build`` succeeded."""
+    after ``start --build`` succeeded. The host ports reach Compose through assembly ``ports.<name>_host``,
+    which init writes into ``config/.env``."""
     workdir = Path(record.workdir)
     if not record.extra.get("init_done"):
         init = ["init", "--workdir-base", str(paths.root), "--tenant", record.tenant, "--project", record.project,
@@ -371,7 +362,6 @@ def _complete_provisioning(paths: inst.InstancePaths, record: inst.InstanceRecor
              secrets=secret_values(paths.staging))
         record.extra["init_done"] = True
         inst.save_record(paths, record)
-    _set_host_ports(workdir, record.ports)
     if "secrets_placed" not in record.extra:
         record.extra["secrets_placed"] = _place_secrets(paths.staging, workdir)
         inst.save_record(paths, record)
@@ -383,6 +373,16 @@ def _complete_provisioning(paths: inst.InstancePaths, record: inst.InstanceRecor
     return _ensure_running(paths, record, request, runner=runner, fetch=fetch, changed=True, build=True)
 
 
+def _record_built_images(paths: inst.InstancePaths, record: inst.InstanceRecord, runner: Runner) -> None:
+    """Right after a successful ``start --build``: the KDCube images that did not exist before the build. The
+    image receipt names only the services running at that moment, so a one-shot service that has already exited
+    (postgres-setup, trial 5) is caught here; and since provision refuses any other runtime, nothing else has
+    built in between."""
+    before = record.extra.get("preexisting_images")
+    if isinstance(before, list):
+        record.extra["built_images"] = sorted(set(kdcube_image_ids(runner)) - {str(item) for item in before})
+
+
 def _ensure_running(paths: inst.InstancePaths, record: inst.InstanceRecord, request: ProvisionRequest, *,
                     runner: Runner, fetch: Fetch, changed: bool, build: bool = False) -> dict[str, object]:
     readiness = read_readiness(record.ports, fetch)
@@ -392,6 +392,8 @@ def _ensure_running(paths: inst.InstancePaths, record: inst.InstanceRecord, requ
         command = ["start", "--workdir", record.workdir] + (["--build", "--no-docker-maintenance"] if build else [])
         _run(runner, kdcube_command(*command), code="start_failed", what="kdcube start", log=provision_log(paths),
              secrets=secret_values(paths.staging))
+        if build:
+            _record_built_images(paths, record, runner)
         if request.wait:
             readiness = wait_ready(record.ports, timeout_seconds=request.timeout_seconds, fetch=fetch)
         else:
@@ -431,11 +433,13 @@ def _receipt_image_ids(workdir: Path) -> list[str]:
 
 
 def own_image_ids(record: inst.InstanceRecord, runner: Runner) -> list[str]:
-    """The images this instance's build made: those its image receipt records; without a receipt (a build that
-    stopped before writing it), the KDCube images that did not exist before its first build."""
+    """The images this instance's build made: those its image receipt records plus ``built_images`` (recorded
+    right after the successful build, so exited one-shot services count); without either (a build that never
+    reached a successful start), the KDCube images that did not exist before its first build."""
     receipt = set(_receipt_image_ids(Path(record.workdir)))
-    if receipt:
-        return sorted(receipt)
+    built = record.extra.get("built_images")
+    if receipt or isinstance(built, list):
+        return sorted(receipt | {str(item) for item in (built or [])})
     # No receipt: the build stopped before writing it. Fall back to the KDCube images that did not exist before
     # the first build; one another runtime built on this host since then would be counted too, which is why the
     # plan lists every image before --yes.
@@ -610,8 +614,17 @@ def _app_attestation(runner: Runner, workdir: Path, app_id: str) -> dict[str, ob
     status = _json_or_empty(runner(kdcube_command("bundle", "status", app_id, "--workdir", str(workdir), "--live",
                                                   "--json")))
     attestation = dict(status.get("attestation") or {})
-    return {"id": app_id, "attestation": str(attestation.get("status") or "UNKNOWN"),
-            "comparisons": attestation.get("comparisons") or []}
+    state = str(attestation.get("status") or "UNKNOWN")
+    entry: dict[str, object] = {"id": app_id, "attestation": state, "comparisons": attestation.get("comparisons") or []}
+    live = status.get("live")
+    if state == "UNKNOWN" and isinstance(live, Mapping) and live.get("status") == "ok" and live.get("loaded") is False:
+        # chat-proc answers for the process that served the call, and apps load lazily per process: no live
+        # source to compare yet. Reported, not a failure (W45 D5 as refined by the coordinator, 2026-12-01).
+        pid = (live.get("process") or {}).get("pid") if isinstance(live.get("process"), Mapping) else None
+        entry["attestation"] = NOT_LOADED
+        entry["reason"] = (f"not loaded in the chat-proc process that answered (pid {pid}); apps load lazily, "
+                           "per process")
+    return entry
 
 
 def build_receipt(record: inst.InstanceRecord, *, info: Mapping[str, object], apps: Sequence[Mapping[str, object]],
@@ -653,9 +666,13 @@ def build_receipt(record: inst.InstanceRecord, *, info: Mapping[str, object], ap
 
 
 def receipt_exit_code(receipt: Mapping[str, object]) -> int:
-    """Nonzero on any MISMATCH or UNKNOWN attestation (platform or app) or when not ready (W45 decision D5)."""
+    """Nonzero when not ready, on any MISMATCH, or on UNKNOWN for the platform, a component or a loaded app.
+    An app NOT_LOADED in the answering chat-proc process is reported, not a failure (W45 decision D5, refined by
+    the coordinator on 2026-12-01)."""
     running = dict(receipt.get("running") or {})
-    statuses = [running.get("attestation")] + [app.get("attestation") for app in running.get("apps") or []]
+    statuses = [running.get("attestation")]
+    statuses += [item.get("attestation") for item in running.get("components") or []]
+    statuses += [app.get("attestation") for app in running.get("apps") or [] if app.get("attestation") != NOT_LOADED]
     healthy = bool(dict(receipt.get("health") or {}).get("ready"))
     return 0 if healthy and all(status == "MATCH" for status in statuses) else 1
 

@@ -82,7 +82,12 @@ class FakeRunner:
             return CommandResult(0, json.dumps(self.info))
         if verb == "bundle status":
             app_id = command[5]
-            return CommandResult(0, json.dumps({"attestation": {"status": self.apps.get(app_id, "MATCH")}}))
+            state = self.apps.get(app_id, "MATCH")
+            if state == "NOT_LOADED_LIVE":  # chat-proc answered from a process that has not loaded the app
+                return CommandResult(0, json.dumps({"attestation": {"status": "UNKNOWN"},
+                                                    "live": {"status": "ok", "loaded": False,
+                                                             "process": {"pid": 41}}}))
+            return CommandResult(0, json.dumps({"attestation": {"status": state}}))
         return CommandResult(0, "")
 
     def verbs(self):
@@ -133,8 +138,9 @@ def test_provision_exports_inits_places_secrets_starts_and_records(tmp_path, see
 
     report = life.provision(_request(tmp_path, seed, wait=True), runner=run, fetch=fetch, port_probe=lambda p: True)
 
+    # docker images twice: the baseline before the build, and the images the build made (built_images) after it.
     assert runner.verbs() == ["config export", "docker compose ls", "init --workdir-base", "docker images --no-trunc",
-                             "start --workdir", "info --workdir"]
+                             "start --workdir", "docker images --no-trunc", "info --workdir"]
     init = runner.calls[2]
     assert init[init.index("--release") + 1] == "2026.08.19.120"
     assert "--build" in runner.calls[4] and "--no-docker-maintenance" in runner.calls[4]
@@ -211,8 +217,8 @@ def test_deprovision_without_yes_removes_nothing(tmp_path, seed):
     life.provision(_request(tmp_path, seed), runner=FakeRunner(), fetch=_ready, port_probe=lambda p: True)
     runner = FakeRunner()
     report = life.deprovision("kc-1", yes=False, base=tmp_path / "instances", runner=runner)
-    # Without --yes only read-only listing runs (to name the instance's own images and volumes).
-    assert report["ok"] is False and runner.verbs() == ["docker images --no-trunc", "docker ps -a"]
+    # Without --yes only read-only listing runs (its images come from the record; its volumes from docker ps).
+    assert report["ok"] is False and runner.verbs() == ["docker ps -a"]
     assert (tmp_path / "instances" / "kc-1").exists()
 
 
@@ -495,10 +501,21 @@ def test_a_volume_left_after_the_stop_is_reported_not_removed_by_hand(tmp_path, 
     assert not any(c[:3] == ["docker", "volume", "rm"] for c in host.calls)
 
 
-def test_provision_writes_the_host_ports_into_the_instance_env(tmp_path, seed):
-    life.provision(_request(tmp_path, seed), runner=FakeRunner(), fetch=_ready, port_probe=lambda p: True)
-    env = (inst.instance_paths("kc-1", tmp_path / "instances").workdir("t1", "p1") / "config" / ".env").read_text()
-    assert "CHAT_APP_PORT=18010" in env and "CHAT_PROCESSOR_PORT=18020" in env and "METRICS_PORT=18090" in env
+def test_an_exited_one_shot_services_image_is_the_instances_too(tmp_path, seed):
+    """Trial 5: the receipt (written for running services) missed postgres-setup's image, and deprovision left it."""
+    runner = FakeRunner(images={"sha256:other"})
+
+    def run(command):
+        if command[3:4] == ["start"]:
+            runner.images |= {"sha256:proc", "sha256:postgres-setup"}  # what the build makes
+        return runner(command)
+
+    life.provision(_request(tmp_path, seed), runner=run, fetch=lambda url: 0, port_probe=lambda p: True)
+    _receipt(tmp_path, "sha256:proc")  # running services only
+    record = inst.load_record(inst.instance_paths("kc-1", tmp_path / "instances"))
+    assert record.extra["built_images"] == ["sha256:postgres-setup", "sha256:proc"]
+    later = FakeRunner(images=runner.images | {"sha256:built-later-by-someone-else"})
+    assert life.own_image_ids(record, later) == ["sha256:postgres-setup", "sha256:proc"]
 
 
 def test_provision_again_after_a_failed_init_finishes_every_step(tmp_path, seed):
@@ -526,7 +543,8 @@ def test_provision_again_after_a_failed_start_builds_again_without_a_second_init
                        port_probe=lambda p: True)
     runner = FakeRunner()
     life.provision(_request(tmp_path, seed), runner=runner, fetch=_ready, port_probe=lambda p: True)
-    assert "init --workdir-base" not in runner.verbs() and "docker images --no-trunc" not in runner.verbs()
+    # No second init and no second baseline: the only image read is the post-build one (built_images).
+    assert "init --workdir-base" not in runner.verbs() and runner.verbs().count("docker images --no-trunc") == 1
     [start] = [c for c in runner.calls if c[3:4] == ["start"]]
     assert "--build" in start and "--no-docker-maintenance" in start
     assert inst.load_record(inst.instance_paths("kc-1", tmp_path / "instances")).state == "running"
@@ -540,3 +558,25 @@ def test_with_an_image_receipt_only_its_images_are_the_instances(tmp_path, seed)
     record = inst.load_record(inst.instance_paths("kc-1", tmp_path / "instances"))
     host = FakeRunner(images={"sha256:old", "sha256:aaa", "sha256:other-runtime-later"})
     assert life.own_image_ids(record, host) == ["sha256:aaa"]
+
+
+@pytest.mark.parametrize("app_state,expected_code", [("NOT_LOADED_LIVE", 0), ("UNKNOWN", 1), ("MISMATCH", 1)])
+def test_an_app_not_loaded_in_the_answering_process_is_reported_not_failed(tmp_path, seed, app_state, expected_code):
+    """Trial 5: every app was UNKNOWN on a ready instance, because chat-proc answers per process and loads apps
+    lazily. Not loaded is reported; UNKNOWN for a loaded app, and MISMATCH, still fail."""
+    paths = _with_app(tmp_path, seed)
+    runner = FakeRunner(apps={"news@1": app_state})
+    receipt, code = life.instance_info("kc-1", base=tmp_path / "instances", runner=runner, fetch=_ready)
+    [app] = receipt["running"]["apps"]
+    assert code == expected_code
+    if app_state == "NOT_LOADED_LIVE":
+        assert app["attestation"] == "NOT_LOADED" and "pid 41" in app["reason"]
+    del paths
+
+
+def test_a_component_unknown_fails_the_receipt(tmp_path, seed):
+    life.provision(_request(tmp_path, seed), runner=FakeRunner(), fetch=_ready, port_probe=lambda p: True)
+    info = {"deployment": {"status": "MATCH", "services": [{"service": "chat-proc", "status": "UNKNOWN"}]},
+            "logs_dir": "/logs"}
+    receipt, code = life.instance_info("kc-1", base=tmp_path / "instances", runner=FakeRunner(info=info), fetch=_ready)
+    assert code == 1

@@ -56,12 +56,11 @@ FIXED_HOST_PORTS: Mapping[str, int] = {
 # How each derived port reaches Compose (trial 4 on spark1). assembly.yaml's ports.ingress / ports.proc /
 # ports.metrics are the services' IN-CONTAINER listen ports (sdk config reads them), and compose maps
 # "${CHAT_APP_PORT}:8010" etc. with a fixed container side that the web proxy's upstreams also use
-# (chat-ingress:8010, chat-proc:8020). So an instance pins those three to the container ports in assembly.yaml
-# and moves only the host side, through the host-only config/.env variables below. ports.ui / ports.ui_ssl are
-# host-only already (the proxy listens on 80 inside), so they stay in assembly.yaml.
+# (chat-ingress:8010, chat-proc:8020). So an instance pins those three to the container ports and sets their host
+# side as ports.<name>_host, which the installer writes into config/.env for Compose
+# (installer.apply_service_host_ports); config apply, refresh and init all keep it. ports.ui / ports.ui_ssl are
+# host-only already (the proxy listens on 80 inside).
 CONTAINER_LISTEN_PORTS: Mapping[str, int] = {"ingress": 8010, "proc": 8020, "metrics": 8090}
-HOST_PORT_ENV: Mapping[str, str] = {"ingress": "CHAT_APP_PORT", "proc": "CHAT_PROCESSOR_PORT",
-                                    "metrics": "METRICS_PORT"}
 ASSEMBLY_HOST_PORTS = ("ui", "ui_ssl")
 PORT_BASE_MIN = 1024
 PORT_BASE_MAX = 65535 - max(PORT_OFFSETS.values())
@@ -313,8 +312,8 @@ def apply_overrides(staging: Path, *, ports: Mapping[str, int], refs: Mapping[st
     """Write the instance's own values into the staged descriptors, and nothing else.
 
     ``assembly.yaml``: the host-only ports (``ui``, ``ui_ssl``), the in-container listen ports pinned to the
-    compose container side (``ingress``, ``proc``, ``metrics``; their host side goes to ``config/.env`` after init,
-    see ``host_port_env``), and ``platform.ref``. ``bundles.yaml``: the ``ref`` of each named app, which must be a
+    compose container side (``ingress``, ``proc``, ``metrics``) with their host side as ``<name>_host``, and
+    ``platform.ref``. ``bundles.yaml``: the ``ref`` of each named app, which must be a
     git app (an app given by a local path has no ref to pin; W45 decision D9 is a later step).
     """
     assembly_path = staging / "assembly.yaml"
@@ -323,6 +322,8 @@ def apply_overrides(staging: Path, *, ports: Mapping[str, int], refs: Mapping[st
     for name, port in ports.items():
         if name in ASSEMBLY_HOST_PORTS:
             ports_block[name] = str(port)
+        elif name in CONTAINER_LISTEN_PORTS:
+            ports_block[f"{name}_host"] = str(port)
     for name, port in CONTAINER_LISTEN_PORTS.items():
         ports_block[name] = str(port)
     assembly["ports"] = ports_block
@@ -350,11 +351,6 @@ def apply_overrides(staging: Path, *, ports: Mapping[str, int], refs: Mapping[st
             )
         item["ref"] = ref
     _write_yaml(bundles_path, bundles)
-
-
-def host_port_env(ports: Mapping[str, int]) -> dict[str, str]:
-    """The config/.env values that move only the host side of the ingress, proc and metrics mappings."""
-    return {HOST_PORT_ENV[name]: str(port) for name, port in ports.items() if name in HOST_PORT_ENV}
 
 
 def compose_mode_of(seed_workdir: Path) -> str:
