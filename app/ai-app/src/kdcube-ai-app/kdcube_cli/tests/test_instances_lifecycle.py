@@ -1,4 +1,5 @@
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -14,15 +15,18 @@ def _write_export(target: Path) -> None:
     (target / "assembly.yaml").write_text(yaml.safe_dump({"context": {"tenant": "t1", "project": "p1"},
                                                           "ports": {}, "platform": {"ref": "old"}}))
     (target / "bundles.yaml").write_text(yaml.safe_dump({"bundles": {"items": []}}))
-    (target / "secrets.yaml").write_text(yaml.safe_dump({"platform": {"k": "v"}}))
-    (target / "secrets" / "connection-hub@1-0" / "signing_secret.json").write_text('{"value": "x"}')
+    (target / "secrets.yaml").write_text(yaml.safe_dump({"platform": {"k": "value-a"}}))
+    (target / "secrets" / "connection-hub@1-0" / "signing_secret.json").write_text('{"value": "value-b"}')
 
 
 class FakeRunner:
     """Records every command; `config export` writes an export, `init` makes the workdir."""
 
-    def __init__(self, *, projects=(), fail=None, info=None, apps=None):
+    def __init__(self, *, projects=(), fail=None, info=None, apps=None, images=(), in_use=(), outputs=None):
         self.apps = apps or {}
+        self.images = set(images)        # image IDs present on the "host"
+        self.in_use = set(in_use)        # image IDs a container uses
+        self.outputs = outputs or {}     # verb -> CommandResult
         self.calls = []
         self.projects = list(projects)
         self.fail = fail or set()
@@ -32,8 +36,28 @@ class FakeRunner:
         self.calls.append(list(command))
         words = command[3:5] if command[:3][1:] == ["-m", "kdcube_cli.cli"] else command[:3]
         verb = " ".join(words)
+        if verb in self.outputs:
+            return self.outputs[verb]
         if any(verb.startswith(item) for item in self.fail):
             return CommandResult(1, "", "boom")
+        if command[:2] == ["docker", "images"]:
+            return CommandResult(0, "".join(f"{image}\n" for image in sorted(self.images)))
+        if command[:3] == ["docker", "image", "inspect"]:
+            return CommandResult(0 if command[-1] in self.images else 1, "")
+        if command[:2] == ["docker", "ps"]:
+            ancestor = command[-1].split("=", 1)[1]
+            return CommandResult(0, "c1\n" if ancestor in self.in_use else "")
+        if command[:3] == ["docker", "image", "rm"]:
+            self.images.discard(command[-1])
+            return CommandResult(0, "")
+        if command[:2] == ["docker", "run"]:
+            mount = Path(command[command.index("--volume") + 1].split(":/instance")[0])
+            for path in sorted(mount.rglob("*"), reverse=True):
+                if path.is_dir():
+                    path.chmod(0o700)
+            for child in mount.iterdir():
+                shutil.rmtree(child) if child.is_dir() else child.unlink()
+            return CommandResult(0, "")
         if command[:3] == ["docker", "compose", "ls"]:
             return CommandResult(0, json.dumps([{"Name": name, "Status": "running(5)"} for name in self.projects]))
         if verb == "config export":
@@ -41,6 +65,7 @@ class FakeRunner:
         if verb.startswith("init"):
             base = Path(command[command.index("--workdir-base") + 1])
             (base / "t1__p1" / "config").mkdir(parents=True, exist_ok=True)
+            (base / "t1__p1" / "config" / ".env").write_text("KDCUBE_COMPOSE_MODE=all-in-one\n")
         if verb.startswith("info"):
             return CommandResult(0, json.dumps(self.info))
         if verb == "bundle status":
@@ -96,11 +121,11 @@ def test_provision_exports_inits_places_secrets_starts_and_records(tmp_path, see
 
     report = life.provision(_request(tmp_path, seed, wait=True), runner=run, fetch=fetch, port_probe=lambda p: True)
 
-    assert runner.verbs() == ["config export", "docker compose ls", "init --workdir-base", "start --workdir",
-                             "info --workdir"]
+    assert runner.verbs() == ["config export", "docker compose ls", "init --workdir-base", "docker images --no-trunc",
+                             "start --workdir", "info --workdir"]
     init = runner.calls[2]
     assert init[init.index("--release") + 1] == "2026.08.19.120"
-    assert "--build" in runner.calls[3]
+    assert "--build" in runner.calls[4] and "--no-docker-maintenance" in runner.calls[4]
     paths = inst.instance_paths("kc-1", tmp_path / "instances")
     record = inst.load_record(paths)
     assert record.state == "running" and record.workdir == str(paths.workdir("t1", "p1"))
@@ -174,29 +199,147 @@ def test_deprovision_without_yes_removes_nothing(tmp_path, seed):
     life.provision(_request(tmp_path, seed), runner=FakeRunner(), fetch=_ready, port_probe=lambda p: True)
     runner = FakeRunner()
     report = life.deprovision("kc-1", yes=False, base=tmp_path / "instances", runner=runner)
-    assert report["ok"] is False and runner.calls == []
+    # Without --yes only read-only listing runs (to name the instance's own images).
+    assert report["ok"] is False and runner.verbs() == ["docker images --no-trunc"]
     assert (tmp_path / "instances" / "kc-1").exists()
 
 
+def _receipt(tmp_path, *ids):
+    receipt = inst.instance_paths("kc-1", tmp_path / "instances").workdir("t1", "p1") / ".kdcube" \
+        / "deployment-images.v1.json"
+    receipt.parent.mkdir(parents=True, exist_ok=True)
+    receipt.write_text(json.dumps({"images": {image: {"image_id": image} for image in ids}}))
+
+
 def test_deprovision_removes_only_its_own_images_and_folder_then_is_repeat_safe(tmp_path, seed):
-    life.provision(_request(tmp_path, seed), runner=FakeRunner(), fetch=_ready, port_probe=lambda p: True)
+    life.provision(_request(tmp_path, seed), runner=FakeRunner(images={"sha256:old"}), fetch=_ready,
+                   port_probe=lambda p: True)
     paths = inst.instance_paths("kc-1", tmp_path / "instances")
-    receipt = paths.workdir("t1", "p1") / ".kdcube" / "deployment-images.v1.json"
-    receipt.parent.mkdir(parents=True)
-    receipt.write_text(json.dumps({"images": {"sha256:aaa": {"image_id": "sha256:aaa"},
-                                              "sha256:bbb": {"image_id": "sha256:bbb"}}}))
+    _receipt(tmp_path, "sha256:aaa", "sha256:bbb")
     neighbour = tmp_path / "instances" / "kc-2"
     neighbour.mkdir()
 
-    runner = FakeRunner()
+    runner = FakeRunner(images={"sha256:old", "sha256:aaa", "sha256:bbb"})
     report = life.deprovision("kc-1", yes=True, base=tmp_path / "instances", runner=runner)
 
-    assert runner.verbs() == ["stop --workdir", "docker image rm", "docker image rm"]
-    assert [call[-1] for call in runner.calls[1:]] == ["sha256:aaa", "sha256:bbb"]
+    verbs = runner.verbs()
+    assert verbs.index("stop --workdir") < verbs.index("docker image rm")
+    assert [call[-1] for call in runner.calls if call[:3] == ["docker", "image", "rm"]] == ["sha256:aaa", "sha256:bbb"]
+    assert runner.images == {"sha256:old"}
     assert not paths.root.exists() and neighbour.exists()
+    assert not life.removal_paths(paths)[0].exists() and not life.removal_paths(paths)[1].exists()
     assert report["changed"] is True
     again = life.deprovision("kc-1", yes=True, base=tmp_path / "instances", runner=FakeRunner())
     assert again == {"ok": True, "changed": False, "removed": [], "message": "No instance kc-1; nothing to do."}
+
+
+def test_deprovision_finds_the_images_of_a_build_that_stopped_before_its_receipt(tmp_path, seed):
+    """Trial 1 on spark1: start failed after three images were built, so no image receipt was written."""
+    runner = FakeRunner(images={"sha256:other-project"}, fail={"start"})
+    with pytest.raises(inst.InstanceError):
+        life.provision(_request(tmp_path, seed), runner=runner, fetch=lambda url: 0, port_probe=lambda p: True)
+    host = FakeRunner(images={"sha256:other-project", "sha256:secrets", "sha256:chat-proc"})
+    report = life.deprovision("kc-1", yes=True, base=tmp_path / "instances", runner=host)
+    assert host.images == {"sha256:other-project"}
+    assert {"image sha256:secrets", "image sha256:chat-proc"} <= set(report["removed"])
+
+
+def test_deprovision_keeps_an_own_image_a_container_still_uses(tmp_path, seed):
+    life.provision(_request(tmp_path, seed), runner=FakeRunner(), fetch=_ready, port_probe=lambda p: True)
+    _receipt(tmp_path, "sha256:aaa")
+    host = FakeRunner(images={"sha256:aaa"}, in_use={"sha256:aaa"})
+    report = life.deprovision("kc-1", yes=True, base=tmp_path / "instances", runner=host)
+    assert report["kept"] == ["image sha256:aaa (used by a container)"] and host.images == {"sha256:aaa"}
+
+
+def _container_owned(paths):
+    data = paths.workdir("t1", "p1") / "data" / "postgres"
+    data.mkdir(parents=True)
+    (data / "PG_VERSION").write_text("16")
+    data.chmod(0o500)  # as a container UID would leave it: the host user cannot remove its entries
+    return data
+
+
+def test_deprovision_removes_container_owned_files_through_a_container(tmp_path, seed):
+    life.provision(_request(tmp_path, seed), runner=FakeRunner(), fetch=_ready, port_probe=lambda p: True)
+    paths = inst.instance_paths("kc-1", tmp_path / "instances")
+    _container_owned(paths)
+    _receipt(tmp_path, "sha256:aaa")
+    host = FakeRunner(images={"sha256:aaa"})
+    report = life.deprovision("kc-1", yes=True, base=tmp_path / "instances", runner=host)
+    [run] = [call for call in host.calls if call[:2] == ["docker", "run"]]
+    assert run[run.index("--volume") + 1] == f"{life.removal_paths(paths)[0]}:/instance"
+    assert "--pull" in run and run[run.index("--pull") + 1] == "never" and "sha256:aaa" in run
+    assert not paths.root.exists() and not life.removal_paths(paths)[0].exists()
+    assert "folder" in report["removed"][1] and "container sha256:aaa" in report["removed"][1]
+    assert host.images == set()
+
+
+def test_a_deprovision_that_stopped_part_way_is_finished_by_the_same_command(tmp_path, seed):
+    life.provision(_request(tmp_path, seed), runner=FakeRunner(), fetch=_ready, port_probe=lambda p: True)
+    paths = inst.instance_paths("kc-1", tmp_path / "instances")
+    data = _container_owned(paths)
+    _receipt(tmp_path, "sha256:aaa")
+    # No local image to run the removal with: it stops, keeping the moved folder and its plan.
+    with pytest.raises(inst.InstanceError) as raised:
+        life.deprovision("kc-1", yes=True, base=tmp_path / "instances", runner=FakeRunner())
+    assert raised.value.code == "data_not_removable"
+    folder, plan_file = life.removal_paths(paths)
+    assert folder.exists() and plan_file.exists() and not paths.root.exists()
+    assert inst.list_records(tmp_path / "instances") == []
+    with pytest.raises(inst.InstanceError) as blocked:
+        life.provision(_request(tmp_path, seed), runner=FakeRunner(), fetch=_ready, port_probe=lambda p: True)
+    assert blocked.value.code == "deprovision_unfinished"
+
+    plan = life.deprovision("kc-1", yes=False, base=tmp_path / "instances", runner=FakeRunner())
+    assert plan["plan"][0] == f"finish removing {folder}"
+    host = FakeRunner(images={"sha256:aaa"})
+    report = life.deprovision("kc-1", yes=True, base=tmp_path / "instances", runner=host)
+    assert "stop --workdir" not in host.verbs()
+    assert not folder.exists() and not plan_file.exists() and report["changed"] is True
+    assert host.images == set()
+    del data
+
+
+def test_a_second_deprovision_after_a_removed_workdir_does_not_call_stop(tmp_path, seed):
+    """Trial 1: the first run's partial delete removed config/, and the second run failed in `kdcube stop`."""
+    life.provision(_request(tmp_path, seed), runner=FakeRunner(), fetch=_ready, port_probe=lambda p: True)
+    paths = inst.instance_paths("kc-1", tmp_path / "instances")
+    shutil.rmtree(paths.workdir("t1", "p1") / "config")
+    host = FakeRunner(fail={"stop"})
+    report = life.deprovision("kc-1", yes=True, base=tmp_path / "instances", runner=host)
+    assert "stop --workdir" not in host.verbs() and report["ok"] is True and not paths.root.exists()
+
+
+def test_a_failed_start_reports_its_output_tail_and_log_with_secrets_redacted(tmp_path, seed):
+    """Trial 1: the start_failed cause was dropped. The bootstrap's own reason line must reach the report."""
+    output = CommandResult(1, "Building chat-proc\nopenai value-a leaked\n",
+                           "Connection Hub signing secret bootstrap failed; application startup refused. "
+                           "Reason: provider_write_failed.\n")
+    runner = FakeRunner(outputs={"start --workdir": output})
+    with pytest.raises(inst.InstanceError) as raised:
+        life.provision(_request(tmp_path, seed), runner=runner, fetch=lambda url: 0, port_probe=lambda p: True)
+    message = raised.value.message
+    assert raised.value.code == "start_failed"
+    assert message.startswith("kdcube start failed (exit 1). Command: kdcube start --workdir ")
+    assert "Reason: provider_write_failed." in message and "value-a" not in message and "<redacted>" in message
+    log = inst.instance_paths("kc-1", tmp_path / "instances").root / "logs" / "provision.log"
+    assert f"Full output: {log}" in message
+    text = log.read_text()
+    assert "Building chat-proc" in text and "value-a" not in text and (log.stat().st_mode & 0o777) == 0o600
+
+
+def test_provision_never_issues_a_host_wide_prune_or_clean(tmp_path, seed):
+    runner = FakeRunner()
+    life.provision(_request(tmp_path, seed), runner=runner, fetch=lambda url: 0, port_probe=lambda p: True)
+    _receipt(tmp_path, "sha256:aaa")
+    runner.images = {"sha256:aaa"}
+    life.deprovision("kc-1", yes=True, base=tmp_path / "instances", runner=runner)
+    for command in runner.calls:
+        words = set(command)
+        assert "prune" not in words and "clean" not in words and "system" not in words, command
+    [start] = [call for call in runner.calls if call[3:4] == ["start"]]
+    assert "--no-docker-maintenance" in start
 
 
 def test_list_shows_state_lease_and_port_base(tmp_path, seed):

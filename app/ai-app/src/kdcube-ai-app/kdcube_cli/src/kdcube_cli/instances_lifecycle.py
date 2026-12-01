@@ -26,6 +26,8 @@ import sys
 import time
 import urllib.error
 import urllib.request
+
+import yaml
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,6 +37,12 @@ from kdcube_cli import instances as inst
 from kdcube_cli.control.local_runtime import DEFAULT_RUNTIME_ROOT, discover_local_targets
 
 IMAGE_RECEIPT = Path(".kdcube") / "deployment-images.v1.json"
+OUTPUT_TAIL_LINES = 25
+# The images a KDCube build tags (compose services and the code-execution image): docker ``reference`` filters.
+KDCUBE_IMAGE_REFERENCES = ("kdcube-*", "py-code-exec", "proxylogin")
+# Base images an all-in-one stack runs as root, used only when none of the instance's own images is left
+# to run the removal of container-owned data with. Never pulled (``--pull never``).
+FALLBACK_HELPER_IMAGES = ("pgvector/pgvector:pg16", "redis:latest")
 
 
 @dataclass(frozen=True)
@@ -72,11 +80,99 @@ def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _run(runner: Runner, command: Sequence[str], *, code: str, what: str) -> CommandResult:
+def _display(command: Sequence[str]) -> str:
+    words = list(command)
+    if words[1:3] == ["-m", "kdcube_cli.cli"]:
+        words = ["kdcube", *words[3:]]
+    return " ".join(words)
+
+
+def secret_values(directory: Optional[Path]) -> list[str]:
+    """Every secret value in a staged export (``secrets.yaml``, ``bundles.secrets.yaml``, ``secrets/``), longest
+    first, so command output can be redacted before it is shown or logged."""
+    values: set[str] = set()
+
+    def walk(node: object) -> None:
+        if isinstance(node, Mapping):
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, (list, tuple)):
+            for value in node:
+                walk(value)
+        elif isinstance(node, (str, int, float)) and not isinstance(node, bool):
+            text = str(node).strip()
+            if len(text) >= 4:
+                values.add(text)
+
+    if directory is None:
+        return []
+    for name in ("secrets.yaml", "bundles.secrets.yaml"):
+        path = directory / name
+        if path.is_file():
+            try:
+                walk(yaml.safe_load(path.read_text(encoding="utf-8")))
+            except yaml.YAMLError:
+                pass
+    folder = directory / inst.SECRETS_FOLDER
+    if folder.is_dir():
+        for path in folder.rglob("*"):
+            if path.is_file() and not path.is_symlink():
+                text = path.read_text(encoding="utf-8", errors="replace")
+                try:
+                    walk(json.loads(text))
+                except json.JSONDecodeError:
+                    walk(text)
+    return sorted(values, key=len, reverse=True)
+
+
+def redact(text: str, secrets: Sequence[str]) -> str:
+    for value in secrets:
+        text = text.replace(value, "<redacted>")
+    return text
+
+
+def _append_log(log: Optional[Path], command: Sequence[str], result: CommandResult, secrets: Sequence[str]) -> None:
+    if log is None:
+        return
+    log.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    body = redact(f"$ {_display(command)}\n{result.stdout or ''}{result.stderr or ''}"
+                  f"\n[exit {result.returncode} at {_now()}]\n\n", secrets)
+    fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as handle:
+        handle.write(body)
+
+
+def failure_message(what: str, command: Sequence[str], result: CommandResult, *, secrets: Sequence[str] = (),
+                    log: Optional[Path] = None) -> str:
+    """The failing command, its exit code and the last lines of its output (secret values redacted)."""
+    output = redact("\n".join(part for part in (result.stdout, result.stderr) if part), secrets)
+    tail = [line.rstrip() for line in output.splitlines() if line.strip()][-OUTPUT_TAIL_LINES:]
+    message = f"{what} failed (exit {result.returncode}). Command: {_display(command)}"
+    if tail:
+        message += "\nLast lines of its output:\n" + "\n".join(f"  {line}" for line in tail)
+    if log is not None:
+        message += f"\nFull output: {log}"
+    return message
+
+
+def _run(runner: Runner, command: Sequence[str], *, code: str, what: str, log: Optional[Path] = None,
+         secrets: Sequence[str] = ()) -> CommandResult:
+    result = runner(command)
+    _append_log(log, command, result, secrets)
+    if result.returncode != 0:
+        raise inst.InstanceError(code, failure_message(what, command, result, secrets=secrets, log=log))
+    return result
+
+
+def kdcube_image_ids(runner: Runner) -> list[str]:
+    """Full IDs of the images on the host tagged like a KDCube build (``KDCUBE_IMAGE_REFERENCES``)."""
+    command = ["docker", "images", "--no-trunc", "--format", "{{.ID}}"]
+    for reference in KDCUBE_IMAGE_REFERENCES:
+        command += ["--filter", f"reference={reference}"]
     result = runner(command)
     if result.returncode != 0:
-        raise inst.InstanceError(code, f"{what} failed (exit {result.returncode}). Command: {' '.join(command[2:])}")
-    return result
+        raise inst.InstanceError("docker_unavailable", failure_message("Listing KDCube images", command, result))
+    return sorted({line.strip() for line in (result.stdout or "").splitlines() if line.strip()})
 
 
 # --- readiness -------------------------------------------------------------------------------------------
@@ -220,6 +316,10 @@ def provision(request: ProvisionRequest, *, runner: Runner = subprocess_runner, 
         if paths.root.exists():
             raise inst.InstanceError("instance_record_missing",
                                      f"{paths.root} exists but holds no instance record; remove it or use another name.")
+        if removal_paths(paths)[0].exists():
+            raise inst.InstanceError("deprovision_unfinished",
+                                     f"A deprovision of {paths.name} is unfinished; run `kdcube deprovision {paths.name} "
+                                     "--yes` first.")
         inst.refuse_other_runtimes(inst.other_runtimes(local_workdirs=local_runtime_workdirs(paths.base),
                                                        running_projects=running_compose_projects(runner),
                                                        own_workdir=workdir))
@@ -243,8 +343,13 @@ def provision(request: ProvisionRequest, *, runner: Runner = subprocess_runner, 
         init += ["--path", str(Path(request.platform_path).expanduser().resolve())]
     else:
         init += ["--release", refs["kdcube"]]
-    _run(runner, kdcube_command(*init), code="init_failed", what="kdcube init")
+    _run(runner, kdcube_command(*init), code="init_failed", what="kdcube init", log=provision_log(paths),
+         secrets=secret_values(paths.staging))
     record.extra["secrets_placed"] = _place_secrets(paths.staging, workdir)
+    # Recorded before the first build, so deprovision can tell the images this instance's build made even when the
+    # build stops before the image receipt is written.
+    record.extra["preexisting_images"] = kdcube_image_ids(runner)
+    inst.save_record(paths, record)
     return _ensure_running(paths, record, request, runner=runner, fetch=fetch, changed=True, build=True)
 
 
@@ -252,8 +357,11 @@ def _ensure_running(paths: inst.InstancePaths, record: inst.InstanceRecord, requ
                     runner: Runner, fetch: Fetch, changed: bool, build: bool = False) -> dict[str, object]:
     readiness = read_readiness(record.ports, fetch)
     if not readiness["ready"]:
-        command = ["start", "--workdir", record.workdir] + (["--build"] if build else [])
-        _run(runner, kdcube_command(*command), code="start_failed", what="kdcube start")
+        # --no-docker-maintenance: an instance never runs a host-wide prune (a shared host's images and build
+        # cache belong to others too).
+        command = ["start", "--workdir", record.workdir] + (["--build", "--no-docker-maintenance"] if build else [])
+        _run(runner, kdcube_command(*command), code="start_failed", what="kdcube start", log=provision_log(paths),
+             secrets=secret_values(paths.staging))
         if request.wait:
             readiness = wait_ready(record.ports, timeout_seconds=request.timeout_seconds, fetch=fetch)
         else:
@@ -268,7 +376,17 @@ def _ensure_running(paths: inst.InstancePaths, record: inst.InstanceRecord, requ
 # --- deprovision -----------------------------------------------------------------------------------------
 
 
-def _own_image_ids(workdir: Path) -> list[str]:
+def provision_log(paths: inst.InstancePaths) -> Path:
+    return paths.root / "logs" / "provision.log"
+
+
+def removal_paths(paths: inst.InstancePaths) -> tuple[Path, Path]:
+    """The folder an instance is moved to while it is removed, and the plan file kept beside it."""
+    folder = paths.root.with_name(f".{paths.name}.removing")
+    return folder, folder.with_name(f"{folder.name}.json")
+
+
+def _receipt_image_ids(workdir: Path) -> list[str]:
     """The image IDs this instance's builds recorded in its own image receipt (``deployment_provenance``)."""
     try:
         receipt = json.loads((workdir / IMAGE_RECEIPT).read_text(encoding="utf-8"))
@@ -282,33 +400,120 @@ def _own_image_ids(workdir: Path) -> list[str]:
     return sorted(ids)
 
 
+def own_image_ids(record: inst.InstanceRecord, runner: Runner) -> list[str]:
+    """The images this instance's build made: those its image receipt records, plus, when the record knows which
+    KDCube images existed before its first build, every KDCube image that did not."""
+    own = set(_receipt_image_ids(Path(record.workdir)))
+    before = record.extra.get("preexisting_images")
+    if isinstance(before, list):
+        own.update(set(kdcube_image_ids(runner)) - {str(item) for item in before})
+    return sorted(own)
+
+
+def _image_present(runner: Runner, image: str) -> bool:
+    return runner(["docker", "image", "inspect", "--format", "{{.Id}}", image]).returncode == 0
+
+
+def _image_in_use(runner: Runner, image: str) -> bool:
+    result = runner(["docker", "ps", "-a", "-q", "--filter", f"ancestor={image}"])
+    return result.returncode != 0 or bool((result.stdout or "").strip())
+
+
+def _rmtree_quietly(folder: Path) -> bool:
+    """Remove what the host user may remove; True when the folder is gone."""
+    def ignore(function, path, excinfo):  # noqa: ARG001 - shutil's callback signature
+        return None
+
+    shutil.rmtree(folder, onerror=ignore)
+    return not folder.exists()
+
+
+def _remove_folder(folder: Path, images: Sequence[str], runner: Runner) -> str:
+    """Remove the instance folder. Files the containers' users own (``data/postgres``, ``data/redis``) are removed
+    by a throwaway root container of an image already on the host, mounted on this folder only."""
+    if not folder.exists() or _rmtree_quietly(folder):
+        return "host"
+    helper = next((image for image in [*images, *FALLBACK_HELPER_IMAGES] if _image_present(runner, image)), None)
+    if helper is None:
+        raise inst.InstanceError(
+            "data_not_removable",
+            f"{folder} holds files its containers own, and no local image is left to remove them with. Remove that "
+            "folder as root, then run the same deprovision again.",
+        )
+    command = ["docker", "run", "--rm", "--pull", "never", "--network", "none", "--user", "0:0",
+               "--entrypoint", "/bin/sh", "--volume", f"{folder}:/instance", helper,
+               "-c", "find /instance -mindepth 1 -maxdepth 1 -exec rm -rf {} +"]
+    result = runner(command)
+    if result.returncode != 0 or not _rmtree_quietly(folder):
+        raise inst.InstanceError(
+            "data_not_removable",
+            failure_message("Removing the container-owned files", command, result)
+            + f"\n{folder} is kept; run the same deprovision again, or remove it as root.",
+        )
+    return f"container {helper}"
+
+
 def deprovision(name: str, *, yes: bool, base: Optional[Path] = None,
                 runner: Runner = subprocess_runner) -> dict[str, object]:
+    """Stop the instance, move it aside, remove its folder (container-owned files included) and its own images.
+
+    Restartable: a removal that stopped part-way leaves ``.<name>.removing`` and its plan, and the same command
+    finishes it. An absent instance is success with nothing to do.
+    """
     paths = inst.instance_paths(name, base)
+    folder, plan_file = removal_paths(paths)
     record = inst.load_record(paths)
-    if record is None:
+    if record is None and not folder.exists():
         if paths.root.exists():
             raise inst.InstanceError("instance_record_missing",
                                      f"{paths.root} exists but holds no instance record; nothing was removed.")
         return {"ok": True, "changed": False, "removed": [], "message": f"No instance {paths.name}; nothing to do."}
-    workdir = Path(record.workdir)
-    images = _own_image_ids(workdir)
-    plan = [f"stop the instance's compose stack ({workdir})",
-            *[f"remove its image {image_id}" for image_id in images],
-            f"remove its folder {paths.root}"]
+
+    if record is not None:
+        workdir = Path(record.workdir)
+        images = own_image_ids(record, runner)
+        plan = [f"stop the instance's compose stack ({workdir})", f"remove its folder {paths.root}",
+                *[f"remove its image {image_id}" for image_id in images]]
+    else:
+        images = list(json.loads(plan_file.read_text(encoding="utf-8")).get("images") or []) \
+            if plan_file.exists() else []
+        plan = [f"finish removing {folder}", *[f"remove its image {image_id}" for image_id in images]]
     if not yes:
         return {"ok": False, "changed": False, "plan": plan, "message": "Nothing removed: pass --yes to deprovision."}
-    stopped = runner(kdcube_command("stop", "--workdir", str(workdir), "--remove-volumes"))
-    if stopped.returncode != 0 and "Deployment is not running" not in (stopped.stdout + stopped.stderr):
-        raise inst.InstanceError("stop_failed", f"kdcube stop failed (exit {stopped.returncode}); nothing removed.")
-    removed = [f"compose stack of {workdir}"]
+
+    removed: list[str] = []
+    if record is not None:
+        if folder.exists():
+            raise inst.InstanceError(
+                "deprovision_unfinished",
+                f"{folder} is left from an earlier removal of {paths.name}; move it away before removing this one.")
+        if (workdir / "config" / ".env").exists():
+            stop = kdcube_command("stop", "--workdir", str(workdir), "--remove-volumes")
+            stopped = runner(stop)
+            if stopped.returncode != 0 and "Deployment is not running" not in (stopped.stdout + stopped.stderr):
+                raise inst.InstanceError("stop_failed",
+                                         failure_message("kdcube stop", stop, stopped,
+                                                         secrets=secret_values(paths.staging))
+                                         + "\nNothing was removed.")
+            removed.append(f"compose stack of {workdir}")
+        plan_file.write_text(json.dumps({"name": paths.name, "images": images}, indent=2), encoding="utf-8")
+        os.replace(paths.root, folder)
+    how = _remove_folder(folder, images, runner)
+    removed.append(f"folder {paths.root} (by {how})")
+    kept: list[str] = []
     for image_id in images:
+        if not _image_present(runner, image_id):
+            continue
+        if _image_in_use(runner, image_id):
+            kept.append(f"image {image_id} (used by a container)")
+            continue
         result = runner(["docker", "image", "rm", image_id])
-        if result.returncode == 0:
-            removed.append(f"image {image_id}")
-    shutil.rmtree(paths.root)
-    removed.append(f"folder {paths.root}")
-    return {"ok": True, "changed": True, "removed": removed}
+        (removed if result.returncode == 0 else kept).append(f"image {image_id}")
+    plan_file.unlink(missing_ok=True)
+    report: dict[str, object] = {"ok": True, "changed": True, "removed": removed}
+    if kept:
+        report["kept"] = kept
+    return report
 
 
 # --- list and info ---------------------------------------------------------------------------------------
@@ -475,6 +680,7 @@ def run_instances_command(args: object, console: object) -> int:
             lines = [str(report.get("message") or ("[green]Deprovisioned.[/green]" if report["changed"] else ""))]
             lines += [f"  would remove: {item}" for item in report.get("plan") or []]
             lines += [f"  removed: {item}" for item in report.get("removed") or []]
+            lines += [f"  kept: {item}" for item in report.get("kept") or []]
             _print(console, args, report, [line for line in lines if line])
             return 0 if report["ok"] else 2
         if command == "instances":

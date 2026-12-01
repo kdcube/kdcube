@@ -1813,6 +1813,22 @@ Start the stack for an already-initialized workdir:
 kdcube start --tenant acme --project prod
 ```
 
+With `--build` (and in `kdcube build` and `kdcube refresh --build`), the CLI runs
+Docker storage maintenance before and after the build:
+
+- `docker image prune -f --filter label=com.docker.compose.project=<project>`
+  for KDCube's two compose projects (`all_in_one_kdcube`,
+  `custom-ui-managed-infra`). This removes only the dangling images KDCube's own
+  builds left; Compose labels every image it builds with its project. A dangling
+  image that another project left on the host is never touched.
+- `docker builder prune -f` bounded to 12GB of cache with 8GB kept free (or
+  `--keep-storage`/`until` on older Docker). BuildKit's cache carries no
+  labels, so this prune cannot be scoped. On a host shared with other Docker
+  users it can remove their build cache too.
+
+`kdcube start --build --no-docker-maintenance` skips both. `kdcube provision`
+(section 12) always passes it.
+
 On Linux, when the user running `kdcube` is neither root nor uid 1000,
 `kdcube start` (and `refresh`) writes `KDCUBE_RUN_UID`, `KDCUBE_RUN_GID` and
 `KDCUBE_RUN_HOME` into `config/.env`, so the containers run as that user and
@@ -2203,10 +2219,34 @@ kdcube deprovision kc-7f3a --yes    # removes it
 kdcube instances list [--json]
 ```
 
-With `--yes`, deprovision stops the instance's stack and removes only the images
-its own image receipt (`.kdcube/deployment-images.v1.json`) records, and its
-folder. It runs no host-wide cleanup. An absent instance is success with nothing
-to do.
+With `--yes`, deprovision runs these steps:
+
+1. **Stop.** It runs `kdcube stop --workdir <workdir> --remove-volumes`, but
+   only while the workdir's `config/.env` exists.
+2. **Move aside.** It moves the folder to `.<name>.removing`, with the plan in
+   `.<name>.removing.json`.
+3. **Remove the folder.** Files the containers' users own (`data/postgres`,
+   `data/redis`) cannot be removed by the host user. They are removed by one
+   throwaway container: `docker run --rm --pull never --network none --user 0:0`,
+   from one of the instance's own images (or an all-in-one base image already
+   on the host), mounted on that folder only.
+4. **Remove the images.** It removes the instance's own images, skipping any
+   image a container still uses. Its own images are those its image receipt
+   (`.kdcube/deployment-images.v1.json`) records, plus every `kdcube-*`,
+   `py-code-exec` or `proxylogin` image that did not exist before its first
+   build. Provision records that list, so a build that stopped before writing
+   its receipt is still cleaned up.
+
+It runs no host-wide cleanup: no `prune`, no `kdcube clean`. An absent instance
+is success with nothing to do. A removal that stopped part-way leaves
+`.<name>.removing`, and the same `deprovision <name> --yes` finishes it.
+Provisioning that name again is refused until it does.
+
+When a step of provision fails, the error names the failing command, its exit
+code and the last 25 lines of its output, with every secret value of the staged
+export replaced by `<redacted>`. The full output of `init` and `start`, redacted
+the same way, is kept in `~/.kdcube/instances/<name>/logs/provision.log`
+(mode 0600).
 
 ### The receipt (`kdcube.instance-receipt.v1`)
 
@@ -2246,4 +2286,4 @@ with a secret value, the host, the ports or the folder.
 | --- | --- |
 | 0 | done; for `info --instance` and `provision`, every attestation is `MATCH` and the instance is ready |
 | 1 | the receipt fails: a `MISMATCH` or `UNKNOWN` attestation (platform or app), or not ready |
-| 2 | refused or not done (invalid name, taken port, another runtime, changed inputs, `deprovision` without `--yes`); the message says why, and nothing was created or removed |
+| 2 | refused or not done (invalid name, taken port, another runtime, changed inputs, an unfinished deprovision, `deprovision` without `--yes`, a failed step); the message says why. A refusal creates and removes nothing. A failed step names its command and output, and what it already changed stays recorded so that the same command can be run again |
