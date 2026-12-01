@@ -17,6 +17,30 @@ DOCKER_SOCK="/var/run/docker.sock"
 APPUSER="appuser"
 APPUSER_UID=1000
 
+# W53: on a Linux host whose user is not uid 1000, the CLI sets KDCUBE_RUN_UID/KDCUBE_RUN_GID to the host
+# user's ids. appuser is re-mapped to them here (as root, before any chown and before dropping privileges), so
+# the files the host CLI owns under /config, the storage paths and the secrets folder are appuser's own and
+# nothing on the host is re-owned. Unset (macOS, uid 1000 or root hosts): appuser stays 1000:1000.
+case "${KDCUBE_RUN_GID:-}" in
+    ''|*[!0-9]*) ;;
+    *)
+        if [ "$KDCUBE_RUN_GID" != "$(id -g "$APPUSER")" ]; then
+            echo "[entrypoint] Running $APPUSER with GID $KDCUBE_RUN_GID"
+            groupmod -o -g "$KDCUBE_RUN_GID" "$APPUSER"
+        fi
+        ;;
+esac
+case "${KDCUBE_RUN_UID:-}" in
+    ''|*[!0-9]*) ;;
+    *)
+        if [ "$KDCUBE_RUN_UID" != "$APPUSER_UID" ]; then
+            echo "[entrypoint] Running $APPUSER with UID $KDCUBE_RUN_UID"
+            usermod -o -u "$KDCUBE_RUN_UID" "$APPUSER"
+            APPUSER_UID="$KDCUBE_RUN_UID"
+        fi
+        ;;
+esac
+
 echo "[entrypoint] Starting Docker-in-Docker setup..."
 
 # Check if docker socket exists and is accessible
