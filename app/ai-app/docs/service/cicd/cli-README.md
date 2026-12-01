@@ -2225,7 +2225,11 @@ kdcube instances list [--json]
 With `--yes`, deprovision runs these steps:
 
 1. **Stop.** It runs `kdcube stop --workdir <workdir> --remove-volumes`, but
-   only while the workdir's `config/.env` exists.
+   only while the workdir's `config/.env` exists. This removes the stack's
+   containers, its network and the Docker volumes its containers mount (in
+   the all-in-one stack, pgadmin's anonymous volume). The plan names those
+   volumes, and the report lists any that are still present afterwards; they
+   are never removed by other means.
 2. **Move aside.** It moves the folder to `.<name>.removing`, with the plan in
    `.<name>.removing.json`.
 3. **Remove the folder.** Files the containers' users own (`data/postgres`,

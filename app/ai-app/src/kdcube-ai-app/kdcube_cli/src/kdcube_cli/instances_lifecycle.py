@@ -410,6 +410,27 @@ def own_image_ids(record: inst.InstanceRecord, runner: Runner) -> list[str]:
     return sorted(own)
 
 
+def compose_dir(workdir: Path) -> Path:
+    """The compose project directory of an all-in-one instance: its staged platform source (Compose labels every
+    container with it as ``com.docker.compose.project.working_dir``)."""
+    return Path(workdir) / "repo" / "app" / "ai-app" / "deployment" / "docker" / "all_in_one_kdcube"
+
+
+def own_volume_names(record: inst.InstanceRecord, runner: Runner) -> list[str]:
+    """Docker volumes mounted by this instance's own compose containers (pgadmin's anonymous volume, for one).
+    ``kdcube stop --remove-volumes`` (``compose down -v``) removes them with the stack; they are listed so the plan
+    names everything that goes."""
+    label = f"label=com.docker.compose.project.working_dir={compose_dir(Path(record.workdir))}"
+    listed = runner(["docker", "ps", "-a", "-q", "--filter", label])
+    names: set[str] = set()
+    for container in (listed.stdout or "").split() if listed.returncode == 0 else []:
+        mounts = runner(["docker", "inspect", "--format",
+                         '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}} {{end}}{{end}}', container])
+        if mounts.returncode == 0:
+            names.update((mounts.stdout or "").split())
+    return sorted(names)
+
+
 def _image_present(runner: Runner, image: str) -> bool:
     return runner(["docker", "image", "inspect", "--format", "{{.Id}}", image]).returncode == 0
 
@@ -472,7 +493,10 @@ def deprovision(name: str, *, yes: bool, base: Optional[Path] = None,
     if record is not None:
         workdir = Path(record.workdir)
         images = own_image_ids(record, runner)
-        plan = [f"stop the instance's compose stack ({workdir})", f"remove its folder {paths.root}",
+        volumes = own_volume_names(record, runner)
+        plan = [f"stop the instance's compose stack ({workdir})",
+                *[f"remove its volume {name} (with the stack)" for name in volumes],
+                f"remove its folder {paths.root}",
                 *[f"remove its image {image_id}" for image_id in images]]
     else:
         images = list(json.loads(plan_file.read_text(encoding="utf-8")).get("images") or []) \
@@ -482,6 +506,7 @@ def deprovision(name: str, *, yes: bool, base: Optional[Path] = None,
         return {"ok": False, "changed": False, "plan": plan, "message": "Nothing removed: pass --yes to deprovision."}
 
     removed: list[str] = []
+    kept: list[str] = []
     if record is not None:
         if folder.exists():
             raise inst.InstanceError(
@@ -496,11 +521,13 @@ def deprovision(name: str, *, yes: bool, base: Optional[Path] = None,
                                                          secrets=secret_values(paths.staging))
                                          + "\nNothing was removed.")
             removed.append(f"compose stack of {workdir}")
+            for name in volumes:
+                gone = runner(["docker", "volume", "inspect", "--format", "{{.Name}}", name]).returncode != 0
+                (removed if gone else kept).append(f"volume {name}" + ("" if gone else " (still present after the stop)"))
         plan_file.write_text(json.dumps({"name": paths.name, "images": images}, indent=2), encoding="utf-8")
         os.replace(paths.root, folder)
     how = _remove_folder(folder, images, runner)
     removed.append(f"folder {paths.root} (by {how})")
-    kept: list[str] = []
     for image_id in images:
         if not _image_present(runner, image_id):
             continue
