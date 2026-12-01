@@ -1269,6 +1269,12 @@ default). When that happens, or the probe fails for another reason, `live`
 reads `available: false` with the reason. `kdcube info --instance` uses this
 form.
 
+A chat-proc built from a platform before this form rejects the batch (422,
+`bundle_id` required). The CLI then asks each app on its own, as before, at
+most 8 apps per call so that it stays inside the burst limit. Any further app
+reads `available: false`, "not probed", with the reason. Every answer names
+the form it came from as `live.probe`: `batched` or `per_app`.
+
 #### Apply changes
 
 After patching, apply the change with:
@@ -2310,7 +2316,7 @@ remotely: what only a local instance has sits in `local`.
 | `running.platform_source` | the platform source the running images were built from, as attestation names it (`git:<commit>`, `release:<namespace>@<ref>`, or a dirty-tree digest) |
 | `running.attestation` | `MATCH`, `MISMATCH` or `UNKNOWN` over all services |
 | `running.components[]` | per service: `service`, `image_id`, `source_version`, `attestation` |
-| `running.apps[]` | per app: `id`, `attestation` (`MATCH`, `MISMATCH`, `UNKNOWN`, `NOT_LOADED` or `PROBE_UNAVAILABLE`) and its comparisons, from one `kdcube bundle status --apps <ids> --live --json` call (one chat-proc request for all apps, so a receipt stays within the gateway's anonymous burst limit). `NOT_LOADED` carries a `reason`: chat-proc answers for the process that served the call, and apps load lazily, per process, so an app that process has not loaded has no live source to compare yet. `PROBE_UNAVAILABLE` means the live probe itself failed (for example the gateway refused it); it is retried once after 10 s and carries the failure as its `reason` |
+| `running.apps[]` | per app: `id`, `attestation` (`MATCH`, `MISMATCH`, `UNKNOWN`, `NOT_LOADED` or `PROBE_UNAVAILABLE`) and its comparisons, from one `kdcube bundle status --apps <ids> --live --json` call (one chat-proc request for all apps, so a receipt stays within the gateway's anonymous burst limit). `NOT_LOADED` carries a `reason`: chat-proc answers for the process that served the call, and apps load lazily, per process, so an app that process has not loaded has no live source to compare yet. `PROBE_UNAVAILABLE` means the live probe itself failed (for example the gateway refused it), or the app was beyond the 8 apps a per-app probe asks on an older chat-proc. It is retried once after 10 s and carries the failure as its `reason`. Each app also names its `probe`: `batched`, or `per_app` on a chat-proc from a platform before batched status |
 | `requested.refs` | the refs provision was asked for, kept apart from what runs |
 | `config_digest` | see below |
 | `health` | `ready` and the status of each readiness check |

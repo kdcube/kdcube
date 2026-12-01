@@ -619,6 +619,8 @@ def _classify_app(app_id: str, status: Mapping[str, object]) -> dict[str, object
     state = str(attestation.get("status") or "UNKNOWN")
     entry: dict[str, object] = {"id": app_id, "attestation": state, "comparisons": attestation.get("comparisons") or []}
     live = status.get("live")
+    if isinstance(live, Mapping) and live.get("probe"):
+        entry["probe"] = str(live.get("probe"))  # batched, or per_app on a chat-proc before batched status
     if state != "UNKNOWN" or not isinstance(live, Mapping):
         return entry
     if live.get("available") is False:

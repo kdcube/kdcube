@@ -97,7 +97,9 @@ class FakeRunner:
             return {"attestation": {"status": "UNKNOWN"},
                     "live": {"available": False, "reason": 'Docker command failed: ... {"detail":"Burst limit '
                                                            'exceeded (11/10)","user_type":"anonymous"}'}}
-        return {"attestation": {"status": state}}
+        return {"attestation": {"status": state}, "live": {"status": "ok", "loaded": True, "probe": self.probe}}
+
+    probe = "batched"
 
     def verbs(self):
         out = []
@@ -408,7 +410,8 @@ def test_an_app_mismatch_fails_the_receipt(tmp_path, seed):
     receipt, exit_code = life.instance_info("kc-1", base=tmp_path / "instances",
                                             runner=FakeRunner(apps={"news@1": "MISMATCH"}), fetch=_ready)
     assert exit_code == 1
-    assert receipt["running"]["apps"] == [{"id": "news@1", "attestation": "MISMATCH", "comparisons": []}]
+    assert receipt["running"]["apps"] == [{"id": "news@1", "attestation": "MISMATCH", "comparisons": [],
+                                           "probe": "batched"}]
 
 
 def test_the_receipt_keeps_running_facts_requested_refs_and_local_facts_apart(tmp_path, seed):
@@ -622,3 +625,11 @@ def test_a_probe_that_answers_on_the_retry_passes(tmp_path, seed, no_probe_wait)
     runner = FakeRunner(apps={"news@1": ["PROBE_FAIL", "MATCH"]})
     receipt, code = life.instance_info("kc-1", base=tmp_path / "instances", runner=runner, fetch=_ready)
     assert runner.status_calls == 2 and code == 0 and receipt["running"]["apps"][0]["attestation"] == "MATCH"
+
+
+def test_the_receipt_names_the_probe_form(tmp_path, seed):
+    _with_app(tmp_path, seed)
+    runner = FakeRunner()
+    runner.probe = "per_app"  # a chat-proc from a platform before batched status
+    receipt, code = life.instance_info("kc-1", base=tmp_path / "instances", runner=runner, fetch=_ready)
+    assert receipt["running"]["apps"][0]["probe"] == "per_app" and code == 0

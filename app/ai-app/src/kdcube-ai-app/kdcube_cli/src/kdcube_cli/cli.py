@@ -11,6 +11,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -3337,25 +3338,65 @@ def _runtime_proc_status(ctx: installer_mod.PathsContext, env_main_path: Path) -
     }
 
 
+# The gateway's default anonymous burst is 10 requests per 60 s. On a chat-proc without the batched form, at
+# most this many apps are asked one by one per call (leaving room for a retry); the rest are reported as not
+# probed, never asked into a refusal.
+PER_APP_STATUS_LIMIT = 8
+
+
+def _batch_status_unsupported(answer: object) -> bool:
+    """True when chat-proc rejected the batched form because it predates it (its request model still requires
+    ``bundle_id``: FastAPI answers 422 naming that field), as opposed to a refused or failed probe."""
+    if not isinstance(answer, dict) or answer.get("available") is not False:
+        return False
+    text = json.dumps(answer.get("raw")) if answer.get("raw") is not None else str(answer.get("reason") or "")
+    text = text + str(answer.get("reason") or "")
+    return '"bundle_id"' in text and ('"missing"' in text or "field required" in text.lower())
+
+
 def _live_bundles_status(
-    ctx: installer_mod.PathsContext, env_main_path: Path, *, bundle_ids: list[str]
+    ctx: installer_mod.PathsContext,
+    env_main_path: Path,
+    *,
+    bundle_ids: list[str],
 ) -> dict[str, dict[str, object]]:
     """Live status of several apps in ONE ``docker compose exec`` and ONE request (W48): the in-container probe
     is an anonymous caller, and one request per app tripped the gateway's anonymous burst limit. A probe that
-    fails yields the same ``available: false`` answer for every id."""
+    fails yields the same ``available: false`` answer for every id.
+
+    A chat-proc built from a platform that predates the batched form rejects it (422, ``bundle_id`` required);
+    then each app is asked on its own, as before, up to ``PER_APP_STATUS_LIMIT`` apps (the rest are reported as
+    not probed). Every answer names the form used as ``probe``: ``batched`` or ``per_app``."""
     batch = _live_bundle_status(ctx, env_main_path, bundle_id="", bundle_ids=bundle_ids)
     answers = batch.get("bundles") if isinstance(batch, dict) else None
+    if not isinstance(answers, dict) and _batch_status_unsupported(batch):
+        result_single: dict[str, dict[str, object]] = {}
+        for index, bundle_id in enumerate(bundle_ids):
+            if index >= PER_APP_STATUS_LIMIT:
+                result_single[bundle_id] = {
+                    "available": False, "chat_proc_running": True, "probe": "per_app",
+                    "reason": (f"not probed: this chat-proc predates batched status, and at most "
+                               f"{PER_APP_STATUS_LIMIT} apps are asked one by one per call to stay inside the "
+                               "gateway's anonymous burst limit"),
+                }
+                continue
+            single = _live_bundle_status(ctx, env_main_path, bundle_id=bundle_id)
+            if isinstance(single, dict):
+                single["probe"] = "per_app"
+            result_single[bundle_id] = single
+        return result_single
     if not isinstance(answers, dict):
-        return {bundle_id: dict(batch) for bundle_id in bundle_ids}
+        return {bundle_id: {**dict(batch), "probe": "batched"} for bundle_id in bundle_ids}
     result: dict[str, dict[str, object]] = {}
     for bundle_id in bundle_ids:
         answer = answers.get(bundle_id)
         if isinstance(answer, dict):
             answer.setdefault("available", True)
             answer.setdefault("chat_proc_running", True)
+            answer["probe"] = "batched"
             result[bundle_id] = answer
         else:
-            result[bundle_id] = {"available": False, "chat_proc_running": True,
+            result[bundle_id] = {"available": False, "chat_proc_running": True, "probe": "batched",
                                  "reason": "status endpoint returned no answer for this app"}
     return result
 
