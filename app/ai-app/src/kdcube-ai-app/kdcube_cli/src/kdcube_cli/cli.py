@@ -11,6 +11,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -414,14 +415,16 @@ def start_compose_stack(
     repo_root: Path,
     workdir: Path,
     build: bool = False,
+    docker_maintenance: bool = True,
 ) -> None:
+    maintain = build and docker_maintenance
     target = LocalDeploymentTarget(
         DeploymentTargetRef.local(workdir),
         repo_root=repo_root,
         lock_file=CLI_LOCK_FILE,
         stream_process_output=True,
     )
-    if build:
+    if maintain:
         _maintain_docker_build_storage(console, phase="before")
     try:
         result = target.start(
@@ -431,7 +434,7 @@ def start_compose_stack(
     except KDCubeControlError as exc:
         raise SystemExit(exc.summary) from exc
     finally:
-        if build:
+        if maintain:
             _maintain_docker_build_storage(console, phase="after")
     if build:
         ctx = _build_paths_for_repo(repo_root, workdir)
@@ -3335,7 +3338,111 @@ def _runtime_proc_status(ctx: installer_mod.PathsContext, env_main_path: Path) -
     }
 
 
-def _live_bundle_status(ctx: installer_mod.PathsContext, env_main_path: Path, *, bundle_id: str) -> dict[str, object]:
+# The gateway's default anonymous burst is 10 requests per 60 s (W48). On a chat-proc without the batched form,
+# per-app calls are paced across burst windows: at most this many requests per window (the rejected batch counts
+# in the first), then the rest of the window is waited out, and the total extra wait is bounded. An app still not
+# asked when the bound is reached is reported as not probed (coordinator, 2026-12-01: nothing passes unchecked).
+PER_APP_REQUESTS_PER_WINDOW = 8
+BURST_WINDOW_SECONDS = 60.0
+PER_APP_MAX_EXTRA_WAIT_SECONDS = 120.0
+
+
+def _batch_status_unsupported(answer: object) -> bool:
+    """True when chat-proc rejected the batched form because it predates it (its request model still requires
+    ``bundle_id``: FastAPI answers 422 naming that field), as opposed to a refused or failed probe."""
+    if not isinstance(answer, dict) or answer.get("available") is not False:
+        return False
+    text = json.dumps(answer.get("raw")) if answer.get("raw") is not None else str(answer.get("reason") or "")
+    text = text + str(answer.get("reason") or "")
+    return '"bundle_id"' in text and ('"missing"' in text or "field required" in text.lower())
+
+
+def _refused_by_burst_limit(answer: object) -> bool:
+    return isinstance(answer, dict) and answer.get("available") is False and "Burst limit" in str(answer.get("reason"))
+
+
+def _paced_per_app_status(
+    ctx: installer_mod.PathsContext,
+    env_main_path: Path,
+    bundle_ids: list[str],
+    *,
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
+) -> dict[str, dict[str, object]]:
+    """Ask each app on its own, paced across burst windows (see PER_APP_REQUESTS_PER_WINDOW)."""
+    result: dict[str, dict[str, object]] = {}
+    pending = list(bundle_ids)
+    window_start, used, windows, waited = clock(), 1, 1, 0.0  # the rejected batch used one request
+    attempts_left = len(bundle_ids) + 4  # refusals never loop: each costs an attempt
+    while pending and attempts_left > 0:
+        attempts_left -= 1
+        if used >= PER_APP_REQUESTS_PER_WINDOW:
+            wait = max(0.0, BURST_WINDOW_SECONDS - (clock() - window_start))
+            if waited + wait > PER_APP_MAX_EXTRA_WAIT_SECONDS:
+                break
+            sleep(wait)
+            waited += wait
+            window_start, used, windows = clock(), 0, windows + 1
+        bundle_id = pending[0]
+        single = _live_bundle_status(ctx, env_main_path, bundle_id=bundle_id)
+        used += 1
+        if _refused_by_burst_limit(single):
+            used = PER_APP_REQUESTS_PER_WINDOW  # the window is spent: wait it out, then ask this app again
+            continue
+        pending.pop(0)
+        result[bundle_id] = single
+    for bundle_id in pending:
+        result[bundle_id] = {
+            "available": False, "chat_proc_running": True, "not_probed": True,
+            "reason": (f"not probed: this chat-proc predates batched status, and per-app calls paced across "
+                       f"{windows} burst window(s) reached the {PER_APP_MAX_EXTRA_WAIT_SECONDS:g} s bound"),
+        }
+    for answer in result.values():
+        if isinstance(answer, dict):
+            answer["probe"] = "per_app"
+            answer["probe_windows"] = windows
+    return result
+
+
+def _live_bundles_status(
+    ctx: installer_mod.PathsContext,
+    env_main_path: Path,
+    *,
+    bundle_ids: list[str],
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> dict[str, dict[str, object]]:
+    """Live status of several apps in ONE ``docker compose exec`` and ONE request (W48): the in-container probe
+    is an anonymous caller, and one request per app tripped the gateway's anonymous burst limit. A probe that
+    fails yields the same ``available: false`` answer for every id.
+
+    A chat-proc built from a platform that predates the batched form rejects it (422, ``bundle_id`` required);
+    then each app is asked on its own, as before, paced across burst windows with a bounded extra wait (any app
+    still not asked is reported as not probed). Every answer names the form used as ``probe``: ``batched`` or
+    ``per_app`` (with ``probe_windows``)."""
+    batch = _live_bundle_status(ctx, env_main_path, bundle_id="", bundle_ids=bundle_ids)
+    answers = batch.get("bundles") if isinstance(batch, dict) else None
+    if not isinstance(answers, dict) and _batch_status_unsupported(batch):
+        return _paced_per_app_status(ctx, env_main_path, bundle_ids, sleep=sleep, clock=clock)
+    if not isinstance(answers, dict):
+        return {bundle_id: {**dict(batch), "probe": "batched"} for bundle_id in bundle_ids}
+    result: dict[str, dict[str, object]] = {}
+    for bundle_id in bundle_ids:
+        answer = answers.get(bundle_id)
+        if isinstance(answer, dict):
+            answer.setdefault("available", True)
+            answer.setdefault("chat_proc_running", True)
+            answer["probe"] = "batched"
+            result[bundle_id] = answer
+        else:
+            result[bundle_id] = {"available": False, "chat_proc_running": True, "probe": "batched",
+                                 "reason": "status endpoint returned no answer for this app"}
+    return result
+
+
+def _live_bundle_status(
+    ctx: installer_mod.PathsContext, env_main_path: Path, *, bundle_id: str, bundle_ids: list[str] | None = None
+) -> dict[str, object]:
     runtime = _runtime_proc_status(ctx, env_main_path)
     if not runtime.get("chat_proc_running"):
         return {
@@ -3344,7 +3451,7 @@ def _live_bundle_status(ctx: installer_mod.PathsContext, env_main_path: Path, *,
             "reason": "chat-proc is not running",
         }
 
-    payload = json.dumps({"bundle_id": bundle_id})
+    payload = json.dumps({"bundle_ids": list(bundle_ids)} if bundle_ids else {"bundle_id": bundle_id})
     script = "\n".join(
         [
             "import json,sys,urllib.request,urllib.error",
@@ -3411,6 +3518,8 @@ def _collect_bundle_status(
     bundle_id: str,
     include_live: bool = True,
     include_live_manifest: bool = False,
+    live: dict[str, object] | None = None,
+    runtime: dict[str, object] | None = None,
 ) -> dict[str, object]:
     ctx = _build_paths_for_repo(repo_root, workdir)
     env_main_path = ctx.config_dir / ".env"
@@ -3459,14 +3568,27 @@ def _collect_bundle_status(
                 "reason": f"runtime env file not found: {env_main_path}",
             }
         else:
-            result["runtime"] = _runtime_proc_status(ctx, env_main_path)
+            result["runtime"] = runtime if runtime is not None else _runtime_proc_status(ctx, env_main_path)
             if include_live_manifest:
-                result["live"] = _live_bundle_status(ctx, env_main_path, bundle_id=bundle_id)
+                result["live"] = live if live is not None else _live_bundle_status(ctx, env_main_path,
+                                                                                    bundle_id=bundle_id)
                 result["attestation"] = _bundle_source_attestation(
                     source,
                     result["live"] if isinstance(result["live"], dict) else None,
                 )
     return result
+
+
+def _collect_bundles_status(*, repo_root: Path, workdir: Path, bundle_ids: list[str]) -> dict[str, object]:
+    """``kdcube bundle status --apps a,b --live``: every app's status and attestation from one live request."""
+    ctx = _build_paths_for_repo(repo_root, workdir)
+    env_main_path = ctx.config_dir / ".env"
+    runtime = _runtime_proc_status(ctx, env_main_path) if env_main_path.exists() else None
+    live = _live_bundles_status(ctx, env_main_path, bundle_ids=bundle_ids) if runtime is not None else {}
+    return {"apps": {bundle_id: _collect_bundle_status(repo_root=repo_root, workdir=workdir, bundle_id=bundle_id,
+                                                       include_live=True, include_live_manifest=True,
+                                                       live=live.get(bundle_id), runtime=runtime)
+                     for bundle_id in bundle_ids}}
 
 
 def _format_bool(value: object) -> str:
@@ -5772,6 +5894,13 @@ def main() -> None:
         dest="live_status",
         help="With `bundle status`, ask local chat-proc to validate the explicit bundle id",
     )
+    _sp.add_argument(
+        "--apps",
+        dest="status_apps",
+        default="",
+        help="With `bundle status --live --json`: comma-separated app ids, attested from ONE chat-proc request "
+             "(`kdcube info --instance` uses it, so a receipt stays within the anonymous burst limit)",
+    )
     # Source mode (mutually exclusive)
     _src_grp = _sp.add_mutually_exclusive_group()
     _src_grp.add_argument(
@@ -6046,6 +6175,38 @@ def main() -> None:
     _sp.add_argument("--aws-profile", default="", help="AWS profile for AWS SM export")
     _sp.add_argument("--aws-sm-prefix", default="", help="AWS SM prefix override")
 
+    _sp = subparsers.add_parser(
+        "provision",
+        help="Provision a KDCube instance from a prepared seed environment (one instance per host for now)",
+    )
+    _add_quiet_arg(_sp)
+    _sp.add_argument("--instance", required=True, help="Instance name: 1-40 lowercase letters, digits, hyphens")
+    _sp.add_argument("--from", dest="seed", default="", help="Seed workdir (secrets-file, all-in-one) to copy")
+    _sp.add_argument("--from-export", dest="from_export", default="",
+                     help="Or a directory `kdcube config export --include-platform-descriptors` wrote")
+    _sp.add_argument("--refs", required=True, help="kdcube=<ref>[,<app id>=<ref>...]")
+    _sp.add_argument("--port-base", dest="port_base", type=int, required=True, help="First host port of the instance")
+    _sp.add_argument("--lease-until", dest="lease_until", default="", help="UTC time the instance may be removed")
+    _sp.add_argument("--platform-path", dest="platform_path", default="",
+                     help="A clean tree of kdcube at the ref; without it, init uses --release <ref>")
+    _sp.add_argument("--wait", action="store_true", help="Wait until chat-proc and ingress report ready")
+    _sp.add_argument("--timeout", type=float, default=900.0, help="Seconds --wait waits (default 900)")
+    _sp.add_argument("--instances-base", dest="instances_base", default="", help="Where instances live")
+    _sp.add_argument("--json", action="store_true", dest="json_output", help="Print the receipt as JSON")
+
+    _sp = subparsers.add_parser("deprovision", help="Remove one instance: its stack, its own images, its folder")
+    _add_quiet_arg(_sp)
+    _sp.add_argument("instance", help="Instance name")
+    _sp.add_argument("--yes", action="store_true", help="Remove; without it, only list what would be removed")
+    _sp.add_argument("--instances-base", dest="instances_base", default="", help="Where instances live")
+    _sp.add_argument("--json", action="store_true", dest="json_output", help="Print machine-readable JSON")
+
+    _sp = subparsers.add_parser("instances", help="List the instances on this host")
+    _add_quiet_arg(_sp)
+    _sp.add_argument("instances_action", choices=["list"], help="list")
+    _sp.add_argument("--instances-base", dest="instances_base", default="", help="Where instances live")
+    _sp.add_argument("--json", action="store_true", dest="json_output", help="Print machine-readable JSON")
+
     _sp = subparsers.add_parser("info", help="Show CLI defaults and runtime info")
     _add_quiet_arg(_sp)
     _sp.add_argument("--workdir", default="", help="Initialized runtime workdir to inspect")
@@ -6053,6 +6214,8 @@ def main() -> None:
     _sp.add_argument("--tenant", default="", help="Tenant for workdir resolution or disambiguation")
     _sp.add_argument("--project", default="", help="Project for workdir resolution or disambiguation")
     _sp.add_argument("--show-defaults", action="store_true", help="Show stored CLI defaults")
+    _sp.add_argument("--instance", default="", help="Print an instance's receipt; exits nonzero on MISMATCH or not ready")
+    _sp.add_argument("--instances-base", dest="instances_base", default="", help="Where instances live")
     _sp.add_argument(
         "--show-current-running-runtime",
         action="store_true",
@@ -6076,6 +6239,12 @@ def main() -> None:
     _sp.add_argument("--workdir", default=None, help="(Advanced) Fully-qualified namespaced runtime workdir to start")
     _sp.add_argument("--path", default=str(DEFAULT_DIR), help="Platform repo path")
     _sp.add_argument("--build", action="store_true", help="Build/rebuild images before starting")
+    _sp.add_argument(
+        "--no-docker-maintenance",
+        action="store_true",
+        help="With --build: skip the Docker storage maintenance around the build (KDCube's dangling images and "
+             "the bounded BuildKit cache prune). kdcube provision always passes it.",
+    )
 
     _sp = subparsers.add_parser(
         "init",
@@ -6300,6 +6469,13 @@ def main() -> None:
 
     def _arg_provided(name: str) -> bool:
         return any(arg == name or arg.startswith(f"{name}=") for arg in sys.argv[1:])
+
+    if args.command in ("provision", "deprovision", "instances") or (
+        args.command == "info" and str(getattr(args, "instance", "") or "").strip()
+    ):
+        from kdcube_cli.instances_lifecycle import run_instances_command
+
+        raise SystemExit(run_instances_command(args, console))
 
     if args.command == "init":
         args.interactive = _init_interactive_mode(
@@ -6843,7 +7019,11 @@ def main() -> None:
                     _print_json(_result)
                 return
             if _bundle_arg == "status":
-                if not _status_bundle_arg:
+                _status_apps = [item.strip() for item in str(getattr(args, "status_apps", "") or "").split(",")
+                                if item.strip()]
+                if _status_apps and _status_bundle_arg:
+                    raise SystemExit("Give either a <bundle_id> or --apps, not both.")
+                if not _status_bundle_arg and not _status_apps:
                     raise SystemExit("Usage: kdcube bundle status <bundle_id> --workdir <workdir>")
                 if any(
                     [
@@ -6868,6 +7048,14 @@ def main() -> None:
                 ):
                     raise SystemExit("`kdcube bundle status` cannot be combined with mutation flags.")
                 _repo = _resolve_subcommand_repo(args.path, workdir=_resolved, path_provided=_arg_provided("--path"))
+                if _status_apps:
+                    if not (args.live_status and args.json_output):
+                        raise SystemExit("--apps needs --live and --json.")
+                    _all = _collect_bundles_status(repo_root=_repo, workdir=_resolved, bundle_ids=_status_apps)
+                    _print_json(_all)
+                    if any(_bundle_status_exit_code(item) for item in _all["apps"].values()):
+                        raise SystemExit(1)
+                    return
                 _status = _collect_bundle_status(
                     repo_root=_repo,
                     workdir=_resolved,
@@ -7594,7 +7782,8 @@ def main() -> None:
             _repo = _resolve_subcommand_repo(args.path, workdir=_resolved, path_provided=_arg_provided("--path"))
             _t, _p = _parse_workdir_namespace(_resolved)
             _check_before_start(console, tenant=_t, project=_p, workdir=_resolved)
-            start_compose_stack(console, repo_root=_repo, workdir=_resolved, build=args.build)
+            start_compose_stack(console, repo_root=_repo, workdir=_resolved, build=args.build,
+                                docker_maintenance=not getattr(args, "no_docker_maintenance", False))
             return
         if args.command == "refresh":
             # `kdcube refresh` is the re-init / pick-up-platform-changes

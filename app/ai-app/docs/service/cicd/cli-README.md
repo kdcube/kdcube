@@ -1255,6 +1255,33 @@ printed before the command exits nonzero; missing evidence is `UNKNOWN` and
 means the comparison is incomplete. This path is an operator diagnostic over
 the explicit bundle ID and local runtime evidence.
 
+To attest several apps at once, give them as `--apps` (with `--live --json`):
+
+```bash
+kdcube bundle status --apps <id>,<id> --live --json --workdir <workdir>
+```
+
+It answers `{"apps": {<id>: <the same status>}}` from **one** request to
+chat-proc's status endpoint, which takes explicit ids only and never lists
+the others. The in-container probe is an anonymous caller of the gateway, so
+one request per app can run into the anonymous burst limit (10 per 60 s by
+default). When that happens, or the probe fails for another reason, `live`
+reads `available: false` with the reason. `kdcube info --instance` uses this
+form.
+
+A chat-proc built from a platform before this form rejects the batch (422,
+`bundle_id` required). The CLI then asks each app on its own, as before:
+
+- **Paced:** at most 8 requests per burst window, after which it waits for the
+  window to clear, so no request is refused.
+- **Bounded:** the extra wait is at most 2 minutes, enough for about 23 apps.
+  **On an older platform a receipt can therefore take up to 2 minutes longer.**
+- **Never unchecked:** an app still not asked at the bound reads
+  `not_probed`, with the reason.
+
+Every answer names the form it came from as `live.probe` (`batched` or
+`per_app`), and a per-app answer also gives `live.probe_windows`.
+
 #### Apply changes
 
 After patching, apply the change with:
@@ -1813,6 +1840,25 @@ Start the stack for an already-initialized workdir:
 kdcube start --tenant acme --project prod
 ```
 
+With `--build` (and in `kdcube build` and `kdcube refresh --build`), the CLI runs
+Docker storage maintenance before and after the build:
+
+- `docker image prune -f --filter label=com.docker.compose.project=<project>`
+  for KDCube's two compose projects (`all_in_one_kdcube`,
+  `custom-ui-managed-infra`). This removes only the dangling images KDCube's own
+  builds left; Compose labels every image it builds with its project. A dangling
+  image that another project left on the host is never touched.
+  `py-code-exec:latest` is built with plain `docker build`, without a Compose
+  label, so its old dangling copies are no longer pruned. Remove them by ID
+  (`docker images --filter dangling=true`) when they matter.
+- `docker builder prune -f` bounded to 12GB of cache with 8GB kept free (or
+  `--keep-storage`/`until` on older Docker). BuildKit's cache carries no
+  labels, so this prune cannot be scoped. On a host shared with other Docker
+  users it can remove their build cache too.
+
+`kdcube start --build --no-docker-maintenance` skips both. `kdcube provision`
+(section 12) always passes it.
+
 On Linux, when the user running `kdcube` is neither root nor uid 1000,
 `kdcube start` (and `refresh`) writes `KDCUBE_RUN_UID`, `KDCUBE_RUN_GID` and
 `KDCUBE_RUN_HOME` into `config/.env`, so the containers run as that user and
@@ -2141,3 +2187,163 @@ Before stopping, the CLI checks:
 `kdcube info` verifies the recorded lock via
 `docker compose ps`. If the recorded deployment is no longer running, the lock
 is considered stale, reported as such, and cleared automatically.
+
+## 12) Instances (`kdcube provision`, `deprovision`, `instances list`, `info --instance`)
+
+An **instance** is a copy of a prepared **seed environment**: a runtime workdir a
+person set up with `kdcube init` / `kdcube config`. Provision copies the seed's
+configuration and changes only what makes the instance separate and pinned: its
+name, its host ports (from one base), the platform ref and app refs, and its
+lease. Where seed environments live, and what a fold adds to them, is agreed by
+the team that runs the experiments; the CLI takes a path.
+
+This version runs **one instance per host**: it still uses the host-wide compose
+project name, image tags and `cli-lock.json` (section 11), so `provision`
+refuses while any other KDCube runtime exists on the host. Several instances per
+host come next.
+
+### Provision
+
+```bash
+kdcube provision --instance kc-7f3a --from ~/seeds/minimal/t1__p1 \
+  --refs kdcube=2026.08.19.120 --port-base 18000 \
+  [--lease-until 2026-12-03T23:00:00Z] [--wait --timeout 900] [--json]
+```
+
+- `--from` is a seed workdir with the `secrets-file` provider in all-in-one mode
+  (its own Postgres, Redis and ClamAV). A seed in `custom-ui-managed-infra` mode
+  is refused. `--from-export <dir>` takes a directory that
+  `kdcube config export --include-platform-descriptors` wrote instead, for a seed
+  on another provider.
+- `--refs` names the platform (`kdcube=<ref>`) and optionally git apps
+  (`<app id>=<ref>`). An app given by a local `path` has no ref to pin and is
+  refused when named. Without `--platform-path <clean tree>`, init uses
+  `--release <ref>`.
+- Host ports derive from `--port-base`: `ui` +0, `ui_ssl` +1, `ingress` +10,
+  `proc` +20, `metrics` +90. Every derived port, and the fixed all-in-one ports
+  5432, 6379, 3310 and 5050, is checked before anything is created.
+- Only the host side of each mapping moves:
+  - `ui` and `ui_ssl` go into the instance's `assembly.yaml` `ports`. They are
+    host-only, because the proxy listens on 80 inside.
+  - `ingress`, `proc` and `metrics` stay at 8010, 8020 and 8090 in
+    `assembly.yaml`. Those are the services' listen ports inside their
+    containers, where compose maps and the web proxy connects.
+  - Their host ports go into `assembly.yaml` as `ports.ingress_host`,
+    `ports.proc_host` and `ports.metrics_host`. The installer writes them into
+    `config/.env` (`CHAT_APP_PORT`, `CHAT_PROCESSOR_PORT`, `METRICS_PORT`),
+    which only Compose reads, so `config apply` and `refresh` keep them (see
+    [assembly-descriptor-README](../../configuration/assembly-descriptor-README.md)).
+
+What is copied is what the configuration export copies without
+`--include-user-data`: the descriptors, the platform secrets and the app secrets.
+**Never copied:** the seed's `data/` (an instance starts with empty data), its
+per-user secrets, tokens Connection Hub acquired, and runtime-record folders such
+as `card-credentials` (see
+[config-export-README.md](config-export-README.md)).
+
+The steps: export the seed, write the instance values into the export,
+`kdcube init --workdir-base ~/.kdcube/instances/<name> --descriptors-location
+<export>`, place the exported `secrets/` into `config/secrets/`, `kdcube start
+--build`, then (with `--wait`) poll chat-proc `/health` and ingress `/health`
+until both answer 200. The instance lives in `~/.kdcube/instances/<name>/`
+(`--instances-base` to change it), with its record in `instance.json`.
+
+Provision is idempotent: the same seed, refs and port base again change nothing
+(the stack is started if it is not running). Different inputs for an existing
+name are refused; deprovision first.
+
+A provision that stopped part-way (init or start failed, or it was
+interrupted) leaves the record in state `provisioning`. The same command
+finishes it:
+
+- it runs each step an earlier run did not complete: init, the host ports,
+  placing the secrets, the image baseline;
+- then it runs `start --build --no-docker-maintenance`;
+- the record says `running` only after that start succeeds.
+
+The seed must be in all-in-one mode (`KDCUBE_COMPOSE_MODE` unset or
+`all-in-one`). Any other value is refused. A `--from-export` directory carries
+no compose mode, so it is not checked.
+
+### Deprovision and list
+
+```bash
+kdcube deprovision kc-7f3a          # lists what it would remove; removes nothing
+kdcube deprovision kc-7f3a --yes    # removes it
+kdcube instances list [--json]
+```
+
+With `--yes`, deprovision runs these steps:
+
+1. **Stop.** It runs `kdcube stop --workdir <workdir> --remove-volumes`, but
+   only while the workdir's `config/.env` exists. This removes the stack's
+   containers, its network and the Docker volumes its containers mount (in
+   the all-in-one stack, pgadmin's anonymous volume). The plan names those
+   volumes, and the report lists any that are still present afterwards; they
+   are never removed by other means.
+2. **Move aside.** It moves the folder to `.<name>.removing`, with the plan in
+   `.<name>.removing.json`.
+3. **Remove the folder.** Files the containers' users own (`data/postgres`,
+   `data/redis`) cannot be removed by the host user. They are removed by one
+   throwaway container: `docker run --rm --pull never --network none --user 0:0`,
+   from one of the instance's own images (or an all-in-one base image already
+   on the host), mounted on that folder only.
+4. **Remove the images.** It removes the instance's own images, skipping any
+   image a container still uses. Its own images are those its image receipt
+   (`.kdcube/deployment-images.v1.json`) records. Without a receipt (a build
+   that stopped before writing it), they are the `kdcube-*`, `py-code-exec` or
+   `proxylogin` images that did not exist before its first build; provision
+   records that list. An image another runtime built on the host since then
+   would be counted too, which is why the plan lists every image before
+   `--yes`.
+
+It runs no host-wide cleanup: no `prune`, no `kdcube clean`. An absent instance
+is success with nothing to do. A removal that stopped part-way leaves
+`.<name>.removing`, and the same `deprovision <name> --yes` finishes it.
+Provisioning that name again is refused until it does.
+
+When a step of provision fails, the error names the failing command, its exit
+code and the last 25 lines of its output, with every secret value of the staged
+export replaced by `<redacted>`. The full output of `init` and `start`, redacted
+the same way, is kept in `~/.kdcube/instances/<name>/logs/provision.log`
+(mode 0600).
+
+### The receipt (`kdcube.instance-receipt.v1`)
+
+`kdcube info --instance <name> --json` prints the receipt; `provision --json`
+includes it. One shape serves a local instance and, later, a deployment read
+remotely: what only a local instance has sits in `local`.
+
+| Field | Meaning |
+| --- | --- |
+| `schema` | `kdcube.instance-receipt.v1` |
+| `kind` | `local` (a remote reading would say `remote`) |
+| `name` | instance or deployment name |
+| `endpoints` | `ui`, `ingress` URLs |
+| `running.platform_source` | the platform source the running images were built from, as attestation names it (`git:<commit>`, `release:<namespace>@<ref>`, or a dirty-tree digest) |
+| `running.attestation` | `MATCH`, `MISMATCH` or `UNKNOWN` over all services |
+| `running.components[]` | per service: `service`, `image_id`, `source_version`, `attestation` |
+| `running.apps[]` | per app: `id`, `attestation` (`MATCH`, `MISMATCH`, `UNKNOWN`, `NOT_LOADED` or `PROBE_UNAVAILABLE`) and its comparisons, from one `kdcube bundle status --apps <ids> --live --json` call (one chat-proc request for all apps, so a receipt stays within the gateway's anonymous burst limit). `NOT_LOADED` carries a `reason`: chat-proc answers for the process that served the call, and apps load lazily, per process, so an app that process has not loaded has no live source to compare yet. `PROBE_UNAVAILABLE` means the live probe itself failed (for example the gateway refused it). A failed batched probe is retried once after 10 s, for the apps it left unanswered only; a per-app round is not retried. It carries the failure as its `reason`. `NOT_PROBED` means an older chat-proc's paced per-app round reached its 2-minute bound before asking this app. Each app also names its `probe` (`batched`, or `per_app` on a chat-proc from a platform before batched status), and per-app answers give `probe_windows` |
+| `requested.refs` | the refs provision was asked for, kept apart from what runs |
+| `config_digest` | see below |
+| `health` | `ready` and the status of each readiness check |
+| `logs` | the log folder |
+| `created_at`, `observed_at` | UTC timestamps |
+| `local` | `workdir`, `port_base`, `ports`, `compose_project`, `lease_until`, `state` |
+
+**`config_digest`** (`kdcube.config-digest.v1`) is `sha256:` over the effective
+configuration, identical for one configuration on any host: canonical YAML
+(sorted keys) of `assembly.yaml` without `ports`, `paths`, `domain` and `cors`,
+then `bundles.yaml`, `gateway.yaml` and `economics.yaml`; every `ref` removed;
+every URL host reduced to `<host>` and every absolute path to `<path>`; secrets
+by key name only (the key paths of `secrets.yaml` and `bundles.secrets.yaml`, the
+relative names in `secrets/`). It changes when the configuration changes, never
+with a secret value, the host, the ports or the folder.
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | done; for `info --instance` and `provision`, the instance is ready and every attestation that can be checked is `MATCH` (an app `NOT_LOADED` is reported, not a failure) |
+| 1 | the receipt fails: not ready, any `MISMATCH`, `UNKNOWN` for the platform, a component or a loaded app, `PROBE_UNAVAILABLE` after its retry, or `NOT_PROBED` (an unchecked app is not attested) |
+| 2 | refused or not done (invalid name, taken port, another runtime, changed inputs, an unfinished deprovision, `deprovision` without `--yes`, a failed step); the message says why. A refusal creates and removes nothing. A failed step names its command and output, and what it already changed stays recorded so that the same command can be run again |
