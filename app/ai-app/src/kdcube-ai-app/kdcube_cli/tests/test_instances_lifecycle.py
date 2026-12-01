@@ -1,0 +1,220 @@
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+
+from kdcube_cli import instances as inst
+from kdcube_cli import instances_lifecycle as life
+from kdcube_cli.instances_lifecycle import CommandResult, ProvisionRequest
+
+
+def _write_export(target: Path) -> None:
+    (target / "secrets" / "connection-hub@1-0").mkdir(parents=True)
+    (target / "assembly.yaml").write_text(yaml.safe_dump({"context": {"tenant": "t1", "project": "p1"},
+                                                          "ports": {}, "platform": {"ref": "old"}}))
+    (target / "bundles.yaml").write_text(yaml.safe_dump({"bundles": {"items": []}}))
+    (target / "secrets.yaml").write_text(yaml.safe_dump({"platform": {"k": "v"}}))
+    (target / "secrets" / "connection-hub@1-0" / "signing_secret.json").write_text('{"value": "x"}')
+
+
+class FakeRunner:
+    """Records every command; `config export` writes an export, `init` makes the workdir."""
+
+    def __init__(self, *, projects=(), fail=None, info=None):
+        self.calls = []
+        self.projects = list(projects)
+        self.fail = fail or set()
+        self.info = info or {"deployment": {"status": "MATCH", "services": []}, "logs_dir": "/logs"}
+
+    def __call__(self, command):
+        self.calls.append(list(command))
+        words = command[3:5] if command[:3][1:] == ["-m", "kdcube_cli.cli"] else command[:3]
+        verb = " ".join(words)
+        if any(verb.startswith(item) for item in self.fail):
+            return CommandResult(1, "", "boom")
+        if command[:3] == ["docker", "compose", "ls"]:
+            return CommandResult(0, json.dumps([{"Name": name, "Status": "running(5)"} for name in self.projects]))
+        if verb == "config export":
+            _write_export(Path(command[command.index("--out-dir") + 1]))
+        if verb.startswith("init"):
+            base = Path(command[command.index("--workdir-base") + 1])
+            (base / "t1__p1" / "config").mkdir(parents=True, exist_ok=True)
+        if verb.startswith("info"):
+            return CommandResult(0, json.dumps(self.info))
+        return CommandResult(0, "")
+
+    def verbs(self):
+        out = []
+        for command in self.calls:
+            if command[1:3] == ["-m", "kdcube_cli.cli"]:
+                out.append(" ".join(command[3:5]))
+            else:
+                out.append(" ".join(command[:3]))
+        return out
+
+
+@pytest.fixture
+def seed(tmp_path):
+    workdir = tmp_path / "seed" / "t1__p1"
+    (workdir / "config").mkdir(parents=True)
+    (workdir / "config" / ".env").write_text("KDCUBE_COMPOSE_MODE=all-in-one\n")
+    return workdir
+
+
+@pytest.fixture(autouse=True)
+def no_default_runtimes(monkeypatch, tmp_path):
+    monkeypatch.setattr(life, "DEFAULT_RUNTIME_ROOT", tmp_path / "no-default-runtimes")
+
+
+def _request(tmp_path, seed, **overrides):
+    values = dict(name="kc-1", seed=seed, refs="kdcube=2026.08.19.120", port_base=18000, base=tmp_path / "instances")
+    values.update(overrides)
+    return ProvisionRequest(**values)
+
+
+def _ready(url):
+    return 200
+
+
+def test_provision_exports_inits_places_secrets_starts_and_records(tmp_path, seed):
+    runner = FakeRunner()
+    state = {"started": False}
+
+    def fetch(url):
+        return 200 if state["started"] else 0
+
+    def run(command):
+        result = runner(command)
+        if command[3:4] == ["start"]:
+            state["started"] = True
+        return result
+
+    report = life.provision(_request(tmp_path, seed, wait=True), runner=run, fetch=fetch, port_probe=lambda p: True)
+
+    assert runner.verbs() == ["config export", "docker compose ls", "init --workdir-base", "start --workdir"]
+    init = runner.calls[2]
+    assert init[init.index("--release") + 1] == "2026.08.19.120"
+    assert "--build" in runner.calls[3]
+    paths = inst.instance_paths("kc-1", tmp_path / "instances")
+    record = inst.load_record(paths)
+    assert record.state == "running" and record.workdir == str(paths.workdir("t1", "p1"))
+    placed = paths.workdir("t1", "p1") / "config" / "secrets" / "connection-hub@1-0" / "signing_secret.json"
+    assert placed.exists() and (placed.stat().st_mode & 0o777) == 0o600
+    assert report["changed"] is True and report["readiness"]["ready"] is True
+    assert yaml.safe_load((paths.staging / "assembly.yaml").read_text())["ports"]["ui"] == "18000"
+
+
+def test_provision_again_with_the_same_inputs_changes_nothing(tmp_path, seed):
+    life.provision(_request(tmp_path, seed), runner=FakeRunner(), fetch=_ready, port_probe=lambda p: True)
+    again = FakeRunner()
+    report = life.provision(_request(tmp_path, seed), runner=again, fetch=_ready, port_probe=lambda p: True)
+    assert report["changed"] is False
+    assert "init --workdir-base" not in again.verbs() and "start --workdir" not in again.verbs()
+
+
+def test_provision_with_changed_inputs_is_refused(tmp_path, seed):
+    life.provision(_request(tmp_path, seed), runner=FakeRunner(), fetch=_ready, port_probe=lambda p: True)
+    with pytest.raises(inst.InstanceError) as raised:
+        life.provision(_request(tmp_path, seed, port_base=19000), runner=FakeRunner(), fetch=_ready,
+                       port_probe=lambda p: True)
+    assert raised.value.code == "instance_inputs_changed" and "port_base" in raised.value.message
+
+
+def test_another_kdcube_on_the_host_refuses_before_anything_is_created(tmp_path, seed):
+    runner = FakeRunner(projects=["all_in_one_kdcube"])
+    with pytest.raises(inst.InstanceError) as raised:
+        life.provision(_request(tmp_path, seed), runner=runner, fetch=_ready, port_probe=lambda p: True)
+    assert raised.value.code == "other_runtime_on_host"
+    assert "init --workdir-base" not in runner.verbs()
+    assert not (tmp_path / "instances" / "kc-1").exists()
+    assert not (tmp_path / "instances" / ".kc-1.staging").exists()
+
+
+def test_a_taken_port_refuses_before_anything_is_created(tmp_path, seed):
+    runner = FakeRunner()
+    with pytest.raises(inst.InstanceError) as raised:
+        life.provision(_request(tmp_path, seed), runner=runner, fetch=_ready, port_probe=lambda p: p != 18010)
+    assert raised.value.code == "ports_taken"
+    assert not (tmp_path / "instances" / "kc-1").exists()
+    assert not (tmp_path / "instances" / ".kc-1.staging").exists()
+
+
+def test_a_leftover_folder_without_a_record_is_refused(tmp_path, seed):
+    (tmp_path / "instances" / "kc-1").mkdir(parents=True)
+    with pytest.raises(inst.InstanceError) as raised:
+        life.provision(_request(tmp_path, seed), runner=FakeRunner(), fetch=_ready, port_probe=lambda p: True)
+    assert raised.value.code == "instance_record_missing"
+
+
+def test_exactly_one_seed_source(tmp_path, seed):
+    with pytest.raises(inst.InstanceError) as raised:
+        life.provision(_request(tmp_path, None), runner=FakeRunner(), fetch=_ready)
+    assert raised.value.code == "seed_required"
+
+
+def test_a_ready_export_can_be_given_instead_of_a_seed(tmp_path):
+    export = tmp_path / "export"
+    _write_export(export)
+    runner = FakeRunner()
+    life.provision(_request(tmp_path, None, from_export=export, platform_path=tmp_path / "kdcube-tree"),
+                   runner=runner, fetch=_ready, port_probe=lambda p: True)
+    assert "config export" not in runner.verbs()
+    init = runner.calls[runner.verbs().index("init --workdir-base")]
+    assert "--path" in init and "--release" not in init
+
+
+def test_deprovision_without_yes_removes_nothing(tmp_path, seed):
+    life.provision(_request(tmp_path, seed), runner=FakeRunner(), fetch=_ready, port_probe=lambda p: True)
+    runner = FakeRunner()
+    report = life.deprovision("kc-1", yes=False, base=tmp_path / "instances", runner=runner)
+    assert report["ok"] is False and runner.calls == []
+    assert (tmp_path / "instances" / "kc-1").exists()
+
+
+def test_deprovision_removes_only_its_own_images_and_folder_then_is_repeat_safe(tmp_path, seed):
+    life.provision(_request(tmp_path, seed), runner=FakeRunner(), fetch=_ready, port_probe=lambda p: True)
+    paths = inst.instance_paths("kc-1", tmp_path / "instances")
+    receipt = paths.workdir("t1", "p1") / ".kdcube" / "deployment-images.v1.json"
+    receipt.parent.mkdir(parents=True)
+    receipt.write_text(json.dumps({"images": {"sha256:aaa": {"image_id": "sha256:aaa"},
+                                              "sha256:bbb": {"image_id": "sha256:bbb"}}}))
+    neighbour = tmp_path / "instances" / "kc-2"
+    neighbour.mkdir()
+
+    runner = FakeRunner()
+    report = life.deprovision("kc-1", yes=True, base=tmp_path / "instances", runner=runner)
+
+    assert runner.verbs() == ["stop --workdir", "docker image rm", "docker image rm"]
+    assert [call[-1] for call in runner.calls[1:]] == ["sha256:aaa", "sha256:bbb"]
+    assert not paths.root.exists() and neighbour.exists()
+    assert report["changed"] is True
+    again = life.deprovision("kc-1", yes=True, base=tmp_path / "instances", runner=FakeRunner())
+    assert again == {"ok": True, "changed": False, "removed": [], "message": "No instance kc-1; nothing to do."}
+
+
+def test_list_shows_state_lease_and_port_base(tmp_path, seed):
+    life.provision(_request(tmp_path, seed, lease_until="2026-12-02T23:00:00Z"), runner=FakeRunner(), fetch=_ready,
+                   port_probe=lambda p: True)
+    [row] = life.list_instances(tmp_path / "instances")
+    assert (row["name"], row["state"], row["lease_until"], row["port_base"]) == (
+        "kc-1", "running", "2026-12-02T23:00:00Z", 18000)
+
+
+@pytest.mark.parametrize("status,ready,code", [("MATCH", True, 0), ("MISMATCH", True, 1), ("MATCH", False, 1),
+                                               ("UNKNOWN", True, 1)])
+def test_info_exits_nonzero_on_mismatch_or_not_ready(tmp_path, seed, status, ready, code):
+    life.provision(_request(tmp_path, seed), runner=FakeRunner(), fetch=_ready, port_probe=lambda p: True)
+    runner = FakeRunner(info={"deployment": {"status": status, "services": []}, "logs_dir": "/logs"})
+    receipt, exit_code = life.instance_info("kc-1", base=tmp_path / "instances", runner=runner,
+                                            fetch=lambda url: 200 if ready else 503)
+    assert exit_code == code and receipt["platform"]["attestation"] == status
+
+
+def test_wait_ready_names_the_failing_check_on_timeout():
+    clock = iter([0.0, 1.0, 2.0, 99.0])
+    with pytest.raises(inst.InstanceError) as raised:
+        life.wait_ready({"proc": 18020, "ingress": 18010}, timeout_seconds=10,
+                        fetch=lambda url: 200 if "18010" in url else 503,
+                        sleep=lambda s: None, clock=lambda: next(clock))
+    assert raised.value.code == "not_ready" and "chat-proc 503" in raised.value.message
