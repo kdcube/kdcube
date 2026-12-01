@@ -108,8 +108,17 @@ class APIEndpointSpec:
     roles_config: str | None = None
     csrf: bool = False
     # W372: bundle ids allowed to call this operation as a platform peer call; empty means any caller
-    # as before. Set by the decorator only; descriptor props cannot widen it.
+    # as before. A literal list is set by the decorator; props cannot widen it on their own.
     peer_callers: tuple[str, ...] = ()
+    # W1053: a dot path in the application's props naming more allowed callers. Declaring it makes the operation
+    # peer-only even when the configured list is missing, empty or invalid (fail closed); the effective list is the
+    # literal list plus the configured one.
+    peer_callers_config: str | None = None
+
+    @property
+    def peer_only(self) -> bool:
+        """Only listed platform peers may call this operation (direct HTTP and MCP requests are refused)."""
+        return bool(self.peer_callers) or bool(self.peer_callers_config)
 
 
 @dataclass(frozen=True)
@@ -574,7 +583,8 @@ def apply_api_overrides(spec: APIEndpointSpec, props: dict[str, Any]) -> APIEndp
     else:
         user_types = _coerce_string_list_override(_resolve_override_value(spec.user_types_config, props))
         roles = _coerce_string_list_override(_resolve_override_value(spec.roles_config, props))
-    if user_types is None and roles is None and csrf is None:
+    peer_callers = _configured_peer_callers(spec, props)
+    if user_types is None and roles is None and csrf is None and peer_callers is None:
         return spec
     if csrf and (spec.http_method != "POST" or spec.route != "operations"):
         raise ValueError("csrf=True APIs must use POST on the operations route")
@@ -585,7 +595,25 @@ def apply_api_overrides(spec: APIEndpointSpec, props: dict[str, Any]) -> APIEndp
         csrf=(
             csrf if csrf is not None else spec.csrf
         ),
+        peer_callers=peer_callers if peer_callers is not None else spec.peer_callers,
     )
+
+
+def _configured_peer_callers(spec: APIEndpointSpec, props: dict[str, Any]) -> tuple[str, ...] | None:
+    """W1053: the literal peer_callers plus the ones the application's props name at peer_callers_config.
+
+    None when the operation declares no configured source (nothing changes). A missing or invalid value adds no
+    caller; the operation stays peer-only (spec.peer_only), so with no literal callers nobody may call it.
+    """
+    if not spec.peer_callers_config:
+        return None
+    raw = _resolve_override_value(spec.peer_callers_config, props)
+    configured = _coerce_string_list_override(raw)
+    if raw is not None and configured is None:
+        _log.warning("[bundle_loader] Ignoring %s=%r for operation %s: a list of application ids is accepted; "
+                       "only the declared peer_callers may call it", spec.peer_callers_config, raw, spec.alias)
+    added = {item.strip() for item in (configured or ()) if item.strip()}
+    return tuple(sorted(set(spec.peer_callers) | added))
 
 
 def apply_widget_overrides(spec: UIWidgetSpec, props: dict[str, Any]) -> UIWidgetSpec:
@@ -884,11 +912,17 @@ def api(
         roles: List[str] | Tuple[str, ...] | None = None,
         roles_config: str | None = None,
         peer_callers: List[str] | Tuple[str, ...] | None = None,
+        peer_callers_config: str | None = None,
 ):
     """
     ``peer_callers`` (W372) names the bundles that may call this operation through a platform
     peer call. When set, any other caller, and every direct HTTP or MCP request, is refused 403
-    ``bundle_operation_caller_not_allowed``. It is a decorator-only declaration.
+    ``bundle_operation_caller_not_allowed``.
+
+    ``peer_callers_config`` (W1053) is a dot path in the application's props that names more allowed
+    callers, so the deployment, not the code, says which applications may call the operation. Declaring
+    it makes the operation peer-only even when the configured value is missing, empty or invalid: nobody
+    may call it then. Without it, props cannot add callers to a literal ``peer_callers`` list.
 
     ``user_types`` / ``roles`` / ``csrf`` are decorator defaults. The matching
     ``surfaces.as_provider.api`` descriptor node overrides them at request
@@ -909,6 +943,9 @@ def api(
     if isinstance(peer_callers, str):
         raise ValueError("peer_callers is a list of bundle ids, not one string")
     resolved_peer_callers = tuple(sorted({str(item).strip() for item in (peer_callers or ()) if str(item).strip()}))
+    if peer_callers_config is not None and (not isinstance(peer_callers_config, str) or not peer_callers_config.strip()):
+        raise ValueError("peer_callers_config is a dot path into the application's props")
+    resolved_peer_callers_config = peer_callers_config.strip() if peer_callers_config else None
 
     def _wrap(fn):
         method_name = getattr(fn, "__name__", "api_method")
@@ -935,6 +972,7 @@ def api(
                 roles=resolved_roles,
                 roles_config=resolved_roles_config,
                 peer_callers=resolved_peer_callers,
+                peer_callers_config=resolved_peer_callers_config,
             ),
         )
         return fn
@@ -2749,6 +2787,7 @@ def discover_bundle_interface_manifest(target: Any, *, bundle_id: str | None = N
                 roles=tuple(getattr(api_spec, "roles", ()) or ()),
                 roles_config=getattr(api_spec, "roles_config", None),
                 peer_callers=tuple(getattr(api_spec, "peer_callers", ()) or ()),
+                peer_callers_config=getattr(api_spec, "peer_callers_config", None),
             )
             api_key = (resolved.alias, resolved.http_method, resolved.route)
             if api_key in seen_api:
