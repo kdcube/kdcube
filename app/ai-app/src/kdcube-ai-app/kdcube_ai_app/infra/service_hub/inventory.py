@@ -5,6 +5,7 @@
 # minimal, clean, role-mapped, cached clients
 
 import asyncio
+import contextlib
 import json
 import os, sys
 import logging
@@ -21,7 +22,7 @@ from langchain_core.embeddings import Embeddings
 from langchain_core.messages import SystemMessage, HumanMessage, BaseMessage, AIMessage, AIMessageChunk, ToolMessage
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 
-from kdcube_ai_app.apps.chat.reg import MODEL_CONFIGS, EMBEDDERS, model_caps, model_request_params
+from kdcube_ai_app.apps.chat.reg import MODEL_CONFIGS, EMBEDDERS, learn_unsupported, model_caps, model_request_params
 from kdcube_ai_app.infra.accounting import track_embedding, track_llm
 from kdcube_ai_app.infra.accounting.usage import (
     _structured_usage_extractor,
@@ -134,6 +135,58 @@ def make_chat_openai(*, model: str, api_key: str,
     ))
 
     return ChatOpenAI(**params)
+
+def _rejects_parameter(exc: BaseException, name: str) -> bool:
+    """Whether the Anthropic SDK or API refused the request because of one named parameter.
+
+    The SDK raises TypeError for a keyword its signature no longer accepts;
+    the API answers 400 naming the parameter.
+    """
+    if name not in str(exc):
+        return False
+    return isinstance(exc, TypeError) or getattr(exc, "status_code", None) == 400
+
+
+def _without_rejected_temperature(exc: BaseException, kwargs: dict) -> dict | None:
+    """The request without ``temperature`` when that was the refused parameter, else None.
+
+    The model is remembered as not taking ``temperature``, so later requests
+    in this process omit it from the start.
+    """
+    if "temperature" not in kwargs or not _rejects_parameter(exc, "temperature"):
+        return None
+    model = str(kwargs.get("model") or "")
+    if model:
+        learn_unsupported(model, "temperature")
+    logging.getLogger(__name__).warning("Anthropic refused temperature for model=%s (%s); retrying once without it",
+                   model, type(exc).__name__)
+    return {key: value for key, value in kwargs.items() if key != "temperature"}
+
+
+@contextlib.asynccontextmanager
+async def anthropic_message_stream(client: Any, stream_kwargs: dict):
+    """``client.messages.stream(**stream_kwargs)``, retried once without a refused ``temperature``."""
+    async with contextlib.AsyncExitStack() as stack:
+        try:
+            stream = await stack.enter_async_context(client.messages.stream(**stream_kwargs))
+        except Exception as exc:  # noqa: BLE001 - re-raised unless it is the refused temperature
+            retry = _without_rejected_temperature(exc, stream_kwargs)
+            if retry is None:
+                raise
+            stream = await stack.enter_async_context(client.messages.stream(**retry))
+        yield stream
+
+
+def anthropic_message_create(client: Any, create_kwargs: dict) -> Any:
+    """``client.messages.create(**create_kwargs)``, retried once without a refused ``temperature``."""
+    try:
+        return client.messages.create(**create_kwargs)
+    except Exception as exc:  # noqa: BLE001 - re-raised unless it is the refused temperature
+        retry = _without_rejected_temperature(exc, create_kwargs)
+        if retry is None:
+            raise
+        return client.messages.create(**retry)
+
 
 # Add to inventory.py or a separate utils module
 
@@ -1355,13 +1408,13 @@ class ModelServiceBase:
             # ---- provider dispatch ----
             if provider_name == "anthropic" and hasattr(client, "messages"):
                 # Anthropic SDK; model chosen via mapping
-                resp = client.messages.create(
+                resp = anthropic_message_create(client, dict(
                     model=model_name,
                     system=system_prompt,
                     messages=[{"role": "user", "content": user_message}],
                     max_tokens=max_tokens,
                     **model_request_params(model_name, temperature=temperature),
-                )
+                ))
                 response_content = "".join([p.text for p in getattr(resp, "content", []) if getattr(p, "type", "") == "text"])
                 u = getattr(resp, "usage", None)
                 if u:
@@ -1548,14 +1601,14 @@ class ModelServiceBase:
                         convo.append({"role": "assistant", "content": m.content})
                     else:
                         convo.append({"role": "user", "content": str(getattr(m, "content", ""))})
-                resp = client.messages.create(
+                resp = anthropic_message_create(client, dict(
                     model=model_name, system=sys_prompt, messages=convo,
                     max_tokens=max_tokens or 1200,
                     **model_request_params(
                         model_name,
                         temperature=temperature if temperature is not None else 0.3,
                     ),
-                )
+                ))
                 text = "".join([c.text for c in getattr(resp, "content", []) if getattr(c, "type", "") == "text"])
                 u = getattr(resp, "usage", None)
                 if u:
@@ -1664,7 +1717,7 @@ class ModelServiceBase:
             }
             stream_kwargs.update(model_request_params(model_name, temperature=temperature))
 
-            async with async_client.messages.stream(**stream_kwargs) as stream:
+            async with anthropic_message_stream(async_client, stream_kwargs) as stream:
                 index += 1
                 async for text in stream.text_stream:
                     if text:
@@ -2235,7 +2288,7 @@ class ModelServiceBase:
                 payload_log.info("[anthropic.payload.cache] %s", json.dumps(payload, ensure_ascii=False, default=str))
 
             _debug_anthropic_payload(final_system, convo)
-            async with async_client.messages.stream(**stream_kwargs) as stream:
+            async with anthropic_message_stream(async_client, stream_kwargs) as stream:
                 index += 1
 
                 # Stream text deltas
