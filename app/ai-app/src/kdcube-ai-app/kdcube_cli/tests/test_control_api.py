@@ -505,7 +505,8 @@ def test_local_start_activates_proxy_login_for_delegated_auth(tmp_path):
     target.start()
 
     up_command = next(call["command"] for call in runner.calls if "up" in call["command"])
-    assert ("--profile", "proxylogin") == up_command[4:6]
+    assert ("-p", "all_in_one_kdcube") == up_command[2:4]
+    assert ("--profile", "proxylogin") == up_command[6:8]
 
 
 def test_local_start_removes_proxy_login_after_it_is_disabled(tmp_path):

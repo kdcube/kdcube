@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 
+from kdcube_cli.compose_project import compose_command
 import os
 import stat
 import subprocess
@@ -204,7 +205,7 @@ class ComposeHostVaultPrepareRuntime:
         self._poll = poll_seconds
 
     def _base(self, env_file: Path | None = None) -> list[str]:
-        return ["docker", "compose", "--env-file", str(env_file or self._env_file)]
+        return [*compose_command(env_file or self._env_file)]
 
     def _run(
         self,

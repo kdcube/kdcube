@@ -18,6 +18,7 @@ person running the same commands would.
 """
 from __future__ import annotations
 
+from kdcube_cli.compose_project import compose_host_command
 import json
 import os
 import shutil
@@ -227,7 +228,7 @@ class ProvisionRequest:
 
 
 def running_compose_projects(runner: Runner) -> list[str]:
-    result = runner(["docker", "compose", "ls", "--format", "json"])
+    result = runner(compose_host_command("ls", "--format", "json"))
     if result.returncode != 0:
         raise inst.InstanceError("docker_unavailable", "docker compose ls failed; is Docker running?")
     try:

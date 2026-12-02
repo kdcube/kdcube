@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 
+from kdcube_cli.compose_project import compose_command
 import hashlib
 import json
 import os
@@ -607,10 +608,7 @@ class ComposeHostVaultActivationRuntime:
 
     def _base(self, env_file: Path | None = None) -> list[str]:
         return [
-            "docker",
-            "compose",
-            "--env-file",
-            str(env_file or self._env_file),
+            *compose_command(env_file or self._env_file),
         ]
 
     def _run(

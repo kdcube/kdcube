@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 
+from kdcube_cli.compose_project import compose_command
 import os
 import posixpath
 import re
@@ -2540,10 +2541,7 @@ def list_compose_services(
     try:
         output = subprocess.check_output(
             [
-                "docker",
-                "compose",
-                "--env-file",
-                str(env_file),
+                *compose_command(env_file),
                 *profile_args,
                 "config",
                 "--services",
@@ -2563,7 +2561,7 @@ def remove_proxy_login_if_running(
     ctx: PathsContext,
     env_file: Path,
 ) -> None:
-    base_command = ["docker", "compose", "--env-file", str(env_file)]
+    base_command = [*compose_command(env_file)]
     running = subprocess.run(
         [
             *base_command,
@@ -2611,10 +2609,7 @@ def apply_runtime_secrets(console: Console, ctx: PathsContext, secrets: Dict[str
         try:
             subprocess.run(
                 [
-                    "docker",
-                    "compose",
-                    "--env-file",
-                    str(env_file),
+                    *compose_command(env_file),
                     "exec",
                     "-T",
                     "kdcube-secrets",
@@ -2644,10 +2639,7 @@ def wait_for_secrets_ready(console: Console, ctx: PathsContext, env_file: Path, 
         try:
             subprocess.run(
                 [
-                    "docker",
-                    "compose",
-                    "--env-file",
-                    str(env_file),
+                    *compose_command(env_file),
                     "exec",
                     "-T",
                     "kdcube-secrets",
@@ -6342,10 +6334,7 @@ def run_setup(
                         build_services.append("web-ui")
                     subprocess.run(
                         [
-                            "docker",
-                            "compose",
-                            "--env-file",
-                            str(config_dir / ".env"),
+                            *compose_command(config_dir / ".env"),
                             *profile_args,
                             "build",
                             *build_services,
@@ -6420,10 +6409,7 @@ def run_setup(
             )
             use_secrets_service_runtime = runtime_secrets_provider == "secrets-service"
             base_cmd = [
-                "docker",
-                "compose",
-                "--env-file",
-                str(runtime_env),
+                *compose_command(runtime_env),
                 *profile_args,
             ]
             if not use_proxy_login:

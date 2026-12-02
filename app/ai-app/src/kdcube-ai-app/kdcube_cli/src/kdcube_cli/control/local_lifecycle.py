@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 
+from kdcube_cli.compose_project import compose_command
 import json
 import subprocess
 from pathlib import Path
@@ -128,10 +129,7 @@ class LocalLifecycleController:
             installer_mod.generate_runtime_tokens(),
         )
         base_command = [
-            "docker",
-            "compose",
-            "--env-file",
-            str(runtime_env),
+            *compose_command(runtime_env),
         ]
         command = [*base_command, *profile_args, "up", "-d"]
         if request.build:
@@ -216,10 +214,7 @@ class LocalLifecycleController:
         self.ensure_docker_responsive()
         self._check_before_stop()
         command = [
-            "docker",
-            "compose",
-            "--env-file",
-            str(env_file),
+            *compose_command(env_file),
             "--profile",
             PROXYLOGIN_PROFILE,
             "down",
@@ -310,10 +305,7 @@ class LocalLifecycleController:
     def running_services(self) -> Set[str]:
         env_file = self._context.config_dir / ".env"
         command = [
-            "docker",
-            "compose",
-            "--env-file",
-            str(env_file),
+            *compose_command(env_file),
             "ps",
             "--services",
             "--filter",
@@ -421,10 +413,7 @@ class LocalLifecycleController:
         if not docker_dir.exists() or not env_file.exists():
             return set()
         command = [
-            "docker",
-            "compose",
-            "--env-file",
-            str(env_file),
+            *compose_command(env_file),
             "ps",
             "--services",
             "--filter",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from kdcube_cli.compose_project import compose_command
 import argparse
 import os
 import shutil
@@ -99,7 +100,7 @@ def _compose_base(runtime: AuthorityCutoverRuntime) -> list[str]:
             f"Compose environment is missing: {runtime.env_file}\n"
             "Initialize the selected runtime before preparing the authority cutover."
         )
-    return ["docker", "compose", "--env-file", str(runtime.env_file)]
+    return [*compose_command(runtime.env_file)]
 
 
 def _run(

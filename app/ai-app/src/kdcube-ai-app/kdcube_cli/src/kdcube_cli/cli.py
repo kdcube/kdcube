@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 
+from kdcube_cli.compose_project import compose_command
 import argparse
 import asyncio
 import io
@@ -832,7 +833,7 @@ def build_compose_images(
     try:
         _run_compose(
             console,
-            ["docker", "compose", "--env-file", str(env_file), "build", *build_services],
+            [*compose_command(env_file), "build", *build_services],
             cwd=ctx.docker_dir,
         )
         _run_compose(
@@ -1402,10 +1403,7 @@ def _compose_services(docker_dir: Path, env_file: Path) -> set[str]:
         env["COMPOSE_ENV_FILES"] = str(env_file)
         output = _docker_output(
             [
-                "docker",
-                "compose",
-                "--env-file",
-                str(env_file),
+                *compose_command(env_file),
                 "config",
                 "--services",
             ],
@@ -1424,10 +1422,7 @@ def _compose_running_services(docker_dir: Path, env_file: Path, *, strict: bool 
         env["COMPOSE_ENV_FILES"] = str(env_file)
         output = _docker_output(
             [
-                "docker",
-                "compose",
-                "--env-file",
-                str(env_file),
+                *compose_command(env_file),
                 "ps",
                 "--services",
                 "--filter",
@@ -2694,7 +2689,7 @@ def _read_user_props(*, repo_root: Path, workdir: Path, config_dir: Path) -> lis
     The rows travel on stdout and are never printed."""
     env_file = config_dir / ".env"
     ctx = _build_paths_for_repo(repo_root, workdir)
-    command = ["docker", "compose", "--env-file", str(env_file), "exec", "-T", "chat-proc",
+    command = [*compose_command(env_file), "exec", "-T", "chat-proc",
                "python", "-c", _USER_PROPS_EXPORT_SCRIPT, json.dumps(list(EXCLUDED_USER_PROP_PREFIXES))]
     try:
         result = subprocess.run(command, cwd=ctx.docker_dir, env=installer_mod.compose_env(env_file),
@@ -3471,10 +3466,7 @@ def _live_bundle_status(
         ]
     )
     cmd = [
-        "docker",
-        "compose",
-        "--env-file",
-        str(env_main_path),
+        *compose_command(env_main_path),
         "exec",
         "-T",
         "chat-proc",
@@ -3764,10 +3756,7 @@ def _post_local_bundle_control(
         "sys.stdout.write(resp.read().decode('utf-8'))"
     )
     cmd = [
-        "docker",
-        "compose",
-        "--env-file",
-        str(env_main_path),
+        *compose_command(env_main_path),
         "exec",
         "-T",
         "chat-proc",
@@ -7913,7 +7902,7 @@ def main() -> None:
             try:
                 require_compose_source(
                     _repo,
-                    ["docker", "compose", "--env-file", str(_refresh_compose.config_dir / ".env")],
+                    [*compose_command(_refresh_compose.config_dir / ".env")],
                     cwd=_refresh_compose.docker_dir,
                     environment=os.environ,
                     runtime_workdir=_resolved,
@@ -8554,10 +8543,7 @@ def main() -> None:
                 _run_compose(
                     console,
                     [
-                        "docker",
-                        "compose",
-                        "--env-file",
-                        str(runtime_env),
+                        *compose_command(runtime_env),
                         "up",
                         "-d",
                         "--force-recreate",
@@ -8571,10 +8557,7 @@ def main() -> None:
                 _run_compose(
                     console,
                     [
-                        "docker",
-                        "compose",
-                        "--env-file",
-                        str(runtime_env),
+                        *compose_command(runtime_env),
                         "up",
                         "-d",
                         "--force-recreate",
@@ -8606,10 +8589,7 @@ def main() -> None:
                         _run_compose_optional(
                             console,
                             [
-                                "docker",
-                                "compose",
-                                "--env-file",
-                                str(runtime_env),
+                                *compose_command(runtime_env),
                                 "up",
                                 "-d",
                                 "--force-recreate",
@@ -8634,10 +8614,7 @@ def main() -> None:
                 _run_compose_optional(
                     console,
                     [
-                        "docker",
-                        "compose",
-                        "--env-file",
-                        str(runtime_env),
+                        *compose_command(runtime_env),
                         "ps",
                     ],
                     cwd=ctx.docker_dir,
