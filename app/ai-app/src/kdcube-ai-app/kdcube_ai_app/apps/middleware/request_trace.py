@@ -17,14 +17,18 @@ middleware so authentication, admission and rejection logs carry the id too.
 
 An unhandled error would otherwise reach Starlette's server error handler,
 which sits outside every user middleware: its 500 response would carry no
-``X-Request-ID`` and its error log no trace. So this middleware logs the
-error inside the trace and sends the plain 500 itself. When the response
-had already started, it logs and re-raises.
+``X-Request-ID`` and its error log no trace. So this middleware handles it
+inside the trace: it runs the application's own exception handler for that
+error (for example ingress's JSON ``{"detail": "Internal Server Error"}``),
+keeping the response contract, and sends that response with the id; without
+a handler it logs the error and sends Starlette's plain 500. When the
+response had already started, it logs and re-raises.
 """
 from __future__ import annotations
 
+import inspect
 import logging
-from typing import Any, Awaitable, Callable, MutableMapping
+from typing import Any, Awaitable, Callable, MutableMapping, Optional
 
 from kdcube_ai_app.apps.utils.request_trace import (
     REQUEST_ID_HEADER,
@@ -42,6 +46,16 @@ ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
 _HEADER_KEY = REQUEST_ID_HEADER.lower().encode("latin-1")
 
 logger = logging.getLogger("kdcube.request")
+
+
+def _app_exception_handler(scope: Scope, exc: BaseException) -> Optional[Callable[..., Any]]:
+    """The application's registered handler for ``exc`` (most specific class first)."""
+    handlers = getattr(scope.get("app"), "exception_handlers", None) or {}
+    for cls in type(exc).__mro__:
+        handler = handlers.get(cls)
+        if handler is not None:
+            return handler
+    return None
 
 
 def request_id_from_scope(scope: Scope) -> str:
@@ -91,14 +105,30 @@ class RequestTraceMiddleware:
         with bind_trace(request_id=request_id):
             try:
                 await self.app(scope, receive, send_with_request_id)
-            except Exception:
+            except Exception as exc:
+                if response_started:
+                    logger.exception(
+                        "Unhandled error after the response started in %s %s",
+                        scope.get("method", ""),
+                        scope.get("path", ""),
+                    )
+                    raise
+                handler = _app_exception_handler(scope, exc)
+                if handler is not None:
+                    # The application's own contract, in the trace (the
+                    # handler's log lines carry the id too).
+                    from starlette.requests import Request  # noqa: WPS433
+
+                    response = handler(Request(scope, receive), exc)
+                    if inspect.isawaitable(response):
+                        response = await response
+                    await response(scope, receive, send_with_request_id)
+                    return
                 logger.exception(
                     "Unhandled error in %s %s",
                     scope.get("method", ""),
                     scope.get("path", ""),
                 )
-                if response_started:
-                    raise
                 await send_with_request_id({
                     "type": "http.response.start",
                     "status": 500,

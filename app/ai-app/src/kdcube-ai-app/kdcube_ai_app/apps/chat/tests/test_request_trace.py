@@ -392,6 +392,32 @@ def test_unhandled_error_is_logged_in_the_trace_and_the_500_carries_the_id(caplo
     assert errors and errors[-1].request_id == "err-1" and errors[-1].exc_info
 
 
+def test_the_apps_own_exception_handler_keeps_its_contract_and_gains_the_id():
+    from fastapi import FastAPI
+    from fastapi.responses import JSONResponse
+    from starlette.testclient import TestClient
+
+    app = FastAPI()
+    seen: dict = {}
+
+    @app.exception_handler(Exception)
+    async def handler(request, exc):
+        seen["request_id"] = rt.current_request_id()
+        return JSONResponse(status_code=500, content={"detail": "Internal Server Error"})
+
+    @app.get("/explode")
+    async def explode():
+        raise RuntimeError("boom")
+
+    app.add_middleware(RequestTraceMiddleware)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.get("/explode", headers={"X-Request-ID": "contract-1"})
+    assert response.status_code == 500
+    assert response.json() == {"detail": "Internal Server Error"}
+    assert response.headers["x-request-id"] == "contract-1"
+    assert seen["request_id"] == "contract-1"
+
+
 def test_error_after_the_response_started_is_logged_and_reraised(caplog):
     async def half(scope, receive, send):
         await send({"type": "http.response.start", "status": 200, "headers": []})
