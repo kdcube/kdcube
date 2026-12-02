@@ -60,3 +60,26 @@ async def test_a_conversation_without_an_open_deletion_gets_its_token_naming_its
                                                     conversation_id="c1", turn_id="turn-1")
     assert answer == {"ok": True, "turn_token": "tok"} and len(hub_calls) == 1
     assert hub_calls[0]["conversation_epoch"] == 5000
+
+
+@pytest.mark.asyncio
+async def test_a_running_workflow_names_its_conversation_through_its_own_client(hub_calls):
+    """A workflow holds its conversation client as an attribute, not behind get_ctx_client()."""
+    index = _DeletionIndex(epoch=7)
+    workflow = SimpleNamespace(ctx_client=SimpleNamespace(idx=index), conv_idx=index)
+
+    answer = await control.request_agent_turn_token(workflow, agent_id="agent", conversation_id="c1",
+                                                    turn_id="turn-1")
+
+    assert answer == {"ok": True, "turn_token": "tok"}
+    assert index.asked == [("u1", "c1")] and hub_calls[0]["conversation_epoch"] == 7
+
+
+@pytest.mark.asyncio
+async def test_a_workflow_with_only_its_index_is_checked_too(hub_calls):
+    index = _DeletionIndex(deleting=True)
+
+    answer = await control.request_agent_turn_token(SimpleNamespace(conv_idx=index), agent_id="agent",
+                                                    conversation_id="c1", turn_id="turn-1")
+
+    assert answer["error"] == "conversation_deleting" and hub_calls == []
