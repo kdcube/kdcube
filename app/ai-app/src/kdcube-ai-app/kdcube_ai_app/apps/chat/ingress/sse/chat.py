@@ -17,6 +17,7 @@ from typing import Optional, Dict, Any, List, Tuple
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, UploadFile, File, Form
 from fastapi.responses import StreamingResponse
 
+from kdcube_ai_app.apps.utils.request_trace import request_id_or_new
 from kdcube_ai_app.apps.chat.ingress.resolvers import require_auth
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
 from kdcube_ai_app.apps.chat.sdk.util import _iso
@@ -66,7 +67,7 @@ async def _reject_anonymous(
     if session.user_type != UserType.ANONYMOUS:
         return
 
-    svc = ServiceCtx(request_id=str(uuid.uuid4()), user=session.user_id or session.fingerprint)
+    svc = ServiceCtx(request_id=request_id_or_new(), user=session.user_id or session.fingerprint)
     conv = ConversationCtx(
         session_id=session.session_id,
         conversation_id=session.session_id,
@@ -641,7 +642,7 @@ def create_sse_router(
         # )
         # if gw_res.kind != "ok":
         #     mapped = map_gateway_error(gw_res)
-        #     svc = ServiceCtx(request_id=str(uuid.uuid4()), user=session.user_id)
+        #     svc = ServiceCtx(request_id=request_id_or_new(), user=session.user_id)
         #     conv = ConversationCtx(
         #         session_id=session.session_id,
         #         conversation_id=session.session_id,
@@ -814,7 +815,7 @@ def create_sse_router(
         project = client.project if client else settings.PROJECT
         if gw_res.kind != "ok":
             mapped = map_gateway_error(gw_res)
-            svc = ServiceCtx(request_id=str(uuid.uuid4()), user=session.user_id, tenant=tenant, project=project)
+            svc = ServiceCtx(request_id=request_id_or_new(), user=session.user_id, tenant=tenant, project=project)
             conv = ConversationCtx(
                 session_id=session.session_id,
                 conversation_id=session.session_id,

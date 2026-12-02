@@ -206,6 +206,11 @@ async def run_py_code(
         v = base_env.get(k)
         if v is not None:
             child_env[k] = v
+    # The request trace (KDCUBE_TRACE_*: request, user, session, conversation,
+    # turn, task ids) so the executor's log lines join the turn's trace.
+    for k, v in base_env.items():
+        if k.startswith("KDCUBE_TRACE_"):
+            child_env[k] = v
 
     g = globals or {}
 

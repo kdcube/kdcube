@@ -11,6 +11,7 @@ from typing import Optional, Dict, Any, Callable, Mapping
 
 from kdcube_ai_app.apps.chat.emitters import ChatCommunicator
 from kdcube_ai_app.apps.chat.sdk.protocol import ExternalEventPayload
+from kdcube_ai_app.apps.utils.request_trace import bind_trace, current_request_id, new_request_id
 
 # Public: holds the communicator for the *current execution context*
 COMM_CV: ContextVar[object | None] = ContextVar("COMM_CV", default=None)
@@ -196,6 +197,41 @@ def bind_current_bundle_id(bundle_id: str | None):
         BUNDLE_ID_CV.reset(token)
 
 
+def request_trace_fields(request_context: ExternalEventPayload | None) -> Dict[str, Any]:
+    """The request trace carried by a task payload (see ``request_trace``).
+
+    A payload without a request id gets one here: the id already bound to the
+    current context (the ingress request or operation that built it), or a
+    fresh one. It is written back into ``request.request_id`` so a re-queued
+    or forwarded copy of the payload keeps the same id.
+    """
+    if request_context is None:
+        return {}
+    routing = getattr(request_context, "routing", None)
+    actor = getattr(request_context, "actor", None)
+    user = getattr(request_context, "user", None)
+    meta = getattr(request_context, "meta", None)
+    request = getattr(request_context, "request", None)
+    request_id = getattr(request, "request_id", None)
+    if not request_id:
+        request_id = current_request_id() or new_request_id()
+        if request is not None:
+            try:
+                request.request_id = request_id
+            except Exception:
+                pass
+    return {
+        "request_id": request_id,
+        "tenant": getattr(actor, "tenant_id", None),
+        "project": getattr(actor, "project_id", None),
+        "user_id": getattr(user, "user_id", None),
+        "session_id": getattr(routing, "session_id", None),
+        "conversation_id": getattr(routing, "conversation_id", None),
+        "turn_id": getattr(routing, "turn_id", None),
+        "task_id": getattr(meta, "task_id", None),
+    }
+
+
 @contextmanager
 def bind_current_request_context(
     request_context: ExternalEventPayload | None,
@@ -207,6 +243,7 @@ def bind_current_request_context(
     """
     Bind request-local execution context for the lifetime of one invocation.
     ContextVar binding is task-local and survives across awaits within that task.
+    It also binds the request trace carried by the payload (``request_trace``).
     """
     req_token = REQUEST_CONTEXT_CV.set(request_context)
     comm_token = None
@@ -229,7 +266,11 @@ def bind_current_request_context(
             dict(resolved_bundle_call_context or {}) if isinstance(resolved_bundle_call_context, Mapping) else {}
         )
     try:
-        yield request_context
+        # The request trace (request id, user, session, conversation, turn,
+        # task) follows the payload, so log lines, outgoing calls and the
+        # sandbox see the same ids as the request that queued this work.
+        with bind_trace(**request_trace_fields(request_context)):
+            yield request_context
     finally:
         if bundle_call_token is not None:
             BUNDLE_CALL_CONTEXT_CV.reset(bundle_call_token)

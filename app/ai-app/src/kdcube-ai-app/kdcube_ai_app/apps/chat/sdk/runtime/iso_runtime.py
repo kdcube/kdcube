@@ -18,6 +18,7 @@ import ctypes
 import keyword
 from typing import Dict, Any, List, Tuple, Optional, Literal, Mapping
 
+from kdcube_ai_app.apps.utils.request_trace import trace_env
 from kdcube_ai_app.apps.chat.ids import new_exec_id
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
 from kdcube_ai_app.apps.chat.sdk.runtime.exec_runtime_config import resolve_exec_runtime_profile
@@ -700,6 +701,9 @@ async def _run_subprocess(entry_path: pathlib.Path, *,
     # Use chat's GID so executor-created files are group-writable by appuser (UID/GID 1000)
     EXECUTOR_GID = int(os.environ.get("EXECUTOR_GID", "1000"))
     _ensure_subprocess_temp_env(env, outdir=outdir)
+    # Carry the request trace into the child (bound there by configure_logging).
+    for _trace_key, _trace_value in trace_env().items():
+        env.setdefault(_trace_key, _trace_value)
     max_file_bytes = _exec_limit_bytes(env, "EXEC_MAX_FILE_BYTES", default=_DEFAULT_EXEC_MAX_FILE_BYTES)
     max_exec_workspace_delta_bytes = _exec_limit_bytes(
         env,
