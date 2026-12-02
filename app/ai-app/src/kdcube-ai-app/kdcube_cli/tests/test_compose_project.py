@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import json
 from pathlib import Path
 
 import pytest
@@ -73,17 +74,28 @@ def test_a_runtime_without_a_record_keeps_the_name_compose_gave_it(tmp_path, tex
     assert command == ["docker", "compose", "-p", expected, "--env-file", str(env_file), "ps"]
 
 
-def test_recording_an_existing_runtimes_name_keeps_it_and_changes_nothing_else(tmp_path):
+def test_recording_an_existing_runtimes_name_writes_install_meta_and_never_env(tmp_path):
+    """Services that load the whole config/.env (postgres-db, redis, kdcube-secrets) would be recreated by a new
+    line there, so an existing runtime's name goes into install-meta.json."""
     env_file = _env(tmp_path, "KDCUBE_COMPOSE_MODE=custom-ui-managed-infra\nKDCUBE_UI_PORT=80\n")
+    meta = env_file.parent / "install-meta.json"
+    meta.write_text(json.dumps({"install_mode": "upstream", "tenant": "t"}), encoding="utf-8")
+    env_before = env_file.read_bytes()
     assert cp.record_project(env_file) == "custom-ui-managed-infra"
-    values = cp.read_env_values(env_file, ("KDCUBE_COMPOSE_PROJECT", "KDCUBE_UI_PORT", "KDCUBE_COMPOSE_MODE"))
-    assert values == {"KDCUBE_COMPOSE_PROJECT": "custom-ui-managed-infra", "KDCUBE_UI_PORT": "80",
-                      "KDCUBE_COMPOSE_MODE": "custom-ui-managed-infra"}
+    assert env_file.read_bytes() == env_before
+    assert json.loads(meta.read_text()) == {"install_mode": "upstream", "tenant": "t",
+                                            "compose_project": "custom-ui-managed-infra"}
     # A later change of compose mode does not silently rename the recorded project.
-    env_file.write_text(env_file.read_text().replace("custom-ui-managed-infra\nKDCUBE_UI", "all-in-one\nKDCUBE_UI"))
+    env_file.write_text("KDCUBE_COMPOSE_MODE=all-in-one\nKDCUBE_UI_PORT=80\n", encoding="utf-8")
+    assert cp.compose_project(env_file) == "custom-ui-managed-infra"
     assert cp.record_project(env_file) == "custom-ui-managed-infra"
-    assert cp.instance_name(env_file) == ""
-    assert cp.image_tag(env_file) == "latest"
+    assert cp.instance_name(env_file) == "" and cp.image_tag(env_file) == "latest"
+
+
+def test_without_install_meta_nothing_is_written_and_the_mode_decides(tmp_path):
+    env_file = _env(tmp_path, "KDCUBE_COMPOSE_MODE=all-in-one\n")
+    assert cp.record_project(env_file) == "all_in_one_kdcube"
+    assert sorted(path.name for path in env_file.parent.iterdir()) == [".env"]
 
 
 def test_an_overlay_written_from_the_env_carries_the_same_project(tmp_path):

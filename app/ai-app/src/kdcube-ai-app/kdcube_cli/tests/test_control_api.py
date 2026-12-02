@@ -908,15 +908,24 @@ def test_a_legacy_start_records_its_current_compose_project_and_keeps_the_host_l
     their names), now recorded and passed explicitly; it still takes the host-wide lock."""
     repo, workdir = _make_runtime(tmp_path)
     env_file = workdir / "config" / ".env"
-    assert "KDCUBE_COMPOSE_PROJECT" not in env_file.read_text()
+    meta = workdir / "config" / "install-meta.json"
     host_lock = tmp_path / "home" / "cli-lock.json"
     runner = FakeRunner()
     target = LocalDeploymentTarget(DeploymentTargetRef.local(workdir), repo_root=repo, runner=runner,
                                    lock_file=host_lock)
+    # A runtime that has run before (start fills in what it needs once), and has no recorded project: the
+    # state of every runtime before this change.
+    target.start()
+    meta.write_text(json.dumps({"install_mode": "upstream"}))
+    env_before = env_file.read_bytes()
+    runner.calls.clear()
 
     target.start()
 
-    assert "KDCUBE_COMPOSE_PROJECT=all_in_one_kdcube" in env_file.read_text()
+    # config/.env stays byte-identical: postgres-db, redis and kdcube-secrets load it whole, so a new line there
+    # would recreate their containers on the first start after the upgrade (live proof on a legacy runtime).
+    assert env_file.read_bytes() == env_before
+    assert json.loads(meta.read_text())["compose_project"] == "all_in_one_kdcube"
     compose_calls = [call["command"] for call in runner.calls if call["command"][:2] == ("docker", "compose")]
     assert compose_calls and all(command[2:4] == ("-p", "all_in_one_kdcube") for command in compose_calls)
     assert json.loads(host_lock.read_text())["compose_project"] == "all_in_one_kdcube"

@@ -2169,16 +2169,23 @@ Format:
 Every `docker compose` command the CLI runs passes `-p <project>`. The project
 is read from the runtime's `config/.env`:
 
-- `KDCUBE_COMPOSE_PROJECT`, when recorded. An instance records
-  `kdcube-<name>` at provision.
-- Otherwise the name Compose has always given the runtime, from its compose
-  directory: `custom-ui-managed-infra` when `KDCUBE_COMPOSE_MODE` selects that
-  mode, else `all_in_one_kdcube`.
+1. `KDCUBE_COMPOSE_PROJECT` in that env file. An instance records
+   `kdcube-<name>` in its `config/.env` at provision, before its first start.
+2. `compose_project` in `config/install-meta.json`.
+3. Otherwise the name Compose has always given the runtime, from its compose
+   directory: `custom-ui-managed-infra` when `KDCUBE_COMPOSE_MODE` selects that
+   mode, else `all_in_one_kdcube`.
 
-The first `kdcube start` of an existing runtime records that name as
-`KDCUBE_COMPOSE_PROJECT`, and writes nothing else. Its containers keep their
-names and are not recreated. A later change of `KDCUBE_COMPOSE_MODE` no longer
-renames the project silently.
+The first `kdcube start` of an existing runtime records that name in
+`install-meta.json` and changes nothing else; `config/.env` stays
+byte-identical. Its containers keep their names, and no container is recreated
+beyond what every start recreates. A later change of `KDCUBE_COMPOSE_MODE` no
+longer renames the project silently.
+
+**A line added to `config/.env` recreates every service that loads the whole
+env file** (`postgres-db`, `redis` and `kdcube-secrets` in the all-in-one stack
+load it as their environment). So the CLI never adds its own records to an
+existing runtime's `config/.env`.
 
 An instance also records `KDCUBE_INSTANCE` and `KDCUBE_IMAGE_TAG`. The images
 the platform builds are named `<image>:${KDCUBE_IMAGE_TAG:-latest}`, so a runtime

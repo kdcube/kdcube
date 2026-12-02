@@ -27,7 +27,7 @@ from rich.prompt import Prompt
 from rich.table import Table
 from rich.text import Text
 
-from kdcube_cli.compose_project import compose_command, image_tag
+from kdcube_cli.compose_project import compose_command, compose_project, image_tag
 from kdcube_cli.compose_profiles import (
     PROXYLOGIN_PROFILE,
     PROXYLOGIN_SERVICE,
@@ -2707,6 +2707,9 @@ def write_env_overlay(base_env: Path, overrides: Dict[str, str]) -> Path:
         remove_env_key(env, key)
     for key, value in {**overrides, **runtime, **_default_runtime_scope_overrides(assembly, overrides)}.items():
         update_env_value(env, key, value)
+    # The overlay is Compose's --env-file only (never a service's env_file), so it can carry the project name an
+    # existing runtime recorded in install-meta.json without changing any container's environment.
+    update_env_value(env, "KDCUBE_COMPOSE_PROJECT", compose_project(base_env))
     fd, tmp_path = tempfile.mkstemp(prefix="kdcube-env-", suffix=".env")
     os.close(fd)
     env.path = Path(tmp_path)
@@ -6192,6 +6195,13 @@ def run_setup(
             "workspace_root": str(base_workdir),
             "runtime_workdir": str(workdir),
         }
+        # Keep the compose project name an earlier start recorded (compose_project.record_project).
+        try:
+            previous = json.loads((config_dir / "install-meta.json").read_text())
+        except (OSError, ValueError):
+            previous = {}
+        if isinstance(previous, dict) and previous.get("compose_project"):
+            meta["compose_project"] = previous["compose_project"]
         (config_dir / "install-meta.json").write_text(json.dumps(meta, indent=2))
     except Exception:
         pass

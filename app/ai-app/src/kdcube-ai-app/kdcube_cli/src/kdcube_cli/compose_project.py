@@ -8,11 +8,13 @@ always carries ``-p <project>`` (a test asserts that no other module spells ``do
 
 Where the project name comes from, read from the runtime's ``config/.env`` (or an overlay written from it):
 
-- ``KDCUBE_COMPOSE_PROJECT``: the recorded name. An instance records ``kdcube-<instance name>`` when it is
-  provisioned. An existing runtime records its current name the first time ``init``, ``start`` or ``refresh``
-  runs, so its containers keep their names (they are not recreated).
-- otherwise the name Compose gave the runtime so far: ``custom-ui-managed-infra`` when ``KDCUBE_COMPOSE_MODE``
-  selects that mode, else ``all_in_one_kdcube``.
+1. ``KDCUBE_COMPOSE_PROJECT`` in the env file. An instance records ``kdcube-<instance name>`` there when it is
+   provisioned, before its first start; the token overlay ``start`` writes carries the resolved name too.
+2. ``compose_project`` in ``install-meta.json`` beside it. An existing runtime records its current name there on
+   its first ``start``. Never in ``.env``: ``postgres-db``, ``redis`` and ``kdcube-secrets`` load the whole
+   ``config/.env`` as their environment, so a new line there would recreate them.
+3. otherwise the name Compose gave the runtime so far: ``custom-ui-managed-infra`` when ``KDCUBE_COMPOSE_MODE``
+   selects that mode, else ``all_in_one_kdcube``.
 
 An instance also records ``KDCUBE_INSTANCE`` (its name) and ``KDCUBE_IMAGE_TAG`` (its platform source identity,
 so instances on one source share images and instances on different sources never overwrite each other's). An
@@ -23,6 +25,8 @@ These keys are the CLI's own host-side records, not platform configuration: no s
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import re
 from pathlib import Path
 from typing import Mapping, Optional, Sequence
@@ -38,6 +42,8 @@ LEGACY_PROJECTS = (LEGACY_ALL_IN_ONE_PROJECT, LEGACY_CUSTOM_UI_PROJECT)
 LEGACY_IMAGE_TAG = "latest"
 INSTANCE_PROJECT_PREFIX = "kdcube-"
 INSTANCE_LOCK_FILENAME = "cli-lock.json"
+INSTALL_META_FILENAME = "install-meta.json"
+INSTALL_META_KEY = "compose_project"
 
 # Docker Compose project names: lowercase letters, digits, dashes and underscores, starting with a letter or digit.
 _PROJECT_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
@@ -84,8 +90,20 @@ def validate_project_name(name: str) -> str:
     return value
 
 
-def project_for_env(values: Mapping[str, str]) -> str:
-    recorded = str(values.get(PROJECT_KEY) or "").strip()
+def _install_meta(env_file: Path) -> Path:
+    return Path(env_file).parent / INSTALL_META_FILENAME
+
+
+def _meta_project(env_file: Path) -> str:
+    try:
+        meta = json.loads(_install_meta(env_file).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    return str(meta.get(INSTALL_META_KEY) or "").strip() if isinstance(meta, dict) else ""
+
+
+def project_for_env(values: Mapping[str, str], recorded_in_meta: str = "") -> str:
+    recorded = str(values.get(PROJECT_KEY) or "").strip() or str(recorded_in_meta or "").strip()
     if recorded:
         return validate_project_name(recorded)
     return legacy_project_name(values.get(COMPOSE_MODE_KEY))
@@ -93,7 +111,7 @@ def project_for_env(values: Mapping[str, str]) -> str:
 
 def compose_project(env_file: Path) -> str:
     """The compose project of the runtime whose ``.env`` (or overlay of it) is ``env_file``."""
-    return project_for_env(read_env_values(env_file, (PROJECT_KEY, COMPOSE_MODE_KEY)))
+    return project_for_env(read_env_values(env_file, (PROJECT_KEY, COMPOSE_MODE_KEY)), _meta_project(env_file))
 
 
 def instance_name(env_file: Path) -> str:
@@ -148,17 +166,26 @@ def lock_file_for(env_file: Path, workdir: Path, default: Path) -> Path:
 
 
 def record_project(env_file: Path) -> str:
-    """Record the runtime's current compose project name in its ``.env`` when it has none yet (an existing
-    runtime: the name Compose already uses, so no container changes), and return the name."""
-    from . import installer as installer_mod
-
+    """Record an existing runtime's current compose project name (the one Compose already uses) in its
+    ``install-meta.json`` when nothing records one yet, and return the name. ``.env`` is never written: some
+    services load it whole, and a changed environment would recreate their containers."""
     path = Path(env_file)
     values = read_env_values(path, (PROJECT_KEY, COMPOSE_MODE_KEY))
-    name = project_for_env(values)
-    if not str(values.get(PROJECT_KEY) or "").strip() and path.exists():
-        env = installer_mod.load_env_file(path)
-        installer_mod.update_env_value(env, PROJECT_KEY, name)
-        installer_mod.save_env_file(env)
+    in_meta = _meta_project(path)
+    name = project_for_env(values, in_meta)
+    meta_path = _install_meta(path)
+    if str(values.get(PROJECT_KEY) or "").strip() or in_meta or not meta_path.exists():
+        return name
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return name
+    if not isinstance(meta, dict):
+        return name
+    meta[INSTALL_META_KEY] = name
+    temporary = meta_path.with_name(f".{meta_path.name}.tmp")
+    temporary.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    os.replace(temporary, meta_path)
     return name
 
 
