@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 
-from kdcube_cli.compose_project import compose_command
+from kdcube_cli.compose_project import compose_command, image_tag
 import os
 import posixpath
 import re
@@ -106,6 +106,10 @@ class PathsContext:
 # service still listens where compose maps (an instance from a port base sets it).
 SERVICE_PORTS = (("CHAT_APP_PORT", "ingress", "8010"), ("CHAT_PROCESSOR_PORT", "proc", "8020"),
                  ("METRICS_PORT", "metrics", "8090"))
+# Host ports of the all-in-one infrastructure services. Compose binds them as "<address>:${KEY:-default}:<container
+# port>", so only the host side moves: a runtime whose assembly names none of these keys renders today's ports.
+INFRA_HOST_PORTS = (("KDCUBE_POSTGRES_HOST_PORT", "postgres", "5432"), ("KDCUBE_REDIS_HOST_PORT", "redis", "6379"),
+                    ("KDCUBE_CLAMAV_HOST_PORT", "clamav", "3310"), ("KDCUBE_PGADMIN_HOST_PORT", "pgadmin", "5050"))
 
 
 def apply_service_host_ports(env_main: "EnvFile", ports_block: Dict[str, Any]) -> None:
@@ -125,6 +129,18 @@ def apply_service_host_ports(env_main: "EnvFile", ports_block: Dict[str, Any]) -
             update_env_value(env_main, env_key, default_val)
             current = default_val
         ports_block[source] = str(current)
+
+
+def apply_infra_host_ports(env_main: "EnvFile", ports_block: Dict[str, Any]) -> None:
+    """Write the infrastructure host ports into config/.env (read by Compose only) from assembly ``ports.postgres``,
+    ``ports.redis``, ``ports.clamav`` and ``ports.pgadmin``. A key the assembly does not name is removed from
+    ``.env``, so Compose falls back to the port it always used."""
+    for env_key, port_key, _default_val in INFRA_HOST_PORTS:
+        value = ports_block.get(port_key)
+        if value is not None and not is_placeholder(str(value)):
+            update_env_value(env_main, env_key, str(value).strip())
+        else:
+            remove_env_key(env_main, env_key)
 
 
 def is_placeholder(value: Optional[str]) -> bool:
@@ -5055,6 +5071,7 @@ def gather_configuration(
         ports_block[port_key] = str(current_env)
 
     apply_service_host_ports(env_main, ports_block)
+    apply_infra_host_ports(env_main, ports_block)
     ui_port_current = env_main.entries.get("KDCUBE_UI_PORT", (None, None))[1]
     ui_port_from_assembly = ports_block.get("ui")
     if descriptor_workspace_mode and ui_port_from_assembly is not None and not is_placeholder(str(ui_port_from_assembly)):
@@ -6260,7 +6277,8 @@ def run_setup(
                         check=True,
                     )
                     subprocess.run(
-                        ["docker", "tag", f"{docker_namespace}/{image}:{tag}", f"{image}:latest"],
+                        ["docker", "tag", f"{docker_namespace}/{image}:{tag}",
+                         f"{image}:{image_tag(config_dir / '.env')}"],
                         check=True,
                     )
             except FileNotFoundError:
@@ -6296,7 +6314,7 @@ def run_setup(
                         ),
                         services=release_services,
                         profile_args=profile_args,
-                        extra_images={"py-code-exec": "py-code-exec:latest"},
+                        extra_images={"py-code-exec": f"py-code-exec:{image_tag(config_dir / '.env')}"},
                     )
                 except DeploymentProvenanceError as exc:
                     raise SystemExit(
@@ -6350,7 +6368,8 @@ def run_setup(
                     console.print("[red]Docker compose build failed. Check the output and retry.[/red]")
                 try:
                     subprocess.run(
-                        ["docker", "build", "-t", "py-code-exec:latest", "-f", "Dockerfile_Exec", "../../.."],
+                        ["docker", "build", "-t", f"py-code-exec:{image_tag(config_dir / '.env')}",
+                         "-f", "Dockerfile_Exec", "../../.."],
                         cwd=ctx.docker_dir,
                         check=True,
                     )
@@ -6373,7 +6392,7 @@ def run_setup(
                             repo_root=repo_root,
                             services=build_services,
                             profile_args=profile_args,
-                            extra_images={"py-code-exec": "py-code-exec:latest"},
+                            extra_images={"py-code-exec": f"py-code-exec:{image_tag(config_dir / '.env')}"},
                         )
                     except DeploymentProvenanceError as exc:
                         raise SystemExit(

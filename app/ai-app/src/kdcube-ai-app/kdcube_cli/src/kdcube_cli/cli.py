@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 
-from kdcube_cli.compose_project import compose_command, lock_file_for
+from kdcube_cli.compose_project import compose_command, image_tag, lock_file_for
 import argparse
 import asyncio
 import io
@@ -850,7 +850,8 @@ def build_compose_images(
         )
         _run_compose(
             console,
-            ["docker", "build", "--progress=plain", "-t", "py-code-exec:latest", "-f", "Dockerfile_Exec", "../../.."],
+            ["docker", "build", "--progress=plain", "-t", f"py-code-exec:{image_tag(env_file)}", "-f", "Dockerfile_Exec",
+             "../../.."],
             cwd=ctx.docker_dir,
         )
         try:
@@ -860,7 +861,7 @@ def build_compose_images(
                 env_file=env_file,
                 repo_root=repo_root,
                 services=build_services,
-                extra_images={"py-code-exec": "py-code-exec:latest"},
+                extra_images={"py-code-exec": f"py-code-exec:{image_tag(env_file)}"},
                 # proxylogin sits behind its compose profile: without it,
                 # `compose config` leaves the service out and the receipt
                 # finds no image reference for a service it just built.

@@ -9,7 +9,7 @@ services:
   postgres-setup:
     user: "${KDCUBE_RUN_UID:-1000}:${KDCUBE_RUN_GID:-1000}"  # W53: the host uid on Linux hosts whose user is not 1000
     logging: *kdcube-logging
-    image: kdcube-postgres-setup:latest
+    image: kdcube-postgres-setup:${KDCUBE_IMAGE_TAG:-latest}
     build:
       context: ../../..
       dockerfile: deployment/docker/custom-ui-managed-infra/Dockerfile_PostgresSetup
@@ -45,11 +45,11 @@ services:
     volumes:
       - ${KDCUBE_DATA_DIR:-./data}/clamav:/var/lib/clamav
     ports:
-      - "127.0.0.1:3310:3310"
+      - "127.0.0.1:${KDCUBE_CLAMAV_HOST_PORT:-3310}:3310"
 
   kdcube-secrets:
     logging: *kdcube-logging
-    image: kdcube-secrets:latest
+    image: kdcube-secrets:${KDCUBE_IMAGE_TAG:-latest}
     build:
       context: ../../..
       dockerfile: deployment/docker/all_in_one_kdcube/Dockerfile_Secrets
@@ -108,7 +108,7 @@ services:
   chat-ingress:
     user: "${KDCUBE_RUN_UID:-1000}:${KDCUBE_RUN_GID:-1000}"  # W53: the host uid on Linux hosts whose user is not 1000
     logging: *kdcube-logging
-    image: kdcube-chat-ingress:latest
+    image: kdcube-chat-ingress:${KDCUBE_IMAGE_TAG:-latest}
     build:
       context: ../../..
       dockerfile: deployment/docker/custom-ui-managed-infra/Dockerfile_Ingress
@@ -157,7 +157,7 @@ services:
 
   chat-proc:
     logging: *kdcube-logging
-    image: kdcube-chat-proc:latest
+    image: kdcube-chat-proc:${KDCUBE_IMAGE_TAG:-latest}
     build:
       context: ../../..
       dockerfile: deployment/docker/custom-ui-managed-infra/Dockerfile_Chatproc
@@ -230,7 +230,7 @@ services:
   metrics:
     user: "${KDCUBE_RUN_UID:-1000}:${KDCUBE_RUN_GID:-1000}"  # W53: the host uid on Linux hosts whose user is not 1000
     logging: *kdcube-logging
-    image: kdcube-metrics:latest
+    image: kdcube-metrics:${KDCUBE_IMAGE_TAG:-latest}
     build:
       context: ../../..
       dockerfile: deployment/docker/custom-ui-managed-infra/Dockerfile_Metricservice
@@ -256,7 +256,7 @@ services:
 
   web-ui:
     logging: *kdcube-logging
-    image: ${KDCUBE_UI_IMAGE:-kdcube-web-ui:latest}
+    image: ${KDCUBE_UI_IMAGE:-kdcube-web-ui:${KDCUBE_IMAGE_TAG:-latest}}
     build:
       context: ${UI_BUILD_CONTEXT}
       dockerfile: ${UI_DOCKERFILE_PATH}
@@ -279,7 +279,7 @@ services:
     logging: *kdcube-logging
     profiles:
       - proxylogin
-    image: proxylogin:latest
+    image: proxylogin:${KDCUBE_IMAGE_TAG:-latest}
     build:
       no_cache: true
       context: ../../..
@@ -297,7 +297,7 @@ services:
 
   web-proxy:
     logging: *kdcube-logging
-    image: kdcube-web-proxy:latest
+    image: kdcube-web-proxy:${KDCUBE_IMAGE_TAG:-latest}
     build:
       context: ${PROXY_BUILD_CONTEXT}
       dockerfile: ${PROXY_DOCKERFILE_PATH}
