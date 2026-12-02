@@ -1058,18 +1058,19 @@ try:
                 _runtime_handler = _h
             _root.removeHandler(_h)
         _fmt = os.environ.get("LOG_FORMAT", "%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+        # Every handler installed here carries the request-trace fields, so a
+        # LOG_FORMAT that names them (%(request_id)s, %(trace_segment)s, ...)
+        # formats instead of raising on every record of the program's output.
+        try:
+            from kdcube_ai_app.apps.utils.logging_config import BundleContextFilter as _TraceFilter
+        except Exception:
+            _TraceFilter = None
         if _user_log_mode == "include_logging":
             _user_handler = _logging.StreamHandler(sys.stdout)
             _user_handler.setLevel(_root.level)
             _user_handler.setFormatter(_logging.Formatter(_fmt))
-            # The request-trace fields, so a LOG_FORMAT that names them
-            # (%(request_id)s, %(trace_segment)s, ...) formats instead of
-            # raising on every record of the program's output.
-            try:
-                from kdcube_ai_app.apps.utils.logging_config import BundleContextFilter as _TraceFilter
+            if _TraceFilter is not None:
                 _user_handler.addFilter(_TraceFilter())
-            except Exception:
-                pass
             _root.addHandler(_user_handler)
         elif _runtime_handler:
             _root.addHandler(_runtime_handler)
@@ -1091,11 +1092,8 @@ try:
         _user_logger_handler = _logging.StreamHandler(sys.stdout)
         _user_logger_handler.setLevel(_root.level)
         _user_logger_handler.setFormatter(_logging.Formatter(_fmt))
-        user_logger.addHandler(_user_logger_handler)
-        user_logger.propagate = False
-        _user_logger_handler = _logging.StreamHandler(sys.stdout)
-        _user_logger_handler.setLevel(_root.level)
-        _user_logger_handler.setFormatter(_logging.Formatter(_fmt))
+        if _TraceFilter is not None:
+            _user_logger_handler.addFilter(_TraceFilter())
         user_logger.addHandler(_user_logger_handler)
     except Exception:
         pass
@@ -2051,18 +2049,19 @@ try:
                 _runtime_handler = _h
             _root.removeHandler(_h)
         _fmt = os.environ.get("LOG_FORMAT", "%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+        # Every handler installed here carries the request-trace fields, so a
+        # LOG_FORMAT that names them (%(request_id)s, %(trace_segment)s, ...)
+        # formats instead of raising on every record of the program's output.
+        try:
+            from kdcube_ai_app.apps.utils.logging_config import BundleContextFilter as _TraceFilter
+        except Exception:
+            _TraceFilter = None
         if _user_log_mode == "include_logging":
             _user_handler = _logging.StreamHandler(sys.stdout)
             _user_handler.setLevel(_root.level)
             _user_handler.setFormatter(_logging.Formatter(_fmt))
-            # The request-trace fields, so a LOG_FORMAT that names them
-            # (%(request_id)s, %(trace_segment)s, ...) formats instead of
-            # raising on every record of the program's output.
-            try:
-                from kdcube_ai_app.apps.utils.logging_config import BundleContextFilter as _TraceFilter
+            if _TraceFilter is not None:
                 _user_handler.addFilter(_TraceFilter())
-            except Exception:
-                pass
             _root.addHandler(_user_handler)
         elif _runtime_handler:
             _root.addHandler(_runtime_handler)
@@ -2084,6 +2083,8 @@ try:
         _user_logger_handler = _logging.StreamHandler(sys.stdout)
         _user_logger_handler.setLevel(_root.level)
         _user_logger_handler.setFormatter(_logging.Formatter(_fmt))
+        if _TraceFilter is not None:
+            _user_logger_handler.addFilter(_TraceFilter())
         user_logger.addHandler(_user_logger_handler)
         user_logger.propagate = False
     except Exception:
