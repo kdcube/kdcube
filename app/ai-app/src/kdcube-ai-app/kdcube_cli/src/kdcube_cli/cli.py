@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 
-from kdcube_cli.compose_project import compose_command
+from kdcube_cli.compose_project import compose_command, lock_file_for
 import argparse
 import asyncio
 import io
@@ -155,6 +155,18 @@ DEFAULT_DIR = Path.home() / ".kdcube" / "kdcube-ai-app"
 DEFAULT_WORKDIR = Path.home() / ".kdcube" / "kdcube-runtime"
 DEFAULT_DEFAULTS_FILE = Path.home() / ".kdcube" / "cli-defaults.json"
 CLI_LOCK_FILE = Path.home() / ".kdcube" / "cli-lock.json"
+
+
+def _cli_lock_path(workdir: Path | None = None) -> Path:
+    """The CLI lock of the runtime at ``workdir``: an instance's own lock beside its workdir, else the host-wide
+    lock that every other runtime shares (compose_project.lock_file_for)."""
+    if workdir is None:
+        return CLI_LOCK_FILE
+    try:
+        resolved = Path(workdir).expanduser().resolve()
+    except OSError:
+        return CLI_LOCK_FILE
+    return lock_file_for(resolved / "config" / ".env", resolved, CLI_LOCK_FILE)
 DEFAULT_REPO_DIRNAME = "repo"
 DOCKER_STATUS_TIMEOUT_SECONDS = 20
 DOCKER_CLEAN_TIMEOUT_SECONDS = 120
@@ -394,7 +406,7 @@ def stop_compose_stack(
     target = LocalDeploymentTarget(
         DeploymentTargetRef.local(workdir),
         repo_root=repo_root,
-        lock_file=CLI_LOCK_FILE,
+        lock_file=_cli_lock_path(workdir),
         stream_process_output=True,
     )
     try:
@@ -422,7 +434,7 @@ def start_compose_stack(
     target = LocalDeploymentTarget(
         DeploymentTargetRef.local(workdir),
         repo_root=repo_root,
-        lock_file=CLI_LOCK_FILE,
+        lock_file=_cli_lock_path(workdir),
         stream_process_output=True,
     )
     if maintain:
@@ -1504,7 +1516,7 @@ def _collect_runtime_info(*, repo_root: Path, workdir: Path) -> dict[str, object
     target = LocalDeploymentTarget(
         DeploymentTargetRef.local(workdir),
         repo_root=repo_root,
-        lock_file=CLI_LOCK_FILE,
+        lock_file=_cli_lock_path(workdir),
     )
     try:
         status = target.status(probe_runtime=False)
@@ -5379,9 +5391,9 @@ def _aws_sm_config_export(
     )
 
 
-def _read_cli_lock() -> dict | None:
+def _read_cli_lock(workdir: Path | None = None) -> dict | None:
     try:
-        return json.loads(CLI_LOCK_FILE.read_text())
+        return json.loads(_cli_lock_path(workdir).read_text())
     except (FileNotFoundError, json.JSONDecodeError):
         return None
 
@@ -5394,8 +5406,9 @@ def _write_cli_lock(
     docker_dir: Path,
     env_file: Path,
 ) -> None:
-    CLI_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
-    CLI_LOCK_FILE.write_text(
+    lock_path = _cli_lock_path(workdir)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.write_text(
         json.dumps(
             {
                 "tenant": tenant,
@@ -5409,9 +5422,9 @@ def _write_cli_lock(
     )
 
 
-def _clear_cli_lock() -> None:
+def _clear_cli_lock(workdir: Path | None = None) -> None:
     try:
-        CLI_LOCK_FILE.unlink()
+        _cli_lock_path(workdir).unlink()
     except FileNotFoundError:
         pass
 
@@ -5468,7 +5481,7 @@ def _check_before_start(
     workdir: Path | None = None,
 ) -> None:
     """Raise SystemExit if a different deployment is already running. Clear stale locks silently."""
-    lock = _read_cli_lock()
+    lock = _read_cli_lock(workdir)
     if lock is None:
         return
     lock_tenant = str(lock.get("tenant", "")).strip()
@@ -5486,7 +5499,7 @@ def _check_before_start(
             f"Stop it first, then retry:\n"
             f"  kdcube stop --workdir {lock.get('workdir', '<workdir>')}"
         )
-    _clear_cli_lock()
+    _clear_cli_lock(workdir)
 
 
 def _check_before_stop(workdir: Path, env_file: Path, docker_dir: Path) -> None:
@@ -5504,7 +5517,7 @@ def _check_before_stop(workdir: Path, env_file: Path, docker_dir: Path) -> None:
         )
 
     target_tenant, target_project = _parse_workdir_namespace(workdir)
-    lock = _read_cli_lock()
+    lock = _read_cli_lock(workdir)
     if lock is not None:
         lock_tenant = str(lock.get("tenant", "")).strip()
         lock_project = str(lock.get("project", "")).strip()
@@ -7928,7 +7941,7 @@ def main() -> None:
             except SystemExit as _stop_exit:
                 _stop_msg = str(_stop_exit)
                 if "Deployment is not running" in _stop_msg:
-                    _clear_cli_lock()
+                    _clear_cli_lock(_resolved)
                     console.print(
                         f"[dim]Refresh: deployment was already stopped; continuing. Workdir: {_resolved}[/dim]"
                     )
@@ -8263,7 +8276,7 @@ def main() -> None:
                     project=_init_preset_project or _init_project,
                 ),
                 repo_root=_init_repo,
-                lock_file=CLI_LOCK_FILE,
+                lock_file=_cli_lock_path(_init_resolved),
             )
             try:
                 _init_target.initialize(

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 
-from kdcube_cli.compose_project import compose_command
+from kdcube_cli.compose_project import compose_command, compose_project, record_project
 import json
 import subprocess
 from pathlib import Path
@@ -122,6 +122,9 @@ class LocalLifecycleController:
                     message=vault_state.describe(),
                 )
             )
+        # An existing runtime records the compose project name it already runs as, once (W45 decision D3), so the
+        # name stays fixed even if its compose mode changes later; its containers keep their names.
+        record_project(env_file)
         env_main = installer_mod.load_env_file(env_file)
         installer_mod.ensure_compose_log_dirs(logs_dir(env_main, self._context.workdir))
         runtime_env = installer_mod.write_env_overlay(
@@ -391,6 +394,7 @@ class LocalLifecycleController:
                     "workdir": str(self._context.workdir),
                     "docker_dir": str(self._context.docker_dir),
                     "env_file": str(env_file),
+                    "compose_project": compose_project(env_file),
                 },
                 indent=2,
             )
@@ -413,7 +417,7 @@ class LocalLifecycleController:
         if not docker_dir.exists() or not env_file.exists():
             return set()
         command = [
-            *compose_command(env_file),
+            *compose_command(env_file, project=str(lock.get("compose_project") or "") or None),
             "ps",
             "--services",
             "--filter",
