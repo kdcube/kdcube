@@ -39,6 +39,7 @@ class FakeRedis:
     def __init__(self):
         self.values: dict[str, str] = {}
         self.sets: dict[str, set[str]] = {}
+        self.ttls: dict[str, int] = {}
         self.run_id = "test-redis-run"
 
     async def info(self, section):
@@ -53,10 +54,11 @@ class FakeRedis:
         return self.values.get(key)
 
     async def set(self, key, value, nx=False, ex=None):
-        del ex
         if nx and key in self.values:
             return False
         self.values[key] = str(value)
+        if ex is not None:
+            self.ttls[key] = int(ex)
         return True
 
     async def setex(self, key, ttl, value):

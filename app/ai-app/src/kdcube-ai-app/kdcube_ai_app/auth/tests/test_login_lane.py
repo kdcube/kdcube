@@ -30,7 +30,6 @@ from kdcube_ai_app.auth.bundle.login_lane import (
     login_authenticator_is_oidc,
 )
 from kdcube_ai_app.auth.tests.test_bundle_sessions import FakeRedis
-from kdcube_ai_app.infra.secrets import InMemorySecretsManager, KDCubeEphemeralSecretStore
 
 
 class Clock:
@@ -70,14 +69,8 @@ def _identity(**overrides) -> VerifiedIdentity:
     return VerifiedIdentity(**base)
 
 
-def _attempt_store(authority: BundleSessionAuthority, manager: InMemorySecretsManager):
-    return RedisLoginAttemptStore(
-        authority,
-        secret_store=KDCubeEphemeralSecretStore(
-            manager,
-            namespace="login-attempts",
-        ),
-    )
+def _attempt_store(authority: BundleSessionAuthority) -> RedisLoginAttemptStore:
+    return RedisLoginAttemptStore(authority)
 
 
 # ---- the authority: idle bound and touch ------------------------------------
@@ -166,7 +159,6 @@ async def test_flow_over_the_platform_backend_issues_a_platform_session(monkeypa
     monkeypatch.setattr("kdcube_ai_app.auth.bundle.login_lane.time.time", clock)
     redis = FakeRedis()
     authority = _authority(redis)
-    secrets = InMemorySecretsManager()
     policy = SessionPolicy(idle_ttl_seconds=600, max_ttl_seconds=3600, touch_interval_seconds=60, attempt_ttl_seconds=120)
     seen: list[VerifiedIdentity] = []
 
@@ -179,7 +171,7 @@ async def test_flow_over_the_platform_backend_issues_a_platform_session(monkeypa
     upstream = FakeUpstream(_identity())
     flow = BrowserSessionFlow(
         backend=backend,
-        attempts=_attempt_store(authority, secrets),
+        attempts=_attempt_store(authority),
         upstream=upstream,
         cookies=StandardCookiePolicy(session_name="__Secure-LATC", secure=True),
         policy=policy,
@@ -227,8 +219,7 @@ async def test_flow_over_the_platform_backend_issues_a_platform_session(monkeypa
 async def test_attempt_store_take_is_get_and_delete_and_respects_expiry():
     redis = FakeRedis()
     authority = _authority(redis)
-    manager = InMemorySecretsManager()
-    store = _attempt_store(authority, manager)
+    store = _attempt_store(authority)
     live = LoginAttempt(state="s1", binding="b", nonce="n", code_verifier="v", next_path="/x", created_at=1, expires_at=int(time.time()) + 60)
     await store.put(live)
     assert (await store.take("s1")).next_path == "/x"
@@ -242,8 +233,7 @@ async def test_attempt_store_take_is_get_and_delete_and_respects_expiry():
 async def test_attempt_store_rejects_a_pointer_restored_from_an_older_redis_run():
     redis = FakeRedis()
     authority = _authority(redis)
-    manager = InMemorySecretsManager()
-    store = _attempt_store(authority, manager)
+    store = _attempt_store(authority)
     attempt = LoginAttempt(
         state="restored",
         binding="b",
@@ -258,9 +248,68 @@ async def test_attempt_store_rejects_a_pointer_restored_from_an_older_redis_run(
     redis.run_id = "new-redis-run"
 
     assert await store.take(attempt.state) is None
-    assert await manager.list_secret_keys(
-        "platform.runtime.login-attempts.__keys"
-    ) == []
+    assert _payload_keys(redis) == []
+
+
+def _payload_keys(redis: FakeRedis) -> list[str]:
+    return [key for key in redis.values if ":payload:login-attempts:" in key]
+
+
+@pytest.mark.asyncio
+async def test_an_abandoned_attempt_leaves_only_redis_keys_that_expire_with_it():
+    """W80 regression: an attempt nobody completes must not outlive itself.
+
+    Before the fix each attempt's payload became a record in the deployment's
+    secret manager (one AWS Secrets Manager secret per attempt on AWS), which
+    has no expiry; the abandoned ones accumulated and were billed monthly.
+    """
+    redis = FakeRedis()
+    authority = _authority(redis)
+    store = _attempt_store(authority)
+    ttl = 600
+    attempt = LoginAttempt(
+        state="abandoned-state",
+        binding="b",
+        nonce="nonce-value",
+        code_verifier="verifier-value",
+        next_path="/x",
+        created_at=1,
+        expires_at=int(time.time()) + ttl,
+    )
+
+    await store.put(attempt)
+
+    written = list(redis.values)
+    assert len(written) == 2
+    pointer = authority._ns(f"kdcube:auth:browser-login:{state_digest(attempt.state)}")
+    assert pointer in written
+    assert len(_payload_keys(redis)) == 1
+    for key in written:
+        assert 0 < redis.ttls[key] <= ttl
+        for plain in (attempt.state, attempt.nonce, attempt.code_verifier, attempt.next_path):
+            assert plain not in redis.values[key]
+
+
+@pytest.mark.asyncio
+async def test_a_completed_attempt_leaves_nothing_behind():
+    redis = FakeRedis()
+    authority = _authority(redis)
+    store = _attempt_store(authority)
+    attempt = LoginAttempt(state="done", binding="b", nonce="n", code_verifier="v", next_path="/x", created_at=1, expires_at=int(time.time()) + 60)
+    await store.put(attempt)
+
+    assert (await store.take("done")).code_verifier == "v"
+    assert redis.values == {}
+
+
+def test_the_login_lane_never_builds_a_secret_manager_store():
+    import inspect
+
+    from kdcube_ai_app.auth.bundle import login_lane
+
+    source = inspect.getsource(login_lane)
+    assert "ephemeral_secret_store" not in source
+    assert "secret_store=" not in source
 
 
 # ---- the lane's configuration ------------------------------------------------

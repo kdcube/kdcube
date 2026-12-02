@@ -47,7 +47,6 @@ from connection_hub.server_side_login.model import (
 from connection_hub.server_side_login.oidc import OidcClientConfig, OidcCodeFlow, OidcEndpoints
 from connection_hub.server_side_login.protocols import UpstreamIdentity
 from connection_hub.one_time_state import (
-    OneTimeStateSecretStore,
     RedisRunBoundPointerStore,
     SecretBackedOneTimeStateStore,
 )
@@ -57,6 +56,7 @@ from kdcube_ai_app.auth.bundle.sessions import (
     BundleSessionError,
     get_bundle_session_authority,
 )
+from kdcube_ai_app.infra.redis.one_time_state import RedisOneTimeStatePayloadStore
 from kdcube_ai_app.auth.bundle.platform_principal import (
     PlatformPrincipalResolution,
     PlatformPrincipalResolver,
@@ -223,29 +223,34 @@ class PlatformSessionBackend:
             return False
 
 
-# ---- secret-backed one-time login attempts -----------------------------------
+# ---- one-time login attempts in Redis -----------------------------------------
+
+LOGIN_ATTEMPT_NAMESPACE = "login-attempts"
+
 
 class RedisLoginAttemptStore:
-    """``LoginAttemptStore`` with a run-bound Redis pointer and secret payload."""
+    """``LoginAttemptStore`` with a run-bound Redis pointer and a sealed Redis
+    payload that expires with the attempt.
 
-    def __init__(
-        self,
-        authority: BundleSessionAuthority,
-        *,
-        secret_store: OneTimeStateSecretStore,
-    ) -> None:
+    Most attempts are abandoned (a visitor opens the sign-in page and leaves),
+    so nothing here may outlive the attempt or cost anything per record: the
+    payload is never written to the deployment's secret manager.
+    """
+
+    def __init__(self, authority: BundleSessionAuthority) -> None:
         self._authority = authority
-
-        self._secret_store = secret_store
 
     async def _store(self) -> SecretBackedOneTimeStateStore:
         redis = await self._authority._redis_client()
+        prefix = self._authority._ns("kdcube:auth:browser-login")
         return SecretBackedOneTimeStateStore(
-            pointers=RedisRunBoundPointerStore(
+            pointers=RedisRunBoundPointerStore(redis, prefix=prefix),
+            secrets=RedisOneTimeStatePayloadStore(
                 redis,
-                prefix=self._authority._ns("kdcube:auth:browser-login"),
+                prefix=prefix,
+                namespace=LOGIN_ATTEMPT_NAMESPACE,
+                seal_secret=self._authority._resolve_secret,
             ),
-            secrets=self._secret_store,
             purpose="browser-login",
         )
 
@@ -599,7 +604,6 @@ async def platform_login_flow(*, origin: str, settings: Any | None = None) -> Br
     configured. The redirect URI is the registry's when set, else this
     origin's callback route (the Cognito app client must list it)."""
     from kdcube_ai_app.apps.chat.sdk.config import get_settings
-    from kdcube_ai_app.infra.secrets import ephemeral_secret_store
     config = bundle_login_config(settings)
     if config is None:
         return None
@@ -626,13 +630,7 @@ async def platform_login_flow(*, origin: str, settings: Any | None = None) -> Br
     )
     return BrowserSessionFlow(
         backend=backend,
-        attempts=RedisLoginAttemptStore(
-            authority,
-            secret_store=ephemeral_secret_store(
-                namespace="login-attempts",
-                settings=settings,
-            ),
-        ),
+        attempts=RedisLoginAttemptStore(authority),
         upstream=upstream,
         cookies=cookies,
         policy=config.policy,
