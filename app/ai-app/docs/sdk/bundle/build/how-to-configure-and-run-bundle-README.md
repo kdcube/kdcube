@@ -543,19 +543,31 @@ Each runtime snapshot keeps its own:
 
 ### 2. Many active local KDCubes are not the current supported mode
 
-The current local compose workflow should be treated as one active deployment at
-a time per machine.
+A workdir you set up with `kdcube init` should be treated as one active
+deployment at a time per machine.
 
 Practical reason:
 
-- the compose runtime still comes from one shared compose tree
-- the local stack publishes fixed host ports such as PostgreSQL, Redis,
-  ingress, and processor ports
-- the current CLI does not define a multi-instance local contract with
-  per-deployment compose project names and per-deployment port ranges
+- all such workdirs in one compose mode share one compose project name
+  (`all_in_one_kdcube` or `custom-ui-managed-infra`), the `:latest` images and
+  the default host ports, such as PostgreSQL, Redis, ingress and processor
+- they share the host-wide lock `~/.kdcube/cli-lock.json`, which refuses a
+  second one while the first runs
 
 So a second explicit `--workdir` gives you a second deployment snapshot on disk,
-not a clean guarantee of a second isolated running local KDCube stack.
+not a second isolated running local KDCube stack.
+
+To run several local KDCubes side by side, provision **instances** from a
+prepared seed environment (`kdcube provision`, see
+[cli-README section 12](../../../service/cicd/cli-README.md)). Each instance
+gets these to itself:
+
+- its compose project `kdcube-<name>`;
+- its lock;
+- its port range from one base;
+- its images, tagged by platform source.
+
+Instances run beside such a workdir, never on its ports.
 
 ### 3. What happens today
 
@@ -581,11 +593,12 @@ The desired local behavior is:
 3. if another local deployment is already running, `start` should refuse with a
    clear message and tell the operator which deployment is active
 4. `stop` should affect only the targeted deployment
-5. if the platform later adds true concurrent local deployments, that must be
-   an explicit advanced mode with:
-   - per-deployment compose project naming
-   - per-deployment published port ranges
-   - explicit runtime discovery and stop semantics
+5. concurrent local deployments are an explicit mode, instances
+   (`kdcube provision`), with:
+   - per-instance compose project naming (`kdcube-<name>`)
+   - per-instance published port ranges (from `--port-base`)
+   - explicit discovery (`kdcube instances list`) and removal
+     (`kdcube deprovision`)
 
 ### 5. Local vs remote deployment targeting
 

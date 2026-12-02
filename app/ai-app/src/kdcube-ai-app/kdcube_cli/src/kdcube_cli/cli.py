@@ -6182,7 +6182,7 @@ def main() -> None:
 
     _sp = subparsers.add_parser(
         "provision",
-        help="Provision a KDCube instance from a prepared seed environment (one instance per host for now)",
+        help="Provision a KDCube instance from a prepared seed environment (several per host, each its own project)",
     )
     _add_quiet_arg(_sp)
     _sp.add_argument("--instance", required=True, help="Instance name: 1-40 lowercase letters, digits, hyphens")
