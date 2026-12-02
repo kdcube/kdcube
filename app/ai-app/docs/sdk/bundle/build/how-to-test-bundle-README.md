@@ -413,6 +413,8 @@ load the bundle. The loadability check is the shared bundle suite plus a real
 
 ## 1D. Runtime Log And Timeline Checks
 
+Send your own `X-Request-ID` (or `request_id` in a Socket.IO event) per test step, then collect that id's log lines from every service as the step's evidence; see [request tracing, section 7](../../../service/observability/request-tracing-README.md#7-for-tests-a-trace-per-step-as-evidence).
+
 When a manual SSE, webhook, widget, cron, or `@on_job` test fails, inspect
 runtime logs and the turn timeline before changing bundle code. The final bot
 answer is evidence, but it can be misleading if a tool returned the wrong
