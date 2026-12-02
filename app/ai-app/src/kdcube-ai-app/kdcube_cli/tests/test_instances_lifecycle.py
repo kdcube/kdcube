@@ -7,6 +7,7 @@ import yaml
 
 from kdcube_cli import instances as inst
 from kdcube_cli import instances_lifecycle as life
+from kdcube_cli.compose_project import instance_image_tag
 from kdcube_cli.instances_lifecycle import CommandResult, ProvisionRequest
 
 
@@ -139,8 +140,12 @@ def _ready(url):
     return 200
 
 
-TAG = life.instance_image_tag("release:kdcube@2026.08.19.120")  # what _request's kdcube ref tags the images with
-INSTANCE_IMAGES = {f"{image}:{TAG}" for image in (*life.INSTANCE_COMPOSE_IMAGES, life.EXEC_IMAGE)}
+# Spelled here rather than read from instances_lifecycle, so these tests still collect (and fail by name) against
+# a lifecycle module that predates image tags.
+TAG = instance_image_tag("release:kdcube@2026.08.19.120")  # what _request's kdcube ref tags the images with
+INSTANCE_IMAGES = {f"{image}:{TAG}" for image in ("kdcube-chat-ingress", "kdcube-chat-proc", "kdcube-metrics",
+                                                  "kdcube-web-proxy", "kdcube-postgres-setup", "kdcube-secrets",
+                                                  "kdcube-web-ui", "py-code-exec")}
 
 
 def _legacy_record(tmp_path, **extra):

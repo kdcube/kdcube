@@ -66,6 +66,10 @@ def _env(tmp_path: Path, text: str) -> Path:
         ("KDCUBE_COMPOSE_MODE=custom-ui-managed-infra\nKDCUBE_COMPOSE_PROJECT=custom-ui-managed-infra\n",
          "custom-ui-managed-infra"),
         ("KDCUBE_COMPOSE_PROJECT=kdcube-trial-a\n", "kdcube-trial-a"),
+        # Compose read COMPOSE_PROJECT_NAME from the env file the CLI loads before -p was passed, so a runtime that
+        # set it has run under that name all along.
+        ("KDCUBE_COMPOSE_MODE=all-in-one\nCOMPOSE_PROJECT_NAME=my-stack\n", "my-stack"),
+        ("COMPOSE_PROJECT_NAME=my-stack\nKDCUBE_COMPOSE_PROJECT=kdcube-trial-a\n", "kdcube-trial-a"),
     ],
 )
 def test_a_runtime_without_a_record_keeps_the_name_compose_gave_it(tmp_path, text, expected):
@@ -90,6 +94,14 @@ def test_recording_an_existing_runtimes_name_writes_install_meta_and_never_env(t
     assert cp.compose_project(env_file) == "custom-ui-managed-infra"
     assert cp.record_project(env_file) == "custom-ui-managed-infra"
     assert cp.instance_name(env_file) == "" and cp.image_tag(env_file) == "latest"
+
+
+def test_an_existing_runtimes_compose_project_name_is_what_gets_recorded(tmp_path):
+    env_file = _env(tmp_path, "KDCUBE_COMPOSE_MODE=all-in-one\nCOMPOSE_PROJECT_NAME=my-stack\n")
+    meta = env_file.parent / "install-meta.json"
+    meta.write_text("{}", encoding="utf-8")
+    assert cp.record_project(env_file) == "my-stack"
+    assert json.loads(meta.read_text()) == {"compose_project": "my-stack"}
 
 
 def test_without_install_meta_nothing_is_written_and_the_mode_decides(tmp_path):

@@ -13,7 +13,9 @@ Where the project name comes from, read from the runtime's ``config/.env`` (or a
 2. ``compose_project`` in ``install-meta.json`` beside it. An existing runtime records its current name there on
    its first ``start``. Never in ``.env``: ``postgres-db``, ``redis`` and ``kdcube-secrets`` load the whole
    ``config/.env`` as their environment, so a new line there would recreate them.
-3. otherwise the name Compose gave the runtime so far: ``custom-ui-managed-infra`` when ``KDCUBE_COMPOSE_MODE``
+3. ``COMPOSE_PROJECT_NAME`` in the env file: before ``-p`` was passed, Compose took a runtime's project from it
+   (the CLI copies the env file into Compose's environment), so a runtime that set it keeps that name.
+4. otherwise the name Compose gave the runtime so far: ``custom-ui-managed-infra`` when ``KDCUBE_COMPOSE_MODE``
    selects that mode, else ``all_in_one_kdcube``.
 
 An instance also records ``KDCUBE_INSTANCE`` (its name) and ``KDCUBE_IMAGE_TAG`` (its platform source identity,
@@ -35,6 +37,7 @@ PROJECT_KEY = "KDCUBE_COMPOSE_PROJECT"
 INSTANCE_KEY = "KDCUBE_INSTANCE"
 IMAGE_TAG_KEY = "KDCUBE_IMAGE_TAG"
 COMPOSE_MODE_KEY = "KDCUBE_COMPOSE_MODE"
+COMPOSE_NATIVE_KEY = "COMPOSE_PROJECT_NAME"
 
 LEGACY_ALL_IN_ONE_PROJECT = "all_in_one_kdcube"
 LEGACY_CUSTOM_UI_PROJECT = "custom-ui-managed-infra"
@@ -102,8 +105,12 @@ def _meta_project(env_file: Path) -> str:
     return str(meta.get(INSTALL_META_KEY) or "").strip() if isinstance(meta, dict) else ""
 
 
+_ENV_KEYS = (PROJECT_KEY, COMPOSE_NATIVE_KEY, COMPOSE_MODE_KEY)
+
+
 def project_for_env(values: Mapping[str, str], recorded_in_meta: str = "") -> str:
-    recorded = str(values.get(PROJECT_KEY) or "").strip() or str(recorded_in_meta or "").strip()
+    recorded = (str(values.get(PROJECT_KEY) or "").strip() or str(recorded_in_meta or "").strip()
+                or str(values.get(COMPOSE_NATIVE_KEY) or "").strip())
     if recorded:
         return validate_project_name(recorded)
     return legacy_project_name(values.get(COMPOSE_MODE_KEY))
@@ -111,7 +118,7 @@ def project_for_env(values: Mapping[str, str], recorded_in_meta: str = "") -> st
 
 def compose_project(env_file: Path) -> str:
     """The compose project of the runtime whose ``.env`` (or overlay of it) is ``env_file``."""
-    return project_for_env(read_env_values(env_file, (PROJECT_KEY, COMPOSE_MODE_KEY)), _meta_project(env_file))
+    return project_for_env(read_env_values(env_file, _ENV_KEYS), _meta_project(env_file))
 
 
 def instance_name(env_file: Path) -> str:
@@ -170,7 +177,7 @@ def record_project(env_file: Path) -> str:
     ``install-meta.json`` when nothing records one yet, and return the name. ``.env`` is never written: some
     services load it whole, and a changed environment would recreate their containers."""
     path = Path(env_file)
-    values = read_env_values(path, (PROJECT_KEY, COMPOSE_MODE_KEY))
+    values = read_env_values(path, _ENV_KEYS)
     in_meta = _meta_project(path)
     name = project_for_env(values, in_meta)
     meta_path = _install_meta(path)

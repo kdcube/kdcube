@@ -2172,7 +2172,9 @@ is read from the runtime's `config/.env`:
 1. `KDCUBE_COMPOSE_PROJECT` in that env file. An instance records
    `kdcube-<name>` in its `config/.env` at provision, before its first start.
 2. `compose_project` in `config/install-meta.json`.
-3. Otherwise the name Compose has always given the runtime, from its compose
+3. `COMPOSE_PROJECT_NAME` in that env file, which Compose used before the CLI
+   passed `-p`.
+4. Otherwise the name Compose has always given the runtime, from its compose
    directory: `custom-ui-managed-infra` when `KDCUBE_COMPOSE_MODE` selects that
    mode, else `all_in_one_kdcube`.
 
