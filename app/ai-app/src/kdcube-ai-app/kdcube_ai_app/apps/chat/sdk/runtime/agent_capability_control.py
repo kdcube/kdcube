@@ -1434,13 +1434,24 @@ async def _call_connection_hub(
         raise AgentCapabilityControlUnavailable("agent_capability_transport_unavailable") from None
 
 
+async def _conversation_index(owner: Any) -> Any:
+    """The conversation index an entrypoint or a workflow reads conversations through, or None."""
+    getter = getattr(owner, "get_ctx_client", None)
+    client = await getter() if callable(getter) else getattr(owner, "ctx_client", None)
+    index = getattr(client, "idx", None)
+    return index if index is not None else getattr(owner, "conv_idx", None)
+
+
 async def conversation_deletion_gate(entrypoint: Any, *, user_id: str,
                                      conversation_id: str) -> tuple[dict[str, Any] | None, int]:
-    """(a refusal when the conversation is being deleted or cannot be checked, its deletion epoch)."""
-    getter = getattr(entrypoint, "get_ctx_client", None)
+    """(a refusal when the conversation is being deleted or cannot be checked, its deletion epoch).
+
+    ``entrypoint`` is whatever the caller holds: an app entrypoint (its
+    ``get_ctx_client()``) or a running workflow, which keeps its conversation
+    client and index as attributes.
+    """
     try:
-        client = await getter() if callable(getter) else None
-        index = getattr(client, "idx", None)
+        index = await _conversation_index(entrypoint)
         if index is None or not user_id:
             return {"ok": False, "error": "conversation_registry_unavailable", "retryable": True}, 0
         status = await index.conversation_deletion_status(user_id=user_id, conversation_id=conversation_id)
