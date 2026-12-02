@@ -78,6 +78,10 @@ async def _run_turn(graph, thread_id: str, question: str) -> None:
     print("\n", flush=True)
 
 
+# LangMem's RunningSummary is the one third-party type the agent keeps in its state.
+_ALLOWED_TYPES = (("langmem.short_term.summarization", "RunningSummary"),)
+
+
 @contextlib.asynccontextmanager
 async def _open_graph():
     """Compile the agent with a Postgres checkpointer keyed by thread_id, falling
@@ -85,11 +89,11 @@ async def _open_graph():
     unreachable, so the CLI still runs for inspection."""
     config = get_config()
     try:
-        from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+        from kdcube_ai_app.apps.chat.sdk.frameworks.langgraph import open_postgres_checkpointer
 
-        cm = AsyncPostgresSaver.from_conn_string(config.database_url)
+        # Strict deserialization, as the hosted agent opens it.
+        cm = open_postgres_checkpointer(config.database_url, allowed_types=_ALLOWED_TYPES)
         checkpointer = await cm.__aenter__()
-        await checkpointer.setup()
         try:
             yield build_agent(config, checkpointer=checkpointer)
         finally:
@@ -99,9 +103,9 @@ async def _open_graph():
         print(f"[warn] Postgres checkpointer unavailable ({e}); using in-memory "
               "state (no persistence across runs).", file=sys.stderr)
 
-    from langgraph.checkpoint.memory import MemorySaver
+    from kdcube_ai_app.apps.chat.sdk.frameworks.langgraph import memory_checkpointer
 
-    yield build_agent(config, checkpointer=MemorySaver())
+    yield build_agent(config, checkpointer=memory_checkpointer(allowed_types=_ALLOWED_TYPES))
 
 
 async def _repl(user_id: str) -> None:
