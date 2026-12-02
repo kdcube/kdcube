@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping
 from uuid import uuid4
 
+from kdcube_ai_app.apps.utils.request_trace import request_id_or_new
 from kdcube_ai_app.apps.chat.sdk.runtime.http_ops import (
     BundleBinaryResponse,
     BundleFileResponse,
@@ -435,7 +436,7 @@ def _target_comm_context(
 ) -> ExternalEventPayload:
     routing = getattr(source, "routing", None)
     return ExternalEventPayload(
-        request=ExternalEventRequest(request_id=str(uuid4())),
+        request=ExternalEventRequest(request_id=request_id_or_new()),
         routing=ExternalEventRouting(
             session_id=str(getattr(routing, "session_id", None) or getattr(session, "session_id", None) or ""),
             bundle_id=bundle_id,

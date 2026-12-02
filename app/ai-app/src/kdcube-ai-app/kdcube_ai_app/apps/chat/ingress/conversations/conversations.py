@@ -12,6 +12,7 @@ import datetime
 from fastapi import APIRouter, Depends, HTTPException, Query, Body
 from pydantic import BaseModel, Field
 
+from kdcube_ai_app.apps.utils.request_trace import request_id_or_new
 from kdcube_ai_app.apps.chat.ingress.resolvers import (
     require_auth,
     get_conversation_system,
@@ -479,7 +480,7 @@ async def delete_conversation(
     # You can decide whether "0 deleted_messages" should be treated as 404.
     # For now we just return the counts.
     await router.state.chat_comm.emit_conversation_status(
-        request_id=str(uuid.uuid4()),
+        request_id=request_id_or_new(),
         tenant=tenant,
         project=project,
         bundle_id=inferred_bundle_id,

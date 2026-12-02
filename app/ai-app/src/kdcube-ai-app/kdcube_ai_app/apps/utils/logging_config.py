@@ -11,7 +11,24 @@ from pathlib import Path
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
 
 
-DEFAULT_LOG_FORMAT = "%(asctime)s - %(name)s - %(levelname)s%(bundle_segment)s - %(message)s"
+# The default line: time, logger, level, then the app (when inside one) and
+# the request trace (when inside a request), then the message. Outside any
+# request both segments are empty, so service logs keep their plain shape.
+DEFAULT_LOG_FORMAT = (
+    "%(asctime)s - %(name)s - %(levelname)s%(bundle_segment)s%(trace_segment)s - %(message)s"
+)
+
+# Labels of the trace segment, in print order. The record also carries every
+# field under its own name (``%(request_id)s``, ``%(user_id)s``, ...) for a
+# custom ``log_format``.
+_TRACE_SEGMENT_LABELS = (
+    ("request_id", "req"),
+    ("user_id", "user"),
+    ("session_id", "session"),
+    ("conversation_id", "conv"),
+    ("turn_id", "turn"),
+    ("task_id", "task"),
+)
 
 
 def _to_level(name: str, default: int) -> int:
@@ -37,14 +54,31 @@ def _env_int(name: str) -> int | None:
 
 
 class BundleContextFilter(logging.Filter):
-    """Attach bundle/request fields to every log record.
+    """Attach the app and the request trace to every log record.
 
-    The filter is intentionally best-effort: service-level logs outside a bundle
-    keep the normal log shape, while logs emitted inside a bound chat turn or
-    bundle route get a concrete bundle segment.
+    Fields set on every record (``-`` when unknown): ``bundle_id``, ``tenant``,
+    ``project``, ``request_id``, ``user_id``, ``session_id``,
+    ``conversation_id``, ``turn_id``, ``task_id``; plus the two preformatted
+    segments ``bundle_segment`` and ``trace_segment`` used by the default
+    format (empty outside an app or a request).
+
+    Sources, best effort: the request trace bound by ingress or any other
+    entry point (``request_trace``), then the task payload bound while a
+    worker runs it (``comm_ctx`` request context), which wins for the fields
+    it carries. A field already set on the record (``extra=``) is kept.
     """
 
     _MISSING = "-"
+    _FIELDS = (
+        "tenant",
+        "project",
+        "request_id",
+        "user_id",
+        "session_id",
+        "conversation_id",
+        "turn_id",
+        "task_id",
+    )
 
     def filter(self, record: logging.LogRecord) -> bool:
         context = self._current_context()
@@ -55,21 +89,29 @@ class BundleContextFilter(logging.Filter):
             segment = f" - [bundle={bundle_id}]" if bundle_id else ""
             setattr(record, "bundle_segment", segment)
 
-        for field in (
-            "tenant",
-            "project",
-            "conversation_id",
-            "turn_id",
-            "task_id",
-            "request_id",
-        ):
+        for field in self._FIELDS:
             if not getattr(record, field, None):
                 setattr(record, field, context.get(field) or self._MISSING)
+
+        if getattr(record, "trace_segment", None) is None:
+            parts = []
+            for field, label in _TRACE_SEGMENT_LABELS:
+                value = getattr(record, field, None)
+                if value and value != self._MISSING:
+                    parts.append(f"{label}={value}")
+            setattr(record, "trace_segment", f" - [{' '.join(parts)}]" if parts else "")
         return True
 
     @classmethod
     def _current_context(cls) -> dict[str, str]:
         context: dict[str, str] = {}
+
+        try:
+            from kdcube_ai_app.apps.utils.request_trace import current_trace  # noqa: WPS433
+
+            context.update(current_trace())
+        except Exception:
+            pass
 
         try:
             from kdcube_ai_app.apps.chat.sdk.runtime.comm_ctx import (  # noqa: WPS433
@@ -85,21 +127,29 @@ class BundleContextFilter(logging.Filter):
             if request_context is not None:
                 routing = getattr(request_context, "routing", None)
                 actor = getattr(request_context, "actor", None)
+                user = getattr(request_context, "user", None)
                 meta = getattr(request_context, "meta", None)
                 request = getattr(request_context, "request", None)
                 values = {
                     "bundle_id": getattr(routing, "bundle_id", None),
                     "tenant": getattr(actor, "tenant_id", None),
                     "project": getattr(actor, "project_id", None),
-                    "conversation_id": getattr(routing, "conversation_id", None)
-                    or getattr(routing, "session_id", None),
+                    "user_id": getattr(user, "user_id", None),
+                    "session_id": getattr(routing, "session_id", None),
+                    "conversation_id": getattr(routing, "conversation_id", None),
                     "turn_id": getattr(routing, "turn_id", None),
                     "task_id": getattr(meta, "task_id", None),
                     "request_id": getattr(request, "request_id", None),
                 }
+                from kdcube_ai_app.apps.utils.request_trace import sanitize_trace_value  # noqa: WPS433
+
                 for key, value in values.items():
-                    if value:
-                        context[key] = str(value)
+                    # Payload fields can carry client input: the same
+                    # validation as the bound trace, so a malformed value is
+                    # dropped instead of reaching the log line.
+                    safe = value if key == "bundle_id" else sanitize_trace_value(key, value)
+                    if safe:
+                        context[key] = str(safe)
         except Exception:
             pass
 
@@ -129,10 +179,20 @@ class SafeRotatingFileHandler(RotatingFileHandler):
 
 
 def configure_logging():
+    # A child process (the code sandbox) receives the request trace of the
+    # turn that started it as KDCUBE_TRACE_* variables; bind it so every log
+    # line of the child carries the same ids.
+    if any(key.startswith("KDCUBE_TRACE_") for key in os.environ):
+        try:
+            from kdcube_ai_app.apps.utils.request_trace import bind_trace_from_env  # noqa: WPS433
+
+            bind_trace_from_env()
+        except Exception:
+            pass
     # --- Global settings from config ---
     _log = get_settings().PLATFORM.LOG
     log_level_name = (_env_text("LOG_LEVEL") or _log.LOG_LEVEL or "INFO").upper()
-    log_format = _env_text("LOG_FORMAT") or DEFAULT_LOG_FORMAT
+    log_format = _env_text("LOG_FORMAT") or getattr(_log, "LOG_FORMAT", None) or DEFAULT_LOG_FORMAT
     level = _to_level(log_level_name, logging.INFO)
     context_filter = BundleContextFilter()
 

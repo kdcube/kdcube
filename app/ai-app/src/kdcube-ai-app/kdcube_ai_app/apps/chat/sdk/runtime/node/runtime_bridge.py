@@ -9,6 +9,8 @@ from typing import Any, Mapping, Optional, Sequence
 
 import httpx
 
+from kdcube_ai_app.apps.utils.request_trace import trace_headers
+
 
 @dataclass(frozen=True)
 class NodeBridgeResponse:
@@ -161,6 +163,8 @@ class BundleNodeBackendBridge:
                     "config": self.live_config,
                     "fingerprint": live_fingerprint,
                 },
+                # The same request id as the call that triggered the reconfigure.
+                headers=trace_headers(),
             )
 
         try:
@@ -200,7 +204,8 @@ class BundleNodeBackendBridge:
 
         request_kwargs = {
             "params": dict(query or {}),
-            "headers": {str(k): str(v) for k, v in (headers or {}).items()},
+            # The request id goes with the call so the Node sidecar can log it.
+            "headers": trace_headers({str(k): str(v) for k, v in (headers or {}).items()}),
         }
         if body is not None:
             request_kwargs["json"] = body

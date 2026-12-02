@@ -9,6 +9,7 @@ from fastapi import FastAPI
 from starlette.middleware.cors import CORSMiddleware
 
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
+from kdcube_ai_app.apps.utils.request_trace import REQUEST_ID_HEADER
 
 
 def _glob_origin_to_regex(origin: str) -> str | None:
@@ -59,5 +60,15 @@ def configure_cors(app: FastAPI):
             allow_credentials=bool(allow_credentials),
             allow_methods=allow_methods,
             allow_headers=allow_headers,
+            # A cross-origin browser client (or test) can read the request id
+            # the trace middleware returns, and quote it to find the request.
+            expose_headers=_expose_headers(cors_config),
         )
     return allow_origins
+
+
+def _expose_headers(cors_config) -> list[str]:
+    headers = [str(h) for h in (getattr(cors_config, "expose_headers", None) or []) if str(h or "").strip()]
+    if REQUEST_ID_HEADER.lower() not in {h.lower() for h in headers}:
+        headers.append(REQUEST_ID_HEADER)
+    return headers

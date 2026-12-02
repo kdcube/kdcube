@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import uuid
 import asyncio
 import hashlib
 import json
@@ -11,6 +10,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
+from kdcube_ai_app.apps.utils.request_trace import normalize_request_id, request_id_or_new
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.stream import (
     RESULT_BODY_SCHEMA,
@@ -114,7 +114,9 @@ class DataBusPublisher:
         payload_obj = ensure_json_object(payload, field_name="payload")
         ensure_json_serializable(payload_obj, field_name="payload")
         trace_obj = ensure_json_object(trace, field_name="trace")
-        trace_obj.setdefault("request_id", str(uuid.uuid4()))
+        # The publishing request's id, so the durable work it causes joins its
+        # trace; a supplied id is kept only when well formed.
+        trace_obj["request_id"] = normalize_request_id(trace_obj.get("request_id")) or request_id_or_new()
 
         if reply is True:
             reply_obj = self._default_reply()

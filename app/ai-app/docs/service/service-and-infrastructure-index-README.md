@@ -31,6 +31,7 @@ Core entry points:
 - What Redis holds, family by family, and which families are durable: [redis-key-registry-README.md](redis-key-registry-README.md)
 - Gateway architecture: [gateway-README.md](gateway-README.md)
 - Monitoring & observability: [README-monitoring-observability.md](README-monitoring-observability.md)
+- Request tracing (one request id across services, on every log line): [observability/request-tracing-README.md](observability/request-tracing-README.md)
 - Control plane configuration: [instance-config-README.md](maintenance/instance-config-README.md)
 - Descriptor model and mode differences: [descriptors-README.md](cicd/descriptors-README.md)
 - Delegated management of a running deployment: [delegated-management-service-README.md](cicd/delegated-management-service-README.md)

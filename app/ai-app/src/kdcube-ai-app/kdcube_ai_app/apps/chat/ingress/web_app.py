@@ -70,6 +70,8 @@ from kdcube_ai_app.infra.rendering.shared_browser import close_shared_browser
 
 from kdcube_ai_app.apps.chat.emitters import ChatRelayCommunicator
 
+from kdcube_ai_app.apps.middleware.request_trace import RequestTraceMiddleware
+from kdcube_ai_app.apps.utils.request_trace import update_trace
 from kdcube_ai_app.apps.middleware.gateway import (
     STATE_FLAG,
     STATE_SESSION,
@@ -591,6 +593,7 @@ async def gateway_middleware(request: Request, call_next):
         # session = await app.state.gateway_adapter.process_request(request, [])
         session = await app.state.gateway_adapter.process_by_policy(request)
         setattr(request.state, STATE_SESSION, session)
+        update_trace(user_id=session.user_id, session_id=session.session_id)
         setattr(request.state, STATE_USER_TYPE, session.user_type.value)
         setattr(request.state, STATE_FLAG, True)
 
@@ -630,6 +633,12 @@ async def ingress_latency_middleware(request: Request, call_next):
     except Exception:
         pass
     return response
+
+
+# Outermost middleware (added last): binds the request id for everything the
+# request runs, authentication and rejections included, and echoes it in the
+# X-Request-ID response header. See docs/service/observability/request-tracing-README.md.
+app.add_middleware(RequestTraceMiddleware)
 
 # ================================
 # ENDPOINTS

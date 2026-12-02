@@ -167,6 +167,7 @@ sequenceDiagram
 
 ## 6) Notes
 
+- **Request tracing:** every log line inside a request carries its request id, user, session, conversation, turn and task, and the id comes back in the `X-Request-ID` response header. See [request-tracing-README.md](observability/request-tracing-README.md).
 - Queue names are tenant/project‑scoped and stored in Redis.
 - Throttling stats are calculated per user type (anonymous/registered/privileged).
 - Circuit breakers are for **system failures**, not policy errors (429/401/403).

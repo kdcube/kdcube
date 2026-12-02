@@ -26,6 +26,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from pydantic import BaseModel
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
+from kdcube_ai_app.apps.utils.request_trace import request_id_or_new
 from kdcube_ai_app.apps.chat.emitters import build_comm_from_comm_context
 from kdcube_ai_app.apps.chat.ingress.resolvers import (
     require_auth,
@@ -1785,7 +1786,7 @@ async def _load_bundle_props_defaults(
         bundle_id=spec_resolved.id,
     )
     comm_context = ExternalEventPayload(
-        request=ExternalEventRequest(request_id=str(uuid.uuid4())),
+        request=ExternalEventRequest(request_id=request_id_or_new()),
         routing=routing,
         actor=ExternalEventActor(
             tenant_id=tenant,
@@ -6228,7 +6229,9 @@ async def _load_bundle_workflow(
     cfg_req.agentic_bundle_id = requested_bundle_id
     cfg_req = await resolve_config_request_secrets(cfg_req, bundle_id=requested_bundle_id)
     _mark_peer_phase(phases, "secrets")
-    request_id = str(uuid.uuid4())
+    # The id the trace middleware bound for this HTTP request, so the
+    # operation's logs and outgoing calls stay on the caller's request id.
+    request_id = request_id_or_new()
 
     spec_resolved = await _resolve_bundle_spec_from_runtime(
         request=request,

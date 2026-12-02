@@ -370,6 +370,9 @@ class LOGConfig(BaseModel):
     LOG_BACKUP_COUNT: int = 10
     LOG_DIR: str | None = None
     LOG_FILE_PREFIX: str | None = None
+    # Python logging format; None means the platform default, which prints the
+    # request trace (see kdcube_ai_app/apps/utils/logging_config.py).
+    LOG_FORMAT: str | None = None
 
 
 # ─── PLATFORM.SERVICE ─────────────────────────────────────────────────────────

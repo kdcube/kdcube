@@ -17,6 +17,13 @@ from datetime import datetime
 from typing import Any, Dict, List, Mapping, Optional
 
 import socketio
+
+from kdcube_ai_app.apps.utils.request_trace import (
+    bind_trace,
+    normalize_request_id,
+    request_id_or_new,
+    update_trace,
+)
 from fastapi import HTTPException
 
 from kdcube_ai_app.auth.AuthManager import AuthenticationError
@@ -58,6 +65,17 @@ from kdcube_ai_app.apps.middleware.token_extract import resolve_socket_auth_toke
 logger = logging.getLogger(__name__)
 
 
+def _socket_event_request_id(args: tuple) -> str:
+    """A Socket.IO event has no HTTP header: take a well-formed ``request_id``
+    from the event payload (a client or a test can set one), else mint one."""
+    first = args[0] if args else None
+    if isinstance(first, dict):
+        supplied = normalize_request_id(first.get("request_id"))
+        if supplied:
+            return supplied
+    return request_id_or_new()
+
+
 def _http_exception_message(exc: HTTPException) -> str:
     detail = exc.detail
     if isinstance(detail, dict):
@@ -86,7 +104,7 @@ async def _reject_anonymous(
     if session.user_type != UserType.ANONYMOUS:
         return
 
-    svc = ServiceCtx(request_id=str(uuid.uuid4()), user=session.user_id or session.fingerprint)
+    svc = ServiceCtx(request_id=request_id_or_new(), user=session.user_id or session.fingerprint)
     conv = ConversationCtx(
         session_id=session.session_id,
         conversation_id=session.session_id,
@@ -182,7 +200,8 @@ class SocketIOChatHandler:
 
         @self.sio.on("chat_message")
         async def _on_chat_message(sid, *args):
-            return await self._handle_chat_message(sid,  *args)
+            with bind_trace(request_id=_socket_event_request_id(args)):
+                return await self._handle_chat_message(sid,  *args)
 
         @self.sio.on("ping")
         async def _on_ping(sid, data):
@@ -190,7 +209,8 @@ class SocketIOChatHandler:
 
         @self.sio.on("conv_status.get")
         async def _on_conv_status_subscribe(sid, data):
-            return await self._handle_conv_status_subscribe(data, sid)
+            with bind_trace(request_id=_socket_event_request_id((data,))):
+                return await self._handle_conv_status_subscribe(data, sid)
 
         attach_data_bus_socketio_handlers(self)
 
@@ -625,6 +645,7 @@ class SocketIOChatHandler:
                 timezone=user_session_data.get("timezone", "unknown"),
                 identity_authority=user_session_data.get("identity_authority") or None,
             )
+            update_trace(user_id=session.user_id, session_id=session.session_id)
 
             # rebuild ctx if we stored it on connect; else fallback
             if ctx_data:
@@ -645,7 +666,7 @@ class SocketIOChatHandler:
             )
             if gw_res.kind != "ok":
                 mapped = map_gateway_error(gw_res)
-                svc = ServiceCtx(request_id=str(uuid.uuid4()), user=session.user_id)
+                svc = ServiceCtx(request_id=request_id_or_new(), user=session.user_id)
                 conv = ConversationCtx(
                     session_id=session.session_id,
                     conversation_id=message_data.get("conversation_id") or session.session_id,
@@ -695,7 +716,7 @@ class SocketIOChatHandler:
                     message_data=message_data,
                 )
             except HTTPException as exc:
-                svc = ServiceCtx(request_id=str(uuid.uuid4()), user=session.user_id)
+                svc = ServiceCtx(request_id=request_id_or_new(), user=session.user_id)
                 conv = ConversationCtx(
                     session_id=session.session_id,
                     conversation_id=str(message_data.get("conversation_id") or "unknown"),
@@ -795,7 +816,7 @@ class SocketIOChatHandler:
         except Exception as e:
             logger.exception("chat_message error: %s", e)
             try:
-                svc = ServiceCtx(request_id=str(uuid.uuid4()))
+                svc = ServiceCtx(request_id=request_id_or_new())
                 conv = ConversationCtx(
                     session_id="unknown",
                     conversation_id="unknown",
@@ -827,6 +848,7 @@ class SocketIOChatHandler:
             timezone=user_session.get("timezone", "Europe/Berlin"),
             identity_authority=user_session.get("identity_authority") or None,
         )
+        update_trace(user_id=session.user_id, session_id=session.session_id)
 
         conv_id = (data or {}).get("conversation_id") or session.session_id
         bundle_id = (data or {}).get("bundle_id")

@@ -1302,6 +1302,7 @@ class Settings(PLATFORM_CONFIG):
                 LOG_BACKUP_COUNT=self._resolve_int("LOG_BACKUP_COUNT", f"{log_p}.log_backup_count", 10),
                 LOG_DIR=self._resolve_str("LOG_DIR", f"{log_p}.log_dir"),
                 LOG_FILE_PREFIX=self._resolve_str("LOG_FILE_PREFIX", f"{log_p}.log_file_prefix"),
+                LOG_FORMAT=self._resolve_str("LOG_FORMAT", f"{log_p}.log_format"),
             ),
             SERVICE=ServiceConfig(
                 DATA_BUS_TIMING=DataBusTimingConfig.from_descriptor(f"{svc_p}.data_bus_timing"),
@@ -1333,6 +1334,7 @@ class Settings(PLATFORM_CONFIG):
                     LOG_BACKUP_COUNT=self._resolve_int("LOG_BACKUP_COUNT", f"{metrics_log_p}.log_backup_count", 10),
                     LOG_DIR=self._resolve_str("LOG_DIR", f"{metrics_log_p}.log_dir"),
                     LOG_FILE_PREFIX=self._resolve_str("LOG_FILE_PREFIX", f"{metrics_log_p}.log_file_prefix", "metrics"),
+                    LOG_FORMAT=self._resolve_str("LOG_FORMAT", f"{metrics_log_p}.log_format"),
                 ),
                 SERVICE=MetricsRuntimeConfig(
                     METRICS_MODE=(self._resolve_str("METRICS_MODE", f"{metrics_service_p}.metrics_mode", "redis") or "redis").strip().lower(),

@@ -1097,6 +1097,8 @@ Preferred split:
 
 ## 2.1 Process Environment Boundary
 
+Keep your code traceable: log with a module logger (not `print`), and carry the request trace into threads, executors, child processes and your own outgoing calls, as [request tracing, section 6](../../../service/observability/request-tracing-README.md#6-for-app-writers-keeping-your-code-traceable) shows.
+
 Multiple applications may run inside the same processor process.
 
 That means:

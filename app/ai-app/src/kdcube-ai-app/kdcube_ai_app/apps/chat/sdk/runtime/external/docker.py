@@ -16,6 +16,7 @@ from urllib.parse import unquote, urlparse
 
 from dotenv import find_dotenv, load_dotenv
 
+from kdcube_ai_app.apps.utils.request_trace import trace_env
 from kdcube_ai_app.apps.chat.ids import new_exec_id
 from kdcube_ai_app.apps.chat.sdk.runtime.external.detect_aws_env import check_and_apply_cloud_environment
 from kdcube_ai_app.apps.chat.sdk.runtime.external.base import (
@@ -591,6 +592,14 @@ def _docker_mount_preflight(
             )
     return problems
 
+def _with_trace_env(extra_env: Dict[str, str] | None) -> Dict[str, str]:
+    """The sandbox's explicit env plus the current request trace (KDCUBE_TRACE_*),
+    so the sandbox's log lines carry the request id of the turn that ran it."""
+    merged = dict(trace_env())
+    merged.update(extra_env or {})
+    return merged
+
+
 def _build_docker_argv(
         *,
         image: str,
@@ -667,7 +676,7 @@ def _build_docker_argv(
 
     # Propagate selected host env if you want (keys can be tuned)
     # For now, only pass explicit extra_env to keep it deterministic.
-    for k, v in (extra_env or {}).items():
+    for k, v in _with_trace_env(extra_env).items():
         # Avoid overriding WORKDIR/OUTPUT_DIR accidentally
         if k in {"WORKDIR", "OUTPUT_DIR"}:
             continue
@@ -731,7 +740,7 @@ def _build_split_supervisor_argv(
         argv += ["-v", f"{_path(host_path)}:{container_path}:ro"]
     for host_path, container_path in (rw_mounts or []):
         argv += ["-v", f"{_path(host_path)}:{container_path}:rw"]
-    for k, v in (extra_env or {}).items():
+    for k, v in _with_trace_env(extra_env).items():
         if k in {"WORKDIR", "OUTPUT_DIR", ARTIFACT_OUTPUT_ENV, RUNTIME_OUTPUT_ENV, "EXEC_CONTAINER_ROLE", "SUPERVISOR_SOCKET_PATH"}:
             continue
         argv += ["-e", f"{k}={v}"]
@@ -784,7 +793,7 @@ def _build_split_executor_argv(
     ]
     if host_logdir is not None:
         argv += ["-v", f"{_path(host_logdir)}:{_EXECUTOR_LOG_CONTAINER}:rw"]
-    for k, v in (extra_env or {}).items():
+    for k, v in _with_trace_env(extra_env).items():
         if k in {
             "WORKDIR",
             "OUTPUT_DIR",

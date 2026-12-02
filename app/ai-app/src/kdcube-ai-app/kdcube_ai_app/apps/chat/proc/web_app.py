@@ -44,6 +44,8 @@ if not _IN_CONTAINER:
 os.environ.setdefault("INSTANCE_ID", f"proc-{uuid.uuid4().hex[:8]}")
 
 from kdcube_ai_app.apps.utils.cors import configure_cors
+from kdcube_ai_app.apps.middleware.request_trace import RequestTraceMiddleware
+from kdcube_ai_app.apps.utils.request_trace import update_trace
 from kdcube_ai_app.apps.middleware.gateway import (
     STATE_FLAG,
     STATE_AUTH_MODE,
@@ -871,6 +873,7 @@ async def gateway_middleware(request: Request, call_next):
             connection_hub=(CONNECTION_HUB_DELEGATED_BEARER_ONLY if mcp_route else None),
         )
         setattr(request.state, STATE_SESSION, session)
+        update_trace(user_id=session.user_id, session_id=session.session_id)
         setattr(request.state, STATE_USER_TYPE, session.user_type.value)
         setattr(request.state, STATE_FLAG, True)
         setattr(request.state, STATE_AUTH_MODE, "headers_only" if mcp_route else "default")
@@ -907,6 +910,12 @@ async def gateway_middleware(request: Request, call_next):
             content=e.detail if isinstance(e.detail, dict) else {"detail": e.detail},
             headers=headers,
         )
+
+
+# Outermost middleware (added last): binds the request id for everything the
+# request runs, authentication and rejections included, and echoes it in the
+# X-Request-ID response header. See docs/service/observability/request-tracing-README.md.
+app.add_middleware(RequestTraceMiddleware)
 
 
 @app.get("/health")
