@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 
-from kdcube_cli.compose_project import compose_command, image_tag
 import os
 import posixpath
 import re
@@ -28,6 +27,7 @@ from rich.prompt import Prompt
 from rich.table import Table
 from rich.text import Text
 
+from kdcube_cli.compose_project import compose_command, image_tag
 from kdcube_cli.compose_profiles import (
     PROXYLOGIN_PROFILE,
     PROXYLOGIN_SERVICE,

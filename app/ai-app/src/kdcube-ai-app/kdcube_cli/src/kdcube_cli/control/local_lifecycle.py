@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 
-from kdcube_cli.compose_project import compose_command, compose_project, record_project
 import json
 import subprocess
 from pathlib import Path
 from typing import Dict, Mapping, Optional, Sequence, Set
 
+from kdcube_cli.compose_project import compose_command, compose_project, record_project
 from kdcube_cli import installer as installer_mod
 from kdcube_cli.compose_profiles import (
     PROXYLOGIN_PROFILE,
@@ -122,7 +122,7 @@ class LocalLifecycleController:
                     message=vault_state.describe(),
                 )
             )
-        # An existing runtime records the compose project name it already runs as, once (W45 decision D3), so the
+        # An existing runtime records the compose project name it already runs as, once, so the
         # name stays fixed even if its compose mode changes later; its containers keep their names.
         record_project(env_file)
         env_main = installer_mod.load_env_file(env_file)

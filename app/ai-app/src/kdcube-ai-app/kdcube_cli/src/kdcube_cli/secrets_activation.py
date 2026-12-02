@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 
-from kdcube_cli.compose_project import compose_command
 import hashlib
 import json
 import os
@@ -16,6 +15,7 @@ from typing import Protocol
 
 import yaml
 
+from kdcube_cli.compose_project import compose_command
 from kdcube_cli import installer as installer_mod
 from kdcube_cli.host_vault import HOST_VAULT_ACTIVATION_MARKER
 from kdcube_cli.secrets_migration import (

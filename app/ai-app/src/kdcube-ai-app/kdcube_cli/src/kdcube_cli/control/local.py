@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 
-from kdcube_cli.compose_project import lock_file_for
 import webbrowser
 from pathlib import Path
 from typing import Callable, List, Mapping, Optional, Tuple
 
+from kdcube_cli.compose_project import lock_file_for
 from kdcube_cli import installer as installer_mod
 from kdcube_cli.control.errors import (
     AmbiguousApplicationSurfaceError,

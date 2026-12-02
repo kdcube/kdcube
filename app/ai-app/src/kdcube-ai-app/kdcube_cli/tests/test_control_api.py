@@ -904,7 +904,7 @@ def test_cli_start_and_stop_adapters_use_public_local_target(monkeypatch, tmp_pa
 
 
 def test_a_legacy_start_records_its_current_compose_project_and_keeps_the_host_lock(tmp_path):
-    """W45 decision D3: an existing runtime keeps the project Compose already gave it (so its containers keep
+    """An existing runtime keeps the project Compose already gave it (so its containers keep
     their names), now recorded and passed explicitly; it still takes the host-wide lock."""
     repo, workdir = _make_runtime(tmp_path)
     env_file = workdir / "config" / ".env"

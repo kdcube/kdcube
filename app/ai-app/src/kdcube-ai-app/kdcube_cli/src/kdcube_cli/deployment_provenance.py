@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-from kdcube_cli.compose_project import compose_command
 import hashlib
 import json
 import os
@@ -12,6 +11,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
+
+from kdcube_cli.compose_project import compose_command
 
 RECEIPT_SCHEMA = "kdcube.deployment-images.v1"
 RECEIPT_RELATIVE_PATH = Path(".kdcube") / "deployment-images.v1.json"

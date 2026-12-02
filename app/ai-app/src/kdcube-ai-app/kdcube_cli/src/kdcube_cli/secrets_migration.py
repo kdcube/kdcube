@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 
-from kdcube_cli.compose_project import compose_command
 import hashlib
 import os
 import subprocess
@@ -13,6 +12,8 @@ from pathlib import Path
 from typing import Protocol
 
 import yaml
+
+from kdcube_cli.compose_project import compose_command
 
 
 class HostVaultStageError(RuntimeError):
