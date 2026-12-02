@@ -163,6 +163,8 @@ class BundleNodeBackendBridge:
                     "config": self.live_config,
                     "fingerprint": live_fingerprint,
                 },
+                # The same request id as the call that triggered the reconfigure.
+                headers=trace_headers(),
             )
 
         try:

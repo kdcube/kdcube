@@ -476,6 +476,56 @@ def test_error_after_the_response_started_is_logged_and_reraised(caplog):
     assert any(r.name == "kdcube.request" for r in caplog.records)
 
 
+def test_node_bridge_reconfigure_and_request_both_carry_the_request_id(monkeypatch):
+    from types import SimpleNamespace
+
+    from kdcube_ai_app.apps.chat.sdk.runtime.node import runtime_bridge as rb
+
+    sent: list[tuple[str, dict]] = []
+
+    class _Response:
+        content = b"{}"
+        is_success = True
+        status_code = 200
+        text = "{}"
+
+        def json(self):
+            return {}
+
+    class _Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            sent.append(("reconfigure", dict(headers or {})))
+            return _Response()
+
+        async def request(self, method, url, **kwargs):
+            sent.append(("request", dict(kwargs.get("headers") or {})))
+            return _Response()
+
+    monkeypatch.setattr(rb.httpx, "AsyncClient", _Client)
+    handle = SimpleNamespace(base_url="http://127.0.0.1:1", runtime_metadata={})
+    bundle = SimpleNamespace(update_local_sidecar_runtime_metadata=lambda *a, **k: handle)
+    bridge = rb.BundleNodeBackendBridge(bundle=bundle, live_config={"k": 1}, reconfigure_path="/reconfigure")
+    monkeypatch.setattr(bridge, "ensure_started", lambda: handle)
+
+    async def scenario():
+        with rt.bind_trace(request_id="node-1"):
+            await bridge.request_json(method="GET", path="/x", headers={"x-request-id": "stale"})
+
+    asyncio.run(scenario())
+    assert [kind for kind, _ in sent] == ["reconfigure", "request"]
+    for _, headers in sent:
+        assert {k: v for k, v in headers.items() if k.lower() == "x-request-id"} == {"X-Request-ID": "node-1"}
+
+
 # ---------------------------------------------------------------- end to end
 
 
