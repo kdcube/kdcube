@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Mapping, Optional, Sequence
 
 from kdcube_cli import instances as inst
-from kdcube_cli.compose_project import instance_image_tag, instance_project_name, record_instance
+from kdcube_cli.compose_project import compose_project, instance_image_tag, instance_project_name, record_instance
 from kdcube_cli.deployment_provenance import platform_source_identity, release_source_identity
 
 IMAGE_RECEIPT = Path(".kdcube") / "deployment-images.v1.json"
@@ -758,7 +758,8 @@ def build_receipt(record: inst.InstanceRecord, *, info: Mapping[str, object], ap
         "created_at": record.created_at,
         "observed_at": observed_at,
         "local": {"workdir": record.workdir, "port_base": record.port_base, "ports": dict(record.ports),
-                  "compose_project": Path(str(info["docker_dir"])).name if info.get("docker_dir") else None,
+                  "compose_project": compose_project(Path(record.workdir) / "config" / ".env"),
+                  "image_tag": record.extra.get("image_tag"),
                   "lease_until": record.lease_until, "state": record.state},
     }
 

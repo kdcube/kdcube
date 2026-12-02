@@ -189,6 +189,8 @@ def test_provision_exports_inits_places_secrets_starts_and_records(tmp_path, see
     assert placed.exists() and (placed.stat().st_mode & 0o777) == 0o600
     assert report["changed"] is True and report["receipt"]["health"]["ready"] is True
     assert report["receipt"]["schema"] == "kdcube.instance-receipt.v1" and report["receipt"]["kind"] == "local"
+    assert report["receipt"]["local"]["compose_project"] == "kdcube-kc-1"
+    assert report["receipt"]["local"]["image_tag"] == TAG
     staged = yaml.safe_load((paths.staging / "assembly.yaml").read_text())
     assert staged["ports"]["ui"] == "18000" and staged["ports"]["postgres"] == "18032"
     assert staged["platform"]["services"]["proc"]["exec"]["py_code_exec_image"] == f"py-code-exec:{TAG}"
@@ -502,8 +504,10 @@ def test_the_receipt_keeps_running_facts_requested_refs_and_local_facts_apart(tm
     assert receipt["running"]["components"] == [{"service": "chat-proc", "image_id": "sha256:1",
                                                  "source_version": "git:abc", "attestation": "MATCH"}]
     assert receipt["requested"] == {"refs": {"kdcube": "2026.08.19.120"}}
-    assert set(receipt["local"]) == {"workdir", "port_base", "ports", "compose_project", "lease_until", "state"}
-    assert receipt["local"]["compose_project"] == "all_in_one_kdcube"
+    assert set(receipt["local"]) == {"workdir", "port_base", "ports", "compose_project", "image_tag", "lease_until",
+                                     "state"}
+    # The instance's own project, recorded in its .env, not the compose directory's name.
+    assert receipt["local"]["compose_project"] == "kdcube-kc-1"
     assert "port_base" not in receipt and "workdir" not in receipt
     assert receipt["config_digest"].startswith("sha256:")
 
