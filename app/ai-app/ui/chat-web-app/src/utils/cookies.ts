@@ -42,9 +42,15 @@ export function hasCookie(name:string) {
     return getCookie(name) !== null;
 }
 
-export function removeCookie(name:string, opts:Pick<CookieOptions, 'path'|'domain'> = {}) {
+// Removing a cookie means writing it again, expired, with the attributes it was
+// set with: the browser matches name, domain and path, and it ignores a
+// __Secure- or __Host- cookie written without Secure. So pass the same options
+// as the set; a prefixed name always gets Secure.
+export function removeCookie(name:string, opts:CookieOptions = {}) {
+    const mustBeSecure = name.startsWith('__Secure-') || name.startsWith('__Host-');
     setCookie(name, '', {
         ...opts,
+        secure: opts.secure || mustBeSecure,
         expires: new Date(0), // epoch → immediately expired
     });
 }

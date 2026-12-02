@@ -712,6 +712,9 @@ async def platform_logout(request: Request):
     # route reads, so no per-page URL ever needs registering upstream.
     upstream_logout_url = ""
     return_cookie = None
+    session_clear_cookie = None
+    cookie_domain = ""
+    cookie_same_site = "lax"
     if provider == "bundle":
         try:
             from kdcube_ai_app.auth.bundle.login_lane import (
@@ -724,6 +727,10 @@ async def platform_logout(request: Request):
 
             flow = await platform_login_flow(origin=public_origin(request))
             if flow is not None:
+                # The lane's own session cookie, expired with the attributes it was set with.
+                session_clear_cookie = flow.cookies.clear_session_cookie()
+                cookie_domain = str(getattr(flow.cookies, "domain", "") or "")
+                cookie_same_site = str(getattr(flow.cookies, "same_site", "") or "lax")
                 next_raw = request.query_params.get("next")
                 if not next_raw and "application/x-www-form-urlencoded" in (request.headers.get("content-type") or ""):
                     form = await request.form()
@@ -737,17 +744,27 @@ async def platform_logout(request: Request):
             logger.debug("Upstream logout URL unavailable", exc_info=True)
 
     response = JSONResponse({"ok": True, "invalidated": invalidated, "upstreamLogoutUrl": upstream_logout_url})
-    if return_cookie is not None:
-        from kdcube_ai_app.apps.chat.ingress.platform_session import apply_cookie
+    from kdcube_ai_app.apps.chat.ingress.platform_session import apply_cookie
+    from kdcube_ai_app.auth.cookie_expiry import expire_cookies, request_is_secure
 
+    if return_cookie is not None:
         apply_cookie(response, return_cookie)
-    for name in {
-        auth_cfg.AUTH_TOKEN_COOKIE_NAME,
-        auth_cfg.ID_TOKEN_COOKIE_NAME,
-        auth_cfg.MASQUERADED_TOKEN_COOKIE_NAME,
-    }:
-        if name:
-            response.delete_cookie(name, path="/")
+    if session_clear_cookie is not None:
+        apply_cookie(response, session_clear_cookie)
+    # A bare delete_cookie(name) writes no Secure, and the browser ignores it
+    # for the __Secure- names these cookies carry: sign-out then left a working
+    # session in the browser. Expire them with matching attributes.
+    expire_cookies(
+        response,
+        {
+            auth_cfg.AUTH_TOKEN_COOKIE_NAME,
+            auth_cfg.ID_TOKEN_COOKIE_NAME,
+            auth_cfg.MASQUERADED_TOKEN_COOKIE_NAME,
+        } - ({session_clear_cookie.name} if session_clear_cookie is not None else set()),
+        secure=request_is_secure(request),
+        same_site=cookie_same_site,
+        domain=cookie_domain,
+    )
     return response
 
 # The platform's browser sign-in (server-held session): /api/platform/session/*.
