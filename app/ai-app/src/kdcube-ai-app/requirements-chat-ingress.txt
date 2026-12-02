@@ -23,6 +23,7 @@ uvicorn==0.37.0
 asyncpg
 psycopg2-binary==2.9.10
 httpx
+httpx2==2.12.0
 orjson
 tenacity
 aiolimiter
@@ -61,7 +62,12 @@ openpyxl
 # Legacy bundle runtime + tools (keep if /integrations runs here)
 # ------------------------------------------------------------
 
-# langgraph==1.0.5
+# langchain 1.2.0 pulls langgraph in; pinned as in the chat images so the ingress
+# image resolves the same LangGraph (an unpinned langgraph-prebuilt 1.0.13 cannot
+# import create_react_agent against langgraph 1.0.10).
+langgraph==1.0.10
+langgraph-prebuilt==1.0.8
+langgraph-checkpoint==4.3.2
 # langmem==0.0.30
 # semantic-kernel
 # ddgs
