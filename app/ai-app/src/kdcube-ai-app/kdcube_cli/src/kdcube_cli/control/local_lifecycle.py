@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 from typing import Dict, Mapping, Optional, Sequence, Set
 
+from kdcube_cli.compose_project import compose_command, compose_project, record_project
 from kdcube_cli import installer as installer_mod
 from kdcube_cli.compose_profiles import (
     PROXYLOGIN_PROFILE,
@@ -121,6 +122,9 @@ class LocalLifecycleController:
                     message=vault_state.describe(),
                 )
             )
+        # An existing runtime records the compose project name it already runs as, once, so the
+        # name stays fixed even if its compose mode changes later; its containers keep their names.
+        record_project(env_file)
         env_main = installer_mod.load_env_file(env_file)
         installer_mod.ensure_compose_log_dirs(logs_dir(env_main, self._context.workdir))
         runtime_env = installer_mod.write_env_overlay(
@@ -128,10 +132,7 @@ class LocalLifecycleController:
             installer_mod.generate_runtime_tokens(),
         )
         base_command = [
-            "docker",
-            "compose",
-            "--env-file",
-            str(runtime_env),
+            *compose_command(runtime_env),
         ]
         command = [*base_command, *profile_args, "up", "-d"]
         if request.build:
@@ -216,10 +217,7 @@ class LocalLifecycleController:
         self.ensure_docker_responsive()
         self._check_before_stop()
         command = [
-            "docker",
-            "compose",
-            "--env-file",
-            str(env_file),
+            *compose_command(env_file),
             "--profile",
             PROXYLOGIN_PROFILE,
             "down",
@@ -310,10 +308,7 @@ class LocalLifecycleController:
     def running_services(self) -> Set[str]:
         env_file = self._context.config_dir / ".env"
         command = [
-            "docker",
-            "compose",
-            "--env-file",
-            str(env_file),
+            *compose_command(env_file),
             "ps",
             "--services",
             "--filter",
@@ -399,6 +394,7 @@ class LocalLifecycleController:
                     "workdir": str(self._context.workdir),
                     "docker_dir": str(self._context.docker_dir),
                     "env_file": str(env_file),
+                    "compose_project": compose_project(env_file),
                 },
                 indent=2,
             )
@@ -421,10 +417,7 @@ class LocalLifecycleController:
         if not docker_dir.exists() or not env_file.exists():
             return set()
         command = [
-            "docker",
-            "compose",
-            "--env-file",
-            str(env_file),
+            *compose_command(env_file, project=str(lock.get("compose_project") or "") or None),
             "ps",
             "--services",
             "--filter",

@@ -5194,7 +5194,7 @@ def test_bootstrap_repo_for_defaults_raises_when_deployment_missing(tmp_path: Pa
 
 
 def test_check_before_start_passes_without_lock(monkeypatch):
-    monkeypatch.setattr("kdcube_cli.cli._read_cli_lock", lambda: None)
+    monkeypatch.setattr("kdcube_cli.cli._read_cli_lock", lambda *_args: None)
 
     _check_before_start(Console(quiet=True), tenant="tenant-a", project="project-a")
 
@@ -5202,7 +5202,7 @@ def test_check_before_start_passes_without_lock(monkeypatch):
 def test_check_before_start_passes_for_same_locked_deployment(monkeypatch):
     monkeypatch.setattr(
         "kdcube_cli.cli._read_cli_lock",
-        lambda: {"tenant": "tenant-a", "project": "project-a"},
+        lambda *_args: {"tenant": "tenant-a", "project": "project-a"},
     )
 
     _check_before_start(Console(quiet=True), tenant="tenant-a", project="project-a")
@@ -5211,7 +5211,7 @@ def test_check_before_start_passes_for_same_locked_deployment(monkeypatch):
 def test_check_before_start_refuses_when_different_locked_deployment_is_running(monkeypatch):
     monkeypatch.setattr(
         "kdcube_cli.cli._read_cli_lock",
-        lambda: {
+        lambda *_args: {
             "tenant": "tenant-a",
             "project": "project-a",
             "workdir": "/tmp/workspace/tenant-a__project-a",
@@ -5234,14 +5234,14 @@ def test_check_before_start_clears_stale_different_lock(monkeypatch):
     cleared = []
     monkeypatch.setattr(
         "kdcube_cli.cli._read_cli_lock",
-        lambda: {
+        lambda *_args: {
             "tenant": "tenant-a",
             "project": "project-a",
             "workdir": "/tmp/workspace/tenant-a__project-a",
         },
     )
     monkeypatch.setattr("kdcube_cli.cli._lock_running_services", lambda _lock: set())
-    monkeypatch.setattr("kdcube_cli.cli._clear_cli_lock", lambda: cleared.append(True))
+    monkeypatch.setattr("kdcube_cli.cli._clear_cli_lock", lambda *_args: cleared.append(True))
 
     _check_before_start(Console(quiet=True), tenant="tenant-b", project="project-b")
 

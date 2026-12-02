@@ -49,7 +49,15 @@ def test_instance_paths_keep_the_tenant_project_workdir_contract(tmp_path):
 
 def test_ports_derive_from_one_base():
     assert inst.derive_ports(18000) == {"ui": 18000, "ui_ssl": 18001, "ingress": 18010, "proc": 18020,
-                                        "metrics": 18090}
+                                        "metrics": 18090, "postgres": 18032, "clamav": 18033, "pgadmin": 18050,
+                                        "redis": 18079}
+
+
+def test_two_bases_100_apart_never_share_a_port():
+    first, second = inst.derive_ports(18000), inst.derive_ports(18100)
+    assert not set(first.values()) & set(second.values())
+    # Nor do they land on an existing runtime's default ports.
+    assert not ({80, 443, 8010, 8020, 8090, 5432, 6379, 3310, 5050} & (set(first.values()) | set(second.values())))
 
 
 @pytest.mark.parametrize("base", [80, 70000, "abc", None])
@@ -59,30 +67,20 @@ def test_a_port_base_out_of_range_is_refused(base):
     assert raised.value.code == "port_base_invalid"
 
 
-def test_taken_ports_names_keyed_and_fixed_ports():
-    busy = {18010, 5432}
+def test_taken_ports_names_every_derived_port_the_infrastructure_ones_included():
+    busy = {18010, 18032}
     taken = inst.taken_ports(inst.derive_ports(18000), probe=lambda port: port not in busy)
-    assert taken == [("postgres", 5432), ("ingress", 18010)]
+    assert taken == [("ingress", 18010), ("postgres", 18032)]
     with pytest.raises(inst.InstanceError) as raised:
         inst.refuse_taken_ports(inst.derive_ports(18000), probe=lambda port: port not in busy)
     assert raised.value.code == "ports_taken"
-    assert "postgres 5432" in raised.value.message and "ingress 18010" in raised.value.message
+    assert "postgres 18032" in raised.value.message and "ingress 18010" in raised.value.message
+    # An existing runtime's default infrastructure ports are no longer checked: an instance does not bind them.
+    assert inst.taken_ports(inst.derive_ports(18000), probe=lambda port: port not in {5432, 6379, 3310, 5050}) == []
 
 
 def test_free_ports_pass():
     inst.refuse_taken_ports(inst.derive_ports(18000), probe=lambda port: True)
-
-
-def test_any_other_runtime_on_the_host_blocks_the_first_cut(tmp_path):
-    own = tmp_path / "instances" / "kc" / "t1__p1"
-    other = tmp_path / "kdcube-runtime" / "demo-tenant__demo-project"
-    blockers = inst.other_runtimes(local_workdirs=[other, own], running_projects=["all_in_one_kdcube", "unrelated"],
-                                   own_workdir=own)
-    assert blockers == [f"runtime workdir {other.resolve()}", "running compose project all_in_one_kdcube"]
-    with pytest.raises(inst.InstanceError) as raised:
-        inst.refuse_other_runtimes(blockers)
-    assert raised.value.code == "other_runtime_on_host"
-    inst.refuse_other_runtimes(inst.other_runtimes(local_workdirs=[own], running_projects=[], own_workdir=own))
 
 
 def test_refs_name_the_platform():
@@ -112,6 +110,17 @@ def test_overrides_write_ports_and_refs_and_nothing_else(tmp_path):
     [item] = yaml.safe_load((staging / "bundles.yaml").read_text())["bundles"]["items"]
     assert item["ref"] == "abc123" and item["subdir"] == "apps/hub"
     assert (staging / "gateway.yaml").read_text() == before_gateway
+
+
+def test_overrides_write_the_infrastructure_host_ports_and_the_exec_image_tag(tmp_path):
+    staging = _seed_export(tmp_path)
+    inst.apply_overrides(staging, ports=inst.derive_ports(18000), refs={"kdcube": "fix/x"},
+                         image_tag="git-0123456789ab")
+    assembly = yaml.safe_load((staging / "assembly.yaml").read_text())
+    assert {key: assembly["ports"][key] for key in ("postgres", "redis", "clamav", "pgadmin")} == \
+        {"postgres": "18032", "redis": "18079", "clamav": "18033", "pgadmin": "18050"}
+    assert assembly["platform"]["services"]["proc"]["exec"]["py_code_exec_image"] == "py-code-exec:git-0123456789ab"
+    assert assembly["platform"]["ref"] == "fix/x"
 
 
 def test_a_ref_for_a_local_path_app_or_an_unknown_app_is_refused(tmp_path):

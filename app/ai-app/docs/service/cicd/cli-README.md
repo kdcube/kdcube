@@ -2144,7 +2144,10 @@ the default runtime base.
 
 ## 11) Single-deployment guard (`cli-lock.json`)
 
-The file `~/.kdcube/cli-lock.json` is a per-machine deployment lock.
+The file `~/.kdcube/cli-lock.json` is a per-machine deployment lock, shared by
+every runtime that is not an instance. An instance (section 12) takes its own
+lock, `~/.kdcube/instances/<name>/cli-lock.json`, so instances never wait for
+each other or for these runtimes.
 
 It is written when a deployment starts and cleared when it stops.
 
@@ -2156,9 +2159,39 @@ Format:
   "project": "...",
   "workdir": "...",
   "docker_dir": "...",
-  "env_file": "..."
+  "env_file": "...",
+  "compose_project": "..."
 }
 ```
+
+### Compose project names
+
+Every `docker compose` command the CLI runs passes `-p <project>`. The project
+is read from the runtime's `config/.env`:
+
+1. `KDCUBE_COMPOSE_PROJECT` in that env file. An instance records
+   `kdcube-<name>` in its `config/.env` at provision, before its first start.
+2. `compose_project` in `config/install-meta.json`.
+3. `COMPOSE_PROJECT_NAME` in that env file, which Compose used before the CLI
+   passed `-p`.
+4. Otherwise the name Compose has always given the runtime, from its compose
+   directory: `custom-ui-managed-infra` when `KDCUBE_COMPOSE_MODE` selects that
+   mode, else `all_in_one_kdcube`.
+
+The first `kdcube start` of an existing runtime records that name in
+`install-meta.json` and changes nothing else; `config/.env` stays
+byte-identical. Its containers keep their names, and no container is recreated
+beyond what every start recreates. A later change of `KDCUBE_COMPOSE_MODE` no
+longer renames the project silently.
+
+**A line added to `config/.env` recreates every service that loads the whole
+env file** (`postgres-db`, `redis` and `kdcube-secrets` in the all-in-one stack
+load it as their environment). So the CLI never adds its own records to an
+existing runtime's `config/.env`.
+
+An instance also records `KDCUBE_INSTANCE` and `KDCUBE_IMAGE_TAG`. The images
+the platform builds are named `<image>:${KDCUBE_IMAGE_TAG:-latest}`, so a runtime
+that is not an instance keeps its `:latest` images.
 
 ### Guard at start (`kdcube start`)
 
@@ -2197,10 +2230,18 @@ name, its host ports (from one base), the platform ref and app refs, and its
 lease. Where seed environments live, and what a fold adds to them, is agreed by
 the team that runs the experiments; the CLI takes a path.
 
-This version runs **one instance per host**: it still uses the host-wide compose
-project name, image tags and `cli-lock.json` (section 11), so `provision`
-refuses while any other KDCube runtime exists on the host. Several instances per
-host come next.
+Several instances run on one host, beside the runtimes that are not instances.
+Each instance keeps these to itself:
+
+- its compose project, `kdcube-<name>`, which holds its containers, networks
+  and volumes, including its own Postgres, Redis and ClamAV;
+- its lock (section 11);
+- its host ports, from its port base;
+- its data, under its own folder.
+
+Its images are tagged by its platform source and shared with every instance on
+the same source. A runtime that is not an instance keeps its compose project,
+the host-wide lock, its `:latest` images and its ports (section 11).
 
 ### Provision
 
@@ -2220,8 +2261,10 @@ kdcube provision --instance kc-7f3a --from ~/seeds/minimal/t1__p1 \
   refused when named. Without `--platform-path <clean tree>`, init uses
   `--release <ref>`.
 - Host ports derive from `--port-base`: `ui` +0, `ui_ssl` +1, `ingress` +10,
-  `proc` +20, `metrics` +90. Every derived port, and the fixed all-in-one ports
-  5432, 6379, 3310 and 5050, is checked before anything is created.
+  `proc` +20, `postgres` +32, `clamav` +33, `pgadmin` +50, `redis` +79,
+  `metrics` +90. Two instances need bases at least 100 apart. Every derived
+  port is checked before anything is created, so an instance never lands on a
+  port another runtime holds.
 - Only the host side of each mapping moves:
   - `ui` and `ui_ssl` go into the instance's `assembly.yaml` `ports`. They are
     host-only, because the proxy listens on 80 inside.
@@ -2233,6 +2276,15 @@ kdcube provision --instance kc-7f3a --from ~/seeds/minimal/t1__p1 \
     `config/.env` (`CHAT_APP_PORT`, `CHAT_PROCESSOR_PORT`, `METRICS_PORT`),
     which only Compose reads, so `config apply` and `refresh` keep them (see
     [assembly-descriptor-README](../../configuration/assembly-descriptor-README.md)).
+  - `postgres`, `redis`, `clamav` and `pgadmin` go into `assembly.yaml`
+    `ports`. They move only the host side. The containers keep 5432, 6379, 3310
+    and 80, and the bind addresses stay as they are (`127.0.0.1` for Postgres,
+    Redis and ClamAV).
+- The images are tagged by the platform source: `git-<12 hex>` for a clean
+  commit given with `--platform-path`, else the kind and a digest of the
+  source identity (for example `release-<16 hex>` for `--release`). The
+  instance's `assembly.yaml` names its code-execution image
+  `py-code-exec:<tag>` (`platform.services.proc.exec.py_code_exec_image`).
 
 What is copied is what the configuration export copies without
 `--include-user-data`: the descriptors, the platform secrets and the app secrets.
@@ -2243,9 +2295,13 @@ as `card-credentials` (see
 
 The steps: export the seed, write the instance values into the export,
 `kdcube init --workdir-base ~/.kdcube/instances/<name> --descriptors-location
-<export>`, place the exported `secrets/` into `config/secrets/`, `kdcube start
---build`, then (with `--wait`) poll chat-proc `/health` and ingress `/health`
-until both answer 200. The instance lives in `~/.kdcube/instances/<name>/`
+<export>`, place the exported `secrets/` into `config/secrets/`, record the
+instance's name, compose project and image tag in its `config/.env`, then
+`kdcube start`. The start builds (`--build --no-docker-maintenance`, plus
+`py-code-exec:<tag>`) only when the images for its tag are not on the host yet.
+A second instance on the same source starts from the first one's images. Then,
+with `--wait`, provision polls chat-proc `/health` and ingress `/health` until
+both answer 200. The instance lives in `~/.kdcube/instances/<name>/`
 (`--instances-base` to change it), with its record in `instance.json`.
 
 Provision is idempotent: the same seed, refs and port base again change nothing
@@ -2257,8 +2313,9 @@ interrupted) leaves the record in state `provisioning`. The same command
 finishes it:
 
 - it runs each step an earlier run did not complete: init, the host ports,
-  placing the secrets, the image baseline;
-- then it runs `start --build --no-docker-maintenance`;
+  placing the secrets, recording the instance in `config/.env`;
+- then it runs `start`, with `--build --no-docker-maintenance` while any image
+  of its tag is missing;
 - the record says `running` only after that start succeeds.
 
 The seed must be in all-in-one mode (`KDCUBE_COMPOSE_MODE` unset or
@@ -2287,15 +2344,19 @@ With `--yes`, deprovision runs these steps:
    `data/redis`) cannot be removed by the host user. They are removed by one
    throwaway container: `docker run --rm --pull never --network none --user 0:0`,
    from one of the instance's own images (or an all-in-one base image already
-   on the host), mounted on that folder only.
-4. **Remove the images.** It removes the instance's own images, skipping any
-   image a container still uses. Its own images are those its image receipt
-   (`.kdcube/deployment-images.v1.json`) records. Without a receipt (a build
-   that stopped before writing it), they are the `kdcube-*`, `py-code-exec` or
-   `proxylogin` images that did not exist before its first build; provision
-   records that list. An image another runtime built on the host since then
-   would be counted too, which is why the plan lists every image before
-   `--yes`.
+   on the host), mounted on that folder only. When the instance's images are
+   kept for another instance, that base image can be `pgvector/pgvector`, which
+   declares a `VOLUME`. The container then creates an anonymous volume, and
+   `--rm` removes it with the container; it is never one of the instance's or
+   another runtime's volumes.
+4. **Remove the images.** It removes the images under the instance's tag
+   (`kdcube-*:<tag>`, `py-code-exec:<tag>`, `proxylogin:<tag>`), but only when
+   no other instance names the same tag. While one does, the plan says so and
+   the images stay. It skips any image a container still uses. The `:latest`
+   images of runtimes that are not instances, and images under any other tag,
+   are never touched. An instance recorded before images had tags keeps the
+   earlier rule: the images its image receipt
+   (`.kdcube/deployment-images.v1.json`) records and the images its build made.
 
 It runs no host-wide cleanup: no `prune`, no `kdcube clean`. An absent instance
 is success with nothing to do. A removal that stopped part-way leaves

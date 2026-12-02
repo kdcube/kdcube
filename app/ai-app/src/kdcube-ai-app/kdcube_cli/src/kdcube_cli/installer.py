@@ -27,6 +27,7 @@ from rich.prompt import Prompt
 from rich.table import Table
 from rich.text import Text
 
+from kdcube_cli.compose_project import compose_command, compose_project, image_tag
 from kdcube_cli.compose_profiles import (
     PROXYLOGIN_PROFILE,
     PROXYLOGIN_SERVICE,
@@ -105,6 +106,10 @@ class PathsContext:
 # service still listens where compose maps (an instance from a port base sets it).
 SERVICE_PORTS = (("CHAT_APP_PORT", "ingress", "8010"), ("CHAT_PROCESSOR_PORT", "proc", "8020"),
                  ("METRICS_PORT", "metrics", "8090"))
+# Host ports of the all-in-one infrastructure services. Compose binds them as "<address>:${KEY:-default}:<container
+# port>", so only the host side moves: a runtime whose assembly names none of these keys renders today's ports.
+INFRA_HOST_PORTS = (("KDCUBE_POSTGRES_HOST_PORT", "postgres", "5432"), ("KDCUBE_REDIS_HOST_PORT", "redis", "6379"),
+                    ("KDCUBE_CLAMAV_HOST_PORT", "clamav", "3310"), ("KDCUBE_PGADMIN_HOST_PORT", "pgadmin", "5050"))
 
 
 def apply_service_host_ports(env_main: "EnvFile", ports_block: Dict[str, Any]) -> None:
@@ -124,6 +129,18 @@ def apply_service_host_ports(env_main: "EnvFile", ports_block: Dict[str, Any]) -
             update_env_value(env_main, env_key, default_val)
             current = default_val
         ports_block[source] = str(current)
+
+
+def apply_infra_host_ports(env_main: "EnvFile", ports_block: Dict[str, Any]) -> None:
+    """Write the infrastructure host ports into config/.env (read by Compose only) from assembly ``ports.postgres``,
+    ``ports.redis``, ``ports.clamav`` and ``ports.pgadmin``. A key the assembly does not name is removed from
+    ``.env``, so Compose falls back to the port it always used."""
+    for env_key, port_key, _default_val in INFRA_HOST_PORTS:
+        value = ports_block.get(port_key)
+        if value is not None and not is_placeholder(str(value)):
+            update_env_value(env_main, env_key, str(value).strip())
+        else:
+            remove_env_key(env_main, env_key)
 
 
 def is_placeholder(value: Optional[str]) -> bool:
@@ -2540,10 +2557,7 @@ def list_compose_services(
     try:
         output = subprocess.check_output(
             [
-                "docker",
-                "compose",
-                "--env-file",
-                str(env_file),
+                *compose_command(env_file),
                 *profile_args,
                 "config",
                 "--services",
@@ -2563,7 +2577,7 @@ def remove_proxy_login_if_running(
     ctx: PathsContext,
     env_file: Path,
 ) -> None:
-    base_command = ["docker", "compose", "--env-file", str(env_file)]
+    base_command = [*compose_command(env_file)]
     running = subprocess.run(
         [
             *base_command,
@@ -2611,10 +2625,7 @@ def apply_runtime_secrets(console: Console, ctx: PathsContext, secrets: Dict[str
         try:
             subprocess.run(
                 [
-                    "docker",
-                    "compose",
-                    "--env-file",
-                    str(env_file),
+                    *compose_command(env_file),
                     "exec",
                     "-T",
                     "kdcube-secrets",
@@ -2644,10 +2655,7 @@ def wait_for_secrets_ready(console: Console, ctx: PathsContext, env_file: Path, 
         try:
             subprocess.run(
                 [
-                    "docker",
-                    "compose",
-                    "--env-file",
-                    str(env_file),
+                    *compose_command(env_file),
                     "exec",
                     "-T",
                     "kdcube-secrets",
@@ -2699,6 +2707,9 @@ def write_env_overlay(base_env: Path, overrides: Dict[str, str]) -> Path:
         remove_env_key(env, key)
     for key, value in {**overrides, **runtime, **_default_runtime_scope_overrides(assembly, overrides)}.items():
         update_env_value(env, key, value)
+    # The overlay is Compose's --env-file only (never a service's env_file), so it can carry the project name an
+    # existing runtime recorded in install-meta.json without changing any container's environment.
+    update_env_value(env, "KDCUBE_COMPOSE_PROJECT", compose_project(base_env))
     fd, tmp_path = tempfile.mkstemp(prefix="kdcube-env-", suffix=".env")
     os.close(fd)
     env.path = Path(tmp_path)
@@ -5063,6 +5074,7 @@ def gather_configuration(
         ports_block[port_key] = str(current_env)
 
     apply_service_host_ports(env_main, ports_block)
+    apply_infra_host_ports(env_main, ports_block)
     ui_port_current = env_main.entries.get("KDCUBE_UI_PORT", (None, None))[1]
     ui_port_from_assembly = ports_block.get("ui")
     if descriptor_workspace_mode and ui_port_from_assembly is not None and not is_placeholder(str(ui_port_from_assembly)):
@@ -6183,6 +6195,13 @@ def run_setup(
             "workspace_root": str(base_workdir),
             "runtime_workdir": str(workdir),
         }
+        # Keep the compose project name an earlier start recorded (compose_project.record_project).
+        try:
+            previous = json.loads((config_dir / "install-meta.json").read_text())
+        except (OSError, ValueError):
+            previous = {}
+        if isinstance(previous, dict) and previous.get("compose_project"):
+            meta["compose_project"] = previous["compose_project"]
         (config_dir / "install-meta.json").write_text(json.dumps(meta, indent=2))
     except Exception:
         pass
@@ -6268,7 +6287,8 @@ def run_setup(
                         check=True,
                     )
                     subprocess.run(
-                        ["docker", "tag", f"{docker_namespace}/{image}:{tag}", f"{image}:latest"],
+                        ["docker", "tag", f"{docker_namespace}/{image}:{tag}",
+                         f"{image}:{image_tag(config_dir / '.env')}"],
                         check=True,
                     )
             except FileNotFoundError:
@@ -6304,7 +6324,7 @@ def run_setup(
                         ),
                         services=release_services,
                         profile_args=profile_args,
-                        extra_images={"py-code-exec": "py-code-exec:latest"},
+                        extra_images={"py-code-exec": f"py-code-exec:{image_tag(config_dir / '.env')}"},
                     )
                 except DeploymentProvenanceError as exc:
                     raise SystemExit(
@@ -6342,10 +6362,7 @@ def run_setup(
                         build_services.append("web-ui")
                     subprocess.run(
                         [
-                            "docker",
-                            "compose",
-                            "--env-file",
-                            str(config_dir / ".env"),
+                            *compose_command(config_dir / ".env"),
                             *profile_args,
                             "build",
                             *build_services,
@@ -6361,7 +6378,8 @@ def run_setup(
                     console.print("[red]Docker compose build failed. Check the output and retry.[/red]")
                 try:
                     subprocess.run(
-                        ["docker", "build", "-t", "py-code-exec:latest", "-f", "Dockerfile_Exec", "../../.."],
+                        ["docker", "build", "-t", f"py-code-exec:{image_tag(config_dir / '.env')}",
+                         "-f", "Dockerfile_Exec", "../../.."],
                         cwd=ctx.docker_dir,
                         check=True,
                     )
@@ -6384,7 +6402,7 @@ def run_setup(
                             repo_root=repo_root,
                             services=build_services,
                             profile_args=profile_args,
-                            extra_images={"py-code-exec": "py-code-exec:latest"},
+                            extra_images={"py-code-exec": f"py-code-exec:{image_tag(config_dir / '.env')}"},
                         )
                     except DeploymentProvenanceError as exc:
                         raise SystemExit(
@@ -6420,10 +6438,7 @@ def run_setup(
             )
             use_secrets_service_runtime = runtime_secrets_provider == "secrets-service"
             base_cmd = [
-                "docker",
-                "compose",
-                "--env-file",
-                str(runtime_env),
+                *compose_command(runtime_env),
                 *profile_args,
             ]
             if not use_proxy_login:

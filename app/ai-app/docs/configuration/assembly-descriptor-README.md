@@ -99,6 +99,10 @@ These env vars are the direct runtime surface for assembly-backed settings.
 | `KDCUBE_UI_SSL_PORT` | `ports.ui_ssl` | `get_settings()` | CLI local compose |
 | `KDCUBE_PROXY_HTTP_PORT` | `ports.proxy_http` | `get_settings()` | CLI local compose |
 | `KDCUBE_PROXY_HTTPS_PORT` | `ports.proxy_https` | `get_settings()` | CLI local compose |
+| `KDCUBE_POSTGRES_HOST_PORT` | `ports.postgres` (host side only; 5432 when unset) | Compose host mapping | CLI local compose, all-in-one |
+| `KDCUBE_REDIS_HOST_PORT` | `ports.redis` (host side only; 6379 when unset) | Compose host mapping | CLI local compose, all-in-one |
+| `KDCUBE_CLAMAV_HOST_PORT` | `ports.clamav` (host side only; 3310 when unset) | Compose host mapping | CLI local compose |
+| `KDCUBE_PGADMIN_HOST_PORT` | `ports.pgadmin` (host side only; 5050 when unset) | Compose host mapping | CLI local compose, all-in-one |
 | `REDIS_TOPOLOGY` | `infra.redis.topology` | `get_settings()` / Redis client factory | all modes |
 | `REACT_WORKSPACE_IMPLEMENTATION` | `storage.workspace.type` | `get_settings()` | CLI local compose, direct local service run |
 | `REACT_WORKSPACE_GIT_REPO` | `storage.workspace.repo` | `get_settings()` | CLI local compose, direct local service run |
@@ -132,6 +136,11 @@ In the local compose stacks, `ports.ingress`, `ports.proc` and `ports.metrics` a
 connects to, so keep them at those values. To bind other host ports, set `ports.ingress_host`, `ports.proc_host`
 and `ports.metrics_host`. The CLI writes them into `config/.env` as the host side of each mapping, and `init`,
 `config apply` and `refresh` all keep them. A `kdcube provision` instance sets them from its port base.
+
+`ports.postgres`, `ports.redis`, `ports.clamav` and `ports.pgadmin` move only the **host** side of the
+infrastructure services' mappings. The containers keep listening on 5432, 6379, 3310 and 80, and Postgres, Redis
+and ClamAV stay bound to `127.0.0.1`. Leave them unset and the stack binds 5432, 6379, 3310 and 5050 as before.
+A `kdcube provision` instance sets them from its port base, so several instances run on one host.
 
 ## Secrets service and runtime custody
 

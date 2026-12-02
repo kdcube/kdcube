@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-"""``kdcube provision`` / ``deprovision`` / ``instances list`` / ``info --instance`` (K2a, capacity-1 first cut).
+"""``kdcube provision`` / ``deprovision`` / ``instances list`` / ``info --instance``, several instances
+per host.
 
 Provision reuses what exists rather than adding a second path:
 
@@ -10,7 +11,10 @@ Provision reuses what exists rather than adding a second path:
    every local path from the instance's own workdir;
 4. the exported ``secrets/`` placed into ``<workdir>/config/secrets/`` before the first start, as
    ``docs/service/cicd/config-export-README.md`` section 5 describes;
-5. ``kdcube start --build``, then an optional readiness wait, then the record.
+5. the instance's name, compose project ``kdcube-<name>`` and image tag recorded in its ``config/.env``
+   (``compose_project.record_instance``);
+6. ``kdcube start``, with ``--build`` only when the images for its platform source are not on the host yet (another
+   instance on the same source built them), then an optional readiness wait, then the record.
 
 Every external command goes through a ``Runner`` and every HTTP read through a ``Fetch``, so the order and the
 refusals are tested without Docker. The CLI is called as a subprocess of itself, so provision behaves exactly as a
@@ -34,7 +38,8 @@ from pathlib import Path
 from typing import Callable, Iterable, Mapping, Optional, Sequence
 
 from kdcube_cli import instances as inst
-from kdcube_cli.control.local_runtime import DEFAULT_RUNTIME_ROOT, discover_local_targets
+from kdcube_cli.compose_project import compose_project, instance_image_tag, instance_project_name, record_instance
+from kdcube_cli.deployment_provenance import platform_source_identity, release_source_identity
 
 IMAGE_RECEIPT = Path(".kdcube") / "deployment-images.v1.json"
 NOT_LOADED = "NOT_LOADED"
@@ -46,6 +51,13 @@ KDCUBE_IMAGE_REFERENCES = ("kdcube-*", "py-code-exec", "proxylogin")
 # Base images an all-in-one stack runs as root, used only when none of the instance's own images is left
 # to run the removal of container-owned data with. Never pulled (``--pull never``).
 FALLBACK_HELPER_IMAGES = ("pgvector/pgvector:pg16", "redis:latest")
+# The images an all-in-one instance runs under its source tag: what ``start --build`` builds through Compose, and the
+# code-execution image chat-proc starts (built beside them).
+INSTANCE_COMPOSE_IMAGES = ("kdcube-chat-ingress", "kdcube-chat-proc", "kdcube-metrics", "kdcube-web-proxy",
+                           "kdcube-postgres-setup", "kdcube-secrets", "kdcube-web-ui")
+EXEC_IMAGE = "py-code-exec"
+# Removed with the last instance on a tag; proxylogin is built only behind its compose profile.
+INSTANCE_TAGGED_IMAGES = (*INSTANCE_COMPOSE_IMAGES, EXEC_IMAGE, "proxylogin")
 
 
 @dataclass(frozen=True)
@@ -226,24 +238,6 @@ class ProvisionRequest:
     base: Optional[Path] = None
 
 
-def running_compose_projects(runner: Runner) -> list[str]:
-    result = runner(["docker", "compose", "ls", "--format", "json"])
-    if result.returncode != 0:
-        raise inst.InstanceError("docker_unavailable", "docker compose ls failed; is Docker running?")
-    try:
-        rows = json.loads(result.stdout or "[]")
-    except json.JSONDecodeError as exc:
-        raise inst.InstanceError("docker_unavailable", "docker compose ls returned no JSON.") from exc
-    return [str(row.get("Name") or "") for row in rows if str(row.get("Status") or "").startswith("running")]
-
-
-def local_runtime_workdirs(base: Path) -> list[Path]:
-    """Every initialized runtime on the host the CLI knows: the default runtime root and every instance."""
-    workdirs = [target.workdir for target in discover_local_targets(DEFAULT_RUNTIME_ROOT) if target.workdir]
-    workdirs.extend(Path(record.workdir) for record in inst.list_records(base))
-    return workdirs
-
-
 def _stage_export(request: ProvisionRequest, target: Path, runner: Runner) -> None:
     if target.exists():
         shutil.rmtree(target)
@@ -294,9 +288,10 @@ def provision(request: ProvisionRequest, *, runner: Runner = subprocess_runner, 
     ports = inst.derive_ports(request.port_base)
     existing = inst.load_record(paths)
 
+    tag = source_image_tag(request, refs)
     staging_new = paths.root.with_name(f".{paths.name}.staging")
     _stage_export(request, staging_new, runner)
-    inst.apply_overrides(staging_new, ports=ports, refs=refs)
+    inst.apply_overrides(staging_new, ports=ports, refs=refs, image_tag=tag)
     tenant, project = inst.seed_context(staging_new)
     fingerprint = inst.inputs_fingerprint(staging_new)
     workdir = paths.workdir(tenant, project)
@@ -326,9 +321,8 @@ def provision(request: ProvisionRequest, *, runner: Runner = subprocess_runner, 
             raise inst.InstanceError("deprovision_unfinished",
                                      f"A deprovision of {paths.name} is unfinished; run `kdcube deprovision {paths.name} "
                                      "--yes` first.")
-        inst.refuse_other_runtimes(inst.other_runtimes(local_workdirs=local_runtime_workdirs(paths.base),
-                                                       running_projects=running_compose_projects(runner),
-                                                       own_workdir=workdir))
+        # Other runtimes may run beside it (their compose projects, locks and images are their own); only a
+        # host port one of them holds is refused.
         inst.refuse_taken_ports(ports, port_probe)
     except inst.InstanceError:
         shutil.rmtree(staging_new, ignore_errors=True)
@@ -340,6 +334,7 @@ def provision(request: ProvisionRequest, *, runner: Runner = subprocess_runner, 
         name=paths.name, seed=str(request.seed or request.from_export), inputs_fingerprint=fingerprint,
         tenant=tenant, project=project, workdir=str(workdir), port_base=int(request.port_base), ports=ports,
         refs=refs, lease_until=request.lease_until, state="provisioning", created_at=_now(), updated_at=_now(),
+        extra={"image_tag": tag, "compose_project": instance_project_name(paths.name)},
     )
     inst.save_record(paths, record)
 
@@ -367,12 +362,58 @@ def _complete_provisioning(paths: inst.InstancePaths, record: inst.InstanceRecor
     if "secrets_placed" not in record.extra:
         record.extra["secrets_placed"] = _place_secrets(paths.staging, workdir)
         inst.save_record(paths, record)
+    if record.extra.get("image_tag"):
+        if not record.extra.get("instance_recorded"):
+            record_instance(workdir / "config" / ".env", instance=record.name, tag=str(record.extra["image_tag"]))
+            record.extra["instance_recorded"] = True
+            inst.save_record(paths, record)
+        return _ensure_running(paths, record, request, runner=runner, fetch=fetch, changed=True,
+                               build=not tagged_images_present(record, runner))
     if "preexisting_images" not in record.extra:
         # Recorded before the first build, so deprovision can tell the images this instance's build made even
         # when the build stops before the image receipt is written.
         record.extra["preexisting_images"] = kdcube_image_ids(runner)
         inst.save_record(paths, record)
     return _ensure_running(paths, record, request, runner=runner, fetch=fetch, changed=True, build=True)
+
+
+def source_image_tag(request: ProvisionRequest, refs: Mapping[str, str]) -> str:
+    """The image tag for the instance's platform source: the clean tree's identity with ``--platform-path``, else
+    the release ref ``init --release`` stages (``deployment_provenance``)."""
+    if request.platform_path is not None:
+        version = platform_source_identity(Path(request.platform_path).expanduser().resolve())["version"]
+    else:
+        version = release_source_identity(repository="kdcube", ref=refs["kdcube"])["version"]
+    return instance_image_tag(str(version))
+
+
+def _tagged(image: str, record: inst.InstanceRecord) -> str:
+    return f"{image}:{record.extra['image_tag']}"
+
+
+def tagged_images_present(record: inst.InstanceRecord, runner: Runner) -> bool:
+    """Whether every image the instance runs already exists under its source tag (another instance on the same
+    source built them), so its first start needs no build."""
+    return all(_image_present(runner, _tagged(image, record)) for image in (*INSTANCE_COMPOSE_IMAGES, EXEC_IMAGE))
+
+
+def _build_exec_image(paths: inst.InstancePaths, record: inst.InstanceRecord, runner: Runner) -> None:
+    """``start --build`` builds the compose images; the code-execution image is built beside them, from the same
+    staged source, under the same tag."""
+    image = _tagged(EXEC_IMAGE, record)
+    if _image_present(runner, image):
+        return
+    docker_dir = compose_dir(Path(record.workdir))
+    command = ["docker", "build", "-t", image, "-f", str(docker_dir / "Dockerfile_Exec"), str(docker_dir.parents[2])]
+    _run(runner, command, code="build_failed", what=f"Building {image}", log=provision_log(paths))
+
+
+def other_instances_on_tag(record: inst.InstanceRecord, base: Optional[Path]) -> list[str]:
+    tag = str(record.extra.get("image_tag") or "")
+    if not tag:
+        return []
+    return sorted(other.name for other in inst.list_records(base)
+                  if other.name != record.name and str(other.extra.get("image_tag") or "") == tag)
 
 
 def _record_built_images(paths: inst.InstancePaths, record: inst.InstanceRecord, runner: Runner) -> None:
@@ -394,7 +435,10 @@ def _ensure_running(paths: inst.InstancePaths, record: inst.InstanceRecord, requ
         command = ["start", "--workdir", record.workdir] + (["--build", "--no-docker-maintenance"] if build else [])
         _run(runner, kdcube_command(*command), code="start_failed", what="kdcube start", log=provision_log(paths),
              secrets=secret_values(paths.staging))
-        if build:
+        if build and record.extra.get("image_tag"):
+            _build_exec_image(paths, record, runner)
+            record.extra["built"] = True
+        elif build:
             _record_built_images(paths, record, runner)
         if request.wait:
             readiness = wait_ready(record.ports, timeout_seconds=request.timeout_seconds, fetch=fetch)
@@ -435,9 +479,14 @@ def _receipt_image_ids(workdir: Path) -> list[str]:
 
 
 def own_image_ids(record: inst.InstanceRecord, runner: Runner) -> list[str]:
-    """The images this instance's build made: those its image receipt records plus ``built_images`` (recorded
+    """For an instance with a source tag: the images under that tag that exist on the host (deprovision removes
+    them only when no other instance names the same tag). For a record from before images had tags: the images this
+    instance's build made: those its image receipt records plus ``built_images`` (recorded
     right after the successful build, so exited one-shot services count); without either (a build that never
     reached a successful start), the KDCube images that did not exist before its first build."""
+    if record.extra.get("image_tag"):
+        tagged = [_tagged(image, record) for image in INSTANCE_TAGGED_IMAGES]
+        return [image for image in tagged if _image_present(runner, image)]
     receipt = set(_receipt_image_ids(Path(record.workdir)))
     built = record.extra.get("built_images")
     if receipt or isinstance(built, list):
@@ -533,12 +582,16 @@ def deprovision(name: str, *, yes: bool, base: Optional[Path] = None,
 
     if record is not None:
         workdir = Path(record.workdir)
-        images = own_image_ids(record, runner)
+        sharing = other_instances_on_tag(record, base)
+        images = [] if sharing else own_image_ids(record, runner)
         volumes = own_volume_names(record, runner)
         plan = [f"stop the instance's compose stack ({workdir})",
                 *[f"remove its volume {name} (with the stack)" for name in volumes],
                 f"remove its folder {paths.root}",
                 *[f"remove its image {image_id}" for image_id in images]]
+        if sharing:
+            plan.append(f"keep the images tagged {record.extra['image_tag']}: "
+                        f"instance(s) {', '.join(sharing)} use them")
     else:
         images = list(json.loads(plan_file.read_text(encoding="utf-8")).get("images") or []) \
             if plan_file.exists() else []
@@ -705,7 +758,8 @@ def build_receipt(record: inst.InstanceRecord, *, info: Mapping[str, object], ap
         "created_at": record.created_at,
         "observed_at": observed_at,
         "local": {"workdir": record.workdir, "port_base": record.port_base, "ports": dict(record.ports),
-                  "compose_project": Path(str(info["docker_dir"])).name if info.get("docker_dir") else None,
+                  "compose_project": compose_project(Path(record.workdir) / "config" / ".env"),
+                  "image_tag": record.extra.get("image_tag"),
                   "lease_until": record.lease_until, "state": record.state},
     }
 
@@ -839,6 +893,5 @@ __all__ = [
     "provision",
     "read_readiness",
     "readiness_urls",
-    "running_compose_projects",
     "wait_ready",
 ]
