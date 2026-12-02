@@ -6,6 +6,7 @@ from typing import Callable, Optional, Mapping
 from fastapi import Depends, Request
 from fastapi.security import HTTPBearer
 
+from kdcube_ai_app.apps.utils.request_trace import request_id_or_new
 from kdcube_ai_app.auth.sessions import UserSession, UserType, RequestContext, session_user_data
 from kdcube_ai_app.infra.accounting import AccountingSystem
 from kdcube_ai_app.apps.middleware.auth import FastAPIAuthAdapter, user_type_from_roles
@@ -58,7 +59,8 @@ class MiddlewareAuthWithAccounting:
                 session_id=request.headers.get("User-Session-ID") or getattr(session, "session_id", None),
                 project_id=request.path_params.get("project"),
                 tenant_id=self.get_tenant(),
-                request_id=request.headers.get("X-Request-ID", str(uuid.uuid4())),
+                # The validated id the trace middleware bound, never the raw header.
+                request_id=request_id_or_new(),
                 component=comp,
             )
             # optional: expose user on state
@@ -149,7 +151,7 @@ class MiddlewareAuthWithAccounting:
             session_id=getattr(session, "session_id", None) if session else None,
             tenant_id=(auth or {}).get("tenant") or self.get_tenant(),
             project_id=(auth or {}).get("project"),
-            request_id=str(uuid.uuid4()),
+            request_id=request_id_or_new(),
             component=(component or self.default_component),
         )
 
@@ -169,7 +171,7 @@ class MiddlewareAuthWithAccounting:
             session_id=getattr(session, "session_id", None) if session else None,
             tenant_id=tenant_id or self.get_tenant(),
             project_id=project_id,
-            request_id=str(uuid.uuid4()),
+            request_id=request_id_or_new(),
             component=component,
             **(extra or {}),
         )

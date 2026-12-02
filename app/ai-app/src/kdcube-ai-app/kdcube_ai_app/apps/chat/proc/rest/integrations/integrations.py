@@ -6229,7 +6229,9 @@ async def _load_bundle_workflow(
     cfg_req.agentic_bundle_id = requested_bundle_id
     cfg_req = await resolve_config_request_secrets(cfg_req, bundle_id=requested_bundle_id)
     _mark_peer_phase(phases, "secrets")
-    request_id = str(uuid.uuid4())
+    # The id the trace middleware bound for this HTTP request, so the
+    # operation's logs and outgoing calls stay on the caller's request id.
+    request_id = request_id_or_new()
 
     spec_resolved = await _resolve_bundle_spec_from_runtime(
         request=request,

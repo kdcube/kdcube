@@ -39,7 +39,7 @@ the field in a custom format.
 
 | Entry point | The id |
 | --- | --- |
-| Any HTTP request to ingress or proc (REST, SSE, app operations, MCP) | the request's `X-Request-ID` header when it is well formed, otherwise a new one. **It is returned in the `X-Request-ID` response header**. |
+| Any HTTP request to ingress, proc or the knowledge-base API (REST, SSE, app operations, MCP) | the request's `X-Request-ID` header when it is well formed, otherwise a new one. **It is returned in the `X-Request-ID` response header**. |
 | A Socket.IO event (`chat_message`, `conv_status.get`) | a well-formed `request_id` field in the event payload, otherwise a new one |
 | An app operation, Data Bus message or scheduled job | the id it was started with, if any; otherwise a new one, minted when the worker binds its work |
 
@@ -63,7 +63,8 @@ client ── X-Request-ID ──▶ ingress ──▶ task payload (Redis queue
 
 - **Ingress** binds the id for everything the request runs, authentication and
   rejections included, and adds the user and session once the session is
-  known. A chat message also binds its conversation, turn and task.
+  known. The gateway's and accounting's request context and an app operation
+  started over HTTP use the same validated id, never the raw header. A chat message also binds its conversation, turn and task.
 - **The queue.** The id is `request.request_id` of the task payload. A task
   re-queued after a stale claim is the same payload, so it keeps the same id,
   turn and task.
