@@ -92,11 +92,11 @@ export const authMiddleware = (): Middleware => {
         let handlerParent: WithActionHandler | null = null
 
         const removeAuthCookie = () => {
-            removeCookie(selectAuthCookieName(store.getState()))
+            removeCookie(selectAuthCookieName(store.getState()), selectAuthCookieOpts(store.getState()))
         }
 
         const removeIdCookie = () => {
-            removeCookie(selectIdCookieName(store.getState()))
+            removeCookie(selectIdCookieName(store.getState()), selectAuthCookieOpts(store.getState()))
         }
 
         const removeCookies = () => {
@@ -271,7 +271,7 @@ export const authMiddleware = (): Middleware => {
                             }));
                             break;
                         case "cognito":
-                            handlerParent = new CognitoAuth()
+                            handlerParent = new CognitoAuth({removeCookies})
                             handler = handlerParent.handleAction.bind(handlerParent)
                     }
                 }

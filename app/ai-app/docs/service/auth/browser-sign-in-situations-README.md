@@ -140,7 +140,9 @@ browser https://<platform origin>/platform/chat
   |-- authMiddleware writes __Secure-LATC and __Secure-LITC
   |-- API calls carry the cookies; the platform validates with Cognito
   |-- onAccessTokenExpiring: signinSilent
-logout: signoutRedirect, logout_uri /platform/chat
+logout: expire __Secure-LATC and __Secure-LITC (same attributes as the set),
+  POST /api/platform/logout, revoke the refresh token (when the provider has a
+  revocation endpoint), then signoutRedirect, logout_uri /platform/chat
 
 app client needs: /platform/callback, /platform/chat
 
@@ -193,6 +195,36 @@ authenticator and its trusted_providers rows), the host origin in
 CORS (5) and frame embedding (5). The identity provider needs the host's own
 pages, not KDCube's.
 ```
+
+## Signing out ends the browser's session too
+
+Sending the browser to the identity provider's sign-out ends the provider's
+session, not the platform's. Each sign-out also expires the platform's own
+cookies, so a browser the user believes is signed out cannot keep calling
+the platform.
+
+- **Expire a cookie with the attributes it was set with.** The browser
+  matches name, domain and path, and it ignores any `Set-Cookie` for a
+  `__Secure-` or `__Host-` name that lacks `Secure`. A bare deletion such as
+  `delete_cookie(name)` therefore leaves `__Secure-LATC` in place. The
+  server expires the session cookies with `kdcube_ai_app.auth.cookie_expiry`
+  (`Secure` always for prefixed names, the configured `SameSite`, and both
+  the host-only and the configured-domain cookie). The web app's
+  `removeCookie` takes the same options it set the cookie with.
+- **`POST /api/platform/logout`** ends the server-held session where one
+  exists (situations 1 and 2) and expires the session, ID and masquerade
+  cookies. `POST /oauth/logout` expires the same cookies.
+- **Token cookies written in the browser** (situation 6, the web app's
+  `cognito` mode) hold JWTs that the platform checks without a server-side
+  record, so expiring them is what ends the session. The web app expires
+  them, posts the platform logout and revokes the refresh token before it
+  leaves for the provider's sign-out; a failed call or revocation never
+  blocks the sign-out. Revocation needs the provider's `revocation_endpoint`
+  in the OIDC metadata (Cognito: `https://<domain>/oauth2/revoke`); without
+  it the access token stays valid until it expires, but no longer in this
+  browser.
+- **A host that keeps its own login** (situation 4) writes the token cookies
+  itself, and its own sign-out must expire them the same way.
 
 ## What the identity provider must know
 

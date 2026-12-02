@@ -8,10 +8,21 @@ import {createDefaultUserManager} from "./oAuth2.ts";
 import {getChatPagePath, getDefaultRoutePrefix} from "../chat/configHelper.ts";
 import {CognitoAuthConfig} from "./authTypes.ts";
 import {selectAuthConfig, selectChatPath} from "../chat/chatSettingsSlice.ts";
+import {runCognitoLogout} from "./cognitoLogout.ts";
+
+export interface CognitoAuthDeps {
+    // Expires the app's auth cookies with the attributes they were set with.
+    removeCookies: () => void;
+}
 
 class CognitoAuth {
     private userManager: UserManager | null = null;
     private config:UserManagerSettings | null = null;
+    private readonly deps: CognitoAuthDeps;
+
+    constructor(deps: CognitoAuthDeps) {
+        this.deps = deps;
+    }
 
     handleAction(store: AppStore, action: AuthActions) {
         const getOAuthConfig = (store: AppStore): UserManagerSettings => {
@@ -113,12 +124,32 @@ class CognitoAuth {
                     break
                 }
                 case LOG_OUT: {
-                    await userManager!.signoutRedirect({
-                        extraQueryParams: {
-                            client_id: this.config!.client_id,
-                            logout_uri: this.config!.post_logout_redirect_uri!
-                        }
-                    })
+                    const authConfig = selectAuthConfig(store.getState() as RootState) as CognitoAuthConfig;
+                    const logoutUrl = new URL(String(authConfig.logoutUrl || "").trim() || "/api/platform/logout", window.location.origin);
+                    await runCognitoLogout({
+                        removeCookies: this.deps.removeCookies,
+                        postLogout: async () => {
+                            await fetch(logoutUrl.toString(), {
+                                method: "POST",
+                                credentials: "include",
+                                cache: "no-store",
+                                headers: {Accept: "application/json"},
+                            });
+                        },
+                        // Uses the provider's revocation_endpoint (Cognito: /oauth2/revoke);
+                        // without one, or without a refresh token, it throws and is skipped.
+                        revokeRefreshToken: async () => {
+                            await userManager!.revokeTokens(["refresh_token"]);
+                        },
+                        signoutRedirect: async () => {
+                            await userManager!.signoutRedirect({
+                                extraQueryParams: {
+                                    client_id: this.config!.client_id,
+                                    logout_uri: this.config!.post_logout_redirect_uri!
+                                }
+                            });
+                        },
+                    });
                     break
                 }
                 case LOG_IN_CALLBACK: {
