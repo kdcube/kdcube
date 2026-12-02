@@ -526,6 +526,37 @@ def test_node_bridge_reconfigure_and_request_both_carry_the_request_id(monkeypat
         assert {k: v for k, v in headers.items() if k.lower() == "x-request-id"} == {"X-Request-ID": "node-1"}
 
 
+def test_conversation_status_binds_the_known_identity_and_conversation(monkeypatch, capture):
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from kdcube_ai_app.apps.chat.ingress import ingress_core
+
+    logger, handler = capture
+
+    async def no_registry(app, tenant, project):
+        logger.info("status lookup")
+        return SimpleNamespace(bundles={})
+
+    monkeypatch.setattr(ingress_core, "_load_active_registry", no_registry)
+    session = SimpleNamespace(user_id="user-9", session_id="sess-9")
+
+    async def scenario():
+        with rt.bind_trace(request_id="status-1"):
+            with pytest.raises(HTTPException):
+                await ingress_core.get_conversation_status(
+                    app=None, chat_comm=None, session=session, tenant="t", project="p",
+                    bundle_id=None, conversation_id="conv-9", stream_id=None, publish=False,
+                )
+
+    asyncio.run(scenario())
+    record = handler.records[-1]
+    assert (record.request_id, record.user_id, record.session_id, record.conversation_id, record.tenant) == (
+        "status-1", "user-9", "sess-9", "conv-9", "t",
+    )
+
+
 # ---------------------------------------------------------------- end to end
 
 

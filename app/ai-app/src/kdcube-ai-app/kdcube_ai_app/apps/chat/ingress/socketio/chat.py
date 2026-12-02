@@ -848,6 +848,7 @@ class SocketIOChatHandler:
             timezone=user_session.get("timezone", "Europe/Berlin"),
             identity_authority=user_session.get("identity_authority") or None,
         )
+        update_trace(user_id=session.user_id, session_id=session.session_id)
 
         conv_id = (data or {}).get("conversation_id") or session.session_id
         bundle_id = (data or {}).get("bundle_id")

@@ -2069,6 +2069,14 @@ async def get_conversation_status(
     """
     Shared implementation for conv_status.get for SSE + WS.
     """
+    # Both transports' status lines carry who asked and about which conversation.
+    update_trace(
+        tenant=tenant,
+        project=project,
+        user_id=session.user_id,
+        session_id=session.session_id,
+        conversation_id=conversation_id or session.session_id,
+    )
     reg = await _load_active_registry(app, tenant, project)
     allowed_bundle_ids = list((getattr(reg, "bundles", None) or {}).keys())
     if not allowed_bundle_ids:
