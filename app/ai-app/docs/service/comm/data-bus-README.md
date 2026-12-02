@@ -514,6 +514,44 @@ For collaborative objects such as board state, the durable storage remains the
 authority. A patch must include `base_revision`, and the storage layer must
 reject stale updates or return a conflict.
 
+### Concurrent messages per application (opt-in)
+
+By default an application's worker runs one message at a time: it claims the
+next only after the current one finishes. A handler may ask for more:
+
+```python
+@data_bus_handler(
+    subject="speech.transcribe",
+    operation_id="speech.transcribe",
+    max_concurrency=4,        # up to 4 of this handler's messages at once
+)
+async def transcribe(ctx, message):
+    ...
+```
+
+The time limit of an application's handlers is an application property,
+`data_bus.handler_timeout_seconds` (for example 900); without it
+`DATA_BUS_HANDLER_TIMEOUT_SECONDS` (120) applies. A value that is not a number
+of seconds above 0 and at most one day is logged and ignored. Changing it
+restarts that application's worker.
+
+- The worker's capacity is the largest `max_concurrency` among the
+  application's handlers. With capacity 1 (every handler at the default) the
+  worker keeps the serial loop, unchanged.
+- With capacity N it claims a new message whenever fewer than N are in
+  progress, and runs each in its own task. Each handler still runs at most its
+  own `max_concurrency` messages at once.
+- Partition locks still apply: with `serial_per_partition`, two messages of
+  the same partition never run at the same time, even with free capacity. The
+  second one finds the lock busy and is requeued, as before.
+- On stop, in-flight messages get `DATA_BUS_DRAIN_SECONDS` (30) to finish. On
+  cancel (a reload or shutdown) they are cancelled at once, as the serial
+  loop's message is. A cancelled message stays pending and is reclaimed.
+- `max_concurrency` is between 1 and 64.
+
+The application's work must tolerate the concurrency it asks for: storage
+idempotency and optimistic concurrency checks stay required.
+
 ## Handler Registration
 
 Bundles must not start ad-hoc Redis consumers. The SDK exposes a bundle-facing
@@ -743,6 +781,20 @@ Processing flow:
 13. Retryable failures remain pending or are requeued according to the runtime
    retry policy.
 14. Non-retryable failures or exhausted retries go to the DLQ.
+
+**A message in progress stays with its worker.** A pending entry whose idle
+time passes `DATA_BUS_AUTOCLAIM_IDLE_MS` (60 s) is taken by another worker
+with `XAUTOCLAIM`. That recovers the messages of a worker that stopped, but
+before W1052 nothing reset the idle time while a handler ran, so a handler
+running past it (the default handler timeout is 120 s) could be claimed and run a
+second time; with a partition lock, the second worker requeued a copy that ran
+again later. Now, while a message is processed, the worker resets its idle
+time every `min(20, DATA_BUS_AUTOCLAIM_IDLE_MS / 3)` seconds. It uses one
+atomic script: only while the entry is still pending for this exact consumer,
+`XCLAIM` it to the same consumer with `JUSTID`, which does not raise the
+delivery count. An entry already acknowledged, or taken by another consumer,
+is left as it is, so a late refresh never takes a message back. The partition
+lock's own renewal is unchanged.
 
 A terminal result is completed in this order: result record, optional DLQ
 record, correlated reply, stream acknowledgement. If result persistence or
@@ -994,6 +1046,12 @@ Core tests should cover:
 - disconnected clients still relying on durable state reads;
 - two messages for the same `object_ref` not running concurrently when the
   handler requests `serial_per_partition`;
+- default `max_concurrency` 1 running one message at a time, N running up to N
+  at once, each handler keeping to its own limit, and drain or cancel on stop;
+- the application's `data_bus.handler_timeout_seconds` being read, checked and
+  honoured;
+- a message running past the autoclaim idle time not being taken by a second
+  worker, and a late refresh never taking back a message another worker took;
 - stale `base_revision` returning conflict;
 - federated token/session rejection at ingress.
 

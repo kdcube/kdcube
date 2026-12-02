@@ -99,6 +99,33 @@ class PathsContext:
     data_dir: Path
 
 
+# W48: compose's host ports for the three app services. ports.<name> in assembly.yaml is the service's
+# IN-CONTAINER listen port (sdk config reads it; compose maps a fixed container side that the web proxy also
+# uses). ports.<name>_host, when set, is the host side only, so a runtime can bind other host ports while every
+# service still listens where compose maps (an instance from a port base sets it).
+SERVICE_PORTS = (("CHAT_APP_PORT", "ingress", "8010"), ("CHAT_PROCESSOR_PORT", "proc", "8020"),
+                 ("METRICS_PORT", "metrics", "8090"))
+
+
+def apply_service_host_ports(env_main: "EnvFile", ports_block: Dict[str, Any]) -> None:
+    """Write CHAT_APP_PORT, CHAT_PROCESSOR_PORT and METRICS_PORT into config/.env (read by Compose only) from
+    assembly ports.<name>_host when set, else ports.<name>, else the default; record the value back under the
+    key it came from, never moving the listen port."""
+    for env_key, port_key, default_val in SERVICE_PORTS:
+        host_key = f"{port_key}_host"
+        host_value = ports_block.get(host_key)
+        source = host_key if host_value is not None and not is_placeholder(str(host_value)) else port_key
+        current = env_main.entries.get(env_key, (None, None))[1]
+        value = ports_block.get(source)
+        if value is not None and not is_placeholder(str(value)):
+            update_env_value(env_main, env_key, str(value))
+            current = str(value)
+        if is_placeholder(current):
+            update_env_value(env_main, env_key, default_val)
+            current = default_val
+        ports_block[source] = str(current)
+
+
 def is_placeholder(value: Optional[str]) -> bool:
     if value is None:
         return True
@@ -2702,6 +2729,37 @@ def _default_runtime_scope_overrides(assembly: dict, overrides: Dict[str, str]) 
     return result
 
 
+# W53: the uid KDCube's service images create ``appuser`` with.
+CONTAINER_APP_UID = 1000
+RUN_IDENTITY_KEYS = ("KDCUBE_RUN_UID", "KDCUBE_RUN_GID", "KDCUBE_RUN_HOME")
+
+
+def run_identity_environment(
+    *,
+    platform: Optional[str] = None,
+    uid: Optional[int] = None,
+    gid: Optional[int] = None,
+) -> Dict[str, str]:
+    """The Compose variables that run the containers as the host user (W53).
+
+    On a Linux host whose user is neither root nor the images' ``appuser`` (uid 1000), the files the CLI creates
+    (``config/``, the secret descriptors at 0600, ``config/secrets`` at 0700, the storage paths) are that user's,
+    and a uid-1000 container can neither read nor write them. The services then run as the host user: Compose
+    ``user:`` for the services without a root entrypoint, and chat-proc's entrypoint re-maps ``appuser``. Nothing
+    on the host is re-owned, so the host CLI keeps reading and writing its own config after a start. Elsewhere
+    (macOS, where Docker Desktop maps ownership; uid 1000; root) this returns nothing, and the images' default
+    applies.
+    """
+    platform = sys.platform if platform is None else platform
+    if not platform.startswith("linux"):
+        return {}
+    uid = os.getuid() if uid is None else int(uid)
+    gid = os.getgid() if gid is None else int(gid)
+    if uid in (0, CONTAINER_APP_UID):
+        return {}
+    return {"KDCUBE_RUN_UID": str(uid), "KDCUBE_RUN_GID": str(gid), "KDCUBE_RUN_HOME": "/tmp"}
+
+
 def prepare_runtime_secrets(config_dir: Path) -> dict:
     """Migrate local runtime composition before refresh stops any service."""
     from . import host_vault
@@ -2726,6 +2784,11 @@ def prepare_runtime_secrets(config_dir: Path) -> dict:
             for key in ("KDCUBE_SECRETS_RUNTIME_ROOT", "HOST_KDCUBE_RUNTIME_SECRETS_ROOT"):
                 remove_env_key(env, key)
             for key, value in runtime.items():
+                update_env_value(env, key, value)
+            # Every start re-derives the run identity from the user running it (W53).
+            for key in RUN_IDENTITY_KEYS:
+                remove_env_key(env, key)
+            for key, value in run_identity_environment().items():
                 update_env_value(env, key, value)
         save_env_file(env)
     return assembly
@@ -4999,9 +5062,7 @@ def gather_configuration(
             current_env = default_val
         ports_block[port_key] = str(current_env)
 
-    _set_port("CHAT_APP_PORT", "ingress", "8010")
-    _set_port("CHAT_PROCESSOR_PORT", "proc", "8020")
-    _set_port("METRICS_PORT", "metrics", "8090")
+    apply_service_host_ports(env_main, ports_block)
     ui_port_current = env_main.entries.get("KDCUBE_UI_PORT", (None, None))[1]
     ui_port_from_assembly = ports_block.get("ui")
     if descriptor_workspace_mode and ui_port_from_assembly is not None and not is_placeholder(str(ui_port_from_assembly)):

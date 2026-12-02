@@ -51,6 +51,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libmagic1 \
         libatomic1 \
         file \
+        ffmpeg \
         gosu \
     && rm -rf /var/lib/apt/lists/* \
     && apt-get clean

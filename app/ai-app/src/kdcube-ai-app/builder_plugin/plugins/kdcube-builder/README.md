@@ -10,6 +10,8 @@ Main skills:
   - generates a clean local descriptor set for one bundle
 - `/kdcube-builder:local-runtime <action ...>`
   - starts KDCube, reloads a bundle, stops the runtime, or runs the shared bundle suite
+- `/kdcube-builder:instances <action ...>`
+  - provisions, inspects, lists or deprovisions an instance copied from a prepared seed environment (cli-README section 12)
 
 Generated local state is kept under `${CLAUDE_PLUGIN_DATA}`:
 

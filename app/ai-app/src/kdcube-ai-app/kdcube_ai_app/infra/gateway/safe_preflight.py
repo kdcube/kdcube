@@ -67,6 +67,12 @@ class PreflightConfig:
     # Text limits
     text_max_bytes: int = 10 * 1024 * 1024
 
+    # Policy: audio. Recorded voice in a common container (OGG, WebM, MP4/M4A,
+    # WAV), recognized by its leading bytes, never by the declared type alone.
+    # Audio is data for a player or a transcriber, not something that executes.
+    allow_audio: bool = True
+    audio_max_bytes: int = 25 * 1024 * 1024
+
     # OOXML allowlist
     allow_docx: bool = True
     allow_pptx: bool = True
@@ -350,6 +356,89 @@ def preflight_svg(data: bytes, cfg: PreflightConfig) -> PreflightResult:
     return r
 
 
+# ---------- Audio preflight ----------
+
+# Declared types that ask for the audio branch. Browsers record WebM (Chrome,
+# Firefox) or MP4 (Safari); Telegram voice notes are OGG/Opus.
+AUDIO_MIME = {
+    "audio/ogg", "audio/opus", "application/ogg",
+    "audio/webm",
+    "audio/mp4", "audio/m4a", "audio/x-m4a", "audio/aac",
+    "audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave",
+}
+
+# ISO base media (MP4/M4A) major brands an audio recording carries.
+_MP4_AUDIO_BRANDS = {
+    b"M4A ", b"M4B ", b"mp42", b"mp41", b"isom", b"iso2", b"iso5", b"iso6", b"dash", b"3gp4", b"3gp5",
+}
+
+# The type each recognized container is reported as.
+_AUDIO_CONTAINER_MIME = {"ogg": "audio/ogg", "webm": "audio/webm", "mp4": "audio/mp4", "wav": "audio/wav"}
+
+
+def sniff_audio(data: bytes) -> Optional[str]:
+    """The audio container these bytes start with ("ogg", "webm", "mp4", "wav"), or None."""
+
+    if data[:4] == b"OggS":
+        return "ogg"
+    # Matroska/WebM: the EBML header, and a "webm" DocType near the start.
+    if data[:4] == b"\x1a\x45\xdf\xa3" and b"webm" in data[:64]:
+        return "webm"
+    if data[4:8] == b"ftyp" and data[8:12] in _MP4_AUDIO_BRANDS:
+        return "mp4"
+    if data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+        return "wav"
+    return None
+
+
+# A track handler of type "vide" in an ISO base media file (the hdlr box:
+# size, "hdlr", version and flags, pre_defined, then the handler type).
+_MP4_HDLR = b"hdlr"
+# Matroska CodecID element (ID 0x86, a one-byte size) naming a video codec.
+_MKV_VIDEO_CODEC = re.compile(rb"\x86[\x81-\xbf]V_")
+# The first Cluster (ID 0x1F43B675): Tracks precede it, so the search stops there.
+_MKV_CLUSTER = b"\x1f\x43\xb6\x75"
+
+
+def has_video_track(data: bytes, container: str) -> bool:
+    """Whether an MP4, WebM or OGG container also carries a video track (it is then a video, not a recording)."""
+
+    if container == "mp4":
+        start = data.find(_MP4_HDLR)
+        while start != -1:
+            if data[start + 12:start + 16] == b"vide":
+                return True
+            start = data.find(_MP4_HDLR, start + 4)
+        return False
+    if container == "webm":
+        cluster = data.find(_MKV_CLUSTER)
+        header = data if cluster == -1 else data[:cluster]
+        return _MKV_VIDEO_CODEC.search(header) is not None
+    if container == "ogg":
+        # A Theora stream's identification header sits in the first pages.
+        return b"\x80theora" in data[:65536]
+    return False
+
+
+def preflight_audio(data: bytes, cfg: PreflightConfig) -> PreflightResult:
+    """Accept audio only in a supported container, recognized by its bytes, within the size cap."""
+
+    r = PreflightResult(allowed=True, meta={"type": "audio", "bytes": len(data)})
+    if not cfg.allow_audio:
+        return r.deny("Audio not allowed by policy")
+    if len(data) > cfg.audio_max_bytes:
+        return r.deny(f"Audio too large: {len(data)}>{cfg.audio_max_bytes}")
+    container = sniff_audio(data)
+    if container is None:
+        return r.deny("Audio content is not a supported container (OGG, WebM, MP4, WAV)")
+    # MP4, WebM and OGG are general containers: video uses the same brands, DocType and pages.
+    # A file that carries a video track is a video, and video is not admitted here.
+    if has_video_track(data, container):
+        return r.deny(f"Audio container ({container}) carries a video track")
+    r.meta.update({"container": container, "mime": _AUDIO_CONTAINER_MIME[container]})
+    return r
+
+
 # ---------- Dispatcher (async) ----------
 
 async def preflight_async(
@@ -366,6 +455,17 @@ async def preflight_async(
         infected, sig = await av_scan_bytes_async(data, cfg.av_timeout_s)
         if infected:
             return res.deny(f"AV detected malware: {sig}")
+
+    # Audio first, by its bytes or its declared type: a recording's leading bytes
+    # never look like a PDF, ZIP or image, and an audio claim whose bytes are not
+    # a supported container is refused here instead of falling through.
+    if sniff_audio(data) is not None or mime.split(";", 1)[0].strip() in AUDIO_MIME:
+        r = preflight_audio(data, cfg)
+        res.meta.update(r.meta)
+        if not r.allowed:
+            res.allowed = False
+            res.reasons.extend(r.reasons)
+        return res
 
     if mime in MODALITY_DOC_MIME or data.startswith(b"%PDF"):
         r = preflight_pdf(data, cfg)

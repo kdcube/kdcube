@@ -840,8 +840,10 @@ config/secrets/
 
 - Every folder is `0700`, every file `0600`, owned by ONE owner uid, never a
   symlink; an unsafe file or folder is refused, never repaired. The owner is
-  `KDCUBE_SECRETS_OWNER_UID` (compose sets `1000`, the `appuser` the apps run
-  as; unset means the process's own uid). A root process (a `docker exec`
+  `KDCUBE_SECRETS_OWNER_UID`: compose sets it to the run uid, `1000` by default
+  (the `appuser` the apps run as), or the host user's uid on Linux (see
+  [Linux hosts whose user is not uid 1000](#linux-hosts-whose-user-is-not-uid-1000)).
+  Unset means the process's own uid. A root process (a `docker exec`
   session, the one-time migration, `kdcube-secrets`) hands everything it
   creates to that owner; any other uid is refused. At start, chat-proc's
   entrypoint and `kdcube-secrets` re-own root-owned entries to the owner
@@ -859,6 +861,38 @@ config/secrets/
 - A per-user secret always belongs to a bundle; `users.<user>.secrets.<key>`
   without a bundle is refused.
 - There is no fallback to the YAML files.
+
+#### Linux hosts whose user is not uid 1000
+
+The CLI creates `config/`, the secret descriptors (`secrets.yaml`,
+`bundles.secrets.yaml`, mode `0600`), `config/secrets` (mode `0700`) and the
+storage folders as the host user. The service images create `appuser` as uid
+1000. On a Linux host whose user is neither root nor uid 1000, a uid-1000
+container could therefore not read those files. The Connection Hub signing
+bootstrap, for one, refuses with `descriptor_unreadable`.
+
+So on such a host the containers run as the host user, and nothing on the
+host is re-owned:
+
+- Before every start, `kdcube` writes `KDCUBE_RUN_UID`, `KDCUBE_RUN_GID` (the
+  host user's ids) and `KDCUBE_RUN_HOME=/tmp` into `config/.env`. When the user
+  is root, is uid 1000, or the host is not Linux, it removes them, and the
+  images' defaults apply unchanged. Docker Desktop on macOS maps ownership
+  itself.
+- chat-ingress, metrics and postgres-setup run with Compose
+  `user: ${KDCUBE_RUN_UID:-1000}:${KDCUBE_RUN_GID:-1000}`, with `HOME` set to
+  `KDCUBE_RUN_HOME`, because that uid has no passwd entry in the image.
+- chat-proc's entrypoint re-maps `appuser` to those ids as root
+  (`groupmod -o -g`, `usermod -o -u`) before its other steps and before
+  dropping privileges. Non-numeric values are ignored.
+- `KDCUBE_SECRETS_OWNER_UID` defaults to the run uid. The single owner of the
+  secrets folder is the user the services run as, and the start-up repair
+  hands root-owned entries to that uid.
+
+The host CLI keeps reading and writing its own config after a start
+(`kdcube secrets …`, `bundle config apply`, refresh, `config export`): the
+files stay the host user's, and what the services create there is the host
+user's too.
 
 #### One-time move (run once, before deploying this version)
 

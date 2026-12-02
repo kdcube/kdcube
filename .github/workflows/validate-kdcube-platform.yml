@@ -3,21 +3,21 @@ name: Validate KDCube Platform
 on:
   pull_request:
     paths:
-      - " app/ai-app/src/kdcube-ai-app/**"
+      - "app/ai-app/src/kdcube-ai-app/**"
       - "app/ai-app/ui/chat-web-app/**"
-      - "scripts/ci/check.sh"
+      - ".github/ci/check.sh"
       - "Makefile"
       - ".github/workflows/validate-kdcube-platform.yml"
   workflow_dispatch:
-  # push:
-  #   branches:
-  #     - main
-  #   paths:
-  #     - " app/ai-app/src/kdcube-ai-app/**"
-  #     - "app/ai-app/ui/chat-web-app/**"
-  #     - "scripts/ci/check.sh"
-  #     - "Makefile"
-  #     - ".github/workflows/validate-kdcube-platform.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "app/ai-app/src/kdcube-ai-app/**"
+      - "app/ai-app/ui/chat-web-app/**"
+      - ".github/ci/check.sh"
+      - "Makefile"
+      - ".github/workflows/validate-kdcube-platform.yml"
 
 jobs:
   backend:
@@ -35,7 +35,7 @@ jobs:
           python -m pip install -r  app/ai-app/src/kdcube-ai-app/requirements-chat.txt
 
       - name: Run backend checks
-        run: bash scripts/ci/check.sh backend
+        run: bash .github/ci/check.sh backend
 
   frontend:
     runs-on: ubuntu-latest
@@ -53,4 +53,4 @@ jobs:
         run: npm ci
 
       - name: Run frontend checks
-        run: bash scripts/ci/check.sh frontend
+        run: bash .github/ci/check.sh frontend

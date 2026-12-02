@@ -81,16 +81,18 @@ The all-in-one compose includes managed infrastructure that is external in the E
 | Service | Image | Purpose |
 |---|---|---|
 | `postgres-db` | `pgvector/pgvector:pg16` | Primary database |
-| `pgadmin` | `dpage/pgadmin4` | DB admin UI at `:5050` |
+| `pgadmin` | `dpage/pgadmin4:9` | DB admin UI at `:5050` |
 | `redis` | `redis:latest` | Cache + pub/sub |
 | `kdcube-secrets` | `kdcube-secrets` | Secrets sidecar |
-| `clamav` | `clamav/clamav:stable` | Antivirus (required by `chat-ingress`) |
+| `clamav` | `clamav/clamav-debian:stable` | Antivirus (required by `chat-ingress`) |
 | `postgres-setup` | `kdcube-postgres-setup` | One-shot schema migration |
 | `chat-ingress` | `kdcube-chat-ingress` | Chat API + SSE gateway |
 | `chat-proc` | `kdcube-chat-proc` | Agentic processor |
 | `metrics` | `kdcube-metrics` | Metrics service at `:8090` |
 | `web-ui` | `kdcube-web-ui` | React SPA |
 | `web-proxy` | `kdcube-web-proxy` | This proxy (OpenResty) |
+
+Every pulled image runs natively on amd64 and arm64 hosts: none is pinned to one platform, so an arm64 Linux host (which has no amd64 emulation) runs the whole stack. `kdcube_cli/tests/test_compose_images.py` keeps it that way.
 
 `proxylogin` is declared under its inactive-by-default Compose profile.
 `kb`/`dramatiq` services remain outside this compose topology.

@@ -482,3 +482,41 @@ def test_summary_reports_a_reply_but_not_a_topic_root_as_a_reply():
     assert summarize_telegram_update(plain)["reply_to_message_id"] == 4
     assert summarize_telegram_update({"update_id": 11, "message": {"message_id": 6, "chat": {"id": 1},
                                                                     "reply_to_message": {"message_id": "x"}}})["reply_to_message_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_text_reply_carries_reply_parameters_and_an_inline_keyboard(monkeypatch) -> None:
+    """A bot answers a person's message and can add a Copy button (Bot API 7.11 copy_text)."""
+
+    import json
+
+    calls: list[dict[str, object]] = []
+
+    def _post(*, bot_token, method, data):
+        calls.append({"method": method, "data": data})
+        return {"ok": True, "result": {"message_id": 77}}
+
+    monkeypatch.setattr(bot, "_post_telegram_form", _post)
+    keyboard = {"inline_keyboard": [[{"text": "Copy", "copy_text": {"text": "hello"}}]]}
+    result = await send_telegram_messages(
+        bot_token="token", chat_id=1001, message_thread_id=73,
+        messages=[TelegramMessage(kind="text", text="hello", reply_to_message_id=555, reply_markup=keyboard),
+                  TelegramMessage(kind="text", text="plain")],
+    )
+
+    assert result["ok"] is True and result["responses"][0]["result"]["message_id"] == 77
+    first, second = calls[0]["data"], calls[1]["data"]
+    assert json.loads(first["reply_parameters"]) == {"message_id": 555, "allow_sending_without_reply": True}
+    assert json.loads(first["reply_markup"]) == keyboard
+    assert "reply_parameters" not in second and "reply_markup" not in second
+
+    edits: list[dict[str, object]] = []
+
+    def _edit_post(*, bot_token, method, data):
+        edits.append({"method": method, "data": data})
+        return {"ok": True}
+
+    monkeypatch.setattr(bot, "_post_telegram_form", _edit_post)
+    await bot.edit_telegram_text_message(bot_token="token", chat_id=1001, message_id=77, text="done",
+                                         reply_markup=keyboard)
+    assert edits[0]["method"] == "editMessageText" and json.loads(edits[0]["data"]["reply_markup"]) == keyboard
