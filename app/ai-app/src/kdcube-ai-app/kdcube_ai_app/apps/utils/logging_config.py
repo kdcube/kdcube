@@ -141,9 +141,15 @@ class BundleContextFilter(logging.Filter):
                     "task_id": getattr(meta, "task_id", None),
                     "request_id": getattr(request, "request_id", None),
                 }
+                from kdcube_ai_app.apps.utils.request_trace import sanitize_trace_value  # noqa: WPS433
+
                 for key, value in values.items():
-                    if value:
-                        context[key] = str(value)
+                    # Payload fields can carry client input: the same
+                    # validation as the bound trace, so a malformed value is
+                    # dropped instead of reaching the log line.
+                    safe = value if key == "bundle_id" else sanitize_trace_value(key, value)
+                    if safe:
+                        context[key] = str(safe)
         except Exception:
             pass
 

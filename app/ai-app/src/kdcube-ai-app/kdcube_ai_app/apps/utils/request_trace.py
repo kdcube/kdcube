@@ -20,6 +20,7 @@ Public surface for platform code and app writers:
 - ``REQUEST_ID_HEADER``: the HTTP header that carries the id (``X-Request-ID``).
 - ``normalize_request_id(value)``: accept a caller-supplied id only when it is
   safe to log and to put into a header; otherwise ``None``.
+- ``sanitize_trace_value(key, value)``: the same check for any trace field.
 - ``new_request_id()``: mint a fresh id.
 - ``bind_trace(**fields)``: a context manager that binds trace fields for the
   current execution context (merged over the ones already bound).
@@ -85,20 +86,36 @@ def new_request_id() -> str:
     return str(uuid.uuid4())
 
 
+_MAX_FIELD_CHARS = 256
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def sanitize_trace_value(key: str, value: object) -> Optional[str]:
+    """A trace field value safe to put on a log line, or ``None``.
+
+    ``request_id`` must pass ``normalize_request_id``. Every other field (some,
+    like a conversation id, come from the client) loses control characters
+    such as line breaks and is cut to 256 characters, so no field can forge
+    or split a log line.
+    """
+    if value is None:
+        return None
+    if key == "request_id":
+        return normalize_request_id(value)
+    text = _CONTROL_RE.sub("", str(value)).strip()
+    if not text:
+        return None
+    return text[:_MAX_FIELD_CHARS]
+
+
 def _clean(fields: Mapping[str, object]) -> Dict[str, str]:
     cleaned: Dict[str, str] = {}
     for key, value in fields.items():
-        if key not in TRACE_FIELDS or value is None:
+        if key not in TRACE_FIELDS:
             continue
-        text = str(value).strip()
-        if not text:
-            continue
-        if key == "request_id":
-            normalized = normalize_request_id(text)
-            if normalized is None:
-                continue
-            text = normalized
-        cleaned[key] = text
+        text = sanitize_trace_value(key, value)
+        if text is not None:
+            cleaned[key] = text
     return cleaned
 
 

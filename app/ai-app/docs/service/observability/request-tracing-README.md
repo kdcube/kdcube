@@ -41,12 +41,15 @@ the field in a custom format.
 | --- | --- |
 | Any HTTP request to ingress, proc or the knowledge-base API (REST, SSE, app operations, MCP) | the request's `X-Request-ID` header when it is well formed, otherwise a new one. **It is returned in the `X-Request-ID` response header**. |
 | A Socket.IO event (`chat_message`, `conv_status.get`) | a well-formed `request_id` field in the event payload, otherwise a new one |
-| An app operation, Data Bus message or scheduled job | the id it was started with, if any; otherwise a new one, minted when the worker binds its work |
+| An app operation, Data Bus message or scheduled job | the id of the request that published or started it (a supplied id only when well formed); otherwise a new one, minted when the worker binds its work |
 
 **Well formed** means 1 to 128 characters of letters, digits and `. _ : -`,
 starting with a letter or digit. Anything else (spaces, quotes, line breaks,
 longer values) is replaced by a new id and never written to a log line or a
-header, so a caller cannot inject text into logs. A UUID, or a test run id
+header, so a caller cannot inject text into logs. The same check runs again wherever an id is
+read back from a task payload or a Data Bus message, and the other trace
+fields lose control characters and are cut to 256 characters, so no carried
+value can forge or split a log line. A UUID, or a test run id
 such as `run-20261202.step-3`, is fine.
 
 ## 3. How it travels
@@ -75,6 +78,10 @@ client ── X-Request-ID ──▶ ingress ──▶ task payload (Redis queue
   variables (local, Docker and split-container modes) and binds them when it
   configures logging, so the supervisor's and the executor's log lines carry
   the same id.
+  The program's own output (`user.log`, which goes back to the agent) keeps
+  its plain format by default: every record carries the trace fields, so a
+  `log_format` that names them shows them there too, but by default the ids
+  stay in the runtime logs, not in the program's output.
 - **MCP over HTTP (SSE, Streamable HTTP)** and the **Node sidecar** receive
   `X-Request-ID`. A KDCube app's own MCP endpoint is served by proc, so its
   log lines join the trace. The MCP call's per-call invocation id is separate

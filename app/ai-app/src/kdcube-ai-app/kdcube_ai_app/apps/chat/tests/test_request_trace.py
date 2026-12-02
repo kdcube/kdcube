@@ -175,6 +175,15 @@ def test_trace_env_round_trip():
     rt.clear_trace()
 
 
+def test_every_trace_field_is_sanitized():
+    rt.clear_trace()
+    with rt.bind_trace(conversation_id="conv\r\nfake line", turn_id="t" * 400, user_id="\x00\x07"):
+        trace = rt.current_trace()
+    assert trace["conversation_id"] == "convfake line"
+    assert len(trace["turn_id"]) == 256
+    assert "user_id" not in trace
+
+
 # ---------------------------------------------------------------- log lines
 
 
@@ -234,6 +243,30 @@ def test_payload_without_request_id_takes_the_bound_one_and_keeps_it():
     with bind_current_request_context(orphan):
         minted = rt.current_request_id()
     assert minted and orphan.request.request_id == minted
+
+
+def test_a_malformed_carried_request_id_is_replaced_and_never_logged(capture):
+    logger, handler = capture
+    bad = "x" * 129
+    payload = _payload(request_id=bad)
+    payload.routing.conversation_id = "conv\nforged"
+    with rt.bind_trace(request_id="bound-op"):
+        with bind_current_request_context(payload):
+            logger.info("carried")
+    record = handler.records[-1]
+    assert record.request_id == "bound-op"
+    assert record.conversation_id == "convforged"
+    assert payload.request.request_id == "bound-op"
+    assert bad not in handler.lines[-1] and "\n" not in handler.lines[-1]
+
+
+def test_data_bus_publish_keeps_only_a_well_formed_request_id():
+    from kdcube_ai_app.apps.utils.request_trace import normalize_request_id, request_id_or_new
+
+    rt.clear_trace()
+    with rt.bind_trace(request_id="publishing-req"):
+        assert (normalize_request_id("evil\nid") or request_id_or_new()) == "publishing-req"
+        assert (normalize_request_id("client-7") or request_id_or_new()) == "client-7"
 
 
 def test_configure_logging_binds_a_child_process_trace(monkeypatch, tmp_path):

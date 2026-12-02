@@ -6,7 +6,6 @@ from __future__ import annotations
 import json
 import logging
 import time
-import uuid
 from typing import Any, Mapping
 
 from connection_hub.delegated_credentials.live_grant import (
@@ -14,6 +13,7 @@ from connection_hub.delegated_credentials.live_grant import (
     live_grants_for_resource,
     resolve_live_grant_card,
 )
+from kdcube_ai_app.apps.utils.request_trace import normalize_request_id, request_id_or_new
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.serving import (
     delegated_card_store,
 )
@@ -507,7 +507,8 @@ class DataBusSocketIOIngress:
         client = item.get("client")
         trace = ensure_json_object(item.get("trace"), field_name="trace")
         trace.update({
-            "request_id": str(trace.get("request_id") or uuid.uuid4()),
+            # A client id only when well formed; else this event's bound id.
+            "request_id": normalize_request_id(trace.get("request_id")) or request_id_or_new(),
             "client_message_index": index,
             "socket_id": sid,
         })

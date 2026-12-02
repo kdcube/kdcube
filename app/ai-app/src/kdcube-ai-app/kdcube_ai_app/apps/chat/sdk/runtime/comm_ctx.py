@@ -11,7 +11,12 @@ from typing import Optional, Dict, Any, Callable, Mapping
 
 from kdcube_ai_app.apps.chat.emitters import ChatCommunicator
 from kdcube_ai_app.apps.chat.sdk.protocol import ExternalEventPayload
-from kdcube_ai_app.apps.utils.request_trace import bind_trace, current_request_id, new_request_id
+from kdcube_ai_app.apps.utils.request_trace import (
+    bind_trace,
+    current_request_id,
+    new_request_id,
+    normalize_request_id,
+)
 
 # Public: holds the communicator for the *current execution context*
 COMM_CV: ContextVar[object | None] = ContextVar("COMM_CV", default=None)
@@ -200,10 +205,10 @@ def bind_current_bundle_id(bundle_id: str | None):
 def request_trace_fields(request_context: ExternalEventPayload | None) -> Dict[str, Any]:
     """The request trace carried by a task payload (see ``request_trace``).
 
-    A payload without a request id gets one here: the id already bound to the
-    current context (the ingress request or operation that built it), or a
-    fresh one. It is written back into ``request.request_id`` so a re-queued
-    or forwarded copy of the payload keeps the same id.
+    A payload without a valid request id gets one here: the id already bound
+    to the current context (the ingress request or operation that built it),
+    or a fresh one. It is written back into ``request.request_id`` so a
+    re-queued or forwarded copy of the payload keeps the same id.
     """
     if request_context is None:
         return {}
@@ -212,9 +217,13 @@ def request_trace_fields(request_context: ExternalEventPayload | None) -> Dict[s
     user = getattr(request_context, "user", None)
     meta = getattr(request_context, "meta", None)
     request = getattr(request_context, "request", None)
-    request_id = getattr(request, "request_id", None)
+    raw_request_id = getattr(request, "request_id", None)
+    request_id = normalize_request_id(raw_request_id)
     if not request_id:
+        # Missing, or malformed (a carried client value that never passed
+        # the ingress check): use the bound id or a new one, and write it back.
         request_id = current_request_id() or new_request_id()
+    if request_id != raw_request_id:
         if request is not None:
             try:
                 request.request_id = request_id
