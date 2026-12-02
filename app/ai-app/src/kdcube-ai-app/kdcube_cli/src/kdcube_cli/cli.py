@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 
-from kdcube_cli.compose_project import compose_command, image_tag, lock_file_for
 import argparse
 import asyncio
 import io
@@ -26,6 +25,7 @@ from rich.prompt import Confirm, Prompt
 from rich.table import Table
 from rich.text import Text
 
+from kdcube_cli.compose_project import compose_command, image_tag, instance_name, lock_file_for
 from kdcube_cli import installer as installer_mod
 from kdcube_cli import bundle_activation
 from kdcube_cli.authority_cutover import (
@@ -449,9 +449,11 @@ def start_compose_stack(
     finally:
         if maintain:
             _maintain_docker_build_storage(console, phase="after")
-    if build:
-        ctx = _build_paths_for_repo(repo_root, workdir)
-        env_file = ctx.config_dir / ".env"
+    ctx = _build_paths_for_repo(repo_root, workdir)
+    env_file = ctx.config_dir / ".env"
+    # An instance's images carry its platform source's tag, so when another instance on the same source built them
+    # (this start had nothing to build), the receipt still names the right source.
+    if build or instance_name(env_file):
         try:
             record_compose_image_receipts(
                 workdir=workdir,
@@ -850,8 +852,8 @@ def build_compose_images(
         )
         _run_compose(
             console,
-            ["docker", "build", "--progress=plain", "-t", f"py-code-exec:{image_tag(env_file)}", "-f", "Dockerfile_Exec",
-             "../../.."],
+            ["docker", "build", "--progress=plain", "-t", f"py-code-exec:{image_tag(env_file)}",
+             "-f", "Dockerfile_Exec", "../../.."],
             cwd=ctx.docker_dir,
         )
         try:

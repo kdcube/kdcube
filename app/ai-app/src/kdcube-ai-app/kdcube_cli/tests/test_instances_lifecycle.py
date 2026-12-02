@@ -129,11 +129,6 @@ def seed(tmp_path):
     return workdir
 
 
-@pytest.fixture(autouse=True)
-def no_default_runtimes(monkeypatch, tmp_path):
-    monkeypatch.setattr(life, "DEFAULT_RUNTIME_ROOT", tmp_path / "no-default-runtimes")
-
-
 def _request(tmp_path, seed, **overrides):
     values = dict(name="kc-1", seed=seed, refs="kdcube=2026.08.19.120", port_base=18000, base=tmp_path / "instances")
     values.update(overrides)
@@ -142,6 +137,20 @@ def _request(tmp_path, seed, **overrides):
 
 def _ready(url):
     return 200
+
+
+TAG = life.instance_image_tag("release:kdcube@2026.08.19.120")  # what _request's kdcube ref tags the images with
+INSTANCE_IMAGES = {f"{image}:{TAG}" for image in (*life.INSTANCE_COMPOSE_IMAGES, life.EXEC_IMAGE)}
+
+
+def _legacy_record(tmp_path, **extra):
+    """An instance recorded before images had source tags (an earlier version), for the image accounting kept for it."""
+    paths = inst.instance_paths("kc-1", tmp_path / "instances")
+    record = inst.load_record(paths)
+    record.extra = {key: value for key, value in record.extra.items() if key not in ("image_tag", "compose_project")}
+    record.extra.update(extra)
+    inst.save_record(paths, record)
+    return record
 
 
 def test_provision_exports_inits_places_secrets_starts_and_records(tmp_path, seed):
@@ -159,20 +168,48 @@ def test_provision_exports_inits_places_secrets_starts_and_records(tmp_path, see
 
     report = life.provision(_request(tmp_path, seed, wait=True), runner=run, fetch=fetch, port_probe=lambda p: True)
 
-    # docker images twice: the baseline before the build, and the images the build made (built_images) after it.
-    assert runner.verbs() == ["config export", "docker compose ls", "init --workdir-base", "docker images --no-trunc",
-                             "start --workdir", "docker images --no-trunc", "info --workdir"]
-    init = runner.calls[2]
+    verbs = runner.verbs()
+    # No look at other runtimes any more; the images for its source are looked for, and built when missing.
+    assert verbs[:2] == ["config export", "init --workdir-base"]
+    assert "docker compose ls" not in verbs and "start --workdir" in verbs and verbs[-1] == "info --workdir"
+    init = runner.calls[1]
     assert init[init.index("--release") + 1] == "2026.08.19.120"
-    assert "--build" in runner.calls[4] and "--no-docker-maintenance" in runner.calls[4]
+    [start] = [c for c in runner.calls if c[3:4] == ["start"]]
+    assert "--build" in start and "--no-docker-maintenance" in start
+    [exec_build] = [c for c in runner.calls if c[:2] == ["docker", "build"]]
+    assert exec_build[exec_build.index("-t") + 1] == f"py-code-exec:{TAG}"
     paths = inst.instance_paths("kc-1", tmp_path / "instances")
     record = inst.load_record(paths)
     assert record.state == "running" and record.workdir == str(paths.workdir("t1", "p1"))
+    assert record.extra["image_tag"] == TAG and record.extra["compose_project"] == "kdcube-kc-1"
+    env = (paths.workdir("t1", "p1") / "config" / ".env").read_text()
+    assert "KDCUBE_INSTANCE=kc-1" in env and "KDCUBE_COMPOSE_PROJECT=kdcube-kc-1" in env
+    assert f"KDCUBE_IMAGE_TAG={TAG}" in env
     placed = paths.workdir("t1", "p1") / "config" / "secrets" / "connection-hub@1-0" / "signing_secret.json"
     assert placed.exists() and (placed.stat().st_mode & 0o777) == 0o600
     assert report["changed"] is True and report["receipt"]["health"]["ready"] is True
     assert report["receipt"]["schema"] == "kdcube.instance-receipt.v1" and report["receipt"]["kind"] == "local"
-    assert yaml.safe_load((paths.staging / "assembly.yaml").read_text())["ports"]["ui"] == "18000"
+    staged = yaml.safe_load((paths.staging / "assembly.yaml").read_text())
+    assert staged["ports"]["ui"] == "18000" and staged["ports"]["postgres"] == "18032"
+    assert staged["platform"]["services"]["proc"]["exec"]["py_code_exec_image"] == f"py-code-exec:{TAG}"
+
+
+def test_a_second_instance_on_the_same_source_shares_its_images_and_does_not_build(tmp_path, seed):
+    runner = FakeRunner(images=INSTANCE_IMAGES)  # the first instance on this source built them
+    state = {"started": False}
+
+    def run(command):
+        if command[3:4] == ["start"]:
+            state["started"] = True
+        return runner(command)
+
+    life.provision(_request(tmp_path, seed, name="kc-2", port_base=18100), runner=run,
+                   fetch=lambda url: 200 if state["started"] else 0, port_probe=lambda p: True)
+    [start] = [c for c in runner.calls if c[3:4] == ["start"]]
+    assert "--build" not in start
+    assert not any(c[:2] == ["docker", "build"] for c in runner.calls)
+    record = inst.load_record(inst.instance_paths("kc-2", tmp_path / "instances"))
+    assert record.extra["image_tag"] == TAG and "built" not in record.extra
 
 
 def test_provision_again_with_the_same_inputs_changes_nothing(tmp_path, seed):
@@ -191,14 +228,13 @@ def test_provision_with_changed_inputs_is_refused(tmp_path, seed):
     assert raised.value.code == "instance_inputs_changed" and "port_base" in raised.value.message
 
 
-def test_another_kdcube_on_the_host_refuses_before_anything_is_created(tmp_path, seed):
-    runner = FakeRunner(projects=["all_in_one_kdcube"])
-    with pytest.raises(inst.InstanceError) as raised:
-        life.provision(_request(tmp_path, seed), runner=runner, fetch=_ready, port_probe=lambda p: True)
-    assert raised.value.code == "other_runtime_on_host"
-    assert "init --workdir-base" not in runner.verbs()
-    assert not (tmp_path / "instances" / "kc-1").exists()
-    assert not (tmp_path / "instances" / ".kc-1.staging").exists()
+def test_another_kdcube_on_the_host_no_longer_refuses(tmp_path, seed):
+    """An instance is its own compose project with its own lock, so a running runtime is no reason to refuse;
+    only its host ports are checked."""
+    runner = FakeRunner(projects=["all_in_one_kdcube", "kdcube-other"])
+    life.provision(_request(tmp_path, seed), runner=runner, fetch=_ready, port_probe=lambda p: True)
+    assert "init --workdir-base" in runner.verbs()
+    assert inst.load_record(inst.instance_paths("kc-1", tmp_path / "instances")).state == "running"
 
 
 def test_a_taken_port_refuses_before_anything_is_created(tmp_path, seed):
@@ -226,20 +262,27 @@ def test_exactly_one_seed_source(tmp_path, seed):
 def test_a_ready_export_can_be_given_instead_of_a_seed(tmp_path):
     export = tmp_path / "export"
     _write_export(export)
+    tree = tmp_path / "kdcube-tree"
+    (tree / "app").mkdir(parents=True)
+    (tree / "app" / "README.md").write_text("platform source\n")
     runner = FakeRunner()
-    life.provision(_request(tmp_path, None, from_export=export, platform_path=tmp_path / "kdcube-tree"),
+    life.provision(_request(tmp_path, None, from_export=export, platform_path=tree),
                    runner=runner, fetch=_ready, port_probe=lambda p: True)
     assert "config export" not in runner.verbs()
     init = runner.calls[runner.verbs().index("init --workdir-base")]
     assert "--path" in init and "--release" not in init
+    # The tag names the tree's content, not the release ref.
+    record = inst.load_record(inst.instance_paths("kc-1", tmp_path / "instances"))
+    assert record.extra["image_tag"].startswith("tree-") and record.extra["image_tag"] != TAG
 
 
 def test_deprovision_without_yes_removes_nothing(tmp_path, seed):
     life.provision(_request(tmp_path, seed), runner=FakeRunner(), fetch=_ready, port_probe=lambda p: True)
-    runner = FakeRunner()
+    runner = FakeRunner(images=INSTANCE_IMAGES)
     report = life.deprovision("kc-1", yes=False, base=tmp_path / "instances", runner=runner)
-    # Without --yes only read-only listing runs (its images come from the record; its volumes from docker ps).
-    assert report["ok"] is False and runner.verbs() == ["docker ps -a"]
+    # Without --yes only read-only listing runs: which tagged images exist, and its volumes from docker ps.
+    assert report["ok"] is False and set(runner.verbs()) == {"docker image inspect", "docker ps -a"}
+    assert f"remove its image kdcube-chat-proc:{TAG}" in report["plan"]
     assert (tmp_path / "instances" / "kc-1").exists()
 
 
@@ -251,20 +294,20 @@ def _receipt(tmp_path, *ids):
 
 
 def test_deprovision_removes_only_its_own_images_and_folder_then_is_repeat_safe(tmp_path, seed):
-    life.provision(_request(tmp_path, seed), runner=FakeRunner(images={"sha256:old"}), fetch=_ready,
-                   port_probe=lambda p: True)
+    life.provision(_request(tmp_path, seed), runner=FakeRunner(), fetch=_ready, port_probe=lambda p: True)
     paths = inst.instance_paths("kc-1", tmp_path / "instances")
-    _receipt(tmp_path, "sha256:aaa", "sha256:bbb")
     neighbour = tmp_path / "instances" / "kc-2"
     neighbour.mkdir()
+    others = {"kdcube-chat-proc:latest", "kdcube-chat-proc:git-0123456789ab", "redis:latest"}
 
-    runner = FakeRunner(images={"sha256:old", "sha256:aaa", "sha256:bbb"})
+    runner = FakeRunner(images=INSTANCE_IMAGES | others)
     report = life.deprovision("kc-1", yes=True, base=tmp_path / "instances", runner=runner)
 
     verbs = runner.verbs()
     assert verbs.index("stop --workdir") < verbs.index("docker image rm")
-    assert [call[-1] for call in runner.calls if call[:3] == ["docker", "image", "rm"]] == ["sha256:aaa", "sha256:bbb"]
-    assert runner.images == {"sha256:old"}
+    removed = {call[-1] for call in runner.calls if call[:3] == ["docker", "image", "rm"]}
+    assert removed == INSTANCE_IMAGES
+    assert runner.images == others, "an existing runtime's :latest and another source's images stay"
     assert not paths.root.exists() and neighbour.exists()
     assert not life.removal_paths(paths)[0].exists() and not life.removal_paths(paths)[1].exists()
     assert report["changed"] is True
@@ -272,23 +315,44 @@ def test_deprovision_removes_only_its_own_images_and_folder_then_is_repeat_safe(
     assert again == {"ok": True, "changed": False, "removed": [], "message": "No instance kc-1; nothing to do."}
 
 
+def test_deprovision_keeps_images_another_instance_on_the_same_source_uses(tmp_path, seed):
+    life.provision(_request(tmp_path, seed), runner=FakeRunner(), fetch=_ready, port_probe=lambda p: True)
+    life.provision(_request(tmp_path, seed, name="kc-2", port_base=18100), runner=FakeRunner(images=INSTANCE_IMAGES),
+                   fetch=_ready, port_probe=lambda p: True)
+    host = FakeRunner(images=set(INSTANCE_IMAGES))
+    report = life.deprovision("kc-1", yes=True, base=tmp_path / "instances", runner=host)
+    assert not any(call[:3] == ["docker", "image", "rm"] for call in host.calls)
+    assert host.images == INSTANCE_IMAGES
+    assert not inst.instance_paths("kc-1", tmp_path / "instances").root.exists()
+    assert inst.load_record(inst.instance_paths("kc-2", tmp_path / "instances")).state == "running"
+    stops = [call for call in host.calls if call[3:4] == ["stop"]]
+    assert len(stops) == 1 and "kc-1" in stops[0][stops[0].index("--workdir") + 1]
+    # The last instance on the source removes them.
+    last = FakeRunner(images=set(INSTANCE_IMAGES))
+    life.deprovision("kc-2", yes=True, base=tmp_path / "instances", runner=last)
+    assert last.images == set()
+    del report
+
+
 def test_deprovision_finds_the_images_of_a_build_that_stopped_before_its_receipt(tmp_path, seed):
-    """Trial 1 on spark1: start failed after three images were built, so no image receipt was written."""
-    runner = FakeRunner(images={"sha256:other-project"}, fail={"start"})
+    """Trial 1 on spark1: start failed after three images were built, so no image receipt was written. The tag
+    finds them without a receipt."""
+    runner = FakeRunner(images={"kdcube-secrets:latest"}, fail={"start"})
     with pytest.raises(inst.InstanceError):
         life.provision(_request(tmp_path, seed), runner=runner, fetch=lambda url: 0, port_probe=lambda p: True)
-    host = FakeRunner(images={"sha256:other-project", "sha256:secrets", "sha256:chat-proc"})
+    built = {f"kdcube-secrets:{TAG}", f"kdcube-chat-proc:{TAG}"}
+    host = FakeRunner(images={"kdcube-secrets:latest"} | built)
     report = life.deprovision("kc-1", yes=True, base=tmp_path / "instances", runner=host)
-    assert host.images == {"sha256:other-project"}
-    assert {"image sha256:secrets", "image sha256:chat-proc"} <= set(report["removed"])
+    assert host.images == {"kdcube-secrets:latest"}
+    assert {f"image {image}" for image in built} <= set(report["removed"])
 
 
 def test_deprovision_keeps_an_own_image_a_container_still_uses(tmp_path, seed):
     life.provision(_request(tmp_path, seed), runner=FakeRunner(), fetch=_ready, port_probe=lambda p: True)
-    _receipt(tmp_path, "sha256:aaa")
-    host = FakeRunner(images={"sha256:aaa"}, in_use={"sha256:aaa"})
+    image = f"kdcube-chat-proc:{TAG}"
+    host = FakeRunner(images={image}, in_use={image})
     report = life.deprovision("kc-1", yes=True, base=tmp_path / "instances", runner=host)
-    assert report["kept"] == ["image sha256:aaa (used by a container)"] and host.images == {"sha256:aaa"}
+    assert report["kept"] == [f"image {image} (used by a container)"] and host.images == {image}
 
 
 def _container_owned(paths):
@@ -303,14 +367,14 @@ def test_deprovision_removes_container_owned_files_through_a_container(tmp_path,
     life.provision(_request(tmp_path, seed), runner=FakeRunner(), fetch=_ready, port_probe=lambda p: True)
     paths = inst.instance_paths("kc-1", tmp_path / "instances")
     _container_owned(paths)
-    _receipt(tmp_path, "sha256:aaa")
-    host = FakeRunner(images={"sha256:aaa"})
+    image = f"kdcube-chat-proc:{TAG}"
+    host = FakeRunner(images={image})
     report = life.deprovision("kc-1", yes=True, base=tmp_path / "instances", runner=host)
     [run] = [call for call in host.calls if call[:2] == ["docker", "run"]]
     assert run[run.index("--volume") + 1] == f"{life.removal_paths(paths)[0]}:/instance"
-    assert "--pull" in run and run[run.index("--pull") + 1] == "never" and "sha256:aaa" in run
+    assert "--pull" in run and run[run.index("--pull") + 1] == "never" and image in run
     assert not paths.root.exists() and not life.removal_paths(paths)[0].exists()
-    assert "folder" in report["removed"][1] and "container sha256:aaa" in report["removed"][1]
+    assert "folder" in report["removed"][1] and f"container {image}" in report["removed"][1]
     assert host.images == set()
 
 
@@ -318,7 +382,7 @@ def test_a_deprovision_that_stopped_part_way_is_finished_by_the_same_command(tmp
     life.provision(_request(tmp_path, seed), runner=FakeRunner(), fetch=_ready, port_probe=lambda p: True)
     paths = inst.instance_paths("kc-1", tmp_path / "instances")
     data = _container_owned(paths)
-    _receipt(tmp_path, "sha256:aaa")
+    image = f"kdcube-chat-proc:{TAG}"
     # No local image to run the removal with: it stops, keeping the moved folder and its plan.
     with pytest.raises(inst.InstanceError) as raised:
         life.deprovision("kc-1", yes=True, base=tmp_path / "instances", runner=FakeRunner())
@@ -332,12 +396,13 @@ def test_a_deprovision_that_stopped_part_way_is_finished_by_the_same_command(tmp
 
     plan = life.deprovision("kc-1", yes=False, base=tmp_path / "instances", runner=FakeRunner())
     assert plan["plan"][0] == f"finish removing {folder}"
-    host = FakeRunner(images={"sha256:aaa"})
+    # The plan named no image (none of its tag was on the host), so an upstream image does the removal and stays.
+    host = FakeRunner(images={"redis:latest"})
     report = life.deprovision("kc-1", yes=True, base=tmp_path / "instances", runner=host)
     assert "stop --workdir" not in host.verbs()
     assert not folder.exists() and not plan_file.exists() and report["changed"] is True
-    assert host.images == set()
-    del data
+    assert host.images == {"redis:latest"}
+    del data, image
 
 
 def test_a_second_deprovision_after_a_removed_workdir_does_not_call_stop(tmp_path, seed):
@@ -524,19 +589,18 @@ def test_a_volume_left_after_the_stop_is_reported_not_removed_by_hand(tmp_path, 
 
 
 def test_an_exited_one_shot_services_image_is_the_instances_too(tmp_path, seed):
-    """Trial 5: the receipt (written for running services) missed postgres-setup's image, and deprovision left it."""
-    runner = FakeRunner(images={"sha256:other"})
-
-    def run(command):
-        if command[3:4] == ["start"]:
-            runner.images |= {"sha256:proc", "sha256:postgres-setup"}  # what the build makes
-        return runner(command)
-
-    life.provision(_request(tmp_path, seed), runner=run, fetch=lambda url: 0, port_probe=lambda p: True)
-    _receipt(tmp_path, "sha256:proc")  # running services only
+    """Trial 5: the receipt (written for running services) missed postgres-setup's image. Its tag names it."""
+    life.provision(_request(tmp_path, seed), runner=FakeRunner(), fetch=_ready, port_probe=lambda p: True)
     record = inst.load_record(inst.instance_paths("kc-1", tmp_path / "instances"))
-    assert record.extra["built_images"] == ["sha256:postgres-setup", "sha256:proc"]
-    later = FakeRunner(images=runner.images | {"sha256:built-later-by-someone-else"})
+    host = FakeRunner(images={f"kdcube-postgres-setup:{TAG}", f"kdcube-chat-proc:{TAG}", "kdcube-chat-proc:latest"})
+    assert life.own_image_ids(record, host) == [f"kdcube-chat-proc:{TAG}", f"kdcube-postgres-setup:{TAG}"]
+
+
+def test_a_record_from_before_tags_keeps_its_built_images_accounting(tmp_path, seed):
+    """A record from before image tags: the images its build made, recorded right after the build."""
+    life.provision(_request(tmp_path, seed), runner=FakeRunner(), fetch=_ready, port_probe=lambda p: True)
+    record = _legacy_record(tmp_path, built_images=["sha256:postgres-setup", "sha256:proc"])
+    later = FakeRunner(images={"sha256:postgres-setup", "sha256:proc", "sha256:built-later-by-someone-else"})
     assert life.own_image_ids(record, later) == ["sha256:postgres-setup", "sha256:proc"]
 
 
@@ -550,12 +614,12 @@ def test_provision_again_after_a_failed_init_finishes_every_step(tmp_path, seed)
     assert inst.load_record(paths).state == "provisioning"
     runner = FakeRunner()
     report = life.provision(_request(tmp_path, seed), runner=runner, fetch=_ready, port_probe=lambda p: True)
-    verbs = runner.verbs()
-    assert "init --workdir-base" in verbs and "docker images --no-trunc" in verbs
+    assert "init --workdir-base" in runner.verbs()
     [start] = [c for c in runner.calls if c[3:4] == ["start"]]
     assert "--build" in start and "--no-docker-maintenance" in start
     record = inst.load_record(paths)
     assert record.state == "running" and record.extra["init_done"] is True and "secrets_placed" in record.extra
+    assert record.extra["instance_recorded"] is True
     assert report["changed"] is True
 
 
@@ -563,21 +627,19 @@ def test_provision_again_after_a_failed_start_builds_again_without_a_second_init
     with pytest.raises(inst.InstanceError):
         life.provision(_request(tmp_path, seed), runner=FakeRunner(fail={"start"}), fetch=lambda url: 0,
                        port_probe=lambda p: True)
-    runner = FakeRunner()
+    runner = FakeRunner(images={f"kdcube-secrets:{TAG}"})  # part of the images the failed build made
     life.provision(_request(tmp_path, seed), runner=runner, fetch=_ready, port_probe=lambda p: True)
-    # No second init and no second baseline: the only image read is the post-build one (built_images).
-    assert "init --workdir-base" not in runner.verbs() and runner.verbs().count("docker images --no-trunc") == 1
+    assert "init --workdir-base" not in runner.verbs()
     [start] = [c for c in runner.calls if c[3:4] == ["start"]]
     assert "--build" in start and "--no-docker-maintenance" in start
     assert inst.load_record(inst.instance_paths("kc-1", tmp_path / "instances")).state == "running"
 
 
 def test_with_an_image_receipt_only_its_images_are_the_instances(tmp_path, seed):
-    """Review: an image another runtime built after provision must not count as the instance's."""
-    life.provision(_request(tmp_path, seed), runner=FakeRunner(images={"sha256:old"}), fetch=_ready,
-                   port_probe=lambda p: True)
+    """Review: an image another runtime built after provision must not count as the instance's (untagged record)."""
+    life.provision(_request(tmp_path, seed), runner=FakeRunner(), fetch=_ready, port_probe=lambda p: True)
+    record = _legacy_record(tmp_path, preexisting_images=["sha256:old"])
     _receipt(tmp_path, "sha256:aaa")
-    record = inst.load_record(inst.instance_paths("kc-1", tmp_path / "instances"))
     host = FakeRunner(images={"sha256:old", "sha256:aaa", "sha256:other-runtime-later"})
     assert life.own_image_ids(record, host) == ["sha256:aaa"]
 

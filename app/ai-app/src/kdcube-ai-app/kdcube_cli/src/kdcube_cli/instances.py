@@ -12,9 +12,10 @@ This module holds the parts that need no Docker and no network: names and paths,
 derivation and the port check, detection of other runtimes, the staged-input overrides and their fingerprint.
 The commands that run Docker are in ``instances_lifecycle``.
 
-The first cut runs one instance per host: it still uses today's compose project name, image tags and lock, so
-provision refuses while any other KDCube runtime exists on the host. Instance identity for several instances per
-host is the next item (K1a).
+Several instances run on one host: each is its own compose project ``kdcube-<name>`` with its own lock,
+its own host ports from its port base (the infrastructure ports included), and images tagged by its platform
+source, which instances on the same source share. Existing runtimes keep their compose project, the host-wide
+lock and the ``:latest`` images (``compose_project``), and an instance never binds a port one of them holds.
 """
 from __future__ import annotations
 
@@ -44,14 +45,12 @@ PORT_OFFSETS: Mapping[str, int] = {
     "ingress": 10,
     "proc": 20,
     "metrics": 90,
-}
-# Host ports the all-in-one compose file binds without a descriptor key (K1b gives them keys). They are
-# checked, never moved.
-FIXED_HOST_PORTS: Mapping[str, int] = {
-    "postgres": 5432,
-    "redis": 6379,
-    "clamav": 3310,
-    "pgadmin": 5050,
+    # The infrastructure services' host ports: only the host side moves (installer.INFRA_HOST_PORTS), and they
+    # stay bound to the addresses the compose file names.
+    "postgres": 32,
+    "clamav": 33,
+    "pgadmin": 50,
+    "redis": 79,
 }
 # How each derived port reaches Compose (trial 4 on spark1). assembly.yaml's ports.ingress / ports.proc /
 # ports.metrics are the services' IN-CONTAINER listen ports (sdk config reads them), and compose maps
@@ -61,7 +60,7 @@ FIXED_HOST_PORTS: Mapping[str, int] = {
 # (installer.apply_service_host_ports); config apply, refresh and init all keep it. ports.ui / ports.ui_ssl are
 # host-only already (the proxy listens on 80 inside).
 CONTAINER_LISTEN_PORTS: Mapping[str, int] = {"ingress": 8010, "proc": 8020, "metrics": 8090}
-ASSEMBLY_HOST_PORTS = ("ui", "ui_ssl")
+ASSEMBLY_HOST_PORTS = ("ui", "ui_ssl", "postgres", "redis", "clamav", "pgadmin")
 PORT_BASE_MIN = 1024
 PORT_BASE_MAX = 65535 - max(PORT_OFFSETS.values())
 
@@ -215,8 +214,8 @@ def port_is_free(port: int) -> bool:
 
 
 def taken_ports(ports: Mapping[str, int], probe: PortProbe = port_is_free) -> list[tuple[str, int]]:
-    """The ``(name, port)`` pairs, keyed and fixed, that something already holds."""
-    wanted = {**{name: int(port) for name, port in ports.items()}, **dict(FIXED_HOST_PORTS)}
+    """The ``(name, port)`` pairs that something already holds."""
+    wanted = {name: int(port) for name, port in ports.items()}
     return [(name, port) for name, port in sorted(wanted.items(), key=lambda item: item[1]) if not probe(port)]
 
 
@@ -226,45 +225,8 @@ def refuse_taken_ports(ports: Mapping[str, int], probe: PortProbe = port_is_free
         listed = ", ".join(f"{name} {port}" for name, port in taken)
         raise InstanceError(
             "ports_taken",
-            f"These host ports are already in use: {listed}. Choose another --port-base, or stop what holds them. "
-            "The postgres, redis, clamav and pgadmin ports are fixed until instances get their own (K1b).",
-        )
-
-
-# --- other runtimes --------------------------------------------------------------------------------------
-
-
-def other_runtimes(
-    *,
-    local_workdirs: Iterable[Path],
-    running_projects: Iterable[str],
-    own_workdir: Optional[Path] = None,
-) -> list[str]:
-    """What blocks a capacity-1 instance: any other initialized runtime workdir, or any running compose project.
-
-    The first cut uses today's compose project name and image tags, so a second KDCube on the host would collide
-    with it (W45 design note, section 1.6). ``own_workdir`` is this instance's own, on a repeated provision.
-    """
-    own = Path(own_workdir).resolve() if own_workdir is not None else None
-    found = []
-    for workdir in local_workdirs:
-        path = Path(workdir).resolve()
-        if own is not None and path == own:
-            continue
-        found.append(f"runtime workdir {path}")
-    for project in running_projects:
-        if project in ("all_in_one_kdcube", "custom-ui-managed-infra"):
-            found.append(f"running compose project {project}")
-    return found
-
-
-def refuse_other_runtimes(blockers: Sequence[str]) -> None:
-    if blockers:
-        raise InstanceError(
-            "other_runtime_on_host",
-            "This first version runs one KDCube per host, and the host already has: "
-            + "; ".join(blockers)
-            + ". Provision on a host with no other KDCube, or wait for several instances per host (K1a).",
+            f"These host ports are already in use: {listed}. Choose another --port-base (instances need bases at "
+            "least 100 apart), or stop what holds them.",
         )
 
 
@@ -308,13 +270,14 @@ def parse_refs(raw: str) -> dict[str, str]:
     return refs
 
 
-def apply_overrides(staging: Path, *, ports: Mapping[str, int], refs: Mapping[str, str]) -> None:
+def apply_overrides(staging: Path, *, ports: Mapping[str, int], refs: Mapping[str, str], image_tag: str = "") -> None:
     """Write the instance's own values into the staged descriptors, and nothing else.
 
-    ``assembly.yaml``: the host-only ports (``ui``, ``ui_ssl``), the in-container listen ports pinned to the
-    compose container side (``ingress``, ``proc``, ``metrics``) with their host side as ``<name>_host``, and
-    ``platform.ref``. ``bundles.yaml``: the ``ref`` of each named app, which must be a
-    git app (an app given by a local path has no ref to pin; W45 decision D9 is a later step).
+    ``assembly.yaml``: the host-only ports (``ui``, ``ui_ssl``, and the infrastructure ports ``postgres``,
+    ``redis``, ``clamav``, ``pgadmin``), the in-container listen ports pinned to the compose container side
+    (``ingress``, ``proc``, ``metrics``) with their host side as ``<name>_host``, ``platform.ref``, and, with an
+    ``image_tag``, the code-execution image ``py-code-exec:<image_tag>`` that chat-proc starts.
+    ``bundles.yaml``: the ``ref`` of each named app, which must be a git app (an app given by a local path has no ref to pin; W45 decision D9 is a later step).
     """
     assembly_path = staging / "assembly.yaml"
     assembly = _load_yaml(assembly_path)
@@ -329,6 +292,14 @@ def apply_overrides(staging: Path, *, ports: Mapping[str, int], refs: Mapping[st
     assembly["ports"] = ports_block
     platform = dict(assembly.get("platform") or {})
     platform["ref"] = refs["kdcube"]
+    if image_tag:
+        services = dict(platform.get("services") or {})
+        proc = dict(services.get("proc") or {})
+        exec_block = dict(proc.get("exec") or {})
+        exec_block["py_code_exec_image"] = f"py-code-exec:{image_tag}"
+        proc["exec"] = exec_block
+        services["proc"] = proc
+        platform["services"] = services
     assembly["platform"] = platform
     _write_yaml(assembly_path, assembly)
 
@@ -468,7 +439,6 @@ __all__ = [
     "CONFIG_DIGEST_SCHEME",
     "config_digest",
     "DEFAULT_INSTANCES_BASE",
-    "FIXED_HOST_PORTS",
     "InstanceError",
     "InstancePaths",
     "InstanceRecord",
@@ -480,11 +450,9 @@ __all__ = [
     "instance_paths",
     "list_records",
     "load_record",
-    "other_runtimes",
     "parse_refs",
     "port_is_free",
     "refuse_non_all_in_one",
-    "refuse_other_runtimes",
     "refuse_taken_ports",
     "save_record",
     "seed_context",
