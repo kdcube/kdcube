@@ -2342,7 +2342,11 @@ With `--yes`, deprovision runs these steps:
    `data/redis`) cannot be removed by the host user. They are removed by one
    throwaway container: `docker run --rm --pull never --network none --user 0:0`,
    from one of the instance's own images (or an all-in-one base image already
-   on the host), mounted on that folder only.
+   on the host), mounted on that folder only. When the instance's images are
+   kept for another instance, that base image can be `pgvector/pgvector`, which
+   declares a `VOLUME`. The container then creates an anonymous volume, and
+   `--rm` removes it with the container; it is never one of the instance's or
+   another runtime's volumes.
 4. **Remove the images.** It removes the images under the instance's tag
    (`kdcube-*:<tag>`, `py-code-exec:<tag>`, `proxylogin:<tag>`), but only when
    no other instance names the same tag. While one does, the plan says so and
