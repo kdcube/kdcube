@@ -8,7 +8,7 @@ import {createDefaultUserManager} from "./oAuth2.ts";
 import {getChatPagePath, getDefaultRoutePrefix} from "../chat/configHelper.ts";
 import {CognitoAuthConfig} from "./authTypes.ts";
 import {selectAuthConfig, selectChatPath} from "../chat/chatSettingsSlice.ts";
-import {runCognitoLogout} from "./cognitoLogout.ts";
+import {LOGOUT_STEP_TIMEOUT_MS, runCognitoLogout} from "./cognitoLogout.ts";
 
 export interface CognitoAuthDeps {
     // Expires the app's auth cookies with the attributes they were set with.
@@ -134,6 +134,7 @@ class CognitoAuth {
                                 credentials: "include",
                                 cache: "no-store",
                                 headers: {Accept: "application/json"},
+                                signal: AbortSignal.timeout(LOGOUT_STEP_TIMEOUT_MS),
                             });
                         },
                         // Uses the provider's revocation_endpoint (Cognito: /oauth2/revoke);

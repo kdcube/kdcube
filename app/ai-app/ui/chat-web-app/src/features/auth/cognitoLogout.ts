@@ -5,8 +5,12 @@
 // identity provider's sign-out alone ends the provider's session but leaves
 // those cookies, so the browser stays signed in to the app until the tokens
 // expire. So: clear the cookies, end the platform session, revoke the refresh
-// token, and only then leave for the provider. A failed server call or
-// revocation never blocks the sign-out.
+// token, and only then leave for the provider. A failed or slow server call or
+// revocation never blocks or delays the sign-out: each is bounded.
+
+// How long the platform logout and the revocation may each take before the
+// sign-out goes on without them.
+export const LOGOUT_STEP_TIMEOUT_MS = 3000;
 
 export interface CognitoLogoutSteps {
     // Expire the app's auth cookies, with the attributes they were set with.
@@ -19,17 +23,29 @@ export interface CognitoLogoutSteps {
     signoutRedirect: () => Promise<void>;
 }
 
-export async function runCognitoLogout(steps: CognitoLogoutSteps): Promise<void> {
+export interface CognitoLogoutOptions {
+    // Per-step bound for postLogout and revokeRefreshToken; LOGOUT_STEP_TIMEOUT_MS by default.
+    stepTimeoutMs?: number;
+}
+
+async function bounded(step: () => Promise<void>, timeoutMs: number, label: string): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} took longer than ${timeoutMs} ms`)), timeoutMs);
+    });
+    try {
+        await Promise.race([Promise.resolve().then(step), timeout]);
+    } catch (error) {
+        console.warn(`${label} did not complete; signing out anyway`, error);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+export async function runCognitoLogout(steps: CognitoLogoutSteps, options: CognitoLogoutOptions = {}): Promise<void> {
+    const timeoutMs = options.stepTimeoutMs ?? LOGOUT_STEP_TIMEOUT_MS;
     steps.removeCookies();
-    try {
-        await steps.postLogout();
-    } catch (error) {
-        console.warn("Platform logout request failed", error);
-    }
-    try {
-        await steps.revokeRefreshToken();
-    } catch (error) {
-        console.warn("Refresh token revocation failed", error);
-    }
+    await bounded(steps.postLogout, timeoutMs, "Platform logout request");
+    await bounded(steps.revokeRefreshToken, timeoutMs, "Refresh token revocation");
     await steps.signoutRedirect();
 }

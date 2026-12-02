@@ -218,8 +218,8 @@ the platform.
   `cognito` mode) hold JWTs that the platform checks without a server-side
   record, so expiring them is what ends the session. The web app expires
   them, posts the platform logout and revokes the refresh token before it
-  leaves for the provider's sign-out; a failed call or revocation never
-  blocks the sign-out. Revocation needs the provider's `revocation_endpoint`
+  leaves for the provider's sign-out; a failed or slow call or revocation
+  never blocks or delays the sign-out (each waits a few seconds at most). Revocation needs the provider's `revocation_endpoint`
   in the OIDC metadata (Cognito: `https://<domain>/oauth2/revoke`); without
   it the access token stays valid until it expires, but no longer in this
   browser.

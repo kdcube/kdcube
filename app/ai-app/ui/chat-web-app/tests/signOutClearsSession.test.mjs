@@ -96,6 +96,27 @@ test("a failed server logout or revocation never blocks the sign-out", async () 
     }
 });
 
+test("a platform logout or revocation that never answers does not delay the redirect beyond the bound", async () => {
+    const calls = [];
+    const never = () => new Promise(() => {});
+    const steps = {
+        removeCookies: () => calls.push("cookies"),
+        postLogout: () => { calls.push("post"); return never(); },
+        revokeRefreshToken: () => { calls.push("revoke"); return never(); },
+        signoutRedirect: async () => calls.push("redirect"),
+    };
+    const started = Date.now();
+    let guard;
+    const outcome = await Promise.race([
+        runCognitoLogout(steps, {stepTimeoutMs: 20}).then(() => "redirected"),
+        new Promise((resolve) => { guard = setTimeout(() => resolve("stuck"), 1000); }),
+    ]);
+    clearTimeout(guard);
+    assert.equal(outcome, "redirected", `the sign-out waited on a step that never answered: ${calls.join(", ")}`);
+    assert.deepEqual(calls, ["cookies", "post", "revoke", "redirect"]);
+    assert.ok(Date.now() - started < 1000);
+});
+
 test("the Cognito handler's LOG_OUT runs the logout sequence, not a bare signoutRedirect", () => {
     const cognito = source("../src/features/auth/cognitoAuth.ts");
     const start = cognito.indexOf("case LOG_OUT:");
@@ -104,4 +125,5 @@ test("the Cognito handler's LOG_OUT runs the logout sequence, not a bare signout
     assert.ok(body.includes("removeCookies: this.deps.removeCookies"));
     assert.ok(body.includes("/api/platform/logout"));
     assert.ok(body.includes('revokeTokens(["refresh_token"])'));
+    assert.ok(body.includes("signal: AbortSignal.timeout(LOGOUT_STEP_TIMEOUT_MS)"), "the logout fetch is bounded too");
 });
