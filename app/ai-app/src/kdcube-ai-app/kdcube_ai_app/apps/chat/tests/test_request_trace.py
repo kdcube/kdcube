@@ -335,6 +335,47 @@ def test_middleware_mints_an_id_when_none_is_sent():
     assert headers["x-request-id"] == observed["request_id"]
 
 
+def test_unhandled_error_is_logged_in_the_trace_and_the_500_carries_the_id(caplog):
+    async def failing(scope, receive, send):
+        raise RuntimeError("boom")
+
+    with caplog.at_level(logging.ERROR, logger="kdcube.request"):
+        caplog.handler.addFilter(logging_config.BundleContextFilter())
+        sent: list[dict] = []
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            sent.append(message)
+
+        scope = {"type": "http", "method": "POST", "path": "/boom", "headers": [(b"x-request-id", b"err-1")]}
+        asyncio.run(RequestTraceMiddleware(failing)(scope, receive, send))
+
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    assert start["status"] == 500
+    assert dict(start["headers"])[b"x-request-id"] == b"err-1"
+    errors = [r for r in caplog.records if r.name == "kdcube.request"]
+    assert errors and errors[-1].request_id == "err-1" and errors[-1].exc_info
+
+
+def test_error_after_the_response_started_is_logged_and_reraised(caplog):
+    async def half(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        raise RuntimeError("mid-stream")
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        pass
+
+    with caplog.at_level(logging.ERROR, logger="kdcube.request"):
+        with pytest.raises(RuntimeError):
+            asyncio.run(RequestTraceMiddleware(half)({"type": "http", "headers": []}, receive, send))
+    assert any(r.name == "kdcube.request" for r in caplog.records)
+
+
 # ---------------------------------------------------------------- end to end
 
 

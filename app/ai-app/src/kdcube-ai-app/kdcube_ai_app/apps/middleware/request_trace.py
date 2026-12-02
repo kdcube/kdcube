@@ -14,9 +14,16 @@ the id and find the request in every service's logs.
 It is a plain ASGI middleware (not ``BaseHTTPMiddleware``), so it does not
 buffer streaming responses such as SSE. Install it as the outermost
 middleware so authentication, admission and rejection logs carry the id too.
+
+An unhandled error would otherwise reach Starlette's server error handler,
+which sits outside every user middleware: its 500 response would carry no
+``X-Request-ID`` and its error log no trace. So this middleware logs the
+error inside the trace and sends the plain 500 itself. When the response
+had already started, it logs and re-raises.
 """
 from __future__ import annotations
 
+import logging
 from typing import Any, Awaitable, Callable, MutableMapping
 
 from kdcube_ai_app.apps.utils.request_trace import (
@@ -33,6 +40,8 @@ Send = Callable[[Message], Awaitable[None]]
 ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
 
 _HEADER_KEY = REQUEST_ID_HEADER.lower().encode("latin-1")
+
+logger = logging.getLogger("kdcube.request")
 
 
 def request_id_from_scope(scope: Scope) -> str:
@@ -65,8 +74,12 @@ class RequestTraceMiddleware:
         if isinstance(state, dict):
             state["request_id"] = request_id
 
+        response_started = False
+
         async def send_with_request_id(message: Message) -> None:
+            nonlocal response_started
             if message.get("type") == "http.response.start":
+                response_started = True
                 headers = [
                     (k, v) for k, v in (message.get("headers") or [])
                     if k.lower() != _HEADER_KEY
@@ -76,4 +89,22 @@ class RequestTraceMiddleware:
             await send(message)
 
         with bind_trace(request_id=request_id):
-            await self.app(scope, receive, send_with_request_id)
+            try:
+                await self.app(scope, receive, send_with_request_id)
+            except Exception:
+                logger.exception(
+                    "Unhandled error in %s %s",
+                    scope.get("method", ""),
+                    scope.get("path", ""),
+                )
+                if response_started:
+                    raise
+                await send_with_request_id({
+                    "type": "http.response.start",
+                    "status": 500,
+                    "headers": [(b"content-type", b"text/plain; charset=utf-8")],
+                })
+                await send_with_request_id({
+                    "type": "http.response.body",
+                    "body": b"Internal Server Error",
+                })

@@ -1062,6 +1062,14 @@ try:
             _user_handler = _logging.StreamHandler(sys.stdout)
             _user_handler.setLevel(_root.level)
             _user_handler.setFormatter(_logging.Formatter(_fmt))
+            # The request-trace fields, so a LOG_FORMAT that names them
+            # (%(request_id)s, %(trace_segment)s, ...) formats instead of
+            # raising on every record of the program's output.
+            try:
+                from kdcube_ai_app.apps.utils.logging_config import BundleContextFilter as _TraceFilter
+                _user_handler.addFilter(_TraceFilter())
+            except Exception:
+                pass
             _root.addHandler(_user_handler)
         elif _runtime_handler:
             _root.addHandler(_runtime_handler)
@@ -2047,6 +2055,14 @@ try:
             _user_handler = _logging.StreamHandler(sys.stdout)
             _user_handler.setLevel(_root.level)
             _user_handler.setFormatter(_logging.Formatter(_fmt))
+            # The request-trace fields, so a LOG_FORMAT that names them
+            # (%(request_id)s, %(trace_segment)s, ...) formats instead of
+            # raising on every record of the program's output.
+            try:
+                from kdcube_ai_app.apps.utils.logging_config import BundleContextFilter as _TraceFilter
+                _user_handler.addFilter(_TraceFilter())
+            except Exception:
+                pass
             _root.addHandler(_user_handler)
         elif _runtime_handler:
             _root.addHandler(_runtime_handler)

@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Dict, Any, Iterable, List
 
+from kdcube_ai_app.apps.utils.request_trace import set_trace
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
 from kdcube_ai_app.apps.chat.external_events import build_conversation_external_event_source
 from kdcube_ai_app.apps.chat.processor_scheduler_backend import (
@@ -26,6 +27,7 @@ from kdcube_ai_app.apps.chat.processor_scheduler_backend import (
 from kdcube_ai_app.apps.chat.sdk.solutions.conversation.ctx_rag import ContextRAGClient
 from kdcube_ai_app.apps.chat.sdk.runtime.comm_ctx import (
     bind_current_request_context,
+    request_trace_fields,
     bind_current_task_activity_touch,
 )
 from kdcube_ai_app.apps.chat.sdk.infra.bundle_operations import (
@@ -2890,9 +2892,14 @@ class EnhancedChatRequestProcessor:
         ephemeral_active_task_registration = False
         ephemeral_task_details = False
 
+        # This method runs as its own asyncio task, so the trace set here
+        # covers every log line of this task's claim, run and release.
+        set_trace(task_id=self._task_logical_id(task_data))
+
         # 1) Normalize payload
         try:
             payload = await self._resolve_queue_item_payload(task_data)
+            set_trace(**request_trace_fields(payload))
         except ExternalEventLaneWakeIgnored as e:
             logger.info("Ignoring external event lane wakeup: %s", e.reason)
             try:
