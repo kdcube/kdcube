@@ -418,6 +418,35 @@ def test_the_apps_own_exception_handler_keeps_its_contract_and_gains_the_id():
     assert seen["request_id"] == "contract-1"
 
 
+def test_a_cross_origin_browser_can_read_the_request_id(monkeypatch):
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from starlette.testclient import TestClient
+
+    from kdcube_ai_app.apps.utils import cors
+
+    fake = SimpleNamespace(CORS_CONFIG_OBJ=SimpleNamespace(
+        allow_origins=["https://app.example"], allow_origin_regex="",
+        allow_credentials=True, allow_headers=["*"], allow_methods=["*"],
+    ))
+    monkeypatch.setattr(cors, "get_settings", lambda: fake)
+    app = FastAPI()
+
+    @app.get("/ping")
+    async def ping():
+        return {"ok": True}
+
+    cors.configure_cors(app)
+    app.add_middleware(RequestTraceMiddleware)
+    with TestClient(app) as client:
+        response = client.get("/ping", headers={"Origin": "https://app.example", "X-Request-ID": "cors-1"})
+    assert response.headers["x-request-id"] == "cors-1"
+    assert response.headers["access-control-allow-origin"] == "https://app.example"
+    exposed = {h.strip().lower() for h in response.headers["access-control-expose-headers"].split(",")}
+    assert "x-request-id" in exposed
+
+
 def test_error_after_the_response_started_is_logged_and_reraised(caplog):
     async def half(scope, receive, send):
         await send({"type": "http.response.start", "status": 200, "headers": []})

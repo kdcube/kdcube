@@ -39,7 +39,7 @@ the field in a custom format.
 
 | Entry point | The id |
 | --- | --- |
-| Any HTTP request to ingress, proc or the knowledge-base API (REST, SSE, app operations, MCP) | the request's `X-Request-ID` header when it is well formed, otherwise a new one. **It is returned in the `X-Request-ID` response header**. |
+| Any HTTP request to ingress, proc or the knowledge-base API (REST, SSE, app operations, MCP) | the request's `X-Request-ID` header when it is well formed, otherwise a new one. **It is returned in the `X-Request-ID` response header**, which CORS exposes, so a cross-origin browser client can read it too. |
 | A Socket.IO event (`chat_message`, `conv_status.get`) | a well-formed `request_id` field in the event payload, otherwise a new one |
 | An app operation, Data Bus message or scheduled job | the id of the request that published or started it (a supplied id only when well formed); otherwise a new one, minted when the worker binds its work |
 
