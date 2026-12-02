@@ -161,6 +161,18 @@ def test_trace_headers():
         assert rt.trace_headers({"Authorization": "x"}) == {"Authorization": "x", "X-Request-ID": "r9"}
 
 
+def test_trace_headers_send_exactly_one_request_id():
+    rt.clear_trace()
+    extra = {"x-request-id": "old", "X-REQUEST-ID": "older", "X-Request-Id": "oldest", "Authorization": "t"}
+    with rt.bind_trace(request_id="current"):
+        headers = rt.trace_headers(extra)
+    ids = {k: v for k, v in headers.items() if k.lower() == "x-request-id"}
+    assert ids == {"X-Request-ID": "current"}
+    assert headers["Authorization"] == "t"
+    assert extra["x-request-id"] == "old"  # the caller's map is not changed
+    assert rt.trace_headers({"x-request-id": "kept"}) == {"x-request-id": "kept"}
+
+
 def test_trace_env_round_trip():
     rt.clear_trace()
     with rt.bind_trace(request_id="r2", user_id="u2", task_id="k2"):

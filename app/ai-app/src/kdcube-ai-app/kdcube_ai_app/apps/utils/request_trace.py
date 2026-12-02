@@ -183,10 +183,18 @@ def clear_trace() -> None:
 
 
 def trace_headers(extra: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
-    """Headers for an outgoing call so the callee joins this trace."""
+    """Headers for an outgoing call so the callee joins this trace.
+
+    When an id is bound, any request-id header already in ``extra`` (in any
+    letter case) is replaced, so exactly one ``X-Request-ID`` is sent.
+    Without a bound id, ``extra`` is returned unchanged.
+    """
     headers: Dict[str, str] = dict(extra or {})
     request_id = current_request_id()
     if request_id:
+        lowered = REQUEST_ID_HEADER.lower()
+        for key in [k for k in headers if str(k).lower() == lowered]:
+            del headers[key]
         headers[REQUEST_ID_HEADER] = request_id
     return headers
 
