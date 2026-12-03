@@ -74,16 +74,19 @@ starts a new, empty board; if the removal fails, the delete reports it, and the
 next pin to that name still starts a new board.
 
 One board name is one board. Whatever `canvas_id` a caller passes (the id a
-board document carries, or none, so the store derives `cnv:<user>:<name>`), a
-read, save, patch, archive or delete acts on the board already listed under
-that name, and a saved document records the id it is stored under. An earlier
-version could list one name twice, under two ids; such a name shows once in the
-board list (the entry with the highest revision), a delete removes every entry
-of the name (`removed_entries` counts them), and the next save folds the other
-entries into the listed board: they leave the list (recorded under `merged`
-with the id they were folded into) and their documents are moved aside to the
-orphaned folder described below, so no pin is lost. If that move fails, their
-files stay where they are, unlisted, and the save still succeeds.
+board document carries, an empty one, or none, so the store derives
+`cnv:<user>:<name>`), a read, save, patch, archive or delete acts on the board
+already listed under that name, and a saved document records the id it is
+stored under. An id that belongs to a board of another name never renames that
+board: the named board is a board of its own. An earlier version could list one
+name twice, under two ids; such a name shows once in the board list (the entry
+with the highest revision), a delete removes every entry of the name
+(`removed_entries` counts them), and the next save folds the other entries into
+the listed board without changing what the user sees: their pins are carried
+onto the board (for a pin on both, the later edit wins), the entries leave the
+list (recorded under `merged` with the id they were folded into), and their
+files stay where they are, since the carried pins' objects live there, until a
+delete of the board removes them with it.
 
 A save never continues a board that is not in the board list. If it finds
 documents left from such a board (one deleted by an earlier version, or a live
