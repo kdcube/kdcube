@@ -80,7 +80,8 @@ board an earlier version dropped from the list), it first moves them aside to
 copy holds every file, and then starts the board new. Nothing is discarded: to
 restore a board, move its orphaned folder back under `canvases/` and re-add its
 entry to the board list. If the move fails, the save is refused and the
-leftover stays where it was. Changes to the board list are serialised per user,
+leftover stays where it was. Until then, reading such a board returns it as
+absent, so its leftover pins never show as the board. Changes to the board list are serialised per user,
 and a delete waits for a save of the same board that is in progress. The locks
 live under the app's storage root, so they serialise every process that shares
 that filesystem (one host, or containers sharing an EFS app storage mount) and

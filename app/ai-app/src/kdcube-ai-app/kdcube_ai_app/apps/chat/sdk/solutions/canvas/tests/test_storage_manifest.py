@@ -198,5 +198,71 @@ class ManifestKeptOnSave(unittest.TestCase):
         self.assertTrue(set(names) <= listed, listed)
 
 
+    def test_a_failed_purge_leftover_never_reads_back_as_the_board(self):
+        self.pin("rp", "old pin")
+        original = self.store.artifacts.delete
+        self.store.artifacts.delete = lambda key: (_ for _ in ()).throw(OSError("purge failure")) \
+            if key.endswith("/") else original(key)
+        try:
+            self.assertFalse(self.store.delete_canvas(canvas_name="rp")["ok"])
+        finally:
+            self.store.artifacts.delete = original
+        read = self.store.read(canvas_name="rp", canvas_id=self.store.canvas_id(canvas_name="rp"))
+        self.assertFalse(read["found"])
+        self.assertNotIn("old pin", str(read))
+
+    def test_a_copy_failing_partway_leaves_the_source_whole_and_starts_nothing(self):
+        from kdcube_ai_app.apps.chat.sdk.solutions.canvas.storage import CanvasQuarantineError
+        self.pin("pw", "kept pin")
+        self.pin("pw", "second pin")  # more than one file to copy
+        source = self.store.base_relpath(canvas_id=self.store.canvas_id(canvas_name="pw")).as_posix()
+        before = self.store._walk_files(source)
+        self.drop_from_list("pw")
+        original, writes = self.store.artifacts.write, []
+
+        def second_fails(key, data, **kw):
+            if "/orphaned/" in key:
+                writes.append(key)
+                if len(writes) == 2:
+                    raise OSError("simulated failure on the second file")
+            return original(key, data, **kw)
+        self.store.artifacts.write = second_fails
+        try:
+            with self.assertRaises(CanvasQuarantineError):
+                self.pin("pw", "new pin")
+        finally:
+            self.store.artifacts.write = original
+        self.assertEqual(self.store._walk_files(source), before)
+        _, texts, _ = self.texts("pw")
+        self.assertEqual([t for t in texts if t], ["kept pin", "second pin"])
+
+    def test_two_moves_in_the_same_second_never_share_a_folder(self):
+        fixed = time.gmtime()
+        with mock.patch("kdcube_ai_app.apps.chat.sdk.solutions.canvas.storage.time.gmtime", return_value=fixed):
+            self.pin("tc", "first life")
+            self.drop_from_list("tc")
+            self.pin("tc", "second life")
+            self.drop_from_list("tc")
+            self.pin("tc", "third life")
+        folders = {key.split("/orphaned/", 1)[1].split("/", 1)[0] for key in self.orphaned()}
+        self.assertEqual(len(folders), 2)
+
+    def test_orphaned_folders_stay_out_of_the_board_list(self):
+        self.pin("ol", "kept pin")
+        self.drop_from_list("ol")
+        self.pin("ol", "new pin")
+        names = [c.get("canvas_name") for c in self.store.list_canvases(include_archived=True).get("canvases", [])]
+        self.assertEqual(sorted(n for n in names if n), ["ol"])
+
+    def test_the_move_warning_names_the_board_only(self):
+        self.pin("wn", "kept pin")
+        self.drop_from_list("wn")
+        with self.assertLogs("kdcube.sdk.solutions.canvas.storage", level="WARNING") as logs:
+            self.pin("wn", "new pin")
+        line = "\n".join(logs.output)
+        self.assertIn("leftover board wn", line)
+        self.assertNotIn("cnv:", line)
+
+
 if __name__ == "__main__":
     unittest.main()

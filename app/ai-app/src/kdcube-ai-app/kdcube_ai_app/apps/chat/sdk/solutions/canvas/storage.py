@@ -451,6 +451,19 @@ class CanvasStore:
         self._quarantine_leftover(canvas_id=canvas_id)
         return False, fresh
 
+    def _is_listed(self, *, canvas_id: str, canvas_name: str) -> bool:
+        """True when the board is in the board list, or when there is no board list yet to compare with."""
+        _, manifest = self._read_json(self.manifest_relpath())
+        if not (isinstance(manifest, dict) and isinstance(manifest.get("canvases"), dict)):
+            return True
+        return bool(self._find_canvas_key(manifest, canvas_name, canvas_id))
+
+    def _lists_children(self, folder: str) -> bool:
+        try:
+            return bool(self.artifacts.list(folder.rstrip("/") + "/"))
+        except Exception:
+            return False
+
     def _walk_files(self, prefix: str) -> list[str]:
         """Every file key under a bundle-relative folder, recursively (list() returns immediate children only)."""
         files: list[str] = []
@@ -476,7 +489,11 @@ class CanvasStore:
         step before the delete fails."""
         source = self.base_relpath(canvas_id=canvas_id).as_posix().rstrip("/")
         name_part = safe_storage_segment(str(canvas_id).rsplit(":", 1)[-1], default="board")
-        target = f"{self.orphaned_relpath()}/{name_part}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+        base_target = f"{self.orphaned_relpath()}/{name_part}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+        target, attempt = base_target, 1
+        while self._lists_children(target):  # never write into an earlier orphaned copy (same second)
+            attempt += 1
+            target = f"{base_target}-{attempt}"
         try:
             files = self._walk_files(source)
             if not files:
@@ -1187,6 +1204,10 @@ class CanvasStore:
             canvas_name=canvas_name,
             revision=revision,
         )
+        if found and revision is None and not self._is_listed(canvas_id=canvas_id, canvas_name=canvas_name):
+            # A board not in the board list reads as absent: its leftover documents (a delete whose purge failed, or a
+            # board an earlier version dropped) are never shown as the board. Saves move them aside first.
+            found, canvas = False, self.normalize_document({}, canvas_id=canvas_id, canvas_name=canvas_name)
         canvas_ref = self.canvas_uri(canvas_name=canvas_name, revision=int(canvas.get("revision") or 0)) if found else ""
         latest_ref = self.canvas_uri(canvas_name=canvas_name, revision=None)
         projection = self.projection(canvas)
