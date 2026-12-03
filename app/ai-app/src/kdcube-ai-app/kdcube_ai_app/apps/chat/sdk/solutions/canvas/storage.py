@@ -822,30 +822,26 @@ class CanvasStore:
         canvas: Mapping[str, Any],
         canvas_ref: str,
     ) -> None:
-        relpath = self.manifest_relpath()
-        _, manifest = self._read_json(relpath)
-        canvases = manifest.get("canvases") if isinstance(manifest.get("canvases"), dict) else {}
+        # Record the saved revision in the manifest through the same read-modify-write as every other manifest change,
+        # merged into the board's existing entry. Rebuilding the manifest from its "canvases" alone dropped the user's
+        # active board and other top-level keys, and rebuilding the entry dropped its flags (an archived board came
+        # back unarchived on its next save).
         now = int(time.time())
-        canvases[canvas_id] = {
-            "canvas_name": self.canvas_name(canvas_name),
-            "canvas_id": canvas_id,
-            "owner_user_id": self.user_id,
-            "latest_revision": int(canvas.get("revision") or 0),
-            "canvas_ref": canvas_ref,
-            "updated_at": now,
-        }
-        document = {
-            "schema": "kdcube.canvas.manifest.v1",
-            "owner_user_id": self.user_id,
-            "updated_at": now,
-            "canvases": canvases,
-        }
-        self.artifacts.write(
-            relpath,
-            (json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8"),
-            mime="application/json",
-            meta={"origin": f"{self.origin_prefix}.manifest"},
-        )
+
+        def mutate(manifest: Dict[str, Any]) -> None:
+            canvases = manifest["canvases"]
+            entry = dict(canvases.get(canvas_id) or {})
+            entry.update({
+                "canvas_name": self.canvas_name(canvas_name),
+                "canvas_id": canvas_id,
+                "owner_user_id": self.user_id,
+                "latest_revision": int(canvas.get("revision") or 0),
+                "canvas_ref": canvas_ref,
+                "updated_at": now,
+            })
+            canvases[canvas_id] = entry
+
+        self._mutate_manifest(mutate)
 
     def write_document(
         self,

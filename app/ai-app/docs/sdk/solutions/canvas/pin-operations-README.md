@@ -63,6 +63,13 @@ recoverable), and delete (entry removed, artifacts purged) — is owned by the
 canvas storage layer and surfaced through the Pin Board toolbar; archived and
 deleted boards drop out of active resolution.
 
+Board operations report their outcome in the response body, not the HTTP
+status. `canvas_delete` and `canvas_archive` answer `{"ok": false, "error":
+"canvas not found"}` when the board is not there, so a client treats `ok:
+false` as a failure: the Pin Board shows the error instead of dropping the
+board from its list. A pin save keeps the rest of the board list as it is: the
+last-active board and each board's archived state survive any save.
+
 ## Canvas-Owned vs Provider-Owned Refs
 
 A pin's `object_ref` is always passed to an owner resolver.

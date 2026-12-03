@@ -30,6 +30,7 @@ import {
   type CanvasSearchResponse,
   type CanvasUploadResponse,
 } from '@kdcube/components-react/canvas'
+import { requireOperationOk } from './operationResult'
 
 export interface RouteContext {
   tenant: string
@@ -113,7 +114,7 @@ async function postOperation<TReq, TRes>(
   if (!response.ok) {
     throw new Error(operationErrorMessage(payload, `HTTP ${response.status}`))
   }
-  return unwrapOperationResponse<TRes>(alias, payload)
+  return requireOperationOk(alias, unwrapOperationResponse<TRes>(alias, payload))
 }
 
 async function uploadCanvasAttachments(
