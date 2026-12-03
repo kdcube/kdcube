@@ -269,10 +269,6 @@ def _assign_map_labels(legend: list[Dict[str, Any]]) -> list[Dict[str, Any]]:
     return labelled
 
 
-class CanvasQuarantineError(RuntimeError):
-    """A leftover board folder could not be moved aside; the save is refused and the leftover is left untouched."""
-
-
 class CanvasStore:
     """Bundle-owned, user-scoped canvas storage.
 
@@ -379,12 +375,6 @@ class CanvasStore:
         safe_canvas = self.storage_id(canvas_id)
         return pathlib.PurePosixPath(self.artifact_prefix) / "users" / safe_user / "canvases" / safe_canvas
 
-    def orphaned_relpath(self) -> str:
-        """Where leftover folders of boards missing from the board list are moved (beside the boards, never among
-        them). An admin restores one by moving it back under canvases/ and re-adding its board-list entry."""
-        safe_user = safe_storage_segment(self.user_id, default="anonymous")
-        return (pathlib.PurePosixPath(self.artifact_prefix) / "users" / safe_user / "orphaned").as_posix()
-
     def manifest_relpath(self) -> str:
         safe_user = safe_storage_segment(self.user_id, default="anonymous")
         return (pathlib.PurePosixPath(self.artifact_prefix) / "users" / safe_user / "canvases" / "index.json").as_posix()
@@ -428,80 +418,18 @@ class CanvasStore:
         return self.storage_root / ".locks" / safe_prefix / "canvas" / safe_user / "manifest.lock"
 
     def _read_current(self, *, canvas_id: str, canvas_name: str) -> tuple[bool, Dict[str, Any]]:
-        """The board's latest document for a save (called under the board's lock). A save never continues a board
-        that is not in the board list:
-        - a leftover of a board this store deleted (a recorded delete mark at that revision or later) is ignored;
-        - any other leftover (a board deleted by an earlier version, or one an earlier unserialised write dropped
-          from the list, with real pins) is first moved aside to the orphaned folder, copy-verified, so nothing is
-          lost; if that fails, the save is refused and the leftover stays where it is.
-        Either way the save starts a new board at revision 1."""
+        """The board's latest document for a save. A document left behind by a board this store deleted (its purge
+        did not finish) counts as absent, so the save starts a new board instead of continuing the deleted one. Only a
+        recorded delete does this: a board merely missing from the list (for example, dropped by an earlier
+        unserialised manifest write) keeps its document and pins."""
         found, current = self.read_document(canvas_id=canvas_id, canvas_name=canvas_name)
-        if not found:
-            return found, current
-        _, manifest = self._read_json(self.manifest_relpath())
-        if not (isinstance(manifest, dict) and isinstance(manifest.get("canvases"), dict)):
-            return found, current  # no board list yet (an older store): nothing to compare with
-        if self._find_canvas_key(manifest, canvas_name, canvas_id):
-            return found, current
-        fresh = self.normalize_document({}, canvas_id=canvas_id, canvas_name=canvas_name)
-        deleted = manifest.get("deleted") if isinstance(manifest.get("deleted"), dict) else {}
-        mark = deleted.get(canvas_id)
-        if isinstance(mark, dict) and int(current.get("revision") or 0) <= int(mark.get("revision") or 0):
-            return False, fresh
-        self._quarantine_leftover(canvas_id=canvas_id)
-        return False, fresh
-
-    def _walk_files(self, prefix: str) -> list[str]:
-        """Every file key under a bundle-relative folder, recursively (list() returns immediate children only)."""
-        files: list[str] = []
-        pending = [prefix.strip("/")]
-        while pending:
-            folder = pending.pop()
-            for name in self.artifacts.list(folder + "/"):
-                child = f"{folder}/{str(name).strip('/')}"
-                # exists() is true for folders too on a local backend, so a folder is what lists children.
-                try:
-                    children = self.artifacts.list(child + "/")
-                except Exception:
-                    children = []
-                if children:
-                    pending.append(child)
-                elif self.artifacts.exists(child):
-                    files.append(child)
-        return sorted(files)
-
-    def _quarantine_leftover(self, *, canvas_id: str) -> str:
-        """Move a leftover board folder to the orphaned folder: copy every file, verify the copy holds the same keys
-        and bytes count, then delete the source. Raises CanvasQuarantineError, leaving the source untouched, if any
-        step before the delete fails."""
-        source = self.base_relpath(canvas_id=canvas_id).as_posix().rstrip("/")
-        name_part = safe_storage_segment(str(canvas_id).rsplit(":", 1)[-1], default="board")
-        target = f"{self.orphaned_relpath()}/{name_part}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
-        try:
-            files = self._walk_files(source)
-            if not files:
-                raise CanvasQuarantineError("the leftover board folder lists no files")
-            sizes: Dict[str, int] = {}
-            for key in files:
-                data = self.artifacts.read(key)
-                data = data if isinstance(data, bytes) else str(data).encode("utf-8")
-                relative = key[len(source):]
-                self.artifacts.write(target + relative, data, meta={"origin": f"{self.origin_prefix}.orphaned"})
-                sizes[relative] = len(data)
-            copied = {key[len(target):] for key in self._walk_files(target)}
-            if copied != set(sizes):
-                raise CanvasQuarantineError(f"the orphaned copy holds {len(copied)} of {len(sizes)} files")
-            for relative, size in sizes.items():
-                back = self.artifacts.read(target + relative)
-                if len(back if isinstance(back, bytes) else str(back).encode("utf-8")) != size:
-                    raise CanvasQuarantineError("the orphaned copy differs from the leftover")
-        except CanvasQuarantineError:
-            raise
-        except Exception as exc:
-            raise CanvasQuarantineError(f"could not move the leftover board aside ({type(exc).__name__})") from exc
-        self.artifacts.delete(source + "/")
-        LOGGER.warning("[canvas.orphaned] moved a leftover board %s aside to %s (%d files)", name_part, target, len(sizes))
-        return target
+        if found:
+            _, manifest = self._read_json(self.manifest_relpath())
+            deleted = manifest.get("deleted") if isinstance(manifest, dict) and isinstance(manifest.get("deleted"), dict) else {}
+            mark = deleted.get(canvas_id)
+            if isinstance(mark, dict) and int(current.get("revision") or 0) <= int(mark.get("revision") or 0):
+                return False, self.normalize_document({}, canvas_id=canvas_id, canvas_name=canvas_name)
+        return found, current
 
     def _read_json(self, relpath: str) -> tuple[bool, Dict[str, Any]]:
         try:
