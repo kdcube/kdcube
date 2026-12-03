@@ -5,11 +5,14 @@ so every save cleared the user's active board and un-archived an archived board 
 from __future__ import annotations
 
 import tempfile
+import threading
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
 from kdcube_ai_app.apps.chat.sdk.solutions.canvas.storage import CanvasStore
+from kdcube_ai_app.storage.observed_file_locks import observed_file_lock
 
 
 class ManifestKeptOnSave(unittest.TestCase):
@@ -56,6 +59,25 @@ class ManifestKeptOnSave(unittest.TestCase):
         self.assertFalse(any(e.get("canvas_name") == "gone" for e in self.manifest()["canvases"].values()))
         again = self.store.delete_canvas(canvas_name="gone")  # F1: "not found" is a result, not an error status,
         self.assertEqual((again["ok"], again["error"]), (False, "canvas not found"))  # so callers must read ok
+
+
+    def test_a_delete_during_a_save_waits_and_the_board_ends_deleted(self):
+        # Two writers: a save in progress (it holds the board's lock, as the store's write path does) and a delete.
+        # The delete must wait for the save to finish, then remove the board; it must not run first and be undone by
+        # the save's manifest update.
+        self.save("w68")
+        canvas_id = self.store.canvas_id(canvas_name="w68")
+        outcome = {}
+        with observed_file_lock(lock_path=self.store.lock_path(canvas_id=canvas_id), resource_id="test",
+                                operation="test.save", wait_seconds=5):
+            deleter = threading.Thread(target=lambda: outcome.update(self.store.delete_canvas(canvas_name="w68")))
+            deleter.start()
+            time.sleep(0.5)
+            self.assertTrue(deleter.is_alive())  # waiting for the save
+            self.store.write_document(canvas={"cards": []}, canvas_id=canvas_id, canvas_name="w68")  # the save lands
+        deleter.join(5)
+        self.assertTrue(outcome.get("ok"))
+        self.assertFalse(any(e.get("canvas_name") == "w68" for e in self.manifest()["canvases"].values()))
 
 
 if __name__ == "__main__":

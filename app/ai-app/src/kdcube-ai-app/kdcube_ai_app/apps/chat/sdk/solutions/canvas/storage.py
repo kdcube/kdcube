@@ -412,6 +412,11 @@ class CanvasStore:
         safe_prefix = safe_storage_segment(self.artifact_prefix, default="canvas")
         return self.storage_root / ".locks" / safe_prefix / "canvas" / safe_user / f"{safe_canvas}.lock"
 
+    def manifest_lock_path(self) -> pathlib.Path:
+        safe_prefix = safe_storage_segment(self.artifact_prefix, default="canvas")
+        safe_user = safe_storage_segment(self.user_id, default="anonymous")
+        return self.storage_root / ".locks" / safe_prefix / "canvas" / safe_user / "manifest.lock"
+
     def _read_json(self, relpath: str) -> tuple[bool, Dict[str, Any]]:
         try:
             raw = self.artifacts.read(relpath)
@@ -962,23 +967,32 @@ class CanvasStore:
         return str(manifest.get("active_canvas") or "").strip()
 
     def _mutate_manifest(self, mutate) -> Dict[str, Any]:
-        relpath = self.manifest_relpath()
-        _, manifest = self._read_json(relpath)
-        if not isinstance(manifest, dict):
-            manifest = {}
-        if not isinstance(manifest.get("canvases"), dict):
-            manifest["canvases"] = {}
-        mutate(manifest)
-        manifest["schema"] = "kdcube.canvas.manifest.v1"
-        manifest["owner_user_id"] = self.user_id
-        manifest["updated_at"] = int(time.time())
-        self.artifacts.write(
-            relpath,
-            (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"),
-            mime="application/json",
-            meta={"origin": f"{self.origin_prefix}.manifest"},
-        )
-        return manifest
+        # Every manifest change is a read-modify-write of one document, serialised per user: without it, a save that
+        # read the manifest before a delete wrote it back after, and the deleted board reappeared (lost update).
+        # Lock order where both are held: the canvas lock first, then this one.
+        with observed_file_lock(
+            lock_path=self.manifest_lock_path(),
+            resource_id=f"{self.bundle_id}:canvas-manifest:{self.user_id}",
+            operation=f"{self.origin_prefix}.manifest",
+            wait_seconds=10,
+        ):
+            relpath = self.manifest_relpath()
+            _, manifest = self._read_json(relpath)
+            if not isinstance(manifest, dict):
+                manifest = {}
+            if not isinstance(manifest.get("canvases"), dict):
+                manifest["canvases"] = {}
+            mutate(manifest)
+            manifest["schema"] = "kdcube.canvas.manifest.v1"
+            manifest["owner_user_id"] = self.user_id
+            manifest["updated_at"] = int(time.time())
+            self.artifacts.write(
+                relpath,
+                (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+                mime="application/json",
+                meta={"origin": f"{self.origin_prefix}.manifest"},
+            )
+            return manifest
 
     def set_active_canvas(self, *, canvas_name: str) -> Dict[str, Any]:
         name = safe_storage_segment(canvas_name or DEFAULT_CANVAS_NAME, default=DEFAULT_CANVAS_NAME)
@@ -1016,6 +1030,18 @@ class CanvasStore:
         return {"user_id": self.user_id, **result}
 
     def delete_canvas(self, *, canvas_name: str, canvas_id: str = "") -> Dict[str, Any]:
+        # Hold the board's own lock (the one its saves hold), so a save in progress completes before the delete and
+        # cannot re-add the board after it.
+        lock_id = str(canvas_id or "").strip() or self.canvas_id(canvas_name=canvas_name)
+        with observed_file_lock(
+            lock_path=self.lock_path(canvas_id=lock_id),
+            resource_id=f"{self.bundle_id}:canvas:{self.user_id}:{lock_id}",
+            operation=f"{self.origin_prefix}.delete",
+            wait_seconds=10,
+        ):
+            return self._delete_canvas_locked(canvas_name=canvas_name, canvas_id=canvas_id)
+
+    def _delete_canvas_locked(self, *, canvas_name: str, canvas_id: str = "") -> Dict[str, Any]:
         result: Dict[str, Any] = {"ok": False, "error": "canvas not found"}
         removed_id = ""
 
