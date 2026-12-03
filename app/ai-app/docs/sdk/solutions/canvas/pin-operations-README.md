@@ -63,6 +63,25 @@ recoverable), and delete (entry removed, artifacts purged) — is owned by the
 canvas storage layer and surfaced through the Pin Board toolbar; archived and
 deleted boards drop out of active resolution.
 
+Board operations report their outcome in the response body, not the HTTP
+status. `canvas_delete` and `canvas_archive` answer `{"ok": false, "error":
+"canvas not found"}` when the board is not there, so a client treats `ok:
+false` as a failure: the Pin Board shows the error instead of dropping the
+board from its list. A pin save keeps the rest of the board list as it is: the
+last-active board and each board's archived state survive any save. A delete
+removes the board's documents and objects, so a later pin to the same name
+starts a new, empty board; if the removal fails, the delete reports it, and the
+next pin to that name still starts a new board. Known limit: a board deleted by
+an earlier version may have left its documents behind without a delete record,
+and the first pin to that name brings its old pins back once; delete it again
+to remove it. The store never discards a board's pins on its own, because a
+board missing from the list is not necessarily a deleted one. Changes to the board list are serialised per user,
+and a delete waits for a save of the same board that is in progress. The locks
+live under the app's storage root, so they serialise every process that shares
+that filesystem (one host, or containers sharing an EFS app storage mount) and
+no further. A runtime that provides no app storage falls back to the current
+directory, where the locks are local to one container.
+
 ## Canvas-Owned vs Provider-Owned Refs
 
 A pin's `object_ref` is always passed to an owner resolver.
