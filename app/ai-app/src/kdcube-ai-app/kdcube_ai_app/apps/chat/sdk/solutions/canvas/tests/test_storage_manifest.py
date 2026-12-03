@@ -80,5 +80,28 @@ class ManifestKeptOnSave(unittest.TestCase):
         self.assertFalse(any(e.get("canvas_name") == "w68" for e in self.manifest()["canvases"].values()))
 
 
+    def pin(self, name: str, text: str) -> dict:
+        canvas_id = self.store.canvas_id(canvas_name=name)
+        return self.store.patch(canvas_name=name, canvas_id=canvas_id, actor="test",
+                                patch={"operations": [{"op": "new_card", "card": {"kind": "text", "text": text}}]})
+
+    def texts(self, name: str) -> tuple[bool, list[str], int]:
+        canvas_id = self.store.canvas_id(canvas_name=name)
+        found, doc = self.store.read_document(canvas_id=canvas_id, canvas_name=name)
+        return found, [str(c.get("text") or "") for c in doc.get("cards") or []], int(doc.get("revision") or 0)
+
+    def test_a_delete_purges_the_board_and_a_later_pin_starts_fresh(self):
+        # The deleted board must not come back with its old pins on the next pin to that name.
+        self.pin("x", "old pin")
+        self.assertTrue(self.store.delete_canvas(canvas_name="x")["ok"])
+        found, _, _ = self.texts("x")
+        self.assertFalse(found)  # the document is gone, not only the list entry
+        self.pin("x", "new pin")
+        found, texts, revision = self.texts("x")
+        self.assertTrue(found)
+        self.assertEqual([t for t in texts if t], ["new pin"])
+        self.assertEqual(revision, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

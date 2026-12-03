@@ -1059,17 +1059,15 @@ class CanvasStore:
             result = {"ok": True, "canvas_id": key, "canvas_name": removed_name}
 
         self._mutate_manifest(mutate)
-        # Best-effort purge of the deleted canvas's documents/objects.
+        # Purge the deleted board's documents and objects as one subtree. The former per-name loop deleted nothing:
+        # list() returns names relative to the prefix, which delete() resolved against the bundle root, so the old
+        # document stayed and the next save of that name continued from it, old pins included.
         if removed_id:
+            prefix = self.base_relpath(canvas_id=removed_id).as_posix().rstrip("/") + "/"
             try:
-                prefix = self.base_relpath(canvas_id=removed_id).as_posix()
-                for name in list(self.artifacts.list(prefix)):
-                    try:
-                        self.artifacts.delete(name)
-                    except Exception:
-                        LOGGER.debug("[canvas.delete] unable to delete %s", name, exc_info=True)
+                self.artifacts.delete(prefix)
             except Exception:
-                LOGGER.debug("[canvas.delete] unable to list canvas_id=%s", removed_id, exc_info=True)
+                LOGGER.warning("[canvas.delete] unable to purge canvas_id=%s", removed_id, exc_info=True)
         return {"user_id": self.user_id, **result}
 
     def read(

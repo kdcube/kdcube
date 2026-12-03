@@ -68,9 +68,13 @@ status. `canvas_delete` and `canvas_archive` answer `{"ok": false, "error":
 "canvas not found"}` when the board is not there, so a client treats `ok:
 false` as a failure: the Pin Board shows the error instead of dropping the
 board from its list. A pin save keeps the rest of the board list as it is: the
-last-active board and each board's archived state survive any save. Changes to
-the board list are serialised per user, and a delete waits for a save of the
-same board that is in progress, so a deleted board stays deleted.
+last-active board and each board's archived state survive any save. A delete
+removes the board's documents and objects, so a later pin to the same name
+starts a new, empty board. Changes to the board list are serialised per user,
+and a delete waits for a save of the same board that is in progress. The locks
+live under the app's storage root, so they serialise every process that shares
+that filesystem (one host, or containers sharing an EFS app storage mount) and
+no further.
 
 ## Canvas-Owned vs Provider-Owned Refs
 
