@@ -123,14 +123,70 @@ class ManifestKeptOnSave(unittest.TestCase):
         self.assertEqual([t for t in texts if t], ["new pin"])
         self.assertEqual(revision, 1)
 
-    def test_a_board_missing_from_the_list_without_a_delete_keeps_its_pins(self):
-        # A board dropped from the list by an earlier unserialised write was never deleted: its pins must survive.
+    def orphaned(self) -> list[str]:
+        return self.store._walk_files(self.store.orphaned_relpath()) if self.store.artifacts.exists(
+            self.store.orphaned_relpath() + "/") else []
+
+    def drop_from_list(self, name: str) -> None:
+        # Leaves the board's files but no list entry and no delete mark: what an earlier unserialised write left
+        # (a live board dropped from the list), or a delete by an earlier version that never purged.
+        self.store._mutate_manifest(lambda m: m["canvases"].pop(self.store.canvas_id(canvas_name=name), None))
+
+    def test_a_pre_fix_leftover_is_moved_aside_and_the_board_starts_fresh(self):
+        self.pin("old", "old pin")
+        before = self.store._walk_files(self.store.base_relpath(canvas_id=self.store.canvas_id(canvas_name="old")).as_posix())
+        self.drop_from_list("old")
+        self.pin("old", "new pin")
+        _, texts, revision = self.texts("old")
+        self.assertEqual(([t for t in texts if t], revision), (["new pin"], 1))
+        copied = self.orphaned()
+        self.assertEqual(len(copied), len(before) + 1)  # every file, plus the COMPLETE marker written last
+        self.assertEqual(sum(key.endswith("/COMPLETE") for key in copied), 1)
+        self.assertTrue(all("/orphaned/old-" in key for key in copied))
+
+    def test_a_dropped_live_board_keeps_its_pins_in_the_orphaned_copy(self):
         self.pin("z", "kept pin")
-        self.store._mutate_manifest(lambda m: m["canvases"].pop(self.store.canvas_id(canvas_name="z"), None))
+        self.drop_from_list("z")
         self.pin("z", "new pin")
+        latest = [k for k in self.orphaned() if k.endswith("latest.json")]
+        self.assertEqual(len(latest), 1)
+        self.assertIn("kept pin", self.store.artifacts.read(latest[0], as_text=True))
         _, texts, _ = self.texts("z")
-        self.assertEqual([t for t in texts if t], ["kept pin", "new pin"])
-        self.assertTrue(any(e.get("canvas_name") == "z" for e in self.manifest()["canvases"].values()))
+        self.assertEqual([t for t in texts if t], ["new pin"])
+
+    def test_a_failed_move_refuses_the_save_and_leaves_the_leftover(self):
+        from kdcube_ai_app.apps.chat.sdk.solutions.canvas.storage import CanvasQuarantineError
+        self.pin("q", "kept pin")
+        self.drop_from_list("q")
+        original = self.store.artifacts.write
+
+        def failing(key, data, **kw):
+            if "/orphaned/" in key:
+                raise OSError("simulated copy failure")
+            return original(key, data, **kw)
+        self.store.artifacts.write = failing
+        try:
+            with self.assertRaises(CanvasQuarantineError):
+                self.pin("q", "new pin")
+        finally:
+            self.store.artifacts.write = original
+        found, texts, _ = self.texts("q")
+        self.assertTrue(found)
+        self.assertEqual([t for t in texts if t], ["kept pin"])  # untouched, not continued, not replaced
+
+    def test_a_recorded_delete_takes_the_fast_path_without_a_copy(self):
+        self.pin("r", "old pin")
+        original = self.store.artifacts.delete
+        self.store.artifacts.delete = lambda key: (_ for _ in ()).throw(OSError("purge failure")) \
+            if key.endswith("/") else original(key)
+        try:
+            self.assertFalse(self.store.delete_canvas(canvas_name="r")["ok"])
+        finally:
+            self.store.artifacts.delete = original
+        self.pin("r", "new pin")
+        self.assertEqual(self.orphaned(), [])
+        _, texts, revision = self.texts("r")
+        self.assertEqual(([t for t in texts if t], revision), (["new pin"], 1))
 
     def test_concurrent_saves_of_different_boards_keep_both(self):
         names = ["b1", "b2", "b3", "b4"]
@@ -141,6 +197,118 @@ class ManifestKeptOnSave(unittest.TestCase):
             th.join(10)
         listed = {e.get("canvas_name") for e in self.manifest()["canvases"].values()}
         self.assertTrue(set(names) <= listed, listed)
+
+
+    def test_a_failed_purge_leftover_never_reads_back_as_the_board(self):
+        self.pin("rp", "old pin")
+        original = self.store.artifacts.delete
+        self.store.artifacts.delete = lambda key: (_ for _ in ()).throw(OSError("purge failure")) \
+            if key.endswith("/") else original(key)
+        try:
+            self.assertFalse(self.store.delete_canvas(canvas_name="rp")["ok"])
+        finally:
+            self.store.artifacts.delete = original
+        read = self.store.read(canvas_name="rp", canvas_id=self.store.canvas_id(canvas_name="rp"))
+        self.assertFalse(read["found"])
+        self.assertNotIn("old pin", str(read))
+
+    def test_a_copy_failing_partway_leaves_the_source_whole_and_starts_nothing(self):
+        from kdcube_ai_app.apps.chat.sdk.solutions.canvas.storage import CanvasQuarantineError
+        self.pin("pw", "kept pin")
+        self.pin("pw", "second pin")  # more than one file to copy
+        source = self.store.base_relpath(canvas_id=self.store.canvas_id(canvas_name="pw")).as_posix()
+        before = self.store._walk_files(source)
+        self.drop_from_list("pw")
+        original, writes = self.store.artifacts.write, []
+
+        def second_fails(key, data, **kw):
+            if "/orphaned/" in key:
+                writes.append(key)
+                if len(writes) == 2:
+                    raise OSError("simulated failure on the second file")
+            return original(key, data, **kw)
+        self.store.artifacts.write = second_fails
+        try:
+            with self.assertRaises(CanvasQuarantineError):
+                self.pin("pw", "new pin")
+        finally:
+            self.store.artifacts.write = original
+        self.assertEqual(self.store._walk_files(source), before)
+        self.assertEqual(self.orphaned(), [])  # the partial copy is removed, nothing to restore by mistake
+        _, texts, _ = self.texts("pw")
+        self.assertEqual([t for t in texts if t], ["kept pin", "second pin"])
+
+    def test_two_moves_in_the_same_second_never_share_a_folder(self):
+        fixed = time.gmtime()
+        with mock.patch("kdcube_ai_app.apps.chat.sdk.solutions.canvas.storage.time.gmtime", return_value=fixed):
+            self.pin("tc", "first life")
+            self.drop_from_list("tc")
+            self.pin("tc", "second life")
+            self.drop_from_list("tc")
+            self.pin("tc", "third life")
+        folders = {key.split("/orphaned/", 1)[1].split("/", 1)[0] for key in self.orphaned()}
+        self.assertEqual(len(folders), 2)
+
+    def test_orphaned_folders_stay_out_of_the_board_list(self):
+        self.pin("ol", "kept pin")
+        self.drop_from_list("ol")
+        self.pin("ol", "new pin")
+        names = [c.get("canvas_name") for c in self.store.list_canvases(include_archived=True).get("canvases", [])]
+        self.assertEqual(sorted(n for n in names if n), ["ol"])
+
+    def test_the_move_warning_names_the_board_only(self):
+        self.pin("wn", "kept pin")
+        self.drop_from_list("wn")
+        with self.assertLogs("kdcube.sdk.solutions.canvas.storage", level="WARNING") as logs:
+            self.pin("wn", "new pin")
+        line = "\n".join(logs.output)
+        self.assertIn("leftover board wn", line)
+        self.assertNotIn("cnv:", line)
+        self.assertNotIn("users/", line)  # no user path segment, only the orphaned folder's own name
+
+    def test_a_failed_source_delete_after_a_complete_copy_lets_the_save_go_on(self):
+        self.pin("sd", "kept pin")
+        self.drop_from_list("sd")
+        original = self.store.artifacts.delete
+
+        def failing(key):
+            if key.endswith("/") and "/canvases/" in key:
+                raise OSError("simulated source delete failure")
+            return original(key)
+        self.store.artifacts.delete = failing
+        try:
+            self.pin("sd", "new pin")
+        finally:
+            self.store.artifacts.delete = original
+        self.assertEqual(sum(key.endswith("/COMPLETE") for key in self.orphaned()), 1)
+        _, texts, revision = self.texts("sd")
+        self.assertEqual(([t for t in texts if t], revision), (["new pin"], 1))
+
+
+    def test_warnings_never_carry_the_user(self):
+        # A recognisable user id: neither the move warning nor the failed-purge warning may contain it.
+        settings = SimpleNamespace(STORAGE_PATH=f"file://{self.tmp.name}/artifacts2")
+        with mock.patch("kdcube_ai_app.apps.chat.sdk.storage.ai_bundle_storage.get_settings", return_value=settings):
+            store = CanvasStore(tenant="t", project="p", bundle_id="b", user_id="user-SECRET-42",
+                                storage_root=self.tmp.name)
+        self.store = store
+        with self.assertLogs("kdcube.sdk.solutions.canvas.storage", level="WARNING") as logs:
+            self.pin("lv", "kept pin")
+            self.drop_from_list("lv")
+            self.pin("lv", "new pin")  # the move warning
+            original = store.artifacts.delete
+            store.artifacts.delete = lambda key: (_ for _ in ()).throw(OSError("purge failure")) \
+                if key.endswith("/") else original(key)
+            try:
+                store.delete_canvas(canvas_name="lv")  # the failed-purge warning
+            finally:
+                store.artifacts.delete = original
+        line = "\n".join(logs.output)
+        self.assertIn("[canvas.orphaned]", line)
+        self.assertIn("[canvas.delete] unable to purge board lv", line)
+        self.assertNotIn("user-SECRET-42", line)
+        self.assertNotIn("users/", line)
+        self.assertNotIn("cnv:", line)
 
 
 if __name__ == "__main__":

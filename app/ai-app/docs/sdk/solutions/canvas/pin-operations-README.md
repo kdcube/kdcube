@@ -71,11 +71,19 @@ board from its list. A pin save keeps the rest of the board list as it is: the
 last-active board and each board's archived state survive any save. A delete
 removes the board's documents and objects, so a later pin to the same name
 starts a new, empty board; if the removal fails, the delete reports it, and the
-next pin to that name still starts a new board. Known limit: a board deleted by
-an earlier version may have left its documents behind without a delete record,
-and the first pin to that name brings its old pins back once; delete it again
-to remove it. The store never discards a board's pins on its own, because a
-board missing from the list is not necessarily a deleted one. Changes to the board list are serialised per user,
+next pin to that name still starts a new board.
+
+A save never continues a board that is not in the board list. If it finds
+documents left from such a board (one deleted by an earlier version, or a live
+board an earlier version dropped from the list), it first moves them aside to
+`<canvas prefix>/users/<user>/orphaned/<board>-<UTC time>-<random>/`, checking
+that the copy holds every file and writing a `COMPLETE` marker last, and then
+starts the board new. Nothing is discarded: to restore a board, take an
+orphaned folder that has the `COMPLETE` marker, move its contents back under
+`canvases/`, and re-add its entry to the board list. A copy that fails is
+removed, so a folder without the marker is never a board to restore. If the move fails, the save is refused and the
+leftover stays where it was. Until then, reading such a board returns it as
+absent, so its leftover pins never show as the board. Changes to the board list are serialised per user,
 and a delete waits for a save of the same board that is in progress. The locks
 live under the app's storage root, so they serialise every process that shares
 that filesystem (one host, or containers sharing an EFS app storage mount) and
