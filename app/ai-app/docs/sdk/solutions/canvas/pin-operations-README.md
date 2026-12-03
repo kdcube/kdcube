@@ -81,7 +81,9 @@ that the copy holds every file and writing a `COMPLETE` marker last, and then
 starts the board new. Nothing is discarded: to restore a board, take an
 orphaned folder that has the `COMPLETE` marker, move its contents back under
 `canvases/`, and re-add its entry to the board list. A copy that fails is
-removed, so a folder without the marker is never a board to restore. If the move fails, the save is refused and the
+removed, so a folder without the marker is never a board to restore. If the
+leftover cannot be removed after a complete copy, the save is refused, so a new
+board never sits beside the old board's revisions. If the move fails, the save is refused and the
 leftover stays where it was. Until then, reading such a board returns it as
 absent, so its leftover pins never show as the board. Changes to the board list are serialised per user,
 and a delete waits for a save of the same board that is in progress. The locks

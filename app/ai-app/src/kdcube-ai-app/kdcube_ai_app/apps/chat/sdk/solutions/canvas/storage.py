@@ -459,6 +459,14 @@ class CanvasStore:
             return True
         return bool(self._find_canvas_key(manifest, canvas_name, canvas_id))
 
+    def _is_file(self, key: str) -> bool:
+        """An empty folder also 'exists' on a local backend; only a file can be read."""
+        try:
+            self.artifacts.read(key)
+            return True
+        except Exception:
+            return False
+
     def _lists_children(self, folder: str) -> bool:
         try:
             return bool(self.artifacts.list(folder.rstrip("/") + "/"))
@@ -480,15 +488,16 @@ class CanvasStore:
                     children = []
                 if children:
                     pending.append(child)
-                elif self.artifacts.exists(child):
+                elif self.artifacts.exists(child) and self._is_file(child):
                     files.append(child)
         return sorted(files)
 
     def _quarantine_leftover(self, *, canvas_id: str) -> str:
         """Move a leftover board folder to the orphaned folder: copy every file, verify the copy holds the same files
         and byte sizes, write a COMPLETE marker last, then delete the source. Raises CanvasQuarantineError, leaving the
-        source untouched and removing the partial copy, if any step before the source delete fails. A failure of that
-        final delete is logged and does not stop the save (the copy is complete; a later save moves the rest)."""
+        source untouched and removing the partial copy, if any step before the source delete fails. If the source cannot
+        be removed (as one subtree, then file by file), the copy stays complete and marked, and the save is refused
+        rather than starting the new board beside the old revisions."""
         source = self.base_relpath(canvas_id=canvas_id).as_posix().rstrip("/")
         name_part = safe_storage_segment(str(canvas_id).rsplit(":", 1)[-1], default="board")
         folder = f"{name_part}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.urandom(3).hex()}"
@@ -526,9 +535,20 @@ class CanvasStore:
             raise CanvasQuarantineError(f"could not move the leftover board aside ({type(exc).__name__})") from exc
         try:
             self.artifacts.delete(source + "/")
-        except Exception as exc:
-            LOGGER.warning("[canvas.orphaned] leftover board %s copied to %s, but its source was not removed (%s)",
-                           name_part, folder, type(exc).__name__)
+        except Exception:
+            # The prefix delete failed: remove the copied files one by one, so no old revision lingers beside the
+            # new board (a read at an explicit revision would show it).
+            for key in self._walk_files(source):
+                try:
+                    self.artifacts.delete(key)
+                except Exception:
+                    pass
+        remaining = self._walk_files(source) if self._lists_children(source) else []
+        if remaining:
+            LOGGER.warning("[canvas.orphaned] leftover board %s copied to orphaned/%s, but %d source files remain",
+                           name_part, folder, len(remaining))
+            raise CanvasQuarantineError("the leftover board was copied aside but could not be removed; the save "
+                                        "was refused so the new board never sits beside its old revisions")
         LOGGER.warning("[canvas.orphaned] moved a leftover board %s aside to orphaned/%s (%d files)",
                        name_part, folder, len(sizes))
         return target
