@@ -568,3 +568,26 @@ def test_accepted_cognito_providers_come_from_the_lane_authenticator():
 
     platform_auth["provider"]["input"]["accept_authenticator_tokens"] = False
     assert accepted_cognito_providers(bundle_login_config(settings), settings) == []
+
+
+@pytest.mark.asyncio
+async def test_a_missing_session_secret_raises_the_same_coded_error():
+    """The payload is sealed with the session signing secret; when it is not
+    configured the store answers the coded outcome, not BundleSessionInvalid."""
+    from kdcube_ai_app.auth.bundle.login_lane import LOGIN_ATTEMPT_STORE_UNAVAILABLE
+    from kdcube_ai_app.auth.bundle.sessions import BundleSessionInvalid
+    from kdcube_ai_app.infra.redis.one_time_state import OneTimeStateUnavailable
+
+    authority = _authority(FakeRedis())
+
+    async def missing_secret():
+        raise BundleSessionInvalid("bundle session secret is not configured")
+
+    authority._resolve_secret = missing_secret
+    store = _attempt_store(authority)
+    attempt = LoginAttempt(state="s", binding="b", nonce="n", code_verifier="v", next_path="/x", created_at=1, expires_at=int(time.time()) + 60)
+
+    with pytest.raises(OneTimeStateUnavailable) as raised:
+        await store.put(attempt)
+    assert raised.value.code == LOGIN_ATTEMPT_STORE_UNAVAILABLE
+    assert isinstance(raised.value.__cause__, BundleSessionInvalid)

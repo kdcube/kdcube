@@ -55,6 +55,7 @@ from connection_hub.one_time_state import (
 from kdcube_ai_app.auth.bundle.sessions import (
     BundleSessionAuthority,
     BundleSessionError,
+    BundleSessionInvalid,
     get_bundle_session_authority,
 )
 from kdcube_ai_app.infra.redis.one_time_state import (
@@ -293,7 +294,7 @@ class RedisLoginAttemptStore:
                 ttl_seconds=ttl,
             )
         except Exception as exc:
-            if is_custody_failure(exc, OneTimeStateError):
+            if is_custody_failure(exc, OneTimeStateError, BundleSessionInvalid):
                 raise _attempt_store_unavailable(exc, operation="put") from exc
             raise
 
@@ -307,7 +308,7 @@ class RedisLoginAttemptStore:
         try:
             data = await (await self._store()).pop(_str(state))
         except Exception as exc:
-            if is_custody_failure(exc, OneTimeStateError):
+            if is_custody_failure(exc, OneTimeStateError, BundleSessionInvalid):
                 raise _attempt_store_unavailable(exc, operation="take") from exc
             raise
         if data is None:

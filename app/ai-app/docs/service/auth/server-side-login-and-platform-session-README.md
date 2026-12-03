@@ -452,7 +452,7 @@ Redis store has nothing to purge.
   - **On AWS,** list the secrets named
     `<deployment-prefix>/runtime/login-attempts/` with
     `aws secretsmanager list-secrets --include-planned-deletion --filters
-    Key=name,Values=<deployment-prefix>/runtime/login-attempts/`, and keep
+    Key=name,Values=<deployment-prefix>/runtime/login-attempts/`, and select
     those created before the release went live. Review the count, then run
     `aws secretsmanager delete-secret --secret-id <arn>
     --recovery-window-in-days 7` for each, and recount by prefix. The task
