@@ -1198,7 +1198,9 @@ class CanvasStore:
             try:
                 self.artifacts.delete(prefix)
             except Exception as exc:
-                LOGGER.warning("[canvas.delete] unable to purge canvas_id=%s", removed_id, exc_info=True)
+                LOGGER.warning("[canvas.delete] unable to purge board %s (%s)",
+                               safe_storage_segment(str(removed_id).rsplit(":", 1)[-1], default="board"),
+                               type(exc).__name__)
                 # Not a success: the board left the list but its files remain (a later save starts fresh regardless,
                 # see _read_current). Report it so the caller shows it.
                 result = {"ok": False, "error": f"board removed from the list, but its files were not purged ({type(exc).__name__})",

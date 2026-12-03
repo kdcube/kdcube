@@ -285,5 +285,31 @@ class ManifestKeptOnSave(unittest.TestCase):
         self.assertEqual(([t for t in texts if t], revision), (["new pin"], 1))
 
 
+    def test_warnings_never_carry_the_user(self):
+        # A recognisable user id: neither the move warning nor the failed-purge warning may contain it.
+        settings = SimpleNamespace(STORAGE_PATH=f"file://{self.tmp.name}/artifacts2")
+        with mock.patch("kdcube_ai_app.apps.chat.sdk.storage.ai_bundle_storage.get_settings", return_value=settings):
+            store = CanvasStore(tenant="t", project="p", bundle_id="b", user_id="user-SECRET-42",
+                                storage_root=self.tmp.name)
+        self.store = store
+        with self.assertLogs("kdcube.sdk.solutions.canvas.storage", level="WARNING") as logs:
+            self.pin("lv", "kept pin")
+            self.drop_from_list("lv")
+            self.pin("lv", "new pin")  # the move warning
+            original = store.artifacts.delete
+            store.artifacts.delete = lambda key: (_ for _ in ()).throw(OSError("purge failure")) \
+                if key.endswith("/") else original(key)
+            try:
+                store.delete_canvas(canvas_name="lv")  # the failed-purge warning
+            finally:
+                store.artifacts.delete = original
+        line = "\n".join(logs.output)
+        self.assertIn("[canvas.orphaned]", line)
+        self.assertIn("[canvas.delete] unable to purge board lv", line)
+        self.assertNotIn("user-SECRET-42", line)
+        self.assertNotIn("users/", line)
+        self.assertNotIn("cnv:", line)
+
+
 if __name__ == "__main__":
     unittest.main()
