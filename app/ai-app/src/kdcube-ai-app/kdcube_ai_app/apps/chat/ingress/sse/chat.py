@@ -381,7 +381,9 @@ class SSEHub:
             room = message.get("session_id")
 
             if not event or not room:
-                logger.warning(f"[SSEHub._on_relay] unrouted message {message}")
+                # Routing fields only: the message's data is never formatted into a log record.
+                logger.warning("[SSEHub._on_relay] unrouted message event=%s session=%s target_sid=%s",
+                               event, room, target_sid)
                 return  # we only fan-out messages scoped to a session room. ignore malformed / global messages
 
             if room == PROJECT_BROADCAST_ROOM:
@@ -389,7 +391,8 @@ class SSEHub:
                 tenant = service.get("tenant")
                 project = service.get("project")
                 if not tenant or not project:
-                    logger.warning("[SSEHub._on_relay] project event missing tenant/project: %s", message)
+                    logger.warning("[SSEHub._on_relay] project event missing tenant/project event=%s type=%s",
+                                   event, (data or {}).get("type"))
                     return
                 async with self._lock:
                     recipients = [

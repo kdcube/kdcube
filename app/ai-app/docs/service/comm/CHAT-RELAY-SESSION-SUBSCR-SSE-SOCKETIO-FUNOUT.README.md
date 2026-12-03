@@ -632,8 +632,13 @@ Check:
 
 ```
 Publishing event 'chat_delta' to 'kdcube.relay.chatbot.tenant-a:project-a:chat.events.abc123'
-  (sid=xyz789, session=abc123)
+  (sid=xyz789, session=abc123, chars=412)
 ```
+
+The line carries routing fields and the encoded message's size only. A published
+event's data is never formatted into a log record, at any level: callers pass data
+through pub/sub that they deliberately never store. The listener's decode error and
+the SSE relay's warnings follow the same rule.
 
 Compare the full channel name with the ingress's `subscribed_channels` from Step 4.
 If they differ, the `orchestrator_identity` (prefix) does not match between ingress and processor.
