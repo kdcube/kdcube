@@ -1,36 +1,54 @@
 platform:
   repo: "kdcube-ai-app"
-  ref: "2026.10.25.130"
+  ref: "2026.12.03.1314"
   description: |
-    Platform and kdcube-cli 2026.10.25.130 follow 2026.10.19.2230.
+    Platform and kdcube-cli 2026.12.03.1314 follow 2026.10.25.130.
 
-    The five platform image requirement files consume the PB package set at
-    2026.10.25.0100 or later, below 2027. The processor and executor require
-    connection-hub, project-board and app-foundation[mcp]. The ingress requires
-    connection-hub and app-foundation; dbdeploy and metric-service require
-    connection-hub. Existing extras and upper bounds are preserved. Installed
-    package versions and immutable image identities are recorded at publication.
+    Sign-in attempts are kept in Redis with a time limit, sealed, and never in
+    the secret provider, so an abandoned sign-in leaves no stored secret
+    behind. Login-lane failures carry coded reasons. Published event data is
+    never logged.
 
-    Connection Hub's MCP surfaces and OAuth refresh enforce the same request
-    policy and entry-bound catalog rows. Refreshed sessions retain their entry
-    resource and read their original-exchange family's selectors before
-    reconnecting. Token exchange explains an original-exchange refusal, and the
-    management CLI can recover consent for an exact secret.
+    The five platform image requirement files consume the PB package set from
+    the 2026.12.03 family, below 2027 (the set released as 2026.12.3.1136).
+    The processor and executor require connection-hub, project-board and
+    app-foundation[mcp]; the ingress requires connection-hub and
+    app-foundation; dbdeploy and metric-service require connection-hub. The
+    set brings the hosted agent Card consent API the SDK consent paths call,
+    and Connection Hub's account-connect state in Redis with a time limit.
+    Existing extras and upper bounds are preserved. Installed package versions
+    and immutable image identities are recorded at publication.
 
-    The PB set also carries worker service discovery and calls, relay recovery
-    and retention improvements, project Control account policies and bounded
-    saver proofs, multi-profile procedure installation, and command option
-    validation. App Foundation and Connection Hub include A2A building blocks;
-    platform installation and activation of inbound A2A routes are separate.
+    Requests are traced across the ingress, the workers and service calls.
+    Sign-out ends the browser's platform session. Hosted agents ask for
+    permission on their Card, and account binding completes the request;
+    a bounded Hub refusal code reaches hosted descriptor agents, and an
+    oversized consent is refused as 400 invalid_scope.
 
-    Agent Card saves apply project bounds only to governed resources, name
-    refused permissions, and preserve revision links so policy changes can
-    settle after renewal or issuer updates. Delegated MCP gateway tool lists
-    and calls follow each agent Card combined with its linked Control.
+    App operations name their peer callers in the application's configuration.
+    The Data Bus offers opt-in concurrent messages per application, a
+    per-handler timeout, and keeps in-progress messages owned. The Telegram SDK
+    can reply to a message and attach an inline keyboard. Recorded audio is
+    admitted by its bytes (OGG, WebM, MP4, WAV), and chat-proc images install
+    ffmpeg and libatomic1.
 
-    This platform snapshot also includes site catalog convergence and
-    AWS-compatible per-user secret document names. Optional agent and web-search
-    tool requirements retain their existing compatibility ranges.
+    kdcube_cli runs several KDCube instances on one host (compose project,
+    lock, ports and images per instance), and provisions or deprovisions one
+    instance per host from a seed environment. The all-in-one compose runs on
+    arm64 Linux and with current pgadmin; containers run as the host user when
+    it is not uid 1000.
+
+    Missing Connection Hub signing secrets are created before the apps start,
+    and the bootstrap names the secrets it created. AWS Secrets Manager names
+    use a CreateSecret-safe escape for user ids; config export skips
+    runtime-acquired user tokens; local secrets configuration is read from the
+    assembly descriptor; the host vault writes its key marker with an explicit
+    mode; staged files keep their ownership and filesystem boundaries.
+
+    The proxy sizes request-header buffers to the ALB per-header ceiling.
+    Dependencies receive security updates (PyJWT, aiohttp, httpx, langchain-core,
+    langgraph) with a bound on the Anthropic SDK. Pull-request validation runs
+    the backend tests.
 
 config:
-  version: "2026.10.25.130"
+  version: "2026.12.03.1314"
