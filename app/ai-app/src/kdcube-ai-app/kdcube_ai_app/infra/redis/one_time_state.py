@@ -39,6 +39,7 @@ from typing import Any, Awaitable, Callable, Union
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from redis.exceptions import RedisError
 
 
 SealSecret = Union[str, bytes]
@@ -57,6 +58,36 @@ class OneTimeStatePayloadError(ValueError):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
+
+
+class OneTimeStateUnavailable(RuntimeError):
+    """A one-time attempt could not be stored or read.
+
+    ``code`` is stable and safe to show and log; ``reason`` is a short,
+    user-facing sentence. Neither carries the underlying exception text, which
+    is chained as ``__cause__`` for the server log only.
+    """
+
+    def __init__(self, code: str, *, reason: str) -> None:
+        super().__init__(code)
+        self.code = code
+        self.reason = reason
+
+
+_CUSTODY_FAILURES: tuple[type[BaseException], ...] = (
+    OneTimeStatePayloadError,
+    RedisError,
+    OSError,
+    TimeoutError,
+)
+
+
+def is_custody_failure(exc: BaseException, *extra: type[BaseException]) -> bool:
+    """Whether ``exc`` means the one-time state store itself failed (Redis
+    unreachable or erroring, the seal secret missing, an invalid record), as
+    opposed to a caller error. ``extra`` adds the caller's own store errors."""
+
+    return isinstance(exc, _CUSTODY_FAILURES + tuple(extra))
 
 
 class RedisOneTimeStatePayloadStore:
@@ -163,5 +194,7 @@ class RedisOneTimeStatePayloadStore:
 
 __all__ = [
     "OneTimeStatePayloadError",
+    "OneTimeStateUnavailable",
     "RedisOneTimeStatePayloadStore",
+    "is_custody_failure",
 ]

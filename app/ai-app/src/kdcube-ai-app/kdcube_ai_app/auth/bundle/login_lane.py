@@ -47,6 +47,7 @@ from connection_hub.server_side_login.model import (
 from connection_hub.server_side_login.oidc import OidcClientConfig, OidcCodeFlow, OidcEndpoints
 from connection_hub.server_side_login.protocols import UpstreamIdentity
 from connection_hub.one_time_state import (
+    OneTimeStateError,
     RedisRunBoundPointerStore,
     SecretBackedOneTimeStateStore,
 )
@@ -56,7 +57,11 @@ from kdcube_ai_app.auth.bundle.sessions import (
     BundleSessionError,
     get_bundle_session_authority,
 )
-from kdcube_ai_app.infra.redis.one_time_state import RedisOneTimeStatePayloadStore
+from kdcube_ai_app.infra.redis.one_time_state import (
+    OneTimeStateUnavailable,
+    RedisOneTimeStatePayloadStore,
+    is_custody_failure,
+)
 from kdcube_ai_app.auth.bundle.platform_principal import (
     PlatformPrincipalResolution,
     PlatformPrincipalResolver,
@@ -226,6 +231,20 @@ class PlatformSessionBackend:
 # ---- one-time login attempts in Redis -----------------------------------------
 
 LOGIN_ATTEMPT_NAMESPACE = "login-attempts"
+LOGIN_ATTEMPT_STORE_UNAVAILABLE = "login_attempt_store_unavailable"
+_LOGIN_ATTEMPT_STORE_REASON = (
+    "The sign-in attempt could not be stored or read right now. Start the sign-in again."
+)
+
+
+def _attempt_store_unavailable(exc: BaseException, *, operation: str) -> OneTimeStateUnavailable:
+    logger.warning(
+        "[platform-session] login attempt store unavailable code=%s operation=%s error=%s",
+        LOGIN_ATTEMPT_STORE_UNAVAILABLE,
+        operation,
+        type(exc).__name__,
+    )
+    return OneTimeStateUnavailable(LOGIN_ATTEMPT_STORE_UNAVAILABLE, reason=_LOGIN_ATTEMPT_STORE_REASON)
 
 
 class RedisLoginAttemptStore:
@@ -267,14 +286,30 @@ class RedisLoginAttemptStore:
             "upstream": attempt.upstream,
             "metadata": dict(attempt.metadata or {}),
         }
-        await (await self._store()).put(
-            attempt.state,
-            payload,
-            ttl_seconds=ttl,
-        )
+        try:
+            await (await self._store()).put(
+                attempt.state,
+                payload,
+                ttl_seconds=ttl,
+            )
+        except Exception as exc:
+            if is_custody_failure(exc, OneTimeStateError):
+                raise _attempt_store_unavailable(exc, operation="put") from exc
+            raise
 
     async def take(self, state: str) -> LoginAttempt | None:
-        data = await (await self._store()).pop(_str(state))
+        """The attempt, once; ``None`` when it is unknown, used or expired.
+
+        An attempt started before a deployment that changed the store (for
+        example from the secret provider to Redis) is unknown here, so its
+        callback is refused and the browser starts a new sign-in.
+        """
+        try:
+            data = await (await self._store()).pop(_str(state))
+        except Exception as exc:
+            if is_custody_failure(exc, OneTimeStateError):
+                raise _attempt_store_unavailable(exc, operation="take") from exc
+            raise
         if data is None:
             return None
         if int(data.get("expires_at") or 0) <= int(time.time()):
@@ -640,6 +675,7 @@ async def platform_login_flow(*, origin: str, settings: Any | None = None) -> Br
 __all__ = [
     "CALLBACK_ROUTE",
     "LOGIN_ROUTE",
+    "LOGIN_ATTEMPT_STORE_UNAVAILABLE",
     "LOGOUT_ROUTE",
     "PROFILE_ROUTE",
     "RETURN_COOKIE_TTL_SECONDS",

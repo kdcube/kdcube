@@ -302,6 +302,54 @@ async def test_a_completed_attempt_leaves_nothing_behind():
     assert redis.values == {}
 
 
+@pytest.mark.asyncio
+async def test_an_attempt_started_before_the_redis_custody_is_refused_and_restarts():
+    """An attempt whose payload was written to the secret provider by an older
+    release cannot be completed after the move to Redis: the pointer is
+    consumed, the attempt is unknown, and the browser starts a new sign-in."""
+    from connection_hub.one_time_state import RedisRunBoundPointerStore, SecretBackedOneTimeStateStore
+
+    from kdcube_ai_app.infra.secrets import InMemorySecretsManager, KDCubeEphemeralSecretStore
+
+    redis = FakeRedis()
+    authority = _authority(redis)
+    legacy = SecretBackedOneTimeStateStore(
+        pointers=RedisRunBoundPointerStore(redis, prefix=authority._ns("kdcube:auth:browser-login")),
+        secrets=KDCubeEphemeralSecretStore(InMemorySecretsManager(), namespace="login-attempts"),
+        purpose="browser-login",
+    )
+    await legacy.put("in-flight", {"state": "in-flight", "expires_at": int(time.time()) + 60}, ttl_seconds=60)
+
+    assert await _attempt_store(authority).take("in-flight") is None
+    assert redis.values == {}
+
+
+class _UnreachableRedis:
+    def __getattr__(self, name):
+        from redis.exceptions import ConnectionError as RedisConnectionError
+
+        def refuse(*_args, **_kwargs):
+            raise RedisConnectionError("Connection refused")
+
+        return refuse
+
+
+@pytest.mark.asyncio
+async def test_an_unreachable_store_raises_one_coded_safe_error():
+    from kdcube_ai_app.auth.bundle.login_lane import LOGIN_ATTEMPT_STORE_UNAVAILABLE
+    from kdcube_ai_app.infra.redis.one_time_state import OneTimeStateUnavailable
+
+    store = _attempt_store(_authority(_UnreachableRedis()))
+    attempt = LoginAttempt(state="s", binding="b", nonce="n", code_verifier="v", next_path="/x", created_at=1, expires_at=int(time.time()) + 60)
+
+    for call in (lambda: store.put(attempt), lambda: store.take("s")):
+        with pytest.raises(OneTimeStateUnavailable) as raised:
+            await call()
+        assert raised.value.code == LOGIN_ATTEMPT_STORE_UNAVAILABLE
+        assert "Connection refused" not in str(raised.value) + raised.value.reason
+        assert raised.value.__cause__ is not None
+
+
 def test_the_login_lane_never_builds_a_secret_manager_store():
     import inspect
 

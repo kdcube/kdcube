@@ -431,8 +431,35 @@ expires with its TTL and leaves nothing behind. No cleanup, listing permission
 or per-record cost is involved. Login-attempt payloads are deliberately **not**
 kept in the deployment's secret provider: a secret manager has no expiry and
 bills each record for a month, so abandoned attempts would accumulate there.
-Records that older releases wrote to the `login-attempts` runtime namespace
-expire by the provider's own best-effort purge, or are removed by the operator.
+
+When the attempt store itself fails (Redis unreachable or erroring, or the
+session signing secret missing), the login and callback routes answer `503`
+with the stable reason code `login_attempt_store_unavailable`, a short sentence
+asking the person to start the sign-in again, and a retry link. The underlying
+error is logged by type only and never shown.
+
+**Moving a deployment from an older release.** Older releases wrote one
+payload record per attempt to the `login-attempts` runtime namespace of the
+secret provider. After the move nothing writes that namespace, and nothing
+purges it either: the purge used to run through the attempt store, and the
+Redis store has nothing to purge.
+
+- **Attempts in flight during the move:** an attempt started before the move
+  and completed after it is refused with `attempt_missing` and the usual retry
+  link. The person signs in again. No action is needed.
+- **The leftover records:** the deployment's operator owns them and removes
+  them once, after the release is live there.
+  - **On AWS,** list the secrets named
+    `<deployment-prefix>/runtime/login-attempts/` with
+    `aws secretsmanager list-secrets --include-planned-deletion --filters
+    Key=name,Values=<deployment-prefix>/runtime/login-attempts/`, and keep
+    those created before the release went live. Review the count, then run
+    `aws secretsmanager delete-secret --secret-id <arn>
+    --recovery-window-in-days 7` for each, and recount by prefix. The task
+    role needs no listing permission; the operator's own credentials do the
+    listing. Within the window, `restore-secret` undoes a deletion.
+  - **On a local host vault,** the records are local files that cost nothing.
+    They may stay.
 
 For Cognito and OIDC, identity is the verified issuer plus the upstream `sub`.
 Connection Hub resolves that identity through a connection edge. The first
