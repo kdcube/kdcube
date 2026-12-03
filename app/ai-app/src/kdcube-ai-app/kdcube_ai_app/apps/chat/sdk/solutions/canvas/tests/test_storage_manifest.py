@@ -140,7 +140,8 @@ class ManifestKeptOnSave(unittest.TestCase):
         _, texts, revision = self.texts("old")
         self.assertEqual(([t for t in texts if t], revision), (["new pin"], 1))
         copied = self.orphaned()
-        self.assertEqual(len(copied), len(before))  # the complete leftover, every file
+        self.assertEqual(len(copied), len(before) + 1)  # every file, plus the COMPLETE marker written last
+        self.assertEqual(sum(key.endswith("/COMPLETE") for key in copied), 1)
         self.assertTrue(all("/orphaned/old-" in key for key in copied))
 
     def test_a_dropped_live_board_keeps_its_pins_in_the_orphaned_copy(self):
@@ -233,6 +234,7 @@ class ManifestKeptOnSave(unittest.TestCase):
         finally:
             self.store.artifacts.write = original
         self.assertEqual(self.store._walk_files(source), before)
+        self.assertEqual(self.orphaned(), [])  # the partial copy is removed, nothing to restore by mistake
         _, texts, _ = self.texts("pw")
         self.assertEqual([t for t in texts if t], ["kept pin", "second pin"])
 
@@ -262,6 +264,25 @@ class ManifestKeptOnSave(unittest.TestCase):
         line = "\n".join(logs.output)
         self.assertIn("leftover board wn", line)
         self.assertNotIn("cnv:", line)
+        self.assertNotIn("users/", line)  # no user path segment, only the orphaned folder's own name
+
+    def test_a_failed_source_delete_after_a_complete_copy_lets_the_save_go_on(self):
+        self.pin("sd", "kept pin")
+        self.drop_from_list("sd")
+        original = self.store.artifacts.delete
+
+        def failing(key):
+            if key.endswith("/") and "/canvases/" in key:
+                raise OSError("simulated source delete failure")
+            return original(key)
+        self.store.artifacts.delete = failing
+        try:
+            self.pin("sd", "new pin")
+        finally:
+            self.store.artifacts.delete = original
+        self.assertEqual(sum(key.endswith("/COMPLETE") for key in self.orphaned()), 1)
+        _, texts, revision = self.texts("sd")
+        self.assertEqual(([t for t in texts if t], revision), (["new pin"], 1))
 
 
 if __name__ == "__main__":

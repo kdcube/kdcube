@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import logging
 import pathlib
 import re
@@ -484,21 +485,21 @@ class CanvasStore:
         return sorted(files)
 
     def _quarantine_leftover(self, *, canvas_id: str) -> str:
-        """Move a leftover board folder to the orphaned folder: copy every file, verify the copy holds the same keys
-        and bytes count, then delete the source. Raises CanvasQuarantineError, leaving the source untouched, if any
-        step before the delete fails."""
+        """Move a leftover board folder to the orphaned folder: copy every file, verify the copy holds the same files
+        and byte sizes, write a COMPLETE marker last, then delete the source. Raises CanvasQuarantineError, leaving the
+        source untouched and removing the partial copy, if any step before the source delete fails. A failure of that
+        final delete is logged and does not stop the save (the copy is complete; a later save moves the rest)."""
         source = self.base_relpath(canvas_id=canvas_id).as_posix().rstrip("/")
         name_part = safe_storage_segment(str(canvas_id).rsplit(":", 1)[-1], default="board")
-        base_target = f"{self.orphaned_relpath()}/{name_part}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
-        target, attempt = base_target, 1
-        while self._lists_children(target):  # never write into an earlier orphaned copy (same second)
-            attempt += 1
-            target = f"{base_target}-{attempt}"
+        folder = f"{name_part}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.urandom(3).hex()}"
+        while self._lists_children(f"{self.orphaned_relpath()}/{folder}"):  # never write into an earlier copy
+            folder = f"{name_part}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.urandom(3).hex()}"
+        target = f"{self.orphaned_relpath()}/{folder}"
+        sizes: Dict[str, int] = {}
         try:
             files = self._walk_files(source)
             if not files:
                 raise CanvasQuarantineError("the leftover board folder lists no files")
-            sizes: Dict[str, int] = {}
             for key in files:
                 data = self.artifacts.read(key)
                 data = data if isinstance(data, bytes) else str(data).encode("utf-8")
@@ -512,12 +513,24 @@ class CanvasStore:
                 back = self.artifacts.read(target + relative)
                 if len(back if isinstance(back, bytes) else str(back).encode("utf-8")) != size:
                     raise CanvasQuarantineError("the orphaned copy differs from the leftover")
-        except CanvasQuarantineError:
-            raise
+            # Written last: only a folder with this marker is a complete copy to restore from.
+            self.artifacts.write(f"{target}/COMPLETE", json.dumps({"files": len(sizes)}).encode("utf-8"),
+                                 meta={"origin": f"{self.origin_prefix}.orphaned"})
         except Exception as exc:
+            try:
+                self.artifacts.delete(target + "/")  # no partial copy left behind to restore by mistake
+            except Exception:
+                LOGGER.warning("[canvas.orphaned] could not remove a partial copy %s", folder)
+            if isinstance(exc, CanvasQuarantineError):
+                raise
             raise CanvasQuarantineError(f"could not move the leftover board aside ({type(exc).__name__})") from exc
-        self.artifacts.delete(source + "/")
-        LOGGER.warning("[canvas.orphaned] moved a leftover board %s aside to %s (%d files)", name_part, target, len(sizes))
+        try:
+            self.artifacts.delete(source + "/")
+        except Exception as exc:
+            LOGGER.warning("[canvas.orphaned] leftover board %s copied to %s, but its source was not removed (%s)",
+                           name_part, folder, type(exc).__name__)
+        LOGGER.warning("[canvas.orphaned] moved a leftover board %s aside to orphaned/%s (%d files)",
+                       name_part, folder, len(sizes))
         return target
 
     def _read_json(self, relpath: str) -> tuple[bool, Dict[str, Any]]:
