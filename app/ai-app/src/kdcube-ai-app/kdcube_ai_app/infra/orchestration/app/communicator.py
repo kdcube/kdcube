@@ -142,13 +142,15 @@ class ServiceCommunicator:
         await self._ensure_async()
 
         payload = json.dumps(message, ensure_ascii=False)
+        # Event data is never formatted into a log record, at any level: it can
+        # carry what a caller passes through and deliberately never stores.
         logger.debug(
-            "Publishing event '%s' to '%s' (sid=%s, session=%s): %s",
+            "Publishing event '%s' to '%s' (sid=%s, session=%s, chars=%d)",
             event,
             full_channel,
             target_sid,
             session_id,
-            data,
+            len(payload),
         )
         try:
             await self._aioredis.publish(full_channel, payload)
@@ -294,7 +296,9 @@ class ServiceCommunicator:
                 try:
                     payload = json.loads(data)
                 except Exception as e:
-                    logger.error(f"[ServiceCommunicator] JSON decode error: {e} ({data[:200]!r})")
+                    # The message's bytes are event data: only their size and the error class.
+                    logger.error("[ServiceCommunicator] JSON decode error error=%s bytes=%d",
+                                 type(e).__name__, len(data))
                     continue
             elif isinstance(data, dict):
                 payload = data
@@ -336,7 +340,9 @@ class ServiceCommunicator:
                                 if asyncio.iscoroutine(res):
                                     await res
                             except Exception as cb_err:
-                                logger.error("[ServiceCommunicator] on_message error: %s", cb_err)
+                                # A subscriber's exception text can carry payload values: only its class.
+                                logger.error("[ServiceCommunicator] on_message error error=%s",
+                                             type(cb_err).__name__)
 
                     if not self._has_active_subscriptions():
                         logger.debug(
