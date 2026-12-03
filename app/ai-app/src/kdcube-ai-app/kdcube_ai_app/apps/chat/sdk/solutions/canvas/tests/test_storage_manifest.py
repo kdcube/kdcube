@@ -266,24 +266,51 @@ class ManifestKeptOnSave(unittest.TestCase):
         self.assertNotIn("cnv:", line)
         self.assertNotIn("users/", line)  # no user path segment, only the orphaned folder's own name
 
-    def test_a_failed_source_delete_after_a_complete_copy_lets_the_save_go_on(self):
+    def test_a_failed_prefix_delete_falls_back_to_file_by_file_and_no_old_revision_lingers(self):
         self.pin("sd", "kept pin")
+        self.pin("sd", "second pin")
         self.drop_from_list("sd")
+        source = self.store.base_relpath(canvas_id=self.store.canvas_id(canvas_name="sd")).as_posix()
         original = self.store.artifacts.delete
 
-        def failing(key):
+        def prefix_fails(key):
             if key.endswith("/") and "/canvases/" in key:
-                raise OSError("simulated source delete failure")
+                raise OSError("simulated prefix delete failure")
             return original(key)
-        self.store.artifacts.delete = failing
+        self.store.artifacts.delete = prefix_fails
         try:
-            self.pin("sd", "new pin")
+            with self.assertLogs("kdcube.sdk.solutions.canvas.storage", level="WARNING") as logs:
+                self.pin("sd", "new pin")
         finally:
             self.store.artifacts.delete = original
         self.assertEqual(sum(key.endswith("/COMPLETE") for key in self.orphaned()), 1)
         _, texts, revision = self.texts("sd")
         self.assertEqual(([t for t in texts if t], revision), (["new pin"], 1))
+        files = self.store._walk_files(source)
+        self.assertFalse(any("/revisions/" in f and not f.endswith("000001.json") for f in files), files)
+        self.assertEqual(sum("moved a leftover board sd" in line for line in logs.output), 1)
 
+    def test_a_source_that_cannot_be_removed_refuses_the_save_with_a_complete_copy(self):
+        from kdcube_ai_app.apps.chat.sdk.solutions.canvas.storage import CanvasQuarantineError
+        self.pin("nd", "kept pin")
+        self.drop_from_list("nd")
+        original = self.store.artifacts.delete
+
+        def never_on_source(key):
+            if "/canvases/" in key:
+                raise OSError("simulated source delete failure")
+            return original(key)
+        self.store.artifacts.delete = never_on_source
+        try:
+            with self.assertLogs("kdcube.sdk.solutions.canvas.storage", level="WARNING") as logs:
+                with self.assertRaises(CanvasQuarantineError):
+                    self.pin("nd", "new pin")
+        finally:
+            self.store.artifacts.delete = original
+        self.assertEqual(sum(key.endswith("/COMPLETE") for key in self.orphaned()), 1)
+        line = "\n".join(logs.output)
+        self.assertIn("source files remain", line)
+        self.assertNotIn("moved a leftover board nd", line)  # no overstated second warning
 
     def test_warnings_never_carry_the_user(self):
         # A recognisable user id: neither the move warning nor the failed-purge warning may contain it.
