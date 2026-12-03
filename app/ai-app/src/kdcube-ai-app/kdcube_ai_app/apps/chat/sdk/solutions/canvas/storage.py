@@ -361,10 +361,10 @@ class CanvasStore:
         return safe_storage_segment(value or DEFAULT_CANVAS_NAME, default=DEFAULT_CANVAS_NAME)
 
     def canvas_id(self, *, canvas_name: str, canvas_id: Any = None) -> str:
-        explicit = str(canvas_id or "").strip()
-        if explicit:
-            return explicit
-        return f"cnv:{self.user_id}:{self.canvas_name(canvas_name)}"
+        """The board's key: the listed key for this name when the board list has one (an explicit id and the derived
+        id must never become two entries for one name, W100 B3), else the explicit id, else the derived one."""
+        key = str(canvas_id or "").strip() or f"cnv:{self.user_id}:{self.canvas_name(canvas_name)}"
+        return self.resolve_canvas_id(canvas_name=canvas_name, canvas_id=key)
 
     def storage_id(self, canvas_id: str) -> str:
         return safe_storage_segment(canvas_id, default=timestamp_id("canvas"))
@@ -587,7 +587,9 @@ class CanvasStore:
         doc["schema"] = str(doc.get("schema") or CANVAS_SCHEMA)
         doc["owner_user_id"] = str(doc.get("owner_user_id") or self.user_id)
         doc["canvas_name"] = normalized_canvas_name
-        doc["canvas_id"] = str(doc.get("canvas_id") or canvas_id or self.canvas_id(canvas_name=normalized_canvas_name))
+        # The key the document is stored under wins over an id the input carries: a caller that echoes a document's
+        # canvas_id back must name the same board, never a second key for the same name (W100 B3).
+        doc["canvas_id"] = str(canvas_id or doc.get("canvas_id") or f"cnv:{self.user_id}:{normalized_canvas_name}")
         try:
             doc["revision"] = max(0, int(doc.get("revision") or 0))
         except Exception:
@@ -968,9 +970,20 @@ class CanvasStore:
         # active board and other top-level keys, and rebuilding the entry dropped its flags (an archived board came
         # back unarchived on its next save).
         now = int(time.time())
+        name = self.canvas_name(canvas_name)
+        folded: list[str] = []
 
         def mutate(manifest: Dict[str, Any]) -> None:
             canvases = manifest["canvases"]
+            # One entry per name: an earlier version could list the same name under a second key (W100 B3). The saved
+            # key becomes the name's only entry; the others leave the list and their documents are moved aside below.
+            for other in self._keys_named(canvases, name):
+                if other != canvas_id:
+                    folded.append(other)
+                    old = canvases.pop(other) or {}
+                    merged = manifest.get("merged") if isinstance(manifest.get("merged"), dict) else {}
+                    merged[other] = {"into": canvas_id, "revision": int(old.get("latest_revision") or 0), "at": now}
+                    manifest["merged"] = merged
             entry = dict(canvases.get(canvas_id) or {})
             entry.update({
                 "canvas_name": self.canvas_name(canvas_name),
@@ -985,6 +998,20 @@ class CanvasStore:
                 manifest["deleted"].pop(canvas_id, None)  # the board exists again
 
         self._mutate_manifest(mutate)
+        for other in folded:
+            self._move_aside_folded(canvas_id=other)
+
+    def _move_aside_folded(self, *, canvas_id: str) -> None:
+        """A duplicate entry's documents, after its name was folded into another key: copied to the orphaned folder
+        and removed, so its pins stay recoverable. Best effort: if the move fails the files stay where they are,
+        unlisted (read as absent), and nothing is lost."""
+        try:
+            if self._walk_files(self.base_relpath(canvas_id=canvas_id).as_posix()):
+                self._quarantine_leftover(canvas_id=canvas_id)
+        except Exception as exc:
+            LOGGER.warning("[canvas.fold] could not move a folded duplicate %s aside (%s); its files stay in place",
+                           safe_storage_segment(str(canvas_id).rsplit(":", 1)[-1], default="board"),
+                           type(exc).__name__)
 
     def write_document(
         self,
@@ -1083,7 +1110,9 @@ class CanvasStore:
     def list_canvases(self, *, include_archived: bool = False) -> Dict[str, Any]:
         _, manifest = self._read_json(self.manifest_relpath())
         canvases = manifest.get("canvases") if isinstance(manifest.get("canvases"), Mapping) else {}
-        items = [dict(item) for item in canvases.values() if isinstance(item, Mapping)]
+        names = {str(item.get("canvas_name") or "") for item in canvases.values() if isinstance(item, Mapping)}
+        primary = {self._primary_key(canvases, self._keys_named(canvases, name)) for name in names}
+        items = [dict(canvases[key]) for key in primary if key]
         if not include_archived:
             items = [item for item in items if not item.get("archived")]
         items.sort(key=lambda item: (str(item.get("canvas_name") or ""), int(item.get("latest_revision") or 0)))
@@ -1137,19 +1166,44 @@ class CanvasStore:
         self._mutate_manifest(lambda m: m.__setitem__("active_canvas", name))
         return {"ok": True, "user_id": self.user_id, "active_canvas": name}
 
+    @staticmethod
+    def _keys_named(canvases: Mapping[str, Any], name: str) -> list[str]:
+        """Every manifest key whose entry carries this board name. One name is one board; more than one key is a
+        duplicate an earlier version could create (an explicit canvas_id beside the derived one, W100 B3)."""
+        return [key for key, item in canvases.items()
+                if isinstance(item, Mapping) and str(item.get("canvas_name") or "") == name]
+
+    @staticmethod
+    def _primary_key(canvases: Mapping[str, Any], keys: list[str]) -> str:
+        """Of a name's keys, the one that holds the board: the highest revision, then the latest update."""
+        def rank(key: str) -> tuple:
+            item = canvases.get(key) if isinstance(canvases.get(key), Mapping) else {}
+            return (int(item.get("latest_revision") or 0), int(item.get("updated_at") or 0), key)
+        return max(keys, key=rank) if keys else ""
+
     def _find_canvas_key(self, manifest: Mapping[str, Any], canvas_name: str, canvas_id: str = "") -> str:
+        """The board's manifest key: the given id when it is listed, else the board name's; either way the name's
+        primary key when the name has duplicate entries, so every caller acts on the same board."""
         canvases = manifest.get("canvases") if isinstance(manifest.get("canvases"), Mapping) else {}
         cid = str(canvas_id or "").strip()
-        if cid and cid in canvases:
-            return cid
-        target = safe_storage_segment(canvas_name or "", default="")
-        for key, item in canvases.items():
-            if isinstance(item, Mapping) and str(item.get("canvas_name") or "") == target:
-                return key
-        return ""
+        if cid and cid in canvases and isinstance(canvases.get(cid), Mapping):
+            name = str(canvases[cid].get("canvas_name") or "")
+        else:
+            name = safe_storage_segment(canvas_name or "", default="")
+        return self._primary_key(canvases, self._keys_named(canvases, name)) if name else (
+            cid if cid in canvases else "")
+
+    def resolve_canvas_id(self, *, canvas_name: str, canvas_id: str) -> str:
+        """The key a read, save or patch of this board must use: the listed key for its name when there is one, so an
+        explicit id and the derived id never become two entries for one name (W100 B3); else the id given."""
+        _, manifest = self._read_json(self.manifest_relpath())
+        if not (isinstance(manifest, dict) and isinstance(manifest.get("canvases"), dict)):
+            return canvas_id
+        return self._find_canvas_key(manifest, canvas_name, canvas_id) or canvas_id
 
     def archive_canvas(self, *, canvas_name: str, canvas_id: str = "", archived: bool = True) -> Dict[str, Any]:
-        lock_id = str(canvas_id or "").strip() or self.canvas_id(canvas_name=canvas_name)
+        lock_id = self.resolve_canvas_id(canvas_name=canvas_name,
+                                         canvas_id=str(canvas_id or "").strip() or self.canvas_id(canvas_name=canvas_name))
         with observed_file_lock(
             lock_path=self.lock_path(canvas_id=lock_id),
             resource_id=f"{self.bundle_id}:canvas:{self.user_id}:{lock_id}",
@@ -1167,9 +1221,12 @@ class CanvasStore:
             if not key:
                 return
             entry = dict(manifest["canvases"][key])
-            entry["archived"] = bool(archived)
-            entry["archived_at"] = int(time.time()) if archived else 0
-            manifest["canvases"][key] = entry
+            for same in self._keys_named(manifest["canvases"], str(entry.get("canvas_name") or "")):
+                flagged = dict(manifest["canvases"][same])
+                flagged["archived"] = bool(archived)
+                flagged["archived_at"] = int(time.time()) if archived else 0
+                manifest["canvases"][same] = flagged
+            entry = dict(manifest["canvases"][key])
             if archived and str(manifest.get("active_canvas") or "") == str(entry.get("canvas_name") or ""):
                 manifest["active_canvas"] = ""
             result = {"ok": True, "canvas_id": key, "canvas_name": entry.get("canvas_name"), "archived": bool(archived)}
@@ -1180,7 +1237,9 @@ class CanvasStore:
     def delete_canvas(self, *, canvas_name: str, canvas_id: str = "") -> Dict[str, Any]:
         # Hold the board's own lock (the one its saves hold), so a save in progress completes before the delete and
         # cannot re-add the board after it.
-        lock_id = str(canvas_id or "").strip() or self.canvas_id(canvas_name=canvas_name)
+        # The name's primary key: saves resolve to it too (resolve_canvas_id), so this lock serialises them.
+        lock_id = self.resolve_canvas_id(canvas_name=canvas_name,
+                                         canvas_id=str(canvas_id or "").strip() or self.canvas_id(canvas_name=canvas_name))
         with observed_file_lock(
             lock_path=self.lock_path(canvas_id=lock_id),
             resource_id=f"{self.bundle_id}:canvas:{self.user_id}:{lock_id}",
@@ -1191,29 +1250,33 @@ class CanvasStore:
 
     def _delete_canvas_locked(self, *, canvas_name: str, canvas_id: str = "") -> Dict[str, Any]:
         result: Dict[str, Any] = {"ok": False, "error": "canvas not found"}
-        removed_id = ""
+        removed_ids: list[str] = []
 
         def mutate(manifest: Dict[str, Any]) -> None:
-            nonlocal result, removed_id
+            nonlocal result
             key = self._find_canvas_key(manifest, canvas_name, canvas_id)
             if not key:
                 return
-            entry = dict(manifest["canvases"].get(key) or {})
-            removed_id = key
-            removed_name = str(entry.get("canvas_name") or "")
-            manifest["canvases"].pop(key, None)
+            removed_name = str((manifest["canvases"].get(key) or {}).get("canvas_name") or "")
+            # Every entry of the name: a duplicate left behind kept the board listed after a delete that answered ok
+            # (W100 B3). Each gets a delete mark, so a leftover of it is never continued.
+            now = int(time.time())
             deleted = manifest.get("deleted") if isinstance(manifest.get("deleted"), dict) else {}
-            deleted[key] = {"revision": int(entry.get("latest_revision") or 0), "at": int(time.time())}
+            for same in self._keys_named(manifest["canvases"], removed_name) or [key]:
+                entry = dict(manifest["canvases"].pop(same, None) or {})
+                deleted[same] = {"revision": int(entry.get("latest_revision") or 0), "at": now}
+                removed_ids.append(same)
             manifest["deleted"] = deleted
             if str(manifest.get("active_canvas") or "") == removed_name:
                 manifest["active_canvas"] = ""
-            result = {"ok": True, "canvas_id": key, "canvas_name": removed_name}
+            result = {"ok": True, "canvas_id": key, "canvas_name": removed_name, "removed_entries": len(removed_ids)}
 
         self._mutate_manifest(mutate)
-        # Purge the deleted board's documents and objects as one subtree. The former per-name loop deleted nothing:
+        # Purge each deleted entry's documents and objects as one subtree. The former per-name loop deleted nothing:
         # list() returns names relative to the prefix, which delete() resolved against the bundle root, so the old
         # document stayed and the next save of that name continued from it, old pins included.
-        if removed_id:
+        unpurged = []
+        for removed_id in removed_ids:
             prefix = self.base_relpath(canvas_id=removed_id).as_posix().rstrip("/") + "/"
             try:
                 self.artifacts.delete(prefix)
@@ -1221,10 +1284,12 @@ class CanvasStore:
                 LOGGER.warning("[canvas.delete] unable to purge board %s (%s)",
                                safe_storage_segment(str(removed_id).rsplit(":", 1)[-1], default="board"),
                                type(exc).__name__)
-                # Not a success: the board left the list but its files remain (a later save starts fresh regardless,
-                # see _read_current). Report it so the caller shows it.
-                result = {"ok": False, "error": f"board removed from the list, but its files were not purged ({type(exc).__name__})",
-                          "canvas_id": removed_id}
+                unpurged.append(type(exc).__name__)
+        if unpurged:
+            # Not a success: the board left the list but its files remain (a later save starts fresh regardless,
+            # see _read_current). Report it so the caller shows it.
+            result = {"ok": False, "error": f"board removed from the list, but its files were not purged ({unpurged[0]})",
+                      "canvas_id": result.get("canvas_id", "")}
         return {"user_id": self.user_id, **result}
 
     def read(
@@ -1234,6 +1299,7 @@ class CanvasStore:
         canvas_id: str,
         revision: int | None = None,
     ) -> Dict[str, Any]:
+        canvas_id = self.resolve_canvas_id(canvas_name=canvas_name, canvas_id=canvas_id)
         found, canvas = self.read_document(
             canvas_id=canvas_id,
             canvas_name=canvas_name,
@@ -1292,6 +1358,7 @@ class CanvasStore:
         canvas_input: Mapping[str, Any],
         base_revision: Any = None,
     ) -> Dict[str, Any]:
+        canvas_id = self.resolve_canvas_id(canvas_name=canvas_name, canvas_id=canvas_id)
         with observed_file_lock(
             lock_path=self.lock_path(canvas_id=canvas_id),
             resource_id=f"{self.bundle_id}:canvas:{self.user_id}:{canvas_id}",
@@ -1568,6 +1635,7 @@ class CanvasStore:
         patch: Mapping[str, Any],
         actor: str,
     ) -> Dict[str, Any]:
+        canvas_id = self.resolve_canvas_id(canvas_name=canvas_name, canvas_id=canvas_id)
         with observed_file_lock(
             lock_path=self.lock_path(canvas_id=canvas_id),
             resource_id=f"{self.bundle_id}:canvas:{self.user_id}:{canvas_id}",
