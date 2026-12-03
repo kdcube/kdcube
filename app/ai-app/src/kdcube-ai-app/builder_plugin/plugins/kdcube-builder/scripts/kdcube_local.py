@@ -10,7 +10,7 @@ import sys
 from pathlib import Path, PurePosixPath
 
 
-CURRENT_RELEASE = "2026.4.12.318"
+CURRENT_RELEASE = "2026.12.03.1314"
 DEFAULT_TENANT = "demo-tenant"
 DEFAULT_PROJECT = "demo-project"
 DEFAULT_WORKDIR = str(Path.home() / ".kdcube" / "kdcube-runtime")
