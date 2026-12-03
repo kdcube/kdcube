@@ -110,6 +110,30 @@ async def test_an_undecodable_message_logs_its_size_but_never_its_bytes(comm):
 
 
 @pytest.mark.asyncio
+async def test_a_failing_subscriber_logs_its_error_class_but_never_its_text(comm):
+    import asyncio
+
+    service, _ = comm
+    service._pubsub = _FakePubSub([{"type": "message", "data": f'{{"event": "chat_step", "data": {{"x": "{MARKER}"}}}}'.encode()}])
+
+    def subscriber(payload):
+        raise KeyError(payload["data"]["x"])  # the exception text is the payload value
+
+    with _captured(communicator_module.logger) as handler:
+        await service.start_listener(subscriber)
+        for _ in range(50):
+            if any("on_message error" in m for m in handler.messages()):
+                break
+            await asyncio.sleep(0.02)
+        service._listen_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await service._listen_task
+
+    _assert_marker_never_logged(handler)
+    assert any("on_message error error=KeyError" in m for m in handler.messages()), handler.messages()
+
+
+@pytest.mark.asyncio
 async def test_sse_relay_warnings_never_log_the_message_data():
     from kdcube_ai_app.apps.chat.emitters import PROJECT_BROADCAST_ROOM
 

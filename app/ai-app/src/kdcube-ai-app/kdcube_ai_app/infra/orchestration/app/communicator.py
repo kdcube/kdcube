@@ -340,7 +340,9 @@ class ServiceCommunicator:
                                 if asyncio.iscoroutine(res):
                                     await res
                             except Exception as cb_err:
-                                logger.error("[ServiceCommunicator] on_message error: %s", cb_err)
+                                # A subscriber's exception text can carry payload values: only its class.
+                                logger.error("[ServiceCommunicator] on_message error error=%s",
+                                             type(cb_err).__name__)
 
                     if not self._has_active_subscriptions():
                         logger.debug(
