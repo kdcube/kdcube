@@ -30,7 +30,7 @@ import {
   type CanvasSearchResponse,
   type CanvasUploadResponse,
 } from '@kdcube/components-react/canvas'
-import { requireOperationOk } from './operationResult'
+import { requireOperationOk, unwrapOperationResponse } from './operationResult'
 
 export interface RouteContext {
   tenant: string
@@ -74,13 +74,6 @@ function operationsUrl(ctx: RouteContext, alias: string): string {
     `${encodeURIComponent(ctx.tenant)}/${encodeURIComponent(ctx.project)}/` +
     `${encodeURIComponent(ctx.bundleId)}/operations/${alias}`
   )
-}
-
-function unwrapOperationResponse<T>(alias: string, payload: unknown): T {
-  if (payload && typeof payload === 'object' && alias in payload) {
-    return (payload as Record<string, unknown>)[alias] as T
-  }
-  return payload as T
 }
 
 function operationErrorMessage(payload: unknown, fallback: string): string {

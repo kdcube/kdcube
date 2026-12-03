@@ -74,7 +74,8 @@ starts a new, empty board. Changes to the board list are serialised per user,
 and a delete waits for a save of the same board that is in progress. The locks
 live under the app's storage root, so they serialise every process that shares
 that filesystem (one host, or containers sharing an EFS app storage mount) and
-no further.
+no further. A runtime that provides no app storage falls back to the current
+directory, where the locks are local to one container.
 
 ## Canvas-Owned vs Provider-Owned Refs
 

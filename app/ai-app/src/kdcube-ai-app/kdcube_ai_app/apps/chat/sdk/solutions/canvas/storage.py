@@ -417,6 +417,20 @@ class CanvasStore:
         safe_user = safe_storage_segment(self.user_id, default="anonymous")
         return self.storage_root / ".locks" / safe_prefix / "canvas" / safe_user / "manifest.lock"
 
+    def _read_current(self, *, canvas_id: str, canvas_name: str) -> tuple[bool, Dict[str, Any]]:
+        """The board's latest document for a save. A document left behind by a board this store deleted (its purge
+        did not finish) counts as absent, so the save starts a new board instead of continuing the deleted one. Only a
+        recorded delete does this: a board merely missing from the list (for example, dropped by an earlier
+        unserialised manifest write) keeps its document and pins."""
+        found, current = self.read_document(canvas_id=canvas_id, canvas_name=canvas_name)
+        if found:
+            _, manifest = self._read_json(self.manifest_relpath())
+            deleted = manifest.get("deleted") if isinstance(manifest, dict) and isinstance(manifest.get("deleted"), dict) else {}
+            mark = deleted.get(canvas_id)
+            if isinstance(mark, dict) and int(current.get("revision") or 0) <= int(mark.get("revision") or 0):
+                return False, self.normalize_document({}, canvas_id=canvas_id, canvas_name=canvas_name)
+        return found, current
+
     def _read_json(self, relpath: str) -> tuple[bool, Dict[str, Any]]:
         try:
             raw = self.artifacts.read(relpath)
@@ -845,6 +859,8 @@ class CanvasStore:
                 "updated_at": now,
             })
             canvases[canvas_id] = entry
+            if isinstance(manifest.get("deleted"), dict):
+                manifest["deleted"].pop(canvas_id, None)  # the board exists again
 
         self._mutate_manifest(mutate)
 
@@ -1011,6 +1027,16 @@ class CanvasStore:
         return ""
 
     def archive_canvas(self, *, canvas_name: str, canvas_id: str = "", archived: bool = True) -> Dict[str, Any]:
+        lock_id = str(canvas_id or "").strip() or self.canvas_id(canvas_name=canvas_name)
+        with observed_file_lock(
+            lock_path=self.lock_path(canvas_id=lock_id),
+            resource_id=f"{self.bundle_id}:canvas:{self.user_id}:{lock_id}",
+            operation=f"{self.origin_prefix}.archive",
+            wait_seconds=10,
+        ):
+            return self._archive_canvas_locked(canvas_name=canvas_name, canvas_id=canvas_id, archived=archived)
+
+    def _archive_canvas_locked(self, *, canvas_name: str, canvas_id: str = "", archived: bool = True) -> Dict[str, Any]:
         result: Dict[str, Any] = {"ok": False, "error": "canvas not found"}
 
         def mutate(manifest: Dict[str, Any]) -> None:
@@ -1054,6 +1080,9 @@ class CanvasStore:
             removed_id = key
             removed_name = str(entry.get("canvas_name") or "")
             manifest["canvases"].pop(key, None)
+            deleted = manifest.get("deleted") if isinstance(manifest.get("deleted"), dict) else {}
+            deleted[key] = {"revision": int(entry.get("latest_revision") or 0), "at": int(time.time())}
+            manifest["deleted"] = deleted
             if str(manifest.get("active_canvas") or "") == removed_name:
                 manifest["active_canvas"] = ""
             result = {"ok": True, "canvas_id": key, "canvas_name": removed_name}
@@ -1066,8 +1095,12 @@ class CanvasStore:
             prefix = self.base_relpath(canvas_id=removed_id).as_posix().rstrip("/") + "/"
             try:
                 self.artifacts.delete(prefix)
-            except Exception:
+            except Exception as exc:
                 LOGGER.warning("[canvas.delete] unable to purge canvas_id=%s", removed_id, exc_info=True)
+                # Not a success: the board left the list but its files remain (a later save starts fresh regardless,
+                # see _read_current). Report it so the caller shows it.
+                result = {"ok": False, "error": f"board removed from the list, but its files were not purged ({type(exc).__name__})",
+                          "canvas_id": removed_id}
         return {"user_id": self.user_id, **result}
 
     def read(
@@ -1137,7 +1170,7 @@ class CanvasStore:
             operation=f"{self.origin_prefix}.write",
             wait_seconds=10,
         ):
-            found, current = self.read_document(canvas_id=canvas_id, canvas_name=canvas_name)
+            found, current = self._read_current(canvas_id=canvas_id, canvas_name=canvas_name)
             if base_revision is not None:
                 expected_revision = int(base_revision)
                 if expected_revision != int(current.get("revision") or 0):
@@ -1413,7 +1446,7 @@ class CanvasStore:
             operation=f"{self.origin_prefix}.patch",
             wait_seconds=10,
         ):
-            _, current = self.read_document(canvas_id=canvas_id, canvas_name=canvas_name)
+            _, current = self._read_current(canvas_id=canvas_id, canvas_name=canvas_name)
             base_revision = patch.get("base_revision") if isinstance(patch, Mapping) else None
             operations = patch.get("operations") if isinstance(patch, Mapping) and isinstance(patch.get("operations"), list) else []
             if not operations and isinstance(patch, Mapping) and patch.get("op"):

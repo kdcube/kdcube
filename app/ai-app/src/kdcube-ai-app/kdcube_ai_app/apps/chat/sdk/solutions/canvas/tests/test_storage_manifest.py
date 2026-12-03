@@ -103,5 +103,45 @@ class ManifestKeptOnSave(unittest.TestCase):
         self.assertEqual(revision, 1)
 
 
+    def test_a_failed_purge_is_not_success_and_the_next_pin_starts_fresh(self):
+        self.pin("y", "old pin")
+        original = self.store.artifacts.delete
+
+        def failing(key):
+            if key.endswith("/"):
+                raise OSError("simulated purge failure")
+            return original(key)
+        self.store.artifacts.delete = failing
+        try:
+            result = self.store.delete_canvas(canvas_name="y")
+        finally:
+            self.store.artifacts.delete = original
+        self.assertFalse(result["ok"])
+        self.assertIn("not purged", result["error"])
+        self.pin("y", "new pin")  # the leftover document of the deleted board is not continued
+        _, texts, revision = self.texts("y")
+        self.assertEqual([t for t in texts if t], ["new pin"])
+        self.assertEqual(revision, 1)
+
+    def test_a_board_missing_from_the_list_without_a_delete_keeps_its_pins(self):
+        # A board dropped from the list by an earlier unserialised write was never deleted: its pins must survive.
+        self.pin("z", "kept pin")
+        self.store._mutate_manifest(lambda m: m["canvases"].pop(self.store.canvas_id(canvas_name="z"), None))
+        self.pin("z", "new pin")
+        _, texts, _ = self.texts("z")
+        self.assertEqual([t for t in texts if t], ["kept pin", "new pin"])
+        self.assertTrue(any(e.get("canvas_name") == "z" for e in self.manifest()["canvases"].values()))
+
+    def test_concurrent_saves_of_different_boards_keep_both(self):
+        names = ["b1", "b2", "b3", "b4"]
+        threads = [threading.Thread(target=self.save, args=(n,)) for n in names]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(10)
+        listed = {e.get("canvas_name") for e in self.manifest()["canvases"].values()}
+        self.assertTrue(set(names) <= listed, listed)
+
+
 if __name__ == "__main__":
     unittest.main()
