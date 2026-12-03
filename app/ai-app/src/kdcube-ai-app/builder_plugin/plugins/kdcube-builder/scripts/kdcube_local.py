@@ -10,7 +10,7 @@ import sys
 from pathlib import Path, PurePosixPath
 
 
-CURRENT_RELEASE = "2026.4.12.318"
+CURRENT_RELEASE = "2026.12.03.1314"
 DEFAULT_TENANT = "demo-tenant"
 DEFAULT_PROJECT = "demo-project"
 DEFAULT_WORKDIR = str(Path.home() / ".kdcube" / "kdcube-runtime")
@@ -223,10 +223,11 @@ def cmd_reload(args: argparse.Namespace) -> int:
     _ensure_cmd_available(_kdcube_cmd())
     cmd = [
         _kdcube_cmd(),
+        "bundle",
+        "reload",
+        args.bundle_id,
         "--workdir",
         str(_configured_workdir()),
-        "--bundle-reload",
-        args.bundle_id,
     ]
     cmd.extend(args.extra_args)
     return subprocess.run(cmd).returncode
@@ -234,7 +235,7 @@ def cmd_reload(args: argparse.Namespace) -> int:
 
 def cmd_stop(args: argparse.Namespace) -> int:
     _ensure_cmd_available(_kdcube_cmd())
-    cmd = [_kdcube_cmd(), "--workdir", str(_configured_workdir()), "--stop"]
+    cmd = [_kdcube_cmd(), "stop", "--workdir", str(_configured_workdir())]
     cmd.extend(args.extra_args)
     return subprocess.run(cmd).returncode
 
