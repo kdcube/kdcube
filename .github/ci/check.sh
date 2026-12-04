@@ -33,6 +33,16 @@ BACKEND_SUITES=(
 
 backend() {
   cd "$SDK"
+  PYTHONPATH="$SDK${PYTHONPATH:+:$PYTHONPATH}" python - <<'PYORIGINS'
+import sys
+import app_foundation
+import connection_hub
+from kdcube_ai_app.infra.plugin import git_bundle
+print("Python:", sys.executable)
+print("KDCube Git source:", git_bundle.__file__)
+print("App Foundation:", app_foundation.__file__)
+print("Connection Hub:", connection_hub.__file__)
+PYORIGINS
   PYTHONPATH="$SDK${PYTHONPATH:+:$PYTHONPATH}" python -m pytest -q -p no:cacheprovider "${BACKEND_SUITES[@]}"
 }
 

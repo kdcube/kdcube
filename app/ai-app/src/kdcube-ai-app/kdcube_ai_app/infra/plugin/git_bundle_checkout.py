@@ -47,7 +47,7 @@ async def configure_checkout(*, repo: Path, subdir: str | None, sparse: bool,
         # These plumbing commands also work on Git versions predating the
         # sparse-checkout command, so the complete-checkout fallback can refresh.
         await run(["git", "-C", str(repo), "config", "core.sparseCheckout", "false"], logger=logger, env=env)
-        await run(["git", "-C", str(repo), "read-tree", "--no-sparse-checkout", "--reset", "-u", "HEAD"], logger=logger, env=env)
+        await run(["git", "-C", str(repo), "checkout", "--ignore-skip-worktree-bits", "--force", "--", "."], logger=logger, env=env)
 
 
 async def clone_checkout(*, git_url: str, dest: Path, git_subdir: str | None,
