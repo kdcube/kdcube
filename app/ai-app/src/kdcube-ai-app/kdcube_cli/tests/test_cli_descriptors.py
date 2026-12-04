@@ -3865,6 +3865,23 @@ def test_gather_configuration_rewrites_local_bundle_paths_into_staged_descriptor
 def test_gather_configuration_reuses_existing_container_bundle_paths_from_runtime_descriptor(
     monkeypatch, tmp_path: Path, capsys, secondary_path: str, runtime_mode: str, storage_uri_override: bool,
 ):
+    _check_configuration_path_preservation(
+        monkeypatch, tmp_path, capsys, secondary_path, runtime_mode, storage_uri_override,
+    )
+
+
+@pytest.mark.parametrize("runtime_mode", ["apply", "preview"])
+def test_config_apply_canonical_storage_uris_keep_host_mounts(monkeypatch, tmp_path: Path, capsys, runtime_mode):
+    _check_configuration_path_preservation(
+        monkeypatch, tmp_path, capsys, "/app/kdcube_ai_app/examples/image.bundle", runtime_mode,
+        storage_uri_override=False, canonical_storage=True,
+    )
+
+
+def _check_configuration_path_preservation(
+    monkeypatch, tmp_path: Path, capsys, secondary_path: str, runtime_mode: str,
+    storage_uri_override: bool, canonical_storage: bool = False,
+):
     config_dir = tmp_path / "config"
     config_dir.mkdir()
     for name in (
@@ -3992,7 +4009,10 @@ def test_gather_configuration_reuses_existing_container_bundle_paths_from_runtim
             "storage": {
                 "kdcube": f"file://{requested_storage['host_kdcube_storage_path']}",
                 "bundles": f"file://{requested_storage['host_bundle_storage_path']}",
-            } if storage_uri_override else {},
+            } if storage_uri_override else ({
+                "kdcube": "file:///kdcube-storage",
+                "bundles": "file:///bundle-storage",
+            } if canonical_storage else {}),
             "auth": {"type": "simple"},
             "proxy": {"ssl": False},
         },
@@ -4071,7 +4091,7 @@ def test_gather_configuration_reuses_existing_container_bundle_paths_from_runtim
         assert f"{key.upper()}={value}" in env_main
         if runtime_mode.startswith("preview"):
             assert not Path(value).exists()
-    if storage_uri_override:
+    if storage_uri_override or canonical_storage:
         assert assembly_data["storage"]["kdcube"] == "file:///kdcube-storage"
         assert assembly_data["storage"]["bundles"] == "file:///bundle-storage"
     if runtime_mode.startswith("preview") and missing_root:
