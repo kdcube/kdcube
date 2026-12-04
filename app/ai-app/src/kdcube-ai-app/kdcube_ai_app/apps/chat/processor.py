@@ -45,6 +45,7 @@ from kdcube_ai_app.infra.aws.ecs_container_instance_drain import (
 from kdcube_ai_app.infra.aws.task_protection import build_task_scale_in_protection
 from kdcube_ai_app.infra.metrics.rolling_stats import record_metric
 from kdcube_ai_app.infra.namespaces import REDIS
+from kdcube_ai_app.infra.redis.pubsub import close_pubsub
 from kdcube_ai_app.infra.plugin.git_bundle import (
     ensure_git_bundle,
     GitBundleCooldown,
@@ -2830,8 +2831,7 @@ class EnhancedChatRequestProcessor:
             finally:
                 if pubsub:
                     try:
-                        await pubsub.unsubscribe(update_channel, cleanup_channel, props_update_channel, secrets_update_channel, economics_sync_channel)
-                        await pubsub.close()
+                        await close_pubsub(pubsub)
                     except Exception:
                         pass
 

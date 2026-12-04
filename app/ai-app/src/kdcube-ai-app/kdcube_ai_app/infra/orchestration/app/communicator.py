@@ -17,6 +17,7 @@ from kdcube_ai_app.apps.chat.sdk.config import get_settings
 
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
 from kdcube_ai_app.infra.redis.client import get_async_redis_client
+from kdcube_ai_app.infra.redis.pubsub import close_pubsub
 
 # Load environment
 # load_dotenv(find_dotenv())
@@ -182,7 +183,7 @@ class ServiceCommunicator:
         pubsub, self._pubsub = self._pubsub, None
         if pubsub is not None:
             with contextlib.suppress(Exception):
-                await pubsub.close()
+                await close_pubsub(pubsub)
 
     async def _create_pubsub_locked(self):
         """Publish a replacement only after restoring every logical subscription."""
@@ -196,7 +197,7 @@ class ServiceCommunicator:
         except BaseException:
             # Cancellation also releases a candidate's pooled connection.
             with contextlib.suppress(Exception):
-                await pubsub.close()
+                await close_pubsub(pubsub)
             raise
         self._pubsub = pubsub
 

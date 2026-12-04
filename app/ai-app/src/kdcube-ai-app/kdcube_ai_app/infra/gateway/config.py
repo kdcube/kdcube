@@ -26,6 +26,7 @@ from kdcube_ai_app.infra.service_hub.cache import (
     create_namespaced_kv_cache_from_config,
 )
 from kdcube_ai_app.infra.redis.client import get_async_redis_client
+from kdcube_ai_app.infra.redis.pubsub import close_pubsub
 
 logger = logging.getLogger(__name__)
 
@@ -1575,8 +1576,7 @@ async def subscribe_gateway_config_updates(
         finally:
             try:
                 if pubsub:
-                    await pubsub.unsubscribe(channel)
-                    await pubsub.close()
+                    await close_pubsub(pubsub)
             except Exception:
                 pass
             pubsub = None
