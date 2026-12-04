@@ -383,3 +383,12 @@ def test_a_cache_not_current_line_is_not_evidence(tmp_path):
                     "subdir= path=/x source=y", 1)]
     receipt, _ = _receipt(_descriptors(tmp_path), FakeAws(events=events))
     assert next(a for a in receipt["running"]["apps"] if a["id"] == "board@1-0")["attestation"] == "UNKNOWN"
+
+
+def test_a_safe_ref_with_an_unsafe_commit_is_not_evidence(tmp_path):
+    # Pins SAFE_COMMIT on its own: the ref is valid, only the commit is not a hex sha (or "unknown").
+    events = [_line("[git.bundle] cache marker written bundle=board@1-0 ref=2026.12.04.0302 subdir= "
+                    "commit=deadbeef;$(id) repo=/x", 1)]
+    receipt, _ = _receipt(_descriptors(tmp_path), FakeAws(events=events))
+    board = next(a for a in receipt["running"]["apps"] if a["id"] == "board@1-0")
+    assert board["attestation"] == "UNKNOWN" and "$(id)" not in json.dumps(receipt)

@@ -2462,6 +2462,16 @@ prints the same receipt with `kind: remote` and no `local` section:
 group. No exec into a container, and no secret is read. A refused AWS read exits
 2 with `aws_read_failed` and the error's first line only.
 
+**What an app's `MATCH` proves, and its limits:**
+- A `written`, `reused` or `skip_current` line proves the task materialized the
+  app, or served it from the shared cache, **for the ref it resolved**. It does
+  not prove the module loaded in memory runs that ref: source resolution without
+  a load (authority discovery, the delegated catalog) logs the same lines, so a
+  failed load of a new ref can still read `MATCH`.
+- The evidence is log text. An app that writes into the same chat-proc stream
+  could print a matching line, so the receipt is an operator's check of a
+  deployment you run, not proof against the apps it hosts.
+
 ### Exit codes
 
 | Code | Meaning |
