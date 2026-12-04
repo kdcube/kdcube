@@ -1,0 +1,36 @@
+name: Validate KDCube CLI
+
+on:
+  pull_request:
+    paths:
+      - "app/ai-app/src/kdcube-ai-app/kdcube_cli/**"
+      - "app/ai-app/docs/service/cicd/cli-README.md"
+      - ".github/workflows/validate-kdcube-cli.yml"
+  push:
+    branches: [main]
+    paths:
+      - "app/ai-app/src/kdcube-ai-app/kdcube_cli/**"
+      - ".github/workflows/validate-kdcube-cli.yml"
+  workflow_dispatch:
+
+jobs:
+  cli:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install CLI and test dependencies
+        run: python -m pip install ./app/ai-app/src/kdcube-ai-app/kdcube_cli pytest pytest-asyncio
+      - name: Run CLI suite from this checkout
+        env:
+          PYTHONPATH: app/ai-app/src/kdcube-ai-app/kdcube_cli/src
+        run: |
+          python - <<'PY'
+          import sys
+          import kdcube_cli.installer
+          print("Python:", sys.executable, sys.version)
+          print("CLI source:", kdcube_cli.installer.__file__)
+          PY
+          python -m pytest -q -p no:cacheprovider app/ai-app/src/kdcube-ai-app/kdcube_cli/tests

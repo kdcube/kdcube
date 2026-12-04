@@ -3852,7 +3852,14 @@ def test_gather_configuration_rewrites_local_bundle_paths_into_staged_descriptor
     assert bundle_item_2["path"] == "/bundles/ops/admin.bundle"
 
 
-def test_gather_configuration_reuses_existing_container_bundle_paths_from_runtime_descriptor(monkeypatch, tmp_path: Path):
+@pytest.mark.parametrize("secondary_path", [
+    "/managed-bundles/managed.bundle__latest__abc",
+    "/app/kdcube_ai_app/examples/image.bundle",
+    "/unmapped-host-root/other.bundle",
+])
+def test_gather_configuration_reuses_existing_container_bundle_paths_from_runtime_descriptor(
+    monkeypatch, tmp_path: Path, capsys, secondary_path: str,
+):
     config_dir = tmp_path / "config"
     config_dir.mkdir()
     for name in (
@@ -3970,7 +3977,7 @@ def test_gather_configuration_reuses_existing_container_bundle_paths_from_runtim
                     },
                     {
                         "id": "managed.bundle@1.0.0",
-                        "path": "/managed-bundles/managed.bundle__latest__abc",
+                        "path": secondary_path,
                         "module": "entrypoint",
                     }
                 ]
@@ -3993,7 +4000,11 @@ def test_gather_configuration_reuses_existing_container_bundle_paths_from_runtim
     bundles_data = yaml.safe_load(bundles_path.read_text())
     bundle_items = bundles_data["bundles"]["items"]
     assert bundle_items[0]["path"] == "/bundles/marketing/demo.bundle"
-    assert bundle_items[1]["path"] == "/managed-bundles/managed.bundle__latest__abc"
+    assert bundle_items[1]["path"] == secondary_path
+    if secondary_path.startswith("/unmapped-host-root/"):
+        output = capsys.readouterr().out
+        assert "managed.bundle@1.0.0" in output
+        assert "outside the configured host bundles root" in output
 
 
 def test_apply_runtime_secrets_to_file_descriptors_updates_secrets_files(tmp_path: Path):
