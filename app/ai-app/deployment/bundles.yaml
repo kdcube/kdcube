@@ -3098,8 +3098,11 @@ bundles:
                 # declare the namespace under the roster. Account-backed claims
                 # (Slack's real `slack:search`/`slack:post`/…, mail's agnostic
                 # `mail:read`/`mail:send`) consent PER ACCOUNT in Connection Hub —
-                # they do NOT go in `scopes`. Only internal namespaces (conv,
-                # memories, tasks) carry a namespace claim like `conv:read` here.
+                # they do NOT go in `scopes`. Internal namespaces' grants
+                # (conversations:read, memories:read) need not go there either:
+                # Connection Hub adds them from the roster below, per operation.
+                # A scope the door's catalog row does not offer (`conv:read` is
+                # no grant) is refused when the agent's descriptor is published.
                 - name: named_services
                   kind: mcp
                   server_id: named_services
@@ -3108,7 +3111,7 @@ bundles:
                   resource: "*/api/integrations/bundles/*/*/kdcube-services@1-0/public/mcp/named_services*"
                   transport: streamable_http
                   delegated: true
-                  scopes: [named_services:use, conv:read, memories:read]
+                  scopes: [named_services:use]
                 - name: named_services_roster
                   kind: named_service
                   alias: named_services
