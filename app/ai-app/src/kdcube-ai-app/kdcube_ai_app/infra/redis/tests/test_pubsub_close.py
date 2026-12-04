@@ -4,11 +4,31 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from kdcube_ai_app.infra.redis.pubsub import close_pubsub
 
 
 class PubSubCloseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_hung_async_close_has_a_deadline(self):
+        release = asyncio.Event()
+
+        async def close():
+            await release.wait()
+
+        with patch("kdcube_ai_app.infra.redis.pubsub.PUBSUB_CLOSE_TIMEOUT_SEC", 0.01):
+            with self.assertLogs("kdcube_ai_app.infra.redis.pubsub", level="WARNING") as records:
+                task = asyncio.create_task(close_pubsub(SimpleNamespace(aclose=close)))
+                try:
+                    done, _ = await asyncio.wait({task}, timeout=0.5)
+                    self.assertIn(task, done, "hung close exceeded its cleanup deadline")
+                    with self.assertRaises(TimeoutError):
+                        await task
+                finally:
+                    release.set()
+                    await asyncio.gather(task, return_exceptions=True)
+        self.assertIn("error_type=TimeoutError", " ".join(records.output))
+
     async def test_close_releases_the_transport_without_a_network_unsubscribe(self):
         state = dict(held=True, unsubscribed=False)
 

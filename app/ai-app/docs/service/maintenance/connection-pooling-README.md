@@ -123,6 +123,8 @@ An owned Pub/Sub transport keeps a connection borrowed until it closes. Use
 `infra.redis.pubsub.close_pubsub()` from the owner's `finally` block when the
 whole transport is retired. It calls `aclose()` (or legacy `close()`), completing
 cleanup before propagating caller cancellation, including repeated cancellation.
+Asynchronous close has a 10-second deadline with cooperative cancellation;
+a timeout is logged as a close failure and does not establish connection release.
 Closing the transport removes its server subscriptions. A preceding network
 `UNSUBSCRIBE` can fail during an outage and skip close when both operations share
 one `try` block; repeated reconnects then exhaust the finite command pool.
