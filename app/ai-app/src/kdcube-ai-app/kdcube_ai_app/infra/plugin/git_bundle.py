@@ -14,7 +14,7 @@ from typing import Optional, Dict, Iterator, Any, AsyncIterator, Iterable
 import time
 from contextlib import contextmanager, asynccontextmanager
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
-from kdcube_ai_app.infra.plugin.git_bundle_checkout import clone_checkout, configure_checkout, refresh_checkout
+from kdcube_ai_app.infra.plugin.git_bundle_checkout import clone_checkout, configure_checkout, refresh_checkout, source_sparse
 
 from kdcube_ai_app.infra.git.auth import (
     build_git_env as _build_git_env,
@@ -652,25 +652,6 @@ async def _clone_maybe_sparse(
     )
 
 
-def default_clone_depth() -> Optional[int]:
-    """A platform-level default a CALLER may choose to pass as `depth`.
-
-    Exported and never called from inside the clone: a module that reads
-    process state decides for every tenant sharing that process, which is not
-    its decision to make. A caller that wants this reads it once, at the edge,
-    and passes the answer in.
-    """
-    raw = os.environ.get("BUNDLE_GIT_CLONE_DEPTH") or ""
-    if not raw:
-        shallow = os.environ.get("BUNDLE_GIT_SHALLOW", "").lower() in {"1", "true", "yes"}
-        return 50 if shallow else None
-    try:
-        depth = int(raw)
-        return depth if depth > 0 else None
-    except Exception:
-        return None
-
-
 async def _run_git_async(
     args: list[str],
     *,
@@ -784,6 +765,10 @@ def cleanup_old_git_bundles(
         if not p.is_dir():
             continue
         if not p.name.startswith(prefix):
+            continue
+        # A full cache's prefix also precedes its sparse variants. Each
+        # shape owns its retention count and TTL independently.
+        if p.name[len(prefix):].startswith("sparse-"):
             continue
         # Try to parse timestamp suffix: ...__YYYYmmdd-HHMMSS
         parts = p.name.split("__")
@@ -1050,6 +1035,30 @@ async def cleanup_old_git_bundles_async(
         ttl_hours=ttl_hours,
         active_paths=active_paths,
         logger=logger,
+    )
+
+
+async def cleanup_git_bundle_versions_async(
+    *,
+    bundle_id: str,
+    git_url: str,
+    git_ref: Optional[str] = None,
+    git_subdir: Optional[str] = None,
+    sparse: Optional[bool] = None,
+    bundles_root: Optional[pathlib.Path] = None,
+    keep: Optional[int] = None,
+    ttl_hours: Optional[int] = None,
+    active_paths: Optional[Iterable[str]] = None,
+    logger: Optional[AgentLogger] = None,
+) -> int:
+    """Clean versions of the same repository/ref/shape the source selects."""
+    base_dir = bundle_dir_for_git(
+        bundle_id, git_ref, git_url,
+        sparse_subdir=git_subdir if source_sparse(git_subdir, sparse) else None,
+    )
+    return await cleanup_old_git_bundles_async(
+        bundle_id=base_dir, bundles_root=bundles_root, keep=keep,
+        ttl_hours=ttl_hours, active_paths=active_paths, logger=logger,
     )
 
 

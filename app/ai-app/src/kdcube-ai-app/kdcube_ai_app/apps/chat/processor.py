@@ -2543,9 +2543,8 @@ class EnhancedChatRequestProcessor:
                             storage_for_spec,
                         )
                         from kdcube_ai_app.infra.plugin.git_bundle import (
-                            cleanup_old_git_bundles_async,
+                            cleanup_git_bundle_versions_async,
                             resolve_managed_bundles_root,
-                            bundle_dir_for_git,
                         )
                         from kdcube_ai_app.infra.plugin.bundle_refs import get_active_paths
                         from types import SimpleNamespace
@@ -2620,9 +2619,12 @@ class EnhancedChatRequestProcessor:
                                 if not repo:
                                     pass
                                 else:
-                                    base_dir = bundle_dir_for_git(_bid, getattr(entry, "ref", None))
-                                    await cleanup_old_git_bundles_async(
-                                        bundle_id=base_dir,
+                                    await cleanup_git_bundle_versions_async(
+                                        bundle_id=_bid,
+                                        git_url=repo,
+                                        git_ref=getattr(entry, "ref", None),
+                                        git_subdir=getattr(entry, "subdir", None),
+                                        sparse=getattr(entry, "sparse", None),
                                         bundles_root=resolve_managed_bundles_root(),
                                         active_paths=active_paths,
                                     )
