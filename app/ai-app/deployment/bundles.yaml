@@ -3083,13 +3083,15 @@ bundles:
                 #   delegated: true
                 #   scopes: [named_services:use]   # Slack's real claims consent per account, not in scopes
                 # WHOLE-SURFACE SHAPE — one delegated connection to the SAME door
-                # serves ALL namespaces the grant's scopes allow: one consent, one
-                # picker toggle; per-namespace control lives in `scopes`, and
+                # serves every namespace the companion roster declares: one
+                # consent, one picker toggle; per-namespace control lives in the
+                # roster's `namespaces` and their `allowed` operations (Connection
+                # Hub derives each namespace's grants from them), and
                 # `named_services_list` is the runtime source of truth. The
                 # companion `kind: named_service` roster entry binds NO tools —
-                # it declares the consumed namespaces so the system prompt gets
-                # the namespace roster (+ the conversation-recovery block when
-                # `conv` is declared). Trade-offs:
+                # it declares the consumed namespaces and operations, which also
+                # give the system prompt the namespace roster (+ the
+                # conversation-recovery block when `conv` is declared). Trade-offs:
                 # docs/agents/lg-react-named-services-config.md (in the bundle).
                 # Ships with CONV and MEM (read only) — both namespaces are
                 # built-in (served by kdcube-services), so they work on a fresh
