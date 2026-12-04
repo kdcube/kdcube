@@ -183,6 +183,8 @@ export default function App() {
     [activeCanvasName, canvases],
   )
   const activeCanvasRef = useRef(activeCanvas)
+  // Boards deleted in this session: a late live patch event for one must not put it back in the list (W100).
+  const deletedCanvasNamesRef = useRef<Set<string>>(new Set())
   activeCanvasRef.current = activeCanvas
 
   // Boot: resolve runtime config, build the host, load the board.
@@ -236,8 +238,10 @@ export default function App() {
       projection: response.projection,
     })
     if (!event) return
+    const patched = canvasFromPatchEvent(event, activeCanvasRef.current)
+    if (deletedCanvasNamesRef.current.has(patched.name)) return
     setCanvasPatchEvent(event)
-    setCanvases((current) => upsertCanvasDefinition(current, canvasFromPatchEvent(event, activeCanvasRef.current)))
+    setCanvases((current) => upsertCanvasDefinition(current, patched))
   }, [])
 
   useEffect(() => {
@@ -458,6 +462,7 @@ export default function App() {
   // Create a new board: add an empty canvas to local state, switch to it, and
   // make it the active board. It persists server-side on its first pin.
   const onCreateCanvas = useCallback((name: string) => {
+    deletedCanvasNamesRef.current.delete(name)
     setCanvases((current) => upsertCanvasDefinition(current, emptyCanvasDefinition(name)))
     setActiveCanvasName(name)
     if (host) void host.setActiveCanvas(name).catch(() => undefined)
@@ -475,8 +480,14 @@ export default function App() {
   const onDeleteCanvas = useCallback((canvas: CanvasDefinition) => {
     if (!host) return
     const fallback = canvases.find((c) => c.name !== canvas.name)?.name || 'main'
+    // deleteCanvas throws when the store reports ok:false (see requireOperationOk), so a failed delete shows its
+    // error instead of looking done.
     void host.deleteCanvas(canvas.name)
-      .then(() => { setActiveCanvasName(fallback); return host.loadCanvas(fallback) })
+      .then(() => {
+        deletedCanvasNamesRef.current.add(canvas.name)
+        setActiveCanvasName(fallback)
+        return host.loadCanvas(fallback)
+      })
       .then((loaded) => { if (loaded.length) setCanvases(loaded) })
       .catch(failNotice)
   }, [host, canvases, failNotice])

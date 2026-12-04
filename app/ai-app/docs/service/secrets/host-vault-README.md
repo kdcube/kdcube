@@ -558,7 +558,10 @@ settings and the CLI projection use the same list, and `users` is reserved for
 per-user secret folders). OAuth original issuance no longer stores issued
 bearers (2026-10-09), so nothing writes `oauth-refresh-tokens` any more; it stays
 enrolled only so records written before that remain reachable for an
-operator-requested cleanup. The CLI reads default mode from the descriptor.
+operator-requested cleanup. The platform login lane keeps its attempts in Redis
+(W80), so it no longer writes `login-attempts`; that purpose stays enrolled for
+records written before, and for Connection Hub's account connect until it moves
+to the same Redis store. The CLI reads default mode from the descriptor.
 Every fresh token set created at init, start or refresh (`write_env_overlay`)
 carries a temporary scope policy granting exactly
 those namespaces to this run's own proc credentials: `read` for the proc read

@@ -1,36 +1,30 @@
 platform:
   repo: "kdcube-ai-app"
-  ref: "2026.10.25.130"
+  ref: "2026.12.04.0234"
   description: |
-    Platform and kdcube-cli 2026.10.25.130 follow 2026.10.19.2230.
+    Platform and kdcube-cli 2026.12.04.0234 follow 2026.12.03.1314.
 
-    The five platform image requirement files consume the PB package set at
-    2026.10.25.0100 or later, below 2027. The processor and executor require
-    connection-hub, project-board and app-foundation[mcp]. The ingress requires
-    connection-hub and app-foundation; dbdeploy and metric-service require
-    connection-hub. Existing extras and upper bounds are preserved. Installed
-    package versions and immutable image identities are recorded at publication.
+    A git app whose descriptor entry names a subdirectory is fetched sparsely:
+    a shallow fetch of the exact ref (tags and branches at depth one, a bare
+    commit fetched directly where the server allows it) and a checkout of only
+    that path, so loading an app no longer clones its whole repository. An
+    entry can set sparse: false to keep a full checkout with history. Where the
+    server does not support filtered, sparse or direct-commit fetches, the
+    fetch falls back to a full clone. Sparse and full checkouts use separate
+    cache paths, and branch refreshes stay on the branch.
 
-    Connection Hub's MCP surfaces and OAuth refresh enforce the same request
-    policy and entry-bound catalog rows. Refreshed sessions retain their entry
-    resource and read their original-exchange family's selectors before
-    reconnecting. Token exchange explains an original-exchange refusal, and the
-    management CLI can recover consent for an exact secret.
+    Pin Board deletes hold. Deleting a board removes its documents as one
+    subtree; a failed purge reports the reason, and the next save of that name
+    starts fresh. Leftover documents for a board that is not listed are moved
+    aside to a verified orphaned/ copy instead of being continued, and a failed
+    move refuses the save. Manifest updates merge into the existing entry and
+    run under a per-user lock. A board name keeps one board-list entry: reads
+    and writes resolve to the listed key, delete and archive act on every entry
+    with the name, and existing duplicates are folded on the next save.
 
-    The PB set also carries worker service discovery and calls, relay recovery
-    and retention improvements, project Control account policies and bounded
-    saver proofs, multi-profile procedure installation, and command option
-    validation. App Foundation and Connection Hub include A2A building blocks;
-    platform installation and activation of inbound A2A routes are separate.
-
-    Agent Card saves apply project bounds only to governed resources, name
-    refused permissions, and preserve revision links so policy changes can
-    settle after renewal or issuer updates. Delegated MCP gateway tool lists
-    and calls follow each agent Card combined with its linked Control.
-
-    This platform snapshot also includes site catalog convergence and
-    AWS-compatible per-user secret document names. Optional agent and web-search
-    tool requirements retain their existing compatibility ranges.
+    The five platform image requirement files keep consuming the PB package set
+    from the 2026.12.03 family or later, below 2027. Installed package versions
+    and immutable image identities are recorded at publication.
 
 config:
-  version: "2026.10.25.130"
+  version: "2026.12.04.0234"

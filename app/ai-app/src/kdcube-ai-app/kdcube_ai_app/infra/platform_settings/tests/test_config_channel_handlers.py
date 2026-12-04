@@ -104,8 +104,8 @@ async def test_the_existing_listener_carries_the_secrets_channel_on_the_same_con
     assert config_cache.get_secret_cache(MINE) == (False, None)
     assert config_cache.get_secret_cache(OTHER) == (True, "kept")
     assert sections == ["catch_up", "providers"]  # platform settings still dispatch as before
-    assert redis.pubsub_instance.unsubscribed[-1] == (
-        platform_settings_update_channel(tenant=TENANT, project=PROJECT), SECRETS)
+    assert redis.pubsub_instance.closed
+    assert not redis.pubsub_instance.unsubscribed
 
 
 @pytest.mark.asyncio

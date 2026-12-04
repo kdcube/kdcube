@@ -17,6 +17,13 @@ from datetime import datetime
 from typing import Any, Dict, List, Mapping, Optional
 
 import socketio
+
+from kdcube_ai_app.apps.utils.request_trace import (
+    bind_trace,
+    normalize_request_id,
+    request_id_or_new,
+    update_trace,
+)
 from fastapi import HTTPException
 
 from kdcube_ai_app.auth.AuthManager import AuthenticationError
@@ -34,7 +41,7 @@ from kdcube_ai_app.apps.chat.ingress.socketio.live_lease import DataBusSocketLea
 from kdcube_ai_app.apps.chat.sdk.protocol import (
     ServiceCtx, ConversationCtx,
 )
-from kdcube_ai_app.apps.chat.emitters import ChatRelayCommunicator
+from kdcube_ai_app.apps.chat.emitters import ChatRelayCommunicator, exact_live_delivery_listener
 from kdcube_ai_app.apps.chat.ids import new_turn_id
 
 from kdcube_ai_app.apps.chat.ingress.ingress_core import (
@@ -56,6 +63,17 @@ from kdcube_ai_app.infra.service_hub.multimodality import MESSAGE_MAX_BYTES
 from kdcube_ai_app.apps.middleware.token_extract import resolve_socket_auth_tokens
 
 logger = logging.getLogger(__name__)
+
+
+def _socket_event_request_id(args: tuple) -> str:
+    """A Socket.IO event has no HTTP header: take a well-formed ``request_id``
+    from the event payload (a client or a test can set one), else mint one."""
+    first = args[0] if args else None
+    if isinstance(first, dict):
+        supplied = normalize_request_id(first.get("request_id"))
+        if supplied:
+            return supplied
+    return request_id_or_new()
 
 
 def _http_exception_message(exc: HTTPException) -> str:
@@ -86,7 +104,7 @@ async def _reject_anonymous(
     if session.user_type != UserType.ANONYMOUS:
         return
 
-    svc = ServiceCtx(request_id=str(uuid.uuid4()), user=session.user_id or session.fingerprint)
+    svc = ServiceCtx(request_id=request_id_or_new(), user=session.user_id or session.fingerprint)
     conv = ConversationCtx(
         session_id=session.session_id,
         conversation_id=session.session_id,
@@ -133,6 +151,8 @@ class SocketIOChatHandler:
             orchestrator_identity=get_settings().PLATFORM.SERVICE.CB_RELAY_IDENTITY,
         )
         self._listener_started = False
+        self._exact_delivery_stopped = False
+        self._stopping = False
 
         self.sio = self._create_socketio_server()
         self._setup_event_handlers()
@@ -160,7 +180,8 @@ class SocketIOChatHandler:
                 async_mode="asgi",
                 client_manager=mgr,
                 logger=True,
-                engineio_logger=True,
+                # Engine.IO packet logging includes full transient payloads.
+                engineio_logger=False,
                 max_http_buffer_size=max_bytes
             )
             return sio
@@ -182,7 +203,8 @@ class SocketIOChatHandler:
 
         @self.sio.on("chat_message")
         async def _on_chat_message(sid, *args):
-            return await self._handle_chat_message(sid,  *args)
+            with bind_trace(request_id=_socket_event_request_id(args)):
+                return await self._handle_chat_message(sid,  *args)
 
         @self.sio.on("ping")
         async def _on_ping(sid, data):
@@ -190,17 +212,30 @@ class SocketIOChatHandler:
 
         @self.sio.on("conv_status.get")
         async def _on_conv_status_subscribe(sid, data):
-            return await self._handle_conv_status_subscribe(data, sid)
+            with bind_trace(request_id=_socket_event_request_id((data,))):
+                return await self._handle_conv_status_subscribe(data, sid)
 
         attach_data_bus_socketio_handlers(self)
 
     # ---------- Relay (pub/sub -> socket) ----------
 
+    @exact_live_delivery_listener
     async def _on_pubsub_message(self, message: dict):
         """
         Relay events published by workers/processors to connected sockets.
         { event, data, target_sid?, session_id? }
         """
+        if "delivery_binding" in message:
+            if getattr(self, "_exact_delivery_stopped", False):
+                logger.debug("[socketio.relay] exact_delivery_stopped")
+                return
+            from kdcube_ai_app.apps.chat.ingress.socketio.exact_delivery import ExactLiveDeliveryQueue
+
+            queue = getattr(self, "_exact_live_delivery", None)
+            if queue is None:
+                queue = self._exact_live_delivery = ExactLiveDeliveryQueue(self)
+            queue.submit(message)  # No authority await on the shared listener loop.
+            return  # guarded messages never enter the legacy fan-out path
         try:
             event = message.get("event")
             data = message.get("data") or {}
@@ -238,10 +273,11 @@ class SocketIOChatHandler:
         Initialize WS relay. We no longer subscribe to a global channel here.
         Subscriptions are done lazily per-session in _ensure_session_subscription.
         """
-        if self._listener_started or not self.sio:
+        if self._listener_started or getattr(self, "_stopping", False) or not self.sio:
             return
 
         # Nothing to subscribe yet; just mark initialized.
+        self._exact_delivery_stopped = False
         self._listener_started = True
         logger.info("Socket.IO chat handler initialized (dynamic session subscriptions enabled).")
 
@@ -250,9 +286,21 @@ class SocketIOChatHandler:
         WS shutdown hook. We don't stop the shared Redis listener here, because
         SSE may still be using it. Global stop is handled by SSEHub.stop() / app shutdown.
         """
+        # Fence lazy queue creation before the first await and throughout lease
+        # teardown. A concurrent start must not reopen admission during stop.
+        self._stopping = True
+        self._exact_delivery_stopped = True
         self._listener_started = False
-        if getattr(self, "_live_leases", None) is not None:
-            await self._live_leases.stop_all()
+        try:
+            exact = getattr(self, "_exact_live_delivery", None)
+            if exact is not None:
+                await exact.close()
+                self._exact_live_delivery = None
+            if getattr(self, "_live_leases", None) is not None:
+                await self._live_leases.stop_all()
+        finally:
+            self._exact_live_delivery = None
+            self._stopping = False
         logger.info("Socket.IO chat handler stopped")
 
     # ---------- CONNECT with GATING (restored) ----------
@@ -504,6 +552,8 @@ class SocketIOChatHandler:
                     registry=registry, session=live_session, tenant=str(tenant or ""),
                     project=str(project or ""), bundle_id=str(auth.get("bundle_id") or ""),
                 )
+                socket_meta["data_bus_registration_id"] = live_session.registration_id
+                await self.sio.save_session(sid, socket_meta)
 
             await self.sio.emit("session_info", {
                 "session_id": session.session_id,
@@ -565,16 +615,32 @@ class SocketIOChatHandler:
                 await DataBusLiveSessionRegistry(redis).unregister(
                     socket_id=sid, registration_id=registration_id,
                 )
-            except Exception:
+            except Exception as error:
+                from kdcube_ai_app.infra.metrics.pool_stats import redis_pool_stats
+
+                stats = redis_pool_stats(redis) or {}
                 logger.warning(
-                    "Failed to unregister live Data Bus socket sid=%s", sid, exc_info=True
+                    "Failed to unregister live Data Bus socket error_type=%s pool_max=%s in_use=%s available=%s",
+                    type(error).__name__, stats.get("max_connections"),
+                    stats.get("in_use"), stats.get("available"),
                 )
         session_id = self._sid_to_session_id.pop(sid, None)
         if session_id:
             tenant_project = self._sid_to_tenant_project.pop(sid, None) or {}
-            await self._comm.release_session_channel(session_id,
-                                                     tenant=tenant_project.get("tenant"),
-                                                     project=tenant_project.get("project"))
+            try:
+                await self._comm.release_session_channel(
+                    session_id, tenant=tenant_project.get("tenant"),
+                    project=tenant_project.get("project"),
+                )
+            except Exception as error:
+                from kdcube_ai_app.infra.metrics.pool_stats import redis_pool_stats
+
+                stats = redis_pool_stats(redis) or {}
+                logger.warning(
+                    "Socket disconnect relay cleanup failed error_type=%s pool_max=%s in_use=%s available=%s",
+                    type(error).__name__, stats.get("max_connections"),
+                    stats.get("in_use"), stats.get("available"),
+                )
 
 
     # ---------- CHAT MESSAGE with GATING (restored) ----------
@@ -625,6 +691,7 @@ class SocketIOChatHandler:
                 timezone=user_session_data.get("timezone", "unknown"),
                 identity_authority=user_session_data.get("identity_authority") or None,
             )
+            update_trace(user_id=session.user_id, session_id=session.session_id)
 
             # rebuild ctx if we stored it on connect; else fallback
             if ctx_data:
@@ -645,7 +712,7 @@ class SocketIOChatHandler:
             )
             if gw_res.kind != "ok":
                 mapped = map_gateway_error(gw_res)
-                svc = ServiceCtx(request_id=str(uuid.uuid4()), user=session.user_id)
+                svc = ServiceCtx(request_id=request_id_or_new(), user=session.user_id)
                 conv = ConversationCtx(
                     session_id=session.session_id,
                     conversation_id=message_data.get("conversation_id") or session.session_id,
@@ -695,7 +762,7 @@ class SocketIOChatHandler:
                     message_data=message_data,
                 )
             except HTTPException as exc:
-                svc = ServiceCtx(request_id=str(uuid.uuid4()), user=session.user_id)
+                svc = ServiceCtx(request_id=request_id_or_new(), user=session.user_id)
                 conv = ConversationCtx(
                     session_id=session.session_id,
                     conversation_id=str(message_data.get("conversation_id") or "unknown"),
@@ -795,7 +862,7 @@ class SocketIOChatHandler:
         except Exception as e:
             logger.exception("chat_message error: %s", e)
             try:
-                svc = ServiceCtx(request_id=str(uuid.uuid4()))
+                svc = ServiceCtx(request_id=request_id_or_new())
                 conv = ConversationCtx(
                     session_id="unknown",
                     conversation_id="unknown",
@@ -827,6 +894,7 @@ class SocketIOChatHandler:
             timezone=user_session.get("timezone", "Europe/Berlin"),
             identity_authority=user_session.get("identity_authority") or None,
         )
+        update_trace(user_id=session.user_id, session_id=session.session_id)
 
         conv_id = (data or {}).get("conversation_id") or session.session_id
         bundle_id = (data or {}).get("bundle_id")

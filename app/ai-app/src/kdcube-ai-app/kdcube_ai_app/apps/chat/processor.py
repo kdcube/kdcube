@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Dict, Any, Iterable, List
 
+from kdcube_ai_app.apps.utils.request_trace import set_trace
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
 from kdcube_ai_app.apps.chat.external_events import build_conversation_external_event_source
 from kdcube_ai_app.apps.chat.processor_scheduler_backend import (
@@ -26,6 +27,7 @@ from kdcube_ai_app.apps.chat.processor_scheduler_backend import (
 from kdcube_ai_app.apps.chat.sdk.solutions.conversation.ctx_rag import ContextRAGClient
 from kdcube_ai_app.apps.chat.sdk.runtime.comm_ctx import (
     bind_current_request_context,
+    request_trace_fields,
     bind_current_task_activity_touch,
 )
 from kdcube_ai_app.apps.chat.sdk.infra.bundle_operations import (
@@ -43,12 +45,13 @@ from kdcube_ai_app.infra.aws.ecs_container_instance_drain import (
 from kdcube_ai_app.infra.aws.task_protection import build_task_scale_in_protection
 from kdcube_ai_app.infra.metrics.rolling_stats import record_metric
 from kdcube_ai_app.infra.namespaces import REDIS
+from kdcube_ai_app.infra.redis.pubsub import close_pubsub
 from kdcube_ai_app.infra.plugin.git_bundle import (
-    default_clone_depth,
     ensure_git_bundle,
     GitBundleCooldown,
     compute_git_bundle_paths,
     git_bundle_cache_status,
+    cache_reused_line,
     resolve_managed_bundles_root,
 )
 from kdcube_ai_app.storage.storage import create_storage_backend
@@ -287,6 +290,8 @@ async def prefetch_git_bundles(registry: Optional[Any] = None) -> dict[str, str]
         }
     else:
         reg = dict(registry or {})
+    from kdcube_ai_app.infra.plugin.git_bundle_checkout import source_sparse
+
     force_pull = get_settings().PLATFORM.APPLICATIONS.GIT.BUNDLE_GIT_ALWAYS_PULL
 
     for bid, entry in reg.items():
@@ -303,6 +308,7 @@ async def prefetch_git_bundles(registry: Optional[Any] = None) -> dict[str, str]
                     git_url=repo,
                     git_ref=entry.get("ref"),
                     git_subdir=entry.get("subdir"),
+                    sparse=source_sparse(entry.get("subdir"), entry.get("sparse")),
                     bundles_root=resolve_managed_bundles_root(),
                 )
                 path_val = str(paths.bundle_root)
@@ -317,6 +323,7 @@ async def prefetch_git_bundles(registry: Optional[Any] = None) -> dict[str, str]
                     git_ref=entry.get("ref"),
                     git_subdir=entry.get("subdir"),
                     bundles_root=resolve_managed_bundles_root(),
+                    sparse=source_sparse(entry.get("subdir"), entry.get("sparse")),
                 )
                 if cache_status.current:
                     logger.info(
@@ -326,6 +333,8 @@ async def prefetch_git_bundles(registry: Optional[Any] = None) -> dict[str, str]
                         entry.get("subdir") or "",
                         path_val,
                     )
+                    logger.info("%s", cache_reused_line(bundle_id=bid, git_ref=entry.get("ref"),
+                                                        git_subdir=entry.get("subdir"), marker=getattr(cache_status, "marker", None)))
                     continue
             except Exception:
                 logger.exception("[Bundles] Git prefetch cache validation failed: id=%s path=%s", bid, path_val)
@@ -349,11 +358,11 @@ async def prefetch_git_bundles(registry: Optional[Any] = None) -> dict[str, str]
                 bool(force_pull),
             )
             await ensure_git_bundle(
-                depth=default_clone_depth(),
                 bundle_id=bid,
                 git_url=repo,
                 git_ref=entry.get("ref"),
                 git_subdir=entry.get("subdir"),
+                sparse=source_sparse(entry.get("subdir"), entry.get("sparse")),
                 bundles_root=resolve_managed_bundles_root(),
                 atomic=get_settings().PLATFORM.APPLICATIONS.GIT.BUNDLE_GIT_ATOMIC,
             )
@@ -2538,9 +2547,8 @@ class EnhancedChatRequestProcessor:
                             storage_for_spec,
                         )
                         from kdcube_ai_app.infra.plugin.git_bundle import (
-                            cleanup_old_git_bundles_async,
+                            cleanup_git_bundle_versions_async,
                             resolve_managed_bundles_root,
-                            bundle_dir_for_git,
                         )
                         from kdcube_ai_app.infra.plugin.bundle_refs import get_active_paths
                         from types import SimpleNamespace
@@ -2615,9 +2623,12 @@ class EnhancedChatRequestProcessor:
                                 if not repo:
                                     pass
                                 else:
-                                    base_dir = bundle_dir_for_git(_bid, getattr(entry, "ref", None))
-                                    await cleanup_old_git_bundles_async(
-                                        bundle_id=base_dir,
+                                    await cleanup_git_bundle_versions_async(
+                                        bundle_id=_bid,
+                                        git_url=repo,
+                                        git_ref=getattr(entry, "ref", None),
+                                        git_subdir=getattr(entry, "subdir", None),
+                                        sparse=getattr(entry, "sparse", None),
                                         bundles_root=resolve_managed_bundles_root(),
                                         active_paths=active_paths,
                                     )
@@ -2823,8 +2834,7 @@ class EnhancedChatRequestProcessor:
             finally:
                 if pubsub:
                     try:
-                        await pubsub.unsubscribe(update_channel, cleanup_channel, props_update_channel, secrets_update_channel, economics_sync_channel)
-                        await pubsub.close()
+                        await close_pubsub(pubsub)
                     except Exception:
                         pass
 
@@ -2890,9 +2900,14 @@ class EnhancedChatRequestProcessor:
         ephemeral_active_task_registration = False
         ephemeral_task_details = False
 
+        # This method runs as its own asyncio task, so the trace set here
+        # covers every log line of this task's claim, run and release.
+        set_trace(task_id=self._task_logical_id(task_data))
+
         # 1) Normalize payload
         try:
             payload = await self._resolve_queue_item_payload(task_data)
+            set_trace(**request_trace_fields(payload))
         except ExternalEventLaneWakeIgnored as e:
             logger.info("Ignoring external event lane wakeup: %s", e.reason)
             try:

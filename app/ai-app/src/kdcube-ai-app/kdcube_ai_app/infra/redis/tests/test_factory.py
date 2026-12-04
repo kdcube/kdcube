@@ -3,6 +3,24 @@ import pytest
 from kdcube_ai_app.infra.redis import factory as redis_factory
 
 
+def test_generated_names_distinguish_containers_with_the_same_pid(monkeypatch):
+    monkeypatch.setattr(redis_factory.os, "getpid", lambda: 42)
+    monkeypatch.setattr(redis_factory.socket, "gethostname", lambda: "ingress-container")
+    ingress = redis_factory.build_redis_client_name("async")
+    assert ingress == "kdcube:ingress-container:42:async"
+    assert ingress.startswith(redis_factory.redis_client_name_prefix() + ":")
+    monkeypatch.setattr(redis_factory.socket, "gethostname", lambda: "proc-container")
+    assert redis_factory.build_redis_client_name("async") != ingress
+
+
+def test_generated_names_bound_and_sanitize_hostname_without_losing_pool_kind(monkeypatch):
+    monkeypatch.setattr(redis_factory.socket, "gethostname", lambda: "host with spaces/" * 20)
+    name = redis_factory.build_redis_client_name("async_decode")
+    assert len(name) <= 128
+    assert name.endswith(":async_decode")
+    assert " " not in name and "/" not in name
+
+
 class _FakeAsyncRedis:
     def __init__(self, url, **kwargs):
         self.url = url
@@ -20,7 +38,7 @@ def test_factory_creates_shared_standalone_async_client(monkeypatch):
         calls.append((url, kwargs))
         return _FakeAsyncRedis(url, **kwargs)
 
-    monkeypatch.setattr(redis_factory.aioredis, "from_url", _fake_from_url)
+    monkeypatch.setattr(redis_factory, "open_async_redis_client", _fake_from_url)
     factory = redis_factory.RedisClientFactory(default_topology="standalone")
 
     request = factory.request(
@@ -54,7 +72,7 @@ def test_factory_creates_dedicated_clients_without_cache(monkeypatch):
         calls.append((url, kwargs))
         return _FakeAsyncRedis(url, **kwargs)
 
-    monkeypatch.setattr(redis_factory.aioredis, "from_url", _fake_from_url)
+    monkeypatch.setattr(redis_factory, "open_async_redis_client", _fake_from_url)
     factory = redis_factory.RedisClientFactory(default_topology="standalone")
     request = factory.request("redis://localhost:6379/0", runtime="async", shared=False)
 
@@ -81,7 +99,7 @@ def test_factory_uses_max_connections_resolver(monkeypatch):
         calls.append((url, kwargs))
         return _FakeAsyncRedis(url, **kwargs)
 
-    monkeypatch.setattr(redis_factory.aioredis, "from_url", _fake_from_url)
+    monkeypatch.setattr(redis_factory, "open_async_redis_client", _fake_from_url)
     factory = redis_factory.RedisClientFactory(
         default_topology="standalone",
         max_connections_resolver=lambda value: 17 if value is None else value,
@@ -97,7 +115,7 @@ def test_factory_rejects_cluster_until_cluster_impl_is_integrated(monkeypatch):
     def _fake_from_url(_url, **_kwargs):
         raise AssertionError("standalone client constructor must not be called for cluster mode")
 
-    monkeypatch.setattr(redis_factory.aioredis, "from_url", _fake_from_url)
+    monkeypatch.setattr(redis_factory, "open_async_redis_client", _fake_from_url)
     factory = redis_factory.RedisClientFactory(default_topology="cluster")
     request = factory.request("redis://localhost:6379/0", runtime="async")
 
@@ -122,7 +140,7 @@ async def test_factory_close_closes_cached_clients(monkeypatch):
         async_clients.append(client)
         return client
 
-    monkeypatch.setattr(redis_factory.aioredis, "from_url", _fake_async_from_url)
+    monkeypatch.setattr(redis_factory, "open_async_redis_client", _fake_async_from_url)
     factory = redis_factory.RedisClientFactory(default_topology="standalone")
 
     factory.client(factory.request("redis://localhost:6379/0", runtime="async"))

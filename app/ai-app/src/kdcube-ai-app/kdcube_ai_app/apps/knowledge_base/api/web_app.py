@@ -15,6 +15,8 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from dotenv import load_dotenv, find_dotenv
 
+from kdcube_ai_app.apps.middleware.request_trace import RequestTraceMiddleware
+from kdcube_ai_app.apps.utils.request_trace import request_id_or_new
 from kdcube_ai_app.apps.utils.cors import configure_cors
 
 load_dotenv(find_dotenv())
@@ -154,6 +156,11 @@ async def track_kb_search_load(request, call_next):
             logger.debug(f"KB search load decreased to {kb_search_load}")
 
 
+# Outermost (added last): the request trace for every request; see
+# docs/service/observability/request-tracing-README.md.
+app.add_middleware(RequestTraceMiddleware)
+
+
 # ---------------------------------------
 # KB Processing Endpoints
 # ---------------------------------------
@@ -171,7 +178,7 @@ async def process_kb_file_with_socket(request: Request,
     resource_id = resource["id"]
     version = resource["version"]
     tenant_id = get_tenant()
-    req_id = request.headers.get("X-Request-ID", str(uuid.uuid4()))
+    req_id = request_id_or_new()  # validated, bound by RequestTraceMiddleware
 
     processing_mode = data.get("processing_mode", "retrieval_only")
 
@@ -266,7 +273,7 @@ async def process_kb_url_with_socket(request: Request,
     if not resource_id or version is None:
         raise HTTPException(status_code=400, detail="resource_metadata.id and .version are required")
     tenant_id = get_tenant()
-    req_id = request.headers.get("X-Request-ID", str(uuid.uuid4()))
+    req_id = request_id_or_new()  # validated, bound by RequestTraceMiddleware
 
     processing_mode = data.get("processing_mode", "retrieval_only")
     acct = build_envelope_from_session(

@@ -78,6 +78,25 @@ The requirement pass installs the candidate's declared extras and the rest of
 the service environment. Section 2 then selects the exact checkout source for
 test imports.
 
+Candidate tests do not establish that the released dependencies are compatible.
+The SDK's hosted-agent consent adapter requires Connection Hub's
+`connection_hub_grant_url` to accept `account_provider_id` and
+`agent_card_consent`, and `MCPConsentRequired` to preserve the Card review
+marker and action label. Older packages can import successfully and still fail
+the consent and MCP result tests at use time.
+
+Before raising the App Ecosystem compatibility floors, publish and verify the
+coordinated package set through its
+[release gate](https://github.com/elenaviter/app-ecosystem/blob/main/docs/releases.md).
+Then install the service requirements in a fresh environment from PyPI, with no
+App Ecosystem source overlay or preinstalled candidate distributions, and run
+`bash .github/ci/check.sh backend` from the KDCube repository root. Confirm the
+first-party package versions and import paths resolve to that environment's
+installed distributions. A passing candidate-wheel or source-overlay run is
+preparation evidence; the published-package run verifies the requirements floor.
+Keep the directly declared App Ecosystem floors aligned across the service
+requirement files when adopting a coordinated set.
+
 Use the corresponding `requirements-<service>.txt` for another service. Add
 `pytest` and `pytest-asyncio` to a service environment when its requirement
 file does not include test tools.

@@ -131,10 +131,12 @@ Each of these cost a real onboarding:
 
 - `init --build` builds images and STOPS. Nothing runs until `kdcube start`.
 - `kdcube info` clean ≠ bundles built. Only the proc-log scan proves it.
-- pgadmin restart-looping in bundled topology is the known invalid default
-  email (`admin@kdcube.local` — pgadmin rejects the reserved `.local` TLD);
-  fix the one line in `$WORKDIR/config/.env.postgres.setup`. It is an
-  optional DB browser, never a reason to block "done".
+- pgadmin used to restart-loop in bundled topology on the default email
+  (`admin@kdcube.local`: pgadmin rejects the reserved `.local` TLD). Compose
+  now pins `dpage/pgadmin4:9` and sets
+  `PGADMIN_CONFIG_ALLOW_SPECIAL_EMAIL_DOMAINS: "['local']"`, so the default
+  works and existing workdirs need no change. It is an optional DB browser,
+  never a reason to block "done".
 - Repos and runtimes may pre-exist on a dev box. Preflight before cloning
   or initializing; a pre-existing runtime for the same tenant/project means
   `refresh` / `config import`, never `init`.

@@ -140,7 +140,8 @@ def test_apply_uses_a_one_off_container_after_quiescence(tmp_path: Path) -> None
     )
 
     assert result == "applied\n"
-    assert commands[2][4:16] == [
+    assert commands[2][2:4] == ["-p", "all_in_one_kdcube"]
+    assert commands[2][6:18] == [
         "run",
         "--rm",
         "--no-deps",

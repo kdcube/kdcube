@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping
 from uuid import uuid4
 
+from kdcube_ai_app.apps.utils.request_trace import request_id_or_new
 from kdcube_ai_app.apps.chat.sdk.runtime.http_ops import (
     BundleBinaryResponse,
     BundleFileResponse,
@@ -435,7 +436,7 @@ def _target_comm_context(
 ) -> ExternalEventPayload:
     routing = getattr(source, "routing", None)
     return ExternalEventPayload(
-        request=ExternalEventRequest(request_id=str(uuid4())),
+        request=ExternalEventRequest(request_id=request_id_or_new()),
         routing=ExternalEventRouting(
             session_id=str(getattr(routing, "session_id", None) or getattr(session, "session_id", None) or ""),
             bundle_id=bundle_id,
@@ -988,9 +989,14 @@ class BundleOperationCallerNotAllowed(PermissionError):
 
 
 def peer_caller_allowed(endpoint_spec: Any, caller: str) -> bool:
-    """True when the operation declares no peer_callers, or ``caller`` is one of them."""
+    """True when the operation is open to any caller, or ``caller`` is one of its peer callers.
+
+    An operation is peer-only when it lists peer_callers or declares peer_callers_config (W1053); a configured
+    source with no value admits nobody (fail closed). ``endpoint_spec`` is the spec after apply_api_overrides.
+    """
     allowed = tuple(getattr(endpoint_spec, "peer_callers", ()) or ())
-    return not allowed or (bool(caller) and caller in allowed)
+    peer_only = bool(allowed) or bool(getattr(endpoint_spec, "peer_callers_config", None))
+    return not peer_only or (bool(caller) and caller in allowed)
 
 
 def get_current_bundle_mcp_caller() -> BundleMCPCaller | None:

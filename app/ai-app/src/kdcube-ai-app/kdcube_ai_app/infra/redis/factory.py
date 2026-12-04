@@ -13,12 +13,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import os
+import socket
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Dict, Iterable, Optional, Tuple
 
-import redis.asyncio as aioredis
+from kdcube_ai_app.infra.redis.pool import open_async_redis_client
 
 logger = logging.getLogger(__name__)
 
@@ -55,13 +57,14 @@ def _sanitize_client_name(raw: str) -> str:
 
 
 def build_redis_client_name(kind: str) -> str:
-    pid = os.getpid()
-    return _sanitize_client_name(f"kdcube:local:{pid}:{kind}")
+    return _sanitize_client_name(f"{redis_client_name_prefix()}:{kind}")
 
 
 def redis_client_name_prefix() -> str:
-    pid = os.getpid()
-    return _sanitize_client_name(f"kdcube:local:{pid}")
+    # Container PIDs repeat across services. Keep the hostname in the name so
+    # server-side socket counts can be attributed to the owning container.
+    host = _sanitize_client_name(socket.gethostname())[:64] or "local"
+    return f"kdcube:{host}:{os.getpid()}"
 
 
 def safe_redis_url(url: str) -> str:
@@ -157,11 +160,13 @@ class RedisClientFactory:
         *,
         default_topology: RedisTopology | str | None = None,
         max_connections_resolver: Optional[Callable[[Optional[int]], Optional[int]]] = None,
+        pool_wait_timeout_resolver: Optional[Callable[[Optional[float]], float]] = None,
     ) -> None:
         if default_topology is None:
             default_topology = RedisTopology.STANDALONE
         self.default_topology = normalize_redis_topology(default_topology)
         self._max_connections_resolver = max_connections_resolver or (lambda value: value)
+        self._pool_wait_timeout_resolver = pool_wait_timeout_resolver or (lambda value: 5.0 if value is None else value)
         self._shared_async: Dict[Tuple[Any, ...], Any] = {}
 
     def request(
@@ -172,12 +177,17 @@ class RedisClientFactory:
         topology: RedisTopology | str | None = None,
         decode_responses: bool = False,
         max_connections: Optional[int] = None,
+        pool_wait_timeout_sec: Optional[float] = None,
         shared: bool = True,
         client_name_kind: Optional[str] = None,
         client_name: Optional[str] = None,
         **extra_options: Any,
     ) -> RedisClientRequest:
         resolved_max_connections = self._max_connections_resolver(max_connections)
+        wait_timeout = self._pool_wait_timeout_resolver(pool_wait_timeout_sec)
+        if not math.isfinite(wait_timeout) or wait_timeout <= 0:
+            raise RedisFactoryError("Redis pool wait timeout must be positive and finite")
+        extra_options["pool_wait_timeout_sec"] = wait_timeout
         return RedisClientRequest(
             url=url,
             runtime=runtime,
@@ -210,7 +220,7 @@ class RedisClientFactory:
 
     def _open_standalone(self, request: RedisClientRequest) -> Any:
         options = self._client_options(request)
-        client = aioredis.from_url(request.url, **options)
+        client = open_async_redis_client(request.url, **options)
         _set_shared_marker(client, request.shared)
         logger.info(
             "Created %s %s Redis client topology=%s url=%s decode_responses=%s max_connections=%s client_name=%s",

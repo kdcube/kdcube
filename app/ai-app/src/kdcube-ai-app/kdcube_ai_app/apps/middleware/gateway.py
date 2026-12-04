@@ -10,6 +10,7 @@ from fastapi import Request, HTTPException
 from typing import List, Optional, Dict, Iterable
 from pydantic import BaseModel
 
+from kdcube_ai_app.apps.utils.request_trace import request_id_or_new
 from kdcube_ai_app.infra.gateway.gateway import (
     RequestGateway
 )
@@ -511,7 +512,8 @@ class AccountingContextBinder:
                 session_id=getattr(session, "session_id", None),
                 project_id=request.path_params.get("project"),
                 tenant_id=self.get_tenant(),
-                request_id=request.headers.get("X-Request-ID", str(uuid.uuid4())),
+                # The validated id the trace middleware bound, never the raw header.
+                request_id=request_id_or_new(),
                 component=comp,
                 timezone=getattr(session, "timezone", None),
             )

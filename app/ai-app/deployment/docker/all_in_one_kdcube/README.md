@@ -1,3 +1,13 @@
+---
+id: ks:deployment/docker/all_in_one_kdcube/README.md
+title: "All-In-One KDCube For Local Development"
+summary: "Run the local Compose stack and select its generated frontend configuration."
+tags: [deployment, docker, local, frontend]
+keywords: [Docker Compose, authentication modes, frontend configuration, bind mount]
+see_also:
+  - ks:docs/service/cicd/cli-README.md
+  - ks:deployment/devenv/README.md
+---
 # All-in-one KDCube (local dev)
 
 This compose stack runs a full local KDCube environment with **managed local infra + UI + proxy** so you can develop and evaluate bundles quickly.
@@ -54,12 +64,15 @@ You can swap the proxy config by copying the desired file into
 
 4. Frontend config examples live in:
 
-- `frontend/config.json` (simple)
+- `frontend/config.hardcoded.json` (simple and bundle)
 - `frontend/config.cognito.json`
-- `frontend/config.hardcoded.json`
+- `frontend/config.delegated.json`
 
-These are mounted at runtime as `/usr/share/nginx/html/config.json` via
-`PATH_TO_FRONTEND_CONFIG_JSON` in `.env`.
+The CLI renders these templates into `<workdir>/config/frontend.config.<mode>.json`
+and sets `PATH_TO_FRONTEND_CONFIG_JSON` in `.env` to the active generated file.
+That file is mounted at `/usr/share/nginx/html/config.json`. Other mode files are
+retained for existing bind sources and subsequent auth switches. See
+[reconfiguring authentication](../../../docs/service/cicd/cli-README.md#config-apply-auth).
 
 ## UI config source of truth
 

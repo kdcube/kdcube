@@ -532,6 +532,7 @@ async def _maybe_restore_bundle_from_git(
 
     try:
         from kdcube_ai_app.infra.plugin.git_bundle import ensure_git_bundle
+        from kdcube_ai_app.infra.plugin.git_bundle_checkout import source_sparse
         bundle_id = bundle_spec.get("id") if isinstance(bundle_spec, dict) else None
         bundle_dir = runtime_globals.get("BUNDLE_DIR") or bundle_id
         exec_root_env = os.environ.get("EXEC_BUNDLE_ROOT")
@@ -541,6 +542,7 @@ async def _maybe_restore_bundle_from_git(
             git_url=repo,
             git_ref=ref or None,
             git_subdir=subdir or None,
+            sparse=source_sparse(subdir, bundle_spec.get("sparse") if isinstance(bundle_spec, dict) else None),
             bundles_root=bundles_root,
             logger=logger,
         )

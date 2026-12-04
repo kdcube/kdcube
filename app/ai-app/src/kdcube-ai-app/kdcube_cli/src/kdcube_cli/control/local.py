@@ -5,6 +5,7 @@ import webbrowser
 from pathlib import Path
 from typing import Callable, List, Mapping, Optional, Tuple
 
+from kdcube_cli.compose_project import lock_file_for
 from kdcube_cli import installer as installer_mod
 from kdcube_cli.control.errors import (
     AmbiguousApplicationSurfaceError,
@@ -117,11 +118,14 @@ class LocalDeploymentTarget:
         return build_local_context(self.reference, self._resolved_repo_root())
 
     def _lifecycle(self, context: Optional[LocalRuntimeContext] = None) -> LocalLifecycleController:
+        context = context or self._context()
         return LocalLifecycleController(
             self.reference,
-            context or self._context(),
+            context,
             runner=self._runner,
-            lock_file=self._lock_file,
+            # An instance locks itself only; every other runtime shares the host-wide lock (read at use time, so
+            # a workdir that provision has just made an instance gets its own).
+            lock_file=lock_file_for(context.config_dir / ".env", context.workdir, self._lock_file),
             stream_process_output=self._stream_process_output,
         )
 

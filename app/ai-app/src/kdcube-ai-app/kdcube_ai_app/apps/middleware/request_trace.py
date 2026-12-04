@@ -1,0 +1,140 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2025 Elena Viter
+
+# kdcube_ai_app/apps/middleware/request_trace.py
+"""ASGI middleware that starts the request trace for every HTTP request.
+
+For each HTTP request it takes the caller's ``X-Request-ID`` when that value
+is well formed (see ``request_trace.normalize_request_id``), otherwise mints
+a fresh id; binds it as the request trace for everything the request runs,
+so every log line carries it; and returns it to the caller in the
+``X-Request-ID`` response header, so a client, a proxy or a test can quote
+the id and find the request in every service's logs.
+
+It is a plain ASGI middleware (not ``BaseHTTPMiddleware``), so it does not
+buffer streaming responses such as SSE. Install it as the outermost
+middleware so authentication, admission and rejection logs carry the id too.
+
+An unhandled error would otherwise reach Starlette's server error handler,
+which sits outside every user middleware: its 500 response would carry no
+``X-Request-ID`` and its error log no trace. So this middleware handles it
+inside the trace: it runs the application's own exception handler for that
+error (for example ingress's JSON ``{"detail": "Internal Server Error"}``),
+keeping the response contract, and sends that response with the id; without
+a handler it logs the error and sends Starlette's plain 500. When the
+response had already started, it logs and re-raises.
+"""
+from __future__ import annotations
+
+import inspect
+import logging
+from typing import Any, Awaitable, Callable, MutableMapping, Optional
+
+from kdcube_ai_app.apps.utils.request_trace import (
+    REQUEST_ID_HEADER,
+    bind_trace,
+    new_request_id,
+    normalize_request_id,
+)
+
+Scope = MutableMapping[str, Any]
+Message = MutableMapping[str, Any]
+Receive = Callable[[], Awaitable[Message]]
+Send = Callable[[Message], Awaitable[None]]
+ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
+
+_HEADER_KEY = REQUEST_ID_HEADER.lower().encode("latin-1")
+
+logger = logging.getLogger("kdcube.request")
+
+
+def _app_exception_handler(scope: Scope, exc: BaseException) -> Optional[Callable[..., Any]]:
+    """The application's registered handler for ``exc`` (most specific class first)."""
+    handlers = getattr(scope.get("app"), "exception_handlers", None) or {}
+    for cls in type(exc).__mro__:
+        handler = handlers.get(cls)
+        if handler is not None:
+            return handler
+    return None
+
+
+def request_id_from_scope(scope: Scope) -> str:
+    """The well-formed ``X-Request-ID`` of an ASGI scope, or a fresh id."""
+    for key, value in scope.get("headers") or ():
+        if key.lower() == _HEADER_KEY:
+            try:
+                normalized = normalize_request_id(value.decode("latin-1"))
+            except Exception:
+                normalized = None
+            if normalized:
+                return normalized
+            break
+    return new_request_id()
+
+
+class RequestTraceMiddleware:
+    """Bind a request id to every HTTP request and echo it in the response."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        request_id = request_id_from_scope(scope)
+        state = scope.setdefault("state", {})
+        if isinstance(state, dict):
+            state["request_id"] = request_id
+
+        response_started = False
+
+        async def send_with_request_id(message: Message) -> None:
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = True
+                headers = [
+                    (k, v) for k, v in (message.get("headers") or [])
+                    if k.lower() != _HEADER_KEY
+                ]
+                headers.append((_HEADER_KEY, request_id.encode("latin-1")))
+                message["headers"] = headers
+            await send(message)
+
+        with bind_trace(request_id=request_id):
+            try:
+                await self.app(scope, receive, send_with_request_id)
+            except Exception as exc:
+                if response_started:
+                    logger.exception(
+                        "Unhandled error after the response started in %s %s",
+                        scope.get("method", ""),
+                        scope.get("path", ""),
+                    )
+                    raise
+                handler = _app_exception_handler(scope, exc)
+                if handler is not None:
+                    # The application's own contract, in the trace (the
+                    # handler's log lines carry the id too).
+                    from starlette.requests import Request  # noqa: WPS433
+
+                    response = handler(Request(scope, receive), exc)
+                    if inspect.isawaitable(response):
+                        response = await response
+                    await response(scope, receive, send_with_request_id)
+                    return
+                logger.exception(
+                    "Unhandled error in %s %s",
+                    scope.get("method", ""),
+                    scope.get("path", ""),
+                )
+                await send_with_request_id({
+                    "type": "http.response.start",
+                    "status": 500,
+                    "headers": [(b"content-type", b"text/plain; charset=utf-8")],
+                })
+                await send_with_request_id({
+                    "type": "http.response.body",
+                    "body": b"Internal Server Error",
+                })

@@ -70,6 +70,8 @@ from kdcube_ai_app.infra.rendering.shared_browser import close_shared_browser
 
 from kdcube_ai_app.apps.chat.emitters import ChatRelayCommunicator
 
+from kdcube_ai_app.apps.middleware.request_trace import RequestTraceMiddleware
+from kdcube_ai_app.apps.utils.request_trace import update_trace
 from kdcube_ai_app.apps.middleware.gateway import (
     STATE_FLAG,
     STATE_SESSION,
@@ -298,6 +300,9 @@ async def lifespan(app: FastAPI):
                                                 channel="chat.events",
                                                 )
     app.state.pg_pool = await get_pg_pool()
+    from kdcube_ai_app.infra.redis.client import get_health_redis_client
+
+    app.state.redis_health = get_health_redis_client(REDIS_URL)
     from kdcube_ai_app.auth.session_authority_runtime import (
         prepare_configured_session_authority,
     )
@@ -314,7 +319,7 @@ async def lifespan(app: FastAPI):
 
         maybe_install_connection_hub_authentication_surface(
             app.state.gateway_adapter,
-            redis=getattr(app.state, "redis_async", None),
+            redis=app.state.redis_async,
             pg_pool=app.state.pg_pool,
             tenant=settings.TENANT,
             project=settings.PROJECT,
@@ -432,6 +437,7 @@ async def lifespan(app: FastAPI):
                     "async": app.state.redis_async,
                     "async_decode": app.state.redis_async_decode,
                     "sync": app.state.redis_sync,
+                    "health": app.state.redis_health,
                 },
             )
 
@@ -439,7 +445,8 @@ async def lifespan(app: FastAPI):
             service_type="chat",
             service_name="rest",
             port=port,
-            redis_client=redis_async,
+            redis_client=app.state.redis_async,
+            heartbeat_redis_client=app.state.redis_health,
             metadata_provider=_heartbeat_metadata,
         )
         health_checker = service_health_checker(middleware)
@@ -591,6 +598,7 @@ async def gateway_middleware(request: Request, call_next):
         # session = await app.state.gateway_adapter.process_request(request, [])
         session = await app.state.gateway_adapter.process_by_policy(request)
         setattr(request.state, STATE_SESSION, session)
+        update_trace(user_id=session.user_id, session_id=session.session_id)
         setattr(request.state, STATE_USER_TYPE, session.user_type.value)
         setattr(request.state, STATE_FLAG, True)
 
@@ -630,6 +638,12 @@ async def ingress_latency_middleware(request: Request, call_next):
     except Exception:
         pass
     return response
+
+
+# Outermost middleware (added last): binds the request id for everything the
+# request runs, authentication and rejections included, and echoes it in the
+# X-Request-ID response header. See docs/service/observability/request-tracing-README.md.
+app.add_middleware(RequestTraceMiddleware)
 
 # ================================
 # ENDPOINTS
@@ -712,6 +726,9 @@ async def platform_logout(request: Request):
     # route reads, so no per-page URL ever needs registering upstream.
     upstream_logout_url = ""
     return_cookie = None
+    session_clear_cookie = None
+    cookie_domain = ""
+    cookie_same_site = "lax"
     if provider == "bundle":
         try:
             from kdcube_ai_app.auth.bundle.login_lane import (
@@ -724,6 +741,10 @@ async def platform_logout(request: Request):
 
             flow = await platform_login_flow(origin=public_origin(request))
             if flow is not None:
+                # The lane's own session cookie, expired with the attributes it was set with.
+                session_clear_cookie = flow.cookies.clear_session_cookie()
+                cookie_domain = str(getattr(flow.cookies, "domain", "") or "")
+                cookie_same_site = str(getattr(flow.cookies, "same_site", "") or "lax")
                 next_raw = request.query_params.get("next")
                 if not next_raw and "application/x-www-form-urlencoded" in (request.headers.get("content-type") or ""):
                     form = await request.form()
@@ -737,17 +758,27 @@ async def platform_logout(request: Request):
             logger.debug("Upstream logout URL unavailable", exc_info=True)
 
     response = JSONResponse({"ok": True, "invalidated": invalidated, "upstreamLogoutUrl": upstream_logout_url})
-    if return_cookie is not None:
-        from kdcube_ai_app.apps.chat.ingress.platform_session import apply_cookie
+    from kdcube_ai_app.apps.chat.ingress.platform_session import apply_cookie
+    from kdcube_ai_app.auth.cookie_expiry import expire_cookies, request_is_secure
 
+    if return_cookie is not None:
         apply_cookie(response, return_cookie)
-    for name in {
-        auth_cfg.AUTH_TOKEN_COOKIE_NAME,
-        auth_cfg.ID_TOKEN_COOKIE_NAME,
-        auth_cfg.MASQUERADED_TOKEN_COOKIE_NAME,
-    }:
-        if name:
-            response.delete_cookie(name, path="/")
+    if session_clear_cookie is not None:
+        apply_cookie(response, session_clear_cookie)
+    # A bare delete_cookie(name) writes no Secure, and the browser ignores it
+    # for the __Secure- names these cookies carry: sign-out then left a working
+    # session in the browser. Expire them with matching attributes.
+    expire_cookies(
+        response,
+        {
+            auth_cfg.AUTH_TOKEN_COOKIE_NAME,
+            auth_cfg.ID_TOKEN_COOKIE_NAME,
+            auth_cfg.MASQUERADED_TOKEN_COOKIE_NAME,
+        } - ({session_clear_cookie.name} if session_clear_cookie is not None else set()),
+        secure=request_is_secure(request),
+        same_site=cookie_same_site,
+        domain=cookie_domain,
+    )
     return response
 
 # The platform's browser sign-in (server-held session): /api/platform/session/*.

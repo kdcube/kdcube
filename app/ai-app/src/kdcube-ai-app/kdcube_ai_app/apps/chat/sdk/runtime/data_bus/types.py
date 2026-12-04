@@ -106,6 +106,43 @@ class DataBusHandlerSpec:
     idempotency: str = DATA_BUS_IDEMPOTENCY_OPTIONAL
     user_types: tuple[str, ...] = ()
     roles: tuple[str, ...] = ()
+    # How many of this handler's messages one application worker runs at once (opt-in; 1 keeps the serial loop).
+    max_concurrency: int = 1
+
+
+DATA_BUS_MAX_CONCURRENCY_LIMIT = 64
+# The application property that sets its handlers' time limit (the operator: "then lets have the bus timeout
+# configureable per app"); without it DATA_BUS_HANDLER_TIMEOUT_SECONDS applies.
+DATA_BUS_HANDLER_TIMEOUT_PROPERTY = "data_bus.handler_timeout_seconds"
+DATA_BUS_HANDLER_TIMEOUT_LIMIT_SECONDS = 24 * 3600
+
+
+def validate_handler_runtime_values(*, max_concurrency: Any = 1) -> int:
+    """A handler's max_concurrency, checked: an integer from 1 to 64."""
+
+    if isinstance(max_concurrency, bool) or not isinstance(max_concurrency, int):
+        raise ValueError("max_concurrency must be an integer")
+    if not 1 <= max_concurrency <= DATA_BUS_MAX_CONCURRENCY_LIMIT:
+        raise ValueError(f"max_concurrency must be between 1 and {DATA_BUS_MAX_CONCURRENCY_LIMIT}")
+    return max_concurrency
+
+
+def application_handler_timeout(value: Any) -> float | None:
+    """The application's handler timeout from its property: seconds above 0 and at most a day, else None.
+
+    A number or a numeric string (descriptor values arrive as text). None means the platform default applies; the
+    caller logs a value it could not use.
+    """
+
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not 0 < seconds <= DATA_BUS_HANDLER_TIMEOUT_LIMIT_SECONDS:
+        return None
+    return seconds
 
 
 @dataclass(frozen=True)

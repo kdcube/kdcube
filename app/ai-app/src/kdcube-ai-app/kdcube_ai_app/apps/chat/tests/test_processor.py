@@ -2228,3 +2228,30 @@ async def test_quiesce_application_runtime_drains_only_target_bundle() -> None:
     assert stable_task.done() is False
     stable_release.set()
     await asyncio.wait_for(stable_task, timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_prefetch_git_bundles_logs_the_reuse_line_for_a_current_cache(monkeypatch, tmp_path, caplog):
+    """W51: the prefetch skip-current path logs the allow-listed reuse line too."""
+    bundle_root = tmp_path / "bundle-ready"
+    bundle_root.mkdir()
+
+    async def _ensure_git_bundle(**kwargs):
+        raise AssertionError("a current cache must not be materialized again")
+
+    async def _cache_status(**kwargs):
+        del kwargs
+        return SimpleNamespace(current=True, reason="current", marker={"commit": "f391252c592052929bbe15e8451df89b4661ac52"})
+
+    monkeypatch.setattr(processor_mod, "ensure_git_bundle", _ensure_git_bundle)
+    monkeypatch.setattr(processor_mod, "git_bundle_cache_status", _cache_status)
+    caplog.set_level("INFO")
+
+    errors = await processor_mod.prefetch_git_bundles({
+        "hub@1-0": {"repo": "https://example.invalid/eco.git", "ref": "2026.12.03.1136", "path": str(bundle_root)},
+    })
+
+    assert errors == {}
+    assert [r.getMessage() for r in caplog.records if "cache marker reused" in r.getMessage()] == [
+        "[git.bundle] cache marker reused bundle=hub@1-0 ref=2026.12.03.1136 subdir= "
+        "commit=f391252c592052929bbe15e8451df89b4661ac52 cache=reused"]

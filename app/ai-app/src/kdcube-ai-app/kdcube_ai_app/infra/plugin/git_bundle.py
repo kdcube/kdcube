@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import pathlib
@@ -13,6 +14,8 @@ from typing import Optional, Dict, Iterator, Any, AsyncIterator, Iterable
 import time
 from contextlib import contextmanager, asynccontextmanager
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
+from kdcube_ai_app.infra.plugin.git_bundle_checkout import clone_checkout, configure_checkout, refresh_checkout, source_sparse
+from kdcube_ai_app.infra.plugin.git_bundle_process import run_git_process
 
 from kdcube_ai_app.infra.git.auth import (
     build_git_env as _build_git_env,
@@ -26,6 +29,7 @@ from kdcube_ai_app.storage.observed_file_locks import (
     observed_file_lock_async,
 )
 from kdcube_ai_app.storage.observed_redis_locks import observed_redis_lock_async
+from kdcube_ai_app.storage.redis_lease import renew_redis_lease
 
 
 @dataclass
@@ -40,6 +44,16 @@ class GitBundleCacheStatus:
     reason: str
     paths: GitBundlePaths
     marker: Optional[Dict[str, Any]] = None
+
+
+def cache_reused_line(*, bundle_id: Optional[str], git_ref: Optional[str], git_subdir: Optional[str],
+                      marker: Optional[Dict[str, Any]]) -> str:
+    """The log line for an app served from a current cache: the same allow-listed fields as "cache marker
+    written" (bundle, ref, subdir, commit) and nothing else from the marker, so a deployment's log attests every
+    task that reused the shared cache after a restart or a scale-out (``kdcube info --remote``)."""
+    commit = _clean_marker_value((marker or {}).get("commit"))
+    return (f"[git.bundle] cache marker reused bundle={bundle_id} ref={git_ref or 'head'} "
+            f"subdir={git_subdir or ''} commit={commit or 'unknown'} cache=reused")
 
 
 _CACHE_MARKER_FILE = ".kdcube.git-bundle.json"
@@ -363,15 +377,19 @@ async def _async_redis_bundle_lock(*, bundle_id: str, git_ref: Optional[str]) ->
             decode_responses=True,
             client_name_kind="git_bundle_lock",
         )
+        ttl_seconds = _redis_lock_ttl()
         async with observed_redis_lock_async(
             client=client,
             key=key,
             metadata=_redis_lock_metadata(bundle_id, git_ref, token),
-            ttl_seconds=_redis_lock_ttl(),
+            ttl_seconds=ttl_seconds,
             wait_seconds=_redis_lock_wait(),
             on_wait=_log_redis_lock_wait,
-        ):
-            yield
+        ) as value:
+            async with renew_redis_lease(
+                client=client, key=key, value=value, ttl_seconds=ttl_seconds,
+            ):
+                yield
     finally:
         if client is not None:
             try:
@@ -396,15 +414,17 @@ def _bundle_dir_name_for_git(bundle_id: Optional[str], git_url: str, git_ref: Op
     return f"{base}__{_sanitize_ref(ref)}"
 
 
-def bundle_dir_for_git(bundle_id: str, git_ref: Optional[str] = None, git_url: Optional[str] = None) -> str:
+def bundle_dir_for_git(bundle_id: str, git_ref: Optional[str] = None, git_url: Optional[str] = None, *, sparse_subdir: Optional[str] = None) -> str:
     """
     Public helper to compute base directory name for a git bundle.
     If git_url is provided, the repo name is included in the directory.
     """
     bid = (bundle_id or "").strip() or "bundle"
-    if git_url:
-        return _bundle_dir_name_for_git(bid, git_url, git_ref)
-    return _bundle_dir_name(bid, git_ref)
+    base = _bundle_dir_name_for_git(bid, git_url, git_ref) if git_url else _bundle_dir_name(bid, git_ref)
+    if sparse_subdir:
+        digest = hashlib.sha256(str(sparse_subdir).strip().encode("utf-8")).hexdigest()[:12]
+        base += f"__sparse-{digest}"
+    return base
 
 
 def compute_git_bundle_paths(
@@ -414,10 +434,12 @@ def compute_git_bundle_paths(
     git_ref: Optional[str] = None,
     git_subdir: Optional[str] = None,
     bundles_root: Optional[pathlib.Path] = None,
+    sparse: bool = False,
 ) -> GitBundlePaths:
     root = bundles_root or resolve_managed_bundles_root()
     bid = (bundle_id or "").strip()
-    folder = _bundle_dir_name_for_git(bid or None, git_url, git_ref)
+    folder = bundle_dir_for_git(bid or _repo_name_from_url(git_url), git_ref, git_url,
+                                sparse_subdir=git_subdir if sparse else None)
     repo_root = (root / folder).resolve()
     if git_subdir:
         bundle_root = (repo_root / git_subdir).resolve()
@@ -478,6 +500,7 @@ def _write_cache_marker(
     git_ref: Optional[str],
     git_subdir: Optional[str],
     commit: Optional[str],
+    sparse: Optional[bool] = None,
 ) -> None:
     marker = _expected_cache_marker(
         bundle_id=bundle_id,
@@ -487,6 +510,8 @@ def _write_cache_marker(
         git_subdir=git_subdir,
         commit=commit,
     )
+    if sparse is not None:
+        marker["requested_sparse"] = sparse
     marker_file = _marker_path(repo_root)
     marker_file.parent.mkdir(parents=True, exist_ok=True)
     tmp = marker_file.with_name(f".{marker_file.name}.tmp.{os.getpid()}.{time.time_ns()}")
@@ -522,6 +547,7 @@ async def git_bundle_cache_status(
     git_ref: Optional[str] = None,
     git_subdir: Optional[str] = None,
     bundles_root: Optional[pathlib.Path] = None,
+    sparse: Optional[bool] = None,
 ) -> GitBundleCacheStatus:
     bid = (bundle_id or "").strip() or _repo_name_from_url(git_url)
     normalized_git_url = await normalize_git_remote_url(git_url)
@@ -531,6 +557,7 @@ async def git_bundle_cache_status(
         git_ref=git_ref,
         git_subdir=git_subdir,
         bundles_root=bundles_root,
+        sparse=bool(sparse),
     )
     if not paths.repo_root.exists():
         return GitBundleCacheStatus(False, "repo_missing", paths)
@@ -553,6 +580,9 @@ async def git_bundle_cache_status(
     )
     if mismatch:
         return GitBundleCacheStatus(False, mismatch, paths, marker=marker)
+
+    if sparse is not None and marker.get("requested_sparse") is not sparse:
+        return GitBundleCacheStatus(False, "sparse_policy_mismatch", paths, marker=marker)
 
     marker_commit = _clean_marker_value(marker.get("commit"))
     if not marker_commit:
@@ -579,6 +609,7 @@ async def invalidate_git_bundle_cache(
     git_subdir: Optional[str] = None,
     bundles_root: Optional[pathlib.Path] = None,
     logger: Optional[AgentLogger] = None,
+    sparse: bool = False,
 ) -> bool:
     """Make the next ``ensure_git_bundle`` converge with the remote.
 
@@ -611,6 +642,7 @@ async def invalidate_git_bundle_cache(
                 git_ref=git_ref,
                 git_subdir=git_subdir,
                 bundles_root=root,
+                sparse=bool(sparse),
             )
             marker_file = _marker_path(paths.repo_root)
             if not marker_file.exists():
@@ -626,74 +658,14 @@ async def invalidate_git_bundle_cache(
 
 
 async def _clone_maybe_sparse(
-    *,
-    git_url: str,
-    dest: pathlib.Path,
-    git_subdir: Optional[str],
-    depth: Optional[int],
-    logger: Any,
-    env: Optional[Dict[str, str]],
-    sparse: bool = False,
+    *, git_url: str, dest: pathlib.Path, git_subdir: Optional[str],
+    depth: Optional[int], logger: Any, env: Optional[Dict[str, str]],
+    sparse: bool = False, git_ref: Optional[str] = None,
 ) -> None:
-    """Clone, sparse when the CALLER asks and it applies, PLAIN when it does not.
-
-    `sparse` is a parameter and never an environment read. This process is
-    shared: an env var would set one value for every tenant and every bundle
-    materializing in it, so a choice belonging to one store would silently
-    become everyone's. A source's shape is a property of that source, passed by
-    whoever knows it.
-
-    A partial clone needs the server to support `--filter`, and a sparse
-    checkout needs a git new enough for `sparse-checkout`. Neither is worth a
-    failed bundle load: if either step fails the directory is removed and the
-    ordinary clone runs, because a bundle that starts and uses more disk beats
-    a bundle that does not start.
-    """
-    base = ["git", "clone"]
-    if depth:
-        base += ["--depth", str(depth)]
-    if bool(sparse) and str(git_subdir or "").strip():
-        subdir = str(git_subdir).strip().strip("/")
-        try:
-            await _run_git_async(
-                base + ["--filter=blob:none", "--sparse", git_url, str(dest)],
-                logger=logger, env=env,
-            )
-            await _run_git_async(
-                ["git", "-C", str(dest), "sparse-checkout", "set", subdir],
-                logger=logger, env=env,
-            )
-            logger.log(
-                f"[git.bundle] sparse clone: {git_url} -> {dest} (subdir={subdir})",
-                level="INFO",
-            )
-            return
-        except Exception as exc:
-            logger.log(
-                f"[git.bundle] sparse clone unavailable ({exc}); cloning in full",
-                level="WARNING",
-            )
-            shutil.rmtree(dest, ignore_errors=True)
-    await _run_git_async(base + [git_url, str(dest)], logger=logger, env=env)
-
-
-def default_clone_depth() -> Optional[int]:
-    """A platform-level default a CALLER may choose to pass as `depth`.
-
-    Exported and never called from inside the clone: a module that reads
-    process state decides for every tenant sharing that process, which is not
-    its decision to make. A caller that wants this reads it once, at the edge,
-    and passes the answer in.
-    """
-    raw = os.environ.get("BUNDLE_GIT_CLONE_DEPTH") or ""
-    if not raw:
-        shallow = os.environ.get("BUNDLE_GIT_SHALLOW", "").lower() in {"1", "true", "yes"}
-        return 50 if shallow else None
-    try:
-        depth = int(raw)
-        return depth if depth > 0 else None
-    except Exception:
-        return None
+    await clone_checkout(
+        git_url=git_url, dest=dest, git_subdir=git_subdir, git_ref=git_ref,
+        depth=depth, sparse=sparse, run=_run_git_async, env=env, logger=logger,
+    )
 
 
 async def _run_git_async(
@@ -701,30 +673,19 @@ async def _run_git_async(
     *,
     logger: Optional[AgentLogger] = None,
     env: Optional[Dict[str, str]] = None,
-) -> None:
+) -> subprocess.CompletedProcess[str]:
     log = logger or AgentLogger("git.bundle")
     timeout = _git_command_timeout()
-    proc = await asyncio.create_subprocess_exec(
-        *args,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=env,
-    )
     try:
-        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except asyncio.TimeoutError as e:
-        try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
-        await proc.wait()
+        proc = await run_git_process(args, env=env, timeout=timeout)
+    except TimeoutError:
         log.log(
             f"[git.bundle] command timed out after {timeout}s: {' '.join(args)}",
             level="ERROR",
         )
-        raise TimeoutError(f"git command timed out after {timeout}s: {' '.join(args)}") from e
-    stdout = stdout_b.decode("utf-8", errors="replace").strip() if stdout_b else ""
-    stderr = stderr_b.decode("utf-8", errors="replace").strip() if stderr_b else ""
+        raise
+    stdout = proc.stdout.strip()
+    stderr = proc.stderr.strip()
     if proc.returncode != 0:
         msg = stderr or stdout or f"exit {proc.returncode}"
         log.log(f"[git.bundle] command failed: {' '.join(args)} :: {msg}", level="ERROR")
@@ -733,6 +694,7 @@ async def _run_git_async(
         log.log(stdout, level="INFO")
     if stderr:
         log.log(stderr, level="WARNING")
+    return subprocess.CompletedProcess(args, proc.returncode, stdout=stdout, stderr=stderr)
 
 
 async def _run_git_capture_async(
@@ -741,24 +703,8 @@ async def _run_git_capture_async(
     env: Optional[Dict[str, str]] = None,
     check: bool = True,
 ) -> subprocess.CompletedProcess:
-    timeout = _git_command_timeout()
-    proc = await asyncio.create_subprocess_exec(
-        *args,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=env,
-    )
-    try:
-        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except asyncio.TimeoutError as e:
-        try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
-        await proc.wait()
-        raise TimeoutError(f"git command timed out after {timeout}s: {' '.join(args)}") from e
-    stdout = stdout_b.decode("utf-8", errors="replace") if stdout_b else ""
-    stderr = stderr_b.decode("utf-8", errors="replace") if stderr_b else ""
+    proc = await run_git_process(args, env=env, timeout=_git_command_timeout())
+    stdout, stderr = proc.stdout, proc.stderr
     if check and proc.returncode != 0:
         raise subprocess.CalledProcessError(proc.returncode or 1, args, output=stdout, stderr=stderr)
     return subprocess.CompletedProcess(args, proc.returncode or 0, stdout=stdout, stderr=stderr)
@@ -790,7 +736,7 @@ def cleanup_old_git_bundles(
     Remove old atomic bundle dirs. Returns number removed.
     """
     log = logger or AgentLogger("git.bundle")
-    root = bundles_root or resolve_managed_bundles_root()
+    root = (bundles_root or resolve_managed_bundles_root()).resolve()
     keep = keep if keep is not None else get_settings().PLATFORM.APPLICATIONS.GIT.BUNDLE_GIT_KEEP
     ttl_hours = ttl_hours if ttl_hours is not None else get_settings().PLATFORM.APPLICATIONS.GIT.BUNDLE_GIT_TTL_HOURS
     prefix = f"{bundle_id}__"
@@ -808,6 +754,10 @@ def cleanup_old_git_bundles(
         if not p.is_dir():
             continue
         if not p.name.startswith(prefix):
+            continue
+        # A full cache's prefix also precedes its sparse variants. Each
+        # shape owns its retention count and TTL independently.
+        if p.name[len(prefix):].startswith("sparse-"):
             continue
         # Try to parse timestamp suffix: ...__YYYYmmdd-HHMMSS
         parts = p.name.split("__")
@@ -884,6 +834,9 @@ async def ensure_git_bundle(
     waits do not block the event loop.
     """
     log = logger or AgentLogger("git.bundle")
+    sparse = bool(sparse and git_subdir)
+    if depth is None and sparse and git_subdir:
+        depth = 1
     bundle_id = (bundle_id or "").strip() or _repo_name_from_url(git_url)
     normalized_git_url = await normalize_git_remote_url(git_url)
     if normalized_git_url != git_url:
@@ -902,11 +855,13 @@ async def ensure_git_bundle(
                     git_ref=git_ref,
                     git_subdir=git_subdir,
                     bundles_root=root,
+                    sparse=sparse,
                 )
                 repo_root = paths.repo_root
                 repo_root.parent.mkdir(parents=True, exist_ok=True)
                 env = await _build_git_env()
 
+                fetched_requested_ref = False
                 git_dir = repo_root / ".git"
                 if git_dir.exists() and not force_pull:
                     status = await git_bundle_cache_status(
@@ -915,9 +870,12 @@ async def ensure_git_bundle(
                         git_ref=git_ref,
                         git_subdir=git_subdir,
                         bundles_root=root,
+                        sparse=sparse,
                     )
                     if status.current:
                         _clear_fail(fail_key)
+                        log.log(cache_reused_line(bundle_id=bundle_id, git_ref=git_ref, git_subdir=git_subdir,
+                                                  marker=status.marker), level="INFO")
                         return paths
                     log.log(
                         f"[git.bundle] existing cache is not current for {bundle_id}: "
@@ -930,7 +888,7 @@ async def ensure_git_bundle(
                         log.log(f"[git.bundle] cloning {git_url} -> {tmp_root}", level="INFO")
                         await _clone_maybe_sparse(
                             git_url=git_url, dest=tmp_root, git_subdir=git_subdir,
-                            depth=depth, logger=log, env=env, sparse=sparse,
+                            depth=depth, logger=log, env=env, sparse=sparse, git_ref=git_ref,
                         )
                         try:
                             tmp_root.rename(repo_root)
@@ -942,12 +900,13 @@ async def ensure_git_bundle(
                                 git_ref=git_ref,
                                 git_subdir=git_subdir,
                                 bundles_root=repo_root.parent,
+                                sparse=sparse,
                             )
                     else:
                         log.log(f"[git.bundle] cloning {git_url} -> {repo_root}", level="INFO")
                         await _clone_maybe_sparse(
                             git_url=git_url, dest=repo_root, git_subdir=git_subdir,
-                            depth=depth, logger=log, env=env, sparse=sparse,
+                            depth=depth, logger=log, env=env, sparse=sparse, git_ref=git_ref,
                         )
                 else:
                     try:
@@ -969,20 +928,34 @@ async def ensure_git_bundle(
                     except Exception:
                         pass
                     log.log(f"[git.bundle] fetching updates in {repo_root}", level="INFO")
-                    fetch_args = ["git", "-C", str(repo_root), "fetch", "--all", "--tags", "--prune", "--force"]
-                    if depth:
-                        fetch_args += ["--depth", str(depth)]
-                    await _run_git_async(fetch_args, logger=log, env=env)
+                    try:
+                        await configure_checkout(repo=repo_root, subdir=git_subdir, sparse=sparse,
+                                                 run=_run_git_async, env=env, logger=log)
+                    except Exception:
+                        log.log("[git.bundle] sparse checkout unavailable; restoring full checkout", level="WARNING")
+                        await configure_checkout(repo=repo_root, subdir=None, sparse=False,
+                                                 run=_run_git_async, env=env, logger=log)
+                    fetched_requested_ref = await refresh_checkout(
+                        repo=repo_root, git_ref=git_ref, depth=depth,
+                        run=_run_git_async, env=env, logger=log,
+                    )
 
                 if git_ref:
+                    # Keep a branch checkout attached for Git-store callers;
+                    # tags and bare commits use the explicitly fetched commit.
+                    checkout_target = "FETCH_HEAD" if fetched_requested_ref else git_ref
+                    if fetched_requested_ref:
+                        active_branch = await _current_branch_name_async(repo_root, env=env)
+                        if active_branch == git_ref:
+                            checkout_target = git_ref
                     log.log(f"[git.bundle] checkout {git_ref}", level="INFO")
                     try:
-                        await _run_git_async(["git", "-C", str(repo_root), "checkout", "--force", git_ref], logger=log, env=env)
+                        await _run_git_async(["git", "-C", str(repo_root), "checkout", "--force", checkout_target], logger=log, env=env)
                     except Exception:
                         if depth:
                             try:
                                 await _run_git_async(["git", "-C", str(repo_root), "fetch", "--unshallow"], logger=log, env=env)
-                                await _run_git_async(["git", "-C", str(repo_root), "checkout", "--force", git_ref], logger=log, env=env)
+                                await _run_git_async(["git", "-C", str(repo_root), "checkout", "--force", checkout_target], logger=log, env=env)
                             except Exception:
                                 raise
                         else:
@@ -1019,6 +992,7 @@ async def ensure_git_bundle(
                     git_ref=git_ref,
                     git_subdir=git_subdir,
                     commit=commit,
+                    sparse=sparse,
                 )
                 log.log(
                     f"[git.bundle] cache marker written bundle={bundle_id} ref={git_ref or 'head'} "
@@ -1052,6 +1026,30 @@ async def cleanup_old_git_bundles_async(
         ttl_hours=ttl_hours,
         active_paths=active_paths,
         logger=logger,
+    )
+
+
+async def cleanup_git_bundle_versions_async(
+    *,
+    bundle_id: str,
+    git_url: str,
+    git_ref: Optional[str] = None,
+    git_subdir: Optional[str] = None,
+    sparse: Optional[bool] = None,
+    bundles_root: Optional[pathlib.Path] = None,
+    keep: Optional[int] = None,
+    ttl_hours: Optional[int] = None,
+    active_paths: Optional[Iterable[str]] = None,
+    logger: Optional[AgentLogger] = None,
+) -> int:
+    """Clean versions of the same repository/ref/shape the source selects."""
+    base_dir = bundle_dir_for_git(
+        bundle_id, git_ref, git_url,
+        sparse_subdir=git_subdir if source_sparse(git_subdir, sparse) else None,
+    )
+    return await cleanup_old_git_bundles_async(
+        bundle_id=base_dir, bundles_root=bundles_root, keep=keep,
+        ttl_hours=ttl_hours, active_paths=active_paths, logger=logger,
     )
 
 

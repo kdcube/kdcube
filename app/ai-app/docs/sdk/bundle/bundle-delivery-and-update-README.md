@@ -121,7 +121,17 @@ Relevant controls include:
 
 - mounted `bundles.yaml` authority
 - `BUNDLES_FORCE_ENV_ON_STARTUP`
-- git bundle resolution env vars
+- Git source properties (`repo`, `ref`, `subdir`, and the `sparse` opt-out)
+
+Git app fetching uses shallow named refs and sparse subdirectory checkouts;
+[Git checkout scope](../../configuration/bundles-descriptor-README.md#git-checkout-scope)
+owns the source policy, compatibility fallback and cache transition.
+
+`BUNDLE_GIT_CLONE_DEPTH` and `BUNDLE_GIT_SHALLOW` are retired. Git checkout
+policy comes from the source descriptor: a subdirectory defaults to shallow
+sparse fetching, and `sparse: false` selects the complete repository and
+ordinary history. Remove these retired variables from deployment configuration;
+they have no effect. The former `default_clone_depth()` helper is removed.
 
 Those are deployment controls. They are not bundle authoring APIs.
 

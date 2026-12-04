@@ -505,7 +505,8 @@ def test_local_start_activates_proxy_login_for_delegated_auth(tmp_path):
     target.start()
 
     up_command = next(call["command"] for call in runner.calls if "up" in call["command"])
-    assert ("--profile", "proxylogin") == up_command[4:6]
+    assert ("-p", "all_in_one_kdcube") == up_command[2:4]
+    assert ("--profile", "proxylogin") == up_command[6:8]
 
 
 def test_local_start_removes_proxy_login_after_it_is_disabled(tmp_path):
@@ -870,6 +871,18 @@ def test_cli_start_and_stop_adapters_use_public_local_target(monkeypatch, tmp_pa
     assert isinstance(calls[3][1], LocalStopRequest)
     assert calls[3][1].remove_volumes is True
     assert maintenance_phases == ["before", "after"]
+
+    # `kdcube start --build --no-docker-maintenance` (what provision runs) skips the maintenance entirely.
+    maintenance_phases.clear()
+    cli_mod.start_compose_stack(
+        console,
+        repo_root=tmp_path / "repo",
+        workdir=tmp_path / "runtime",
+        build=True,
+        docker_maintenance=False,
+    )
+    assert maintenance_phases == []
+    receipt_calls.pop()
     assert receipt_calls == [
         {
             "workdir": tmp_path / "runtime",
@@ -888,3 +901,52 @@ def test_cli_start_and_stop_adapters_use_public_local_target(monkeypatch, tmp_pa
     assert "Docker compose stopped." in output
     assert f"Workdir: {tmp_path / 'runtime'}" in output
     assert "Host data under the workdir was preserved." not in output
+
+
+def test_a_legacy_start_records_its_current_compose_project_and_keeps_the_host_lock(tmp_path):
+    """An existing runtime keeps the project Compose already gave it (so its containers keep
+    their names), now recorded and passed explicitly; it still takes the host-wide lock."""
+    repo, workdir = _make_runtime(tmp_path)
+    env_file = workdir / "config" / ".env"
+    meta = workdir / "config" / "install-meta.json"
+    host_lock = tmp_path / "home" / "cli-lock.json"
+    runner = FakeRunner()
+    target = LocalDeploymentTarget(DeploymentTargetRef.local(workdir), repo_root=repo, runner=runner,
+                                   lock_file=host_lock)
+    # A runtime that has run before (start fills in what it needs once), and has no recorded project: the
+    # state of every runtime before this change.
+    target.start()
+    meta.write_text(json.dumps({"install_mode": "upstream"}))
+    env_before = env_file.read_bytes()
+    runner.calls.clear()
+
+    target.start()
+
+    # config/.env stays byte-identical: postgres-db, redis and kdcube-secrets load it whole, so a new line there
+    # would recreate their containers on the first start after the upgrade (live proof on a legacy runtime).
+    assert env_file.read_bytes() == env_before
+    assert json.loads(meta.read_text())["compose_project"] == "all_in_one_kdcube"
+    compose_calls = [call["command"] for call in runner.calls if call["command"][:2] == ("docker", "compose")]
+    assert compose_calls and all(command[2:4] == ("-p", "all_in_one_kdcube") for command in compose_calls)
+    assert json.loads(host_lock.read_text())["compose_project"] == "all_in_one_kdcube"
+
+
+def test_an_instance_starts_under_its_own_project_and_takes_its_own_lock(tmp_path):
+    repo, workdir = _make_runtime(tmp_path)
+    instance_root = tmp_path / "instances" / "trial-a"
+    instance_workdir = instance_root / workdir.name
+    instance_root.mkdir(parents=True)
+    workdir.rename(instance_workdir)
+    env_file = instance_workdir / "config" / ".env"
+    env_file.write_text(env_file.read_text() + "KDCUBE_INSTANCE=trial-a\nKDCUBE_COMPOSE_PROJECT=kdcube-trial-a\n")
+    host_lock = tmp_path / "home" / "cli-lock.json"
+    runner = FakeRunner()
+    target = LocalDeploymentTarget(DeploymentTargetRef.local(instance_workdir), repo_root=repo, runner=runner,
+                                   lock_file=host_lock)
+
+    target.start()
+
+    compose_calls = [call["command"] for call in runner.calls if call["command"][:2] == ("docker", "compose")]
+    assert compose_calls and all(command[2:4] == ("-p", "kdcube-trial-a") for command in compose_calls)
+    assert not host_lock.exists(), "an instance never takes the host-wide lock"
+    assert json.loads((instance_root / "cli-lock.json").read_text())["compose_project"] == "kdcube-trial-a"

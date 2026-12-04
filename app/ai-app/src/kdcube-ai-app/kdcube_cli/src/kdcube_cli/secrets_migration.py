@@ -13,6 +13,8 @@ from typing import Protocol
 
 import yaml
 
+from kdcube_cli.compose_project import compose_command
+
 
 class HostVaultStageError(RuntimeError):
     pass
@@ -207,10 +209,7 @@ class ComposeHostVaultDestination:
         self._transient_attempts = max(1, int(transient_attempts))
         self._transient_delay = max(0.0, float(transient_delay_seconds))
         self._base_command = [
-            "docker",
-            "compose",
-            "--env-file",
-            str(env_file),
+            *compose_command(env_file),
             "exec",
             "-T",
             "kdcube-secrets",
