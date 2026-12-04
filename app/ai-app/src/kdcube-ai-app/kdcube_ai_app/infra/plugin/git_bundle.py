@@ -46,6 +46,16 @@ class GitBundleCacheStatus:
     marker: Optional[Dict[str, Any]] = None
 
 
+def cache_reused_line(*, bundle_id: Optional[str], git_ref: Optional[str], git_subdir: Optional[str],
+                      marker: Optional[Dict[str, Any]]) -> str:
+    """The log line for an app served from a current cache: the same allow-listed fields as "cache marker
+    written" (bundle, ref, subdir, commit) and nothing else from the marker, so a deployment's log attests every
+    task that reused the shared cache after a restart or a scale-out (``kdcube info --remote``)."""
+    commit = _clean_marker_value((marker or {}).get("commit"))
+    return (f"[git.bundle] cache marker reused bundle={bundle_id} ref={git_ref or 'head'} "
+            f"subdir={git_subdir or ''} commit={commit or 'unknown'} cache=reused")
+
+
 _CACHE_MARKER_FILE = ".kdcube.git-bundle.json"
 _CACHE_MARKER_SCHEMA = 1
 
@@ -864,6 +874,8 @@ async def ensure_git_bundle(
                     )
                     if status.current:
                         _clear_fail(fail_key)
+                        log.log(cache_reused_line(bundle_id=bundle_id, git_ref=git_ref, git_subdir=git_subdir,
+                                                  marker=status.marker), level="INFO")
                         return paths
                     log.log(
                         f"[git.bundle] existing cache is not current for {bundle_id}: "
