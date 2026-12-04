@@ -39,7 +39,7 @@ class FakeAws:
     """Answers the aws CLI calls the receipt makes; records every command."""
 
     def __init__(self, *, proc_tag=REF, ingress_tag=REF, deployments=1, running=1, events=None, fail=None,
-                 started=STARTED):
+                 started=STARTED, proc_tasks=1):
         self.calls = []
         self.proc_tag, self.ingress_tag = proc_tag, ingress_tag
         self.deployments, self.running = deployments, running
@@ -49,6 +49,7 @@ class FakeAws:
         ]
         self.fail = fail
         self.started = started
+        self.proc_tasks = proc_tasks
 
     def __call__(self, command):
         self.calls.append(list(command))
@@ -65,13 +66,15 @@ class FakeAws:
                 for name in ("chat-proc", "chat-ingress")]})
         if verb == "ecs list-tasks":
             name = command[command.index("--service-name") + 1]
-            return _ok({"taskArns": [f"arn:aws:ecs:eu-west-1:1:task/c/{name}-task1"]})
+            count = self.proc_tasks if name == "chat-proc" else 1
+            return _ok({"taskArns": [f"arn:aws:ecs:eu-west-1:1:task/c/{name}-task{i}" for i in range(1, count + 1)]})
         if verb == "ecs describe-tasks":
-            task = command[command.index("--tasks") + 1]
-            if "chat-proc" in task:
+            tasks = command[command.index("--tasks") + 1:command.index("--region")]
+            if "chat-proc" in tasks[0]:
                 return _ok({"tasks": [{"taskArn": task, "startedAt": self.started, "taskDefinitionArn": "td/chat-proc:8",
                                        "containers": [_container("chat-proc", f"kdcube-chat-proc:{self.proc_tag}"),
-                                                      _container("sidecar", "datadog/agent:7")]}]})
+                                                      _container("sidecar", "datadog/agent:7")]} for task in tasks]})
+            task = tasks[0]
             return _ok({"tasks": [{"taskArn": task, "startedAt": STARTED, "taskDefinitionArn": "td/chat-ingress:8",
                                    "containers": [_container("chat-ingress",
                                                              f"kdcube-chat-ingress:{self.ingress_tag}")]}]})
@@ -174,7 +177,7 @@ def test_an_app_without_a_marker_since_the_task_start_is_unknown_and_fails(tmp_p
     receipt, code = _receipt(_descriptors(tmp_path), FakeAws(events=events))
     hub = next(a for a in receipt["running"]["apps"] if a["id"] == "hub@1-0")
     assert hub["attestation"] == "UNKNOWN" and hub["reason"].startswith("no_marker_since_task_start")
-    assert "shared app cache" in hub["reason"]
+    assert "shared app cache" in hub["reason"] and "chat-proc-task1 (started 2026-12-04T08:30:00Z)" in hub["reason"]
     assert code == 1
 
 
@@ -259,7 +262,7 @@ def test_the_log_scan_is_bounded_by_time_and_count(tmp_path):
     start = int(scan[scan.index("--start-time") + 1])
     assert start == int(NOW.timestamp() * 1000) - 10 * 60_000  # the window, later than the task's start
     assert scan[scan.index("--max-items") + 1] == "50"
-    assert scan[scan.index("--filter-pattern") + 1] == '"cache marker written"'
+    assert scan[scan.index("--filter-pattern") + 1] == '"cache marker"'
     assert scan[scan.index("--log-stream-names") + 1] == "ecs/chat-proc/chat-proc-task1"
 
 
@@ -290,3 +293,52 @@ def test_missing_descriptors_are_refused(tmp_path):
     with pytest.raises(rr.RemoteReadError) as exc:
         _receipt(tmp_path / "absent", FakeAws())
     assert exc.value.code == "descriptors_not_found"
+
+
+def _two(task, bundle="board@1-0", ref="2026.12.04.0302", second=1):
+    return _event(bundle, ref, "b88847b028da0e69a742f9009a7879bf96d9de0f", second, task=task)
+
+
+def test_an_app_proven_on_one_task_but_not_the_other_is_unknown_partial_evidence(tmp_path):
+    # R4: task2 has markers on the right refs, task1 (restarted with the cache reused) has none.
+    events = [_two("chat-proc-task2"), _two("chat-proc-task2", "hub@1-0", "2026.12.03.1136", 2)]
+    receipt, code = _receipt(_descriptors(tmp_path), FakeAws(events=events, proc_tasks=2))
+    rows = {a["id"]: a for a in receipt["running"]["apps"]}
+    assert {a["attestation"] for a in rows.values()} == {"UNKNOWN"}
+    assert rows["board@1-0"]["reason"] == ("partial_evidence: no marker on tasks chat-proc-task1 "
+                                           "(started 2026-12-04T08:30:00Z)")
+    assert [r["task"] for r in rows["board@1-0"]["running"]] == ["chat-proc-task2"]
+    assert code == 1
+
+
+def test_an_app_proven_on_every_task_is_match(tmp_path):
+    events = [_two("chat-proc-task1"), _two("chat-proc-task2"),
+              _two("chat-proc-task1", "hub@1-0", "2026.12.03.1136", 2),
+              _two("chat-proc-task2", "hub@1-0", "2026.12.03.1136", 3)]
+    _, code = _receipt(_descriptors(tmp_path), FakeAws(events=events, proc_tasks=2))
+    assert code == 0
+
+
+def test_a_mismatch_on_one_task_stays_a_mismatch_even_with_another_task_unproven(tmp_path):
+    events = [_two("chat-proc-task2", ref="2026.01.01.0000")]
+    receipt, code = _receipt(_descriptors(tmp_path), FakeAws(events=events, proc_tasks=2),
+                             allow_unattested_apps=True)
+    board = next(a for a in receipt["running"]["apps"] if a["id"] == "board@1-0")
+    assert board["attestation"] == "MISMATCH" and code == 1
+
+
+def test_the_reuse_line_of_newer_platforms_attests_like_a_written_marker(tmp_path):
+    reused = {"logStreamName": "ecs/chat-proc/chat-proc-task1", "timestamp": T0 + 5000,
+              "message": "[git.bundle] cache marker reused bundle=board@1-0 ref=2026.12.04.0302 subdir=a/b "
+                         "commit=b88847b028da0e69a742f9009a7879bf96d9de0f cache=reused"}
+    events = [reused, _event("hub@1-0", "2026.12.03.1136", "f391252c592052929bbe15e8451df89b4661ac52", 2)]
+    receipt, code = _receipt(_descriptors(tmp_path), FakeAws(events=events))
+    assert code == 0
+    assert next(a for a in receipt["running"]["apps"] if a["id"] == "board@1-0")["attestation"] == "MATCH"
+
+
+def test_an_invalidated_marker_line_is_not_evidence(tmp_path):
+    invalidated = {"logStreamName": "ecs/chat-proc/chat-proc-task1", "timestamp": T0 + 5000,
+                   "message": "[git.bundle] cache marker invalidated for board@1-0 ref=2026.12.04.0302"}
+    receipt, _ = _receipt(_descriptors(tmp_path), FakeAws(events=[invalidated]))
+    assert {a["attestation"] for a in receipt["running"]["apps"]} == {"UNKNOWN"}

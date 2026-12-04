@@ -46,8 +46,8 @@ from kdcube_cli.instances_lifecycle import (
 
 PLATFORM_IMAGES = ("kdcube-", "py-code-exec", "proxylogin")
 CHAT_PROC_IMAGE = "kdcube-chat-proc"
-MARKER_FILTER = '"cache marker written"'
-MARKER = re.compile(r"\[git\.bundle\] cache marker written bundle=(?P<bundle>\S+) ref=(?P<ref>\S+) "
+MARKER_FILTER = '"cache marker"'  # "written" on materialization, "reused" on a current cache (newer platforms)
+MARKER = re.compile(r"\[git\.bundle\] cache marker (?:written|reused) bundle=(?P<bundle>\S+) ref=(?P<ref>\S+) "
                     r"subdir=\S* commit=(?P<commit>\S+)")
 # The only values a marker line may contribute, each checked against its own shape.
 SAFE_ID = re.compile(r"^[A-Za-z0-9@._\-]{1,120}$")
@@ -242,31 +242,37 @@ def _iso(ms: int) -> Optional[str]:
     return datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if ms else None
 
 
-def apps(requested: Sequence[Mapping[str, str]], scan: Scan, task_ids: Sequence[str],
+def apps(requested: Sequence[Mapping[str, str]], scan: Scan, task_starts: Mapping[str, int],
          max_events: int = DEFAULT_LOG_MAX_EVENTS) -> list[dict[str, object]]:
-    """Per git app: MATCH or MISMATCH from its markers, or UNKNOWN with the reason there is no evidence."""
+    """Per git app: MATCH only when every running chat-proc task has a marker on the requested ref; MISMATCH when
+    any task names another ref; otherwise UNKNOWN, with the reason and each unproven task's start."""
     rows = []
     for app in requested:
-        seen = {task: dict(scan.markers.get(task, {}).get(app["id"]) or {}) for task in task_ids}
+        seen = {task: dict(scan.markers.get(task, {}).get(app["id"]) or {}) for task in task_starts}
         loaded = {task: m for task, m in seen.items() if m}
+        missing = sorted(task for task in task_starts if task not in loaded)
         entry: dict[str, object] = {"id": app["id"], "requested_ref": app["ref"],
                                     "running": [{"task": t, **m} for t, m in sorted(loaded.items())]}
+        unproven = ", ".join(f"{task} (started {_iso(task_starts[task])})" for task in missing)
         if scan.truncated:
             entry["attestation"] = "UNKNOWN"
             entry["reason"] = (f"log_scan_truncated: more than {max_events} marker lines since {_iso(scan.start_ms)}; "
                                "the newest marker may be among those not read")
-        elif not loaded and scan.start_ms > scan.task_start_ms:
-            entry["attestation"] = "UNKNOWN"
-            entry["reason"] = (f"no_marker_in_scanned_window: the scan began at {_iso(scan.start_ms)}, after the "
-                               f"chat-proc task started at {_iso(scan.task_start_ms)}")
-        elif not loaded:
-            entry["attestation"] = "UNKNOWN"
-            entry["reason"] = ("no_marker_since_task_start: not loaded yet, or reused from the shared app cache, "
-                               "which writes no marker")
-        elif all(m.get("ref") == app["ref"] for m in loaded.values()):
-            entry["attestation"] = "MATCH"
-        else:
+        elif any(m.get("ref") != app["ref"] for m in loaded.values()):
             entry["attestation"] = "MISMATCH"
+        elif missing and loaded:
+            entry["attestation"] = "UNKNOWN"
+            entry["reason"] = f"partial_evidence: no marker on tasks {unproven}"
+        elif missing and any(task_starts[task] < scan.start_ms for task in missing):
+            entry["attestation"] = "UNKNOWN"
+            entry["reason"] = (f"no_marker_in_scanned_window: the scan began at {_iso(scan.start_ms)}; "
+                               f"no marker on tasks {unproven}")
+        elif missing:
+            entry["attestation"] = "UNKNOWN"
+            entry["reason"] = (f"no_marker_since_task_start on tasks {unproven}: not loaded yet, or reused from the "
+                               "shared app cache by a platform that logs no reuse")
+        else:
+            entry["attestation"] = "MATCH"
         rows.append(entry)
     return rows
 
@@ -341,9 +347,10 @@ def remote_receipt(target: RemoteTarget, *, runner: Runner = subprocess_runner, 
     pairs = _chat_proc_tasks(services)
     requested = git_apps(target.descriptors)
     scan = read_markers(runner, target, pairs, now_ms=int(moment.timestamp() * 1000)) if pairs and requested else Scan()
-    task_ids = [str(task.get("taskArn") or "").rsplit("/", 1)[-1] for task, _ in pairs]
+    task_starts = {str(task.get("taskArn") or "").rsplit("/", 1)[-1]: _epoch_ms(task.get("startedAt"))
+                   for task, _ in pairs}
     receipt = build_remote_receipt(
-        target, services=services, app_rows=apps(requested, scan, task_ids, target.log_max_events),
+        target, services=services, app_rows=apps(requested, scan, task_starts, target.log_max_events),
         readiness=read_readiness(services, target.endpoints, fetch),
         config_digest=inst.config_digest(target.descriptors),
         observed_at=moment.strftime("%Y-%m-%dT%H:%M:%SZ"), scan=scan if scan.group else None)

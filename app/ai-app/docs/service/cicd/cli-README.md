@@ -2420,16 +2420,17 @@ prints the same receipt with `kind: remote` and no `local` section:
   every component matches and every service runs one deployment at its desired
   count; otherwise `running.unsettled_services` names the others.
 - `running.apps[]`: per git app in the descriptor's `bundles.yaml`, the newest
-  `[git.bundle] cache marker written` line of each running chat-proc task, read
-  from its awslogs stream. Only `bundle`, `ref` and `commit` are taken from the
+  `[git.bundle] cache marker written` (or, on newer platforms, `cache marker
+  reused`) line of each running chat-proc task, read from its awslogs stream. Only `bundle`, `ref` and `commit` are taken from the
   line, each checked against its expected shape (`commit=unknown` is kept as a
-  `null` commit). An app is `MATCH` when every task names the descriptor's ref
-  and `MISMATCH` when one names another. With no marker there is no evidence,
-  so the app is `UNKNOWN` with its `reason`, never "not loaded". On a deployment,
-  a missing marker usually means something else:
+  `null` commit). An app is `MATCH` only when **every** running chat-proc task
+  has a marker on the descriptor's ref, and `MISMATCH` when any task names
+  another ref. A task without a marker is no evidence, so the app is `UNKNOWN`
+  with its `reason` (each unproven task with its start time), never "not loaded":
+  - `partial_evidence`: some tasks have markers, others have none;
   - `no_marker_in_scanned_window`: the task started before the scanned window;
   - `no_marker_since_task_start`: the app may have been reused from the shared
-    app cache, which writes no marker.
+    app cache by a platform that logs no reuse line.
 
   A scan cut by the event cap attests no app (`log_scan_truncated`): CloudWatch
   returns the oldest events first, so the newest marker may be the one left out.
