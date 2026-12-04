@@ -2456,6 +2456,18 @@ prints the same receipt with `kind: remote` and no `local` section:
 `--log-window-minutes` back (default 180) and at most `--log-max-events` events
 (default 1000), filtered to the marker lines by CloudWatch itself.
 
+**Long-lived tasks need a wider window.** An app's evidence is written when a
+task starts or resolves the app, not continuously. So on a task that has run
+longer than the window, every app reads `UNKNOWN`
+(`no_marker_in_scanned_window`). On a demo deployment whose chat-proc task had
+run about 23 hours, the default window gave `UNKNOWN` for all six apps (exit 1),
+while `--log-window-minutes 1440` read from the task's start (28 events, not
+truncated) and gave `MATCH` for all six, through `skip_current` lines with no
+commit (exit 0). Set the window to reach back to the oldest chat-proc task
+(`logs.scan.task_started` in the receipt says how far), and keep
+`--log-max-events` so that a busy log reports `log_scan_truncated` instead of
+reading without bound.
+
 **Access:** the caller's AWS profile needs only `ecs:ListServices`,
 `ecs:DescribeServices`, `ecs:ListTasks`, `ecs:DescribeTasks`,
 `ecs:DescribeTaskDefinition`, and `logs:FilterLogEvents` on the chat-proc log
@@ -2471,6 +2483,8 @@ group. No exec into a container, and no secret is read. A refused AWS read exits
 - The evidence is log text. An app that writes into the same chat-proc stream
   could print a matching line, so the receipt is an operator's check of a
   deployment you run, not proof against the apps it hosts.
+- Not yet checked on a deployment: an app reloaded in place. A reload that
+  fails to load the new ref is the case the first limit above describes.
 
 ### Exit codes
 
