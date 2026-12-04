@@ -3785,7 +3785,7 @@ def gather_configuration(
     else:
         default_auth = "cognito" if (existing_auth or "").strip().lower() == "cognito" else "simple"
     current_proxy_cfg = env_main.entries.get("NGINX_PROXY_RUNTIME_CONFIG_PATH", (None, None))[1] or ""
-    if "delegated" in current_proxy_cfg:
+    if descriptor_auth_type not in auth_options and "delegated" in current_proxy_cfg:
         default_auth = "delegated"
     # The shipped descriptor and the fresh-install picker both select server-side
     # login by default. Keep the picker recommendation for older staged defaults, while an

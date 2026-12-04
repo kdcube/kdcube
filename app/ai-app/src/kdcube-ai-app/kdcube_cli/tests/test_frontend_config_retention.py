@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from rich.console import Console
 
 from kdcube_cli import cli, installer
 
@@ -145,3 +146,23 @@ def test_config_apply_auth_round_trip_keeps_frontend_bind_sources(monkeypatch, r
         assert payload["supportEmail"] == f"support-{step}@example.test"
         seen[current] = (current.read_bytes(), current.stat().st_ino)
     assert len(seen) == 2
+
+
+def test_legacy_delegated_proxy_hint_is_used_without_a_descriptor_auth_type(runtime_factory):
+    workdir, config = runtime_factory("all-in-one")
+    assembly = installer.load_release_descriptor_soft(config / "assembly.yaml")
+    assembly["auth"] = {"cognito": {
+        "region": "eu-west-1", "user_pool_id": "eu-west-1_synthetic", "app_client_id": "synthetic-client",
+    }}
+    installer.save_release_descriptor(config / "assembly.yaml", assembly)
+    (config / ".env").write_text(f"NGINX_PROXY_RUNTIME_CONFIG_PATH={config / 'nginx_proxy_delegated.conf'}\n")
+
+    cli.run_installer(Console(quiet=True), Path(__file__).resolve().parents[6], workdir,
+        "skip", None, None, True, runtime_workdir=workdir)
+
+    env = installer.load_env_file(config / ".env")
+    current = Path(env.entries["PATH_TO_FRONTEND_CONFIG_JSON"][1])
+    assert current == config / "frontend.config.delegated.json"
+    assert current.is_file()
+    assert json.loads(current.read_text())["auth"]["authType"] == "delegated"
+    assert installer.load_release_descriptor_soft(config / "assembly.yaml")["auth"]["type"] == "delegated"
