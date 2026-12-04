@@ -9,6 +9,7 @@ from urllib.parse import unquote, urlparse
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_settings import BaseSettings
+from kdcube_ai_app.infra.redis.policy import DEFAULT_REDIS_MONITOR_PROBE_TIMEOUT_SEC
 
 def _descriptors_dir() -> Path | None:
     raw = str(os.getenv("PLATFORM_DESCRIPTORS_DIR") or "").strip()
@@ -406,7 +407,9 @@ class ServiceConfig(BaseModel):
     DATA_BUS_TIMING: DataBusTimingConfig = Field(default_factory=DataBusTimingConfig)
     DATA_BUS_EXACT_DELIVERY_ENABLED: bool = False
     REDIS_POOL_WAIT_TIMEOUT_SEC: float = Field(default=5.0, gt=0, allow_inf_nan=False, strict=True)
-    REDIS_HEALTH_POOL_WAIT_TIMEOUT_SEC: float = Field(default=0.25, gt=0, allow_inf_nan=False, strict=True)
+    REDIS_HEALTH_POOL_WAIT_TIMEOUT_SEC: float = Field(
+        default=0.25, gt=0, lt=DEFAULT_REDIS_MONITOR_PROBE_TIMEOUT_SEC, allow_inf_nan=False, strict=True,
+    )
     REDIS_HEALTH_POOL_MAX_CONNECTIONS: int = Field(default=2, ge=1, strict=True)
     UVICORN_RELOAD: bool = False
     HEARTBEAT_INTERVAL: int = 5

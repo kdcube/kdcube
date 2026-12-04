@@ -100,6 +100,9 @@ Configure the policy in `assembly.yaml`, under
 | `redis_health_pool_max_connections` | `2` | Separate process-owned heartbeat/monitor capacity. |
 
 Timeouts are positive finite numbers; health capacity is a positive integer.
+The health acquisition wait must be below the monitor's two-second probe
+deadline; descriptor validation rejects values at or above two seconds. A monitor
+constructed with a custom deadline also rejects a pool wait at or above it.
 These properties are read from the descriptor; same-named environment variables
 do not configure them. Existing pools retain the policy with which they started.
 
@@ -114,9 +117,10 @@ discovery, request routing and health-check API reads keep the general client.
 Acquisition deadlines raise the typed `RedisPoolAcquisitionTimeout`, a Redis
 `ConnectionError` subclass. The pool logs numeric capacity at acquisition for
 commands, pipelines and PubSub connects. The monitor keeps its prior health state
-when local capacity times out; this prevents load-triggered down/up notifications
-and relay resynchronization. A failed PING on a borrowed connection or a genuine
-network connection error still changes server health. Reserve capacity establishes availability of client slots; server
+when this typed local capacity timeout occurs; this prevents load-triggered
+down/up notifications and relay resynchronization. Every other timeout or
+connection error, including a connect that hangs until the probe deadline,
+changes server health. Reserve capacity establishes availability of client slots; server
 and durable-authority availability need their own checks.
 
 Budget persistent Pub/Sub and blocking readers before ordinary commands. Queueing

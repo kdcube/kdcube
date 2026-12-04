@@ -169,8 +169,9 @@ async def test_monitor_preserves_real_connection_failure_detection(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_monitor_deadline_counts_only_after_acquisition(monkeypatch):
+async def test_monitor_reports_hanging_connect_and_read_as_down(monkeypatch):
     factory, _, health = configured_clients(monkeypatch)
+    health.connection_pool.timeout = 0.001
     monitor = redis_client.RedisConnectionMonitor('redis://localhost:6379/0', timeout_sec=0.01)
     states = []
     monitor.add_listener(lambda state, err: states.append(state))
@@ -183,11 +184,14 @@ async def test_monitor_deadline_counts_only_after_acquisition(monkeypatch):
 
         monkeypatch.setattr(health.connection_pool, 'ensure_connection', stalled)
         await monitor._check_connection()
-        assert monitor.is_healthy() is True
-        assert states == []
+        assert monitor.is_healthy() is False
+        assert states == ['down']
         assert not health.connection_pool._in_use_connections
 
         monkeypatch.setattr(health.connection_pool, 'ensure_connection', connected)
+        await monitor._check_connection()
+        assert monitor.is_healthy() is True
+        assert states == ['down', 'up']
 
         async def stalled_response(self, **kwargs):
             await asyncio.Event().wait()
@@ -195,8 +199,19 @@ async def test_monitor_deadline_counts_only_after_acquisition(monkeypatch):
         monkeypatch.setattr(CommandConnection, 'read_response', stalled_response)
         await monitor._check_connection()
         assert monitor.is_healthy() is False
-        assert states == ['down']
+        assert states == ['down', 'up', 'down']
         assert not health.connection_pool._in_use_connections
+    finally:
+        await factory.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('timeout_sec', [0.4, 0.1, 0, float('nan')])
+async def test_monitor_rejects_deadline_that_cannot_classify_pool_wait(monkeypatch, timeout_sec):
+    factory, _, _ = configured_clients(monkeypatch)
+    try:
+        with pytest.raises(ValueError):
+            redis_client.RedisConnectionMonitor('redis://localhost:6379/0', timeout_sec=timeout_sec)
     finally:
         await factory.close()
 

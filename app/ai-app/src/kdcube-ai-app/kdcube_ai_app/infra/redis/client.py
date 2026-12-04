@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 import contextlib
 from typing import Dict, Optional, Callable, Any, List
 from redis.asyncio import Redis as AsyncRedis
 from kdcube_ai_app.infra.redis.errors import RedisPoolAcquisitionTimeout
+from kdcube_ai_app.infra.redis.policy import DEFAULT_REDIS_MONITOR_PROBE_TIMEOUT_SEC
 
 from kdcube_ai_app.infra.redis.factory import (
     RedisClientFactory,
@@ -167,12 +169,17 @@ class RedisConnectionMonitor:
         redis_url: str,
         *,
         interval_sec: float = 5.0,
-        timeout_sec: float = 2.0,
+        timeout_sec: float = DEFAULT_REDIS_MONITOR_PROBE_TIMEOUT_SEC,
     ):
         self.redis_url = redis_url
         self.interval_sec = float(interval_sec)
         self.timeout_sec = float(timeout_sec)
+        if not math.isfinite(self.timeout_sec) or self.timeout_sec <= 0:
+            raise ValueError("Redis monitor probe timeout must be positive and finite")
         self._client = get_health_redis_client(redis_url)
+        wait_timeout = self._client.connection_pool.timeout
+        if wait_timeout is None or not math.isfinite(wait_timeout) or not 0 < wait_timeout < self.timeout_sec:
+            raise ValueError("Redis health pool wait must be positive and below the monitor probe timeout")
         self._listeners: List[Callable[[str, Optional[Exception]], Any]] = []
         self._task: Optional[asyncio.Task] = None
         self._stop_event = asyncio.Event()
@@ -212,13 +219,10 @@ class RedisConnectionMonitor:
             await asyncio.sleep(self.interval_sec)
 
     async def _check_connection(self) -> None:
-        acquired = False
         err: Optional[Exception] = None
 
         async def ping_owned_connection():
-            nonlocal acquired
             async with self._client.client() as client:
-                acquired = True
                 await client.ping()
 
         try:
@@ -226,13 +230,9 @@ class RedisConnectionMonitor:
             ok = True
         except RedisPoolAcquisitionTimeout:
             return  # Local pressure provides no new server-health evidence.
-        except asyncio.TimeoutError as error:
-            if not acquired:
-                return
-            err = error
-            ok = False
         except Exception as error:
-            # A real network/connect failure remains reachability evidence.
+            # Connect/read deadlines are server evidence too. The pool's
+            # shorter, typed slot-wait deadline is the only local pressure.
             err = error
             ok = False
 

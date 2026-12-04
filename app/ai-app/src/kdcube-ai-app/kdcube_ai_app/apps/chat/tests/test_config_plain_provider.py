@@ -786,6 +786,7 @@ def test_redis_pool_waits_and_health_reserve_are_descriptor_owned(monkeypatch, t
 @pytest.mark.parametrize('field,value', [
     ('REDIS_POOL_WAIT_TIMEOUT_SEC', 0), ('REDIS_POOL_WAIT_TIMEOUT_SEC', float('inf')),
     ('REDIS_HEALTH_POOL_WAIT_TIMEOUT_SEC', -1), ('REDIS_HEALTH_POOL_WAIT_TIMEOUT_SEC', float('nan')),
+    ('REDIS_HEALTH_POOL_WAIT_TIMEOUT_SEC', 2.0), ('REDIS_HEALTH_POOL_WAIT_TIMEOUT_SEC', 3.0),
     ('REDIS_HEALTH_POOL_MAX_CONNECTIONS', 0),
 ])
 def test_invalid_redis_pool_policy_is_rejected(field, value):
