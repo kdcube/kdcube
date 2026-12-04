@@ -126,6 +126,7 @@ def test_config_apply_auth_round_trip_keeps_frontend_bind_sources(monkeypatch, r
     for step, mode in enumerate(modes):
         assembly = installer.load_release_descriptor_soft(config / "assembly.yaml")
         assembly["frontend"]["config"]["debug"]["animateStreaming"] = bool(step % 2)
+        assembly["frontend"]["config"]["supportEmail"] = f"support-{step}@example.test"
         installer.save_release_descriptor(config / "assembly.yaml", assembly)
         flags = ["--client-id", "synthetic.apps.googleusercontent.com"] if mode == "bundle" else []
         if mode in {"cognito", "delegated"}:
@@ -141,5 +142,6 @@ def test_config_apply_auth_round_trip_keeps_frontend_bind_sources(monkeypatch, r
         payload = json.loads(current.read_text())
         assert payload["auth"]["authType"] == mode
         assert payload["debug"]["animateStreaming"] is bool(step % 2)
+        assert payload["supportEmail"] == f"support-{step}@example.test"
         seen[current] = (current.read_bytes(), current.stat().st_ino)
     assert len(seen) == 2
