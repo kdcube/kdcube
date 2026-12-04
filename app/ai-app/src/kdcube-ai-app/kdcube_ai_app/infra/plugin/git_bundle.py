@@ -15,6 +15,7 @@ import time
 from contextlib import contextmanager, asynccontextmanager
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
 from kdcube_ai_app.infra.plugin.git_bundle_checkout import clone_checkout, configure_checkout, refresh_checkout, source_sparse
+from kdcube_ai_app.infra.plugin.git_bundle_process import run_git_process
 
 from kdcube_ai_app.infra.git.auth import (
     build_git_env as _build_git_env,
@@ -28,6 +29,7 @@ from kdcube_ai_app.storage.observed_file_locks import (
     observed_file_lock_async,
 )
 from kdcube_ai_app.storage.observed_redis_locks import observed_redis_lock_async
+from kdcube_ai_app.storage.redis_lease import renew_redis_lease
 
 
 @dataclass
@@ -365,15 +367,19 @@ async def _async_redis_bundle_lock(*, bundle_id: str, git_ref: Optional[str]) ->
             decode_responses=True,
             client_name_kind="git_bundle_lock",
         )
+        ttl_seconds = _redis_lock_ttl()
         async with observed_redis_lock_async(
             client=client,
             key=key,
             metadata=_redis_lock_metadata(bundle_id, git_ref, token),
-            ttl_seconds=_redis_lock_ttl(),
+            ttl_seconds=ttl_seconds,
             wait_seconds=_redis_lock_wait(),
             on_wait=_log_redis_lock_wait,
-        ):
-            yield
+        ) as value:
+            async with renew_redis_lease(
+                client=client, key=key, value=value, ttl_seconds=ttl_seconds,
+            ):
+                yield
     finally:
         if client is not None:
             try:
@@ -660,27 +666,16 @@ async def _run_git_async(
 ) -> subprocess.CompletedProcess[str]:
     log = logger or AgentLogger("git.bundle")
     timeout = _git_command_timeout()
-    proc = await asyncio.create_subprocess_exec(
-        *args,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=env,
-    )
     try:
-        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except asyncio.TimeoutError as e:
-        try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
-        await proc.wait()
+        proc = await run_git_process(args, env=env, timeout=timeout)
+    except TimeoutError:
         log.log(
             f"[git.bundle] command timed out after {timeout}s: {' '.join(args)}",
             level="ERROR",
         )
-        raise TimeoutError(f"git command timed out after {timeout}s: {' '.join(args)}") from e
-    stdout = stdout_b.decode("utf-8", errors="replace").strip() if stdout_b else ""
-    stderr = stderr_b.decode("utf-8", errors="replace").strip() if stderr_b else ""
+        raise
+    stdout = proc.stdout.strip()
+    stderr = proc.stderr.strip()
     if proc.returncode != 0:
         msg = stderr or stdout or f"exit {proc.returncode}"
         log.log(f"[git.bundle] command failed: {' '.join(args)} :: {msg}", level="ERROR")
@@ -698,24 +693,8 @@ async def _run_git_capture_async(
     env: Optional[Dict[str, str]] = None,
     check: bool = True,
 ) -> subprocess.CompletedProcess:
-    timeout = _git_command_timeout()
-    proc = await asyncio.create_subprocess_exec(
-        *args,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=env,
-    )
-    try:
-        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except asyncio.TimeoutError as e:
-        try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
-        await proc.wait()
-        raise TimeoutError(f"git command timed out after {timeout}s: {' '.join(args)}") from e
-    stdout = stdout_b.decode("utf-8", errors="replace") if stdout_b else ""
-    stderr = stderr_b.decode("utf-8", errors="replace") if stderr_b else ""
+    proc = await run_git_process(args, env=env, timeout=_git_command_timeout())
+    stdout, stderr = proc.stdout, proc.stderr
     if check and proc.returncode != 0:
         raise subprocess.CalledProcessError(proc.returncode or 1, args, output=stdout, stderr=stderr)
     return subprocess.CompletedProcess(args, proc.returncode or 0, stdout=stdout, stderr=stderr)
@@ -747,7 +726,7 @@ def cleanup_old_git_bundles(
     Remove old atomic bundle dirs. Returns number removed.
     """
     log = logger or AgentLogger("git.bundle")
-    root = bundles_root or resolve_managed_bundles_root()
+    root = (bundles_root or resolve_managed_bundles_root()).resolve()
     keep = keep if keep is not None else get_settings().PLATFORM.APPLICATIONS.GIT.BUNDLE_GIT_KEEP
     ttl_hours = ttl_hours if ttl_hours is not None else get_settings().PLATFORM.APPLICATIONS.GIT.BUNDLE_GIT_TTL_HOURS
     prefix = f"{bundle_id}__"

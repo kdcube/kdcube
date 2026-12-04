@@ -348,6 +348,24 @@ class MaterializerTests(GitRepositoryFixture):
                 self.assertTrue(sibling.exists())
                 self.assertTrue(other_ref.exists())
 
+    def test_cleanup_resolves_symlinked_root_before_checking_active_paths(self):
+        target = self.root / "actual-cache"
+        target.mkdir()
+        root = self.root / "linked-cache"
+        root.symlink_to(target, target_is_directory=True)
+        base = self.materializer.bundle_dir_for_git("example", "main", self.repo.as_uri())
+        active = self._cache_dir(root, base + "__20260102-000000", age=7200)
+        stale = self._cache_dir(root, base + "__20260101-000000", age=7200)
+
+        removed = self.materializer.cleanup_old_git_bundles(
+            bundle_id=base, bundles_root=root, keep=0, ttl_hours=1,
+            active_paths=[str(active / "apps/wanted")], logger=self.log,
+        )
+
+        self.assertEqual(removed, 1)
+        self.assertTrue(active.exists())
+        self.assertFalse(stale.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
