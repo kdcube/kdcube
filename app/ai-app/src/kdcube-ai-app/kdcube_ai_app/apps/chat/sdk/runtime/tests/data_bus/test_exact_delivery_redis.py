@@ -12,6 +12,7 @@ import os
 import socket
 import uuid
 from contextlib import AsyncExitStack
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -121,6 +122,22 @@ async def test_two_real_replicas_share_redis_but_only_exact_socket_receives(redi
             assert answer["data"] == {"answer": MARKER}
             await asyncio.sleep(.1)  # allow a forbidden second-manager fan-out to arrive
             assert received[0].empty()
+            assert received[1].empty(), "the selected socket receives one copy"
+
+            # The shared bus already holds an event when credential rotation
+            # retires its original session. Only receiver-side admission can
+            # prevent the old registration receiving these bytes.
+            await target.publish_exact(route=routes[1], event_type="example.answer",
+                                       data={"answer": MARKER, "sequence": 2})
+            authority.state = replace(authority.state, session_state="revoked")
+            for handler, sub in zip(handlers, subscribers):
+                async with asyncio.timeout(10):
+                    incoming = None
+                    while incoming is None:
+                        incoming = await sub.get_message(ignore_subscribe_messages=True, timeout=1)
+                await SocketIOChatHandler._on_pubsub_message(handler, json.loads(incoming["data"]))
+            await asyncio.sleep(.1)
+            assert received[0].empty() and received[1].empty(), "a retired original session receives no queued event"
     finally:
         for client in clients:
             if client.connected:

@@ -120,7 +120,8 @@ async def admit_delegated_data_bus_bearer(
             "client_id": _text(binding.get("client_id")),
             "grantor_user_id": _text(binding.get("grantor_user_id")),
             "delegate_identity": _text(binding.get("delegate_identity")),
-            "credential_session_id": _text(authority.get("credential_session_id")),
+            **({"credential_session_id": _text(authority.get("credential_session_id"))}
+               if _text(authority.get("credential_session_id")) else {}),
             "expires_at": expires_at,
         },
     )
