@@ -121,7 +121,11 @@ Relevant controls include:
 
 - mounted `bundles.yaml` authority
 - `BUNDLES_FORCE_ENV_ON_STARTUP`
-- git bundle resolution env vars
+- Git source properties (`repo`, `ref`, `subdir`, and the `sparse` opt-out)
+
+Git app fetching uses shallow named refs and sparse subdirectory checkouts;
+[Git checkout scope](../../configuration/bundles-descriptor-README.md#git-checkout-scope)
+owns the source policy, compatibility fallback and cache transition.
 
 Those are deployment controls. They are not bundle authoring APIs.
 

@@ -51,6 +51,7 @@ class BundleSpec:
     repo: Optional[str] = None
     ref: Optional[str] = None
     subdir: Optional[str] = None
+    sparse: Optional[bool] = None
     git_commit: Optional[str] = None
     # The declared location when ``path`` is a commit snapshot, and the
     # declared ``activation.commit`` (bundle_snapshot).
@@ -93,6 +94,8 @@ def _normalize(d: Dict[str, Any]) -> Dict[str, Any]:
     unsupported_keys = {"git_url", "git_ref", "git_subdir", "git_repo"}
     if any(k in d for k in unsupported_keys):
         raise ValueError("Use repo/ref/subdir only; git_* keys are not supported.")
+    from kdcube_ai_app.infra.plugin.git_bundle_checkout import source_sparse
+    source_sparse(d.get("subdir"), d.get("sparse"))
     repo = d.get("repo")
     if repo:
         try:
@@ -102,6 +105,7 @@ def _normalize(d: Dict[str, Any]) -> Dict[str, Any]:
                 git_url=repo,
                 git_ref=d.get("ref"),
                 git_subdir=d.get("subdir"),
+                sparse=source_sparse(d.get("subdir"), d.get("sparse")),
             )
             d["path"] = str(paths.bundle_root)
         except Exception:
@@ -179,7 +183,6 @@ async def _apply_git_resolution(reg: Dict[str, Dict[str, Any]], source: str = "u
         logger.info("Resolving git bundles (source=%s, bundles=%s)", source, repo_count)
     try:
         from kdcube_ai_app.infra.plugin.git_bundle import (
-            default_clone_depth,
             ensure_git_bundle,
             resolve_managed_bundles_root,
             cleanup_old_git_bundles_async,
@@ -198,6 +201,8 @@ async def _apply_git_resolution(reg: Dict[str, Dict[str, Any]], source: str = "u
     resolved = 0
     skipped = 0
     failed = 0
+    from kdcube_ai_app.infra.plugin.git_bundle_checkout import source_sparse
+
     for bid, entry in reg.items():
         repo = entry.get("repo")
         if not repo:
@@ -224,6 +229,7 @@ async def _apply_git_resolution(reg: Dict[str, Dict[str, Any]], source: str = "u
                     git_ref=entry.get("ref"),
                     git_subdir=entry.get("subdir"),
                     bundles_root=resolve_managed_bundles_root(),
+                    sparse=source_sparse(entry.get("subdir"), entry.get("sparse")),
                 )
                 if cache_status.current:
                     entry = dict(entry)
@@ -261,14 +267,11 @@ async def _apply_git_resolution(reg: Dict[str, Dict[str, Any]], source: str = "u
                 )
         try:
             paths = await ensure_git_bundle(
-                # Platform default, read HERE rather than inside the clone: a
-                # module that reads process state decides for every tenant
-                # sharing the process.
-                depth=default_clone_depth(),
                 bundle_id=bid,
                 git_url=repo,
                 git_ref=entry.get("ref"),
                 git_subdir=entry.get("subdir"),
+                sparse=source_sparse(entry.get("subdir"), entry.get("sparse")),
                 bundles_root=resolve_managed_bundles_root(),
                 atomic=atomic,
             )
@@ -300,7 +303,8 @@ async def _apply_git_resolution(reg: Dict[str, Dict[str, Any]], source: str = "u
             )
             resolved += 1
             if atomic:
-                base_dir = bundle_dir_for_git(bid, entry.get("ref"), repo)
+                base_dir = bundle_dir_for_git(bid, entry.get("ref"), repo,
+                    sparse_subdir=entry.get("subdir") if source_sparse(entry.get("subdir"), entry.get("sparse")) else None)
                 await cleanup_old_git_bundles_async(
                     bundle_id=base_dir,
                     bundles_root=resolve_managed_bundles_root(),
@@ -528,6 +532,7 @@ def resolve_bundle(bundle_id: Optional[str], override: Optional[Dict[str, Any]] 
             "repo": override.get("repo"),
             "ref": override.get("ref"),
             "subdir": override.get("subdir"),
+            "sparse": override.get("sparse"),
         })
         return BundleSpec(**d)
 

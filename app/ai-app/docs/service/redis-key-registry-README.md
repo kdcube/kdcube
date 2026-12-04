@@ -374,3 +374,7 @@ these repositories constructs the `control-card:*` cache.
 | C4 | `products/project-board/.../contract/worker_stream.py:30-41,68` | SDK `DataBusLiveSessionPublisher` | Compact worker wake events | retry-cost: wake only; PB state is durable elsewhere. UNSURE on the key. |
 | C5 | `$CH/delegated_to_kdcube/client.py:146-152`, `$CH/authority_registry_client.py:7,139` | SDK bundle-props loader (read only) | Bundle props cache | cache: rebuilt from descriptors. These in-scope sites only read. |
 | C6 | Project Board shared-write dashboard (`docs/storage-and-retention.md:57-58,371-373`; ops `contract/worker_operation_contract.py:420-430`) | Server handler is not in this repo | One expiring status per worker | retry-cost: by design ("expiring status"). UNSURE: the writer is not in scope. |
+
+Git bundle checkout shapes use separate managed-cache paths for full and sparse
+source specifications. The existing bundle/ref Git lock serializes both lanes;
+its key and acquisition order are unchanged. See [Git checkout scope](../configuration/bundles-descriptor-README.md#git-checkout-scope).

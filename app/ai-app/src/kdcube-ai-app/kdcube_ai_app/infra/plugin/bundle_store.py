@@ -990,6 +990,7 @@ def _entries_equivalent(a: "BundleEntry", b: "BundleEntry") -> bool:
         and _norm_str(a.repo) == _norm_str(b.repo)
         and _norm_str(a.ref) == _norm_str(b.ref)
         and _norm_str(a.subdir) == _norm_str(b.subdir)
+        and a.sparse == b.sparse
         and _norm_str(a.git_commit) == _norm_str(b.git_commit)
         and (a.activation or BundleActivationConfig()) == (b.activation or BundleActivationConfig())
     )
@@ -1074,6 +1075,7 @@ class BundleEntry(BaseModel):
     repo: Optional[str] = None
     ref: Optional[str] = None
     subdir: Optional[str] = None
+    sparse: Optional[bool] = None
     git_commit: Optional[str] = None
     service: Optional[BundleServiceConfig] = None
     activation: Optional[BundleActivationConfig] = None
@@ -1100,6 +1102,7 @@ def bundle_entry_to_spec(entry: BundleEntry):
         repo=entry.repo,
         ref=entry.ref,
         subdir=entry.subdir,
+        sparse=entry.sparse,
         git_commit=entry.git_commit,
         mounted_path=entry.mounted_path,
         activation_commit=(entry.activation.commit if entry.activation else None),
@@ -2624,6 +2627,8 @@ def _to_entry(bid: str, v: Dict[str, Any]) -> BundleEntry:
     path_val = _norm_str(v.get("path")) or ""
     ref = _norm_str(v.get("ref"))
     subdir = _norm_str(v.get("subdir"))
+    from kdcube_ai_app.infra.plugin.git_bundle_checkout import source_sparse
+    source_sparse(subdir, v.get("sparse"))
     if repo:
         try:
             from kdcube_ai_app.infra.plugin.git_bundle import compute_git_bundle_paths
@@ -2632,6 +2637,7 @@ def _to_entry(bid: str, v: Dict[str, Any]) -> BundleEntry:
                 git_url=repo,
                 git_ref=ref,
                 git_subdir=subdir,
+                sparse=source_sparse(subdir, v.get("sparse")),
             )
             path_val = str(paths.bundle_root)
         except Exception:
@@ -2646,6 +2652,7 @@ def _to_entry(bid: str, v: Dict[str, Any]) -> BundleEntry:
         repo=repo,
         ref=ref,
         subdir=subdir,
+        sparse=v.get("sparse"),
         git_commit=_norm_str(v.get("git_commit")),
         # Nested blocks the model declares must be carried here too, or the
         # descriptor's word never reaches the runtime that reads the field.

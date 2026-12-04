@@ -302,6 +302,7 @@ async def test_apply_git_resolution_materializes_stale_existing_git_path(monkeyp
     )
 
     assert [call["bundle_id"] for call in ensure_calls] == ["demo.git"]
+    assert ensure_calls[0]["sparse"] is True
     assert resolved["demo.git"]["path"] == str(materialized_bundle)
     assert resolved["demo.git"]["git_commit"] == "new-commit"
 
