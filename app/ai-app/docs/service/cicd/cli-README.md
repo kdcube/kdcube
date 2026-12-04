@@ -923,6 +923,25 @@ kdcube config apply --tenant <t> --project <p> \
 fields not passed as flags. Without `--restart`, descriptors are updated and
 `kdcube refresh` (or a later `--restart`) applies them to the running stack.
 
+Each apply regenerates the selected `config/frontend.config.<mode>.json` in
+place and retains the other generated mode files. `simple` and `bundle` share
+`frontend.config.hardcoded.json`; Cognito and delegated auth have their own files.
+`PATH_TO_FRONTEND_CONFIG_JSON` selects the active bind source. Retaining the other
+files preserves paths that an existing container or restored configuration may
+still name. Returning to a method regenerates its file from the current
+descriptors; no config-directory restore is needed:
+
+```bash
+kdcube config apply --tenant <t> --project <p> \
+  --auth-type bundle --client-id <google-client-id> --restart
+```
+
+Use the apply/restart path to update a running frontend's bind configuration;
+retaining a file alone does not switch the running container. Compose applies
+changed service configuration by [recreating the container](https://docs.docker.com/reference/cli/docker/compose/up/).
+Sign in afresh after changing identity methods, clearing old site cookies if the
+browser still carries the previous method's session.
+
 This is distinct from `kdcube bundle config apply` (§2.3b, above), which syncs bundle
 descriptors only and does not change authentication.
 

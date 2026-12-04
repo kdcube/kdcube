@@ -3785,7 +3785,7 @@ def gather_configuration(
     else:
         default_auth = "cognito" if (existing_auth or "").strip().lower() == "cognito" else "simple"
     current_proxy_cfg = env_main.entries.get("NGINX_PROXY_RUNTIME_CONFIG_PATH", (None, None))[1] or ""
-    if "delegated" in current_proxy_cfg:
+    if descriptor_auth_type not in auth_options and "delegated" in current_proxy_cfg:
         default_auth = "delegated"
     # The shipped descriptor and the fresh-install picker both select server-side
     # login by default. Keep the picker recommendation for older staged defaults, while an
@@ -5562,19 +5562,8 @@ def gather_configuration(
         id_token_cookie_name=id_token_cookie_name_val,
         assembly=assembly_data,
     )
-    # Remove frontend config files for other auth types so reconfiguring does not
-    # leave stale copies next to the active one.
-    for stale_name in (
-        "frontend.config.hardcoded.json",
-        "frontend.config.cognito.json",
-        "frontend.config.delegated.json",
-    ):
-        stale_path = ctx.config_dir / stale_name
-        if stale_path.exists() and stale_path.resolve() != compose_ui_config.resolve():
-            try:
-                stale_path.unlink()
-            except OSError:
-                pass
+    # Existing containers or restored configuration can still name another
+    # mode's file as a bind source. Retain it; the env selects the active file.
     routes_prefix = proxy_route_prefix or normalize_routes_prefix(_load_json_file(compose_ui_config).get("routesPrefix"))
     runtime_proxy_path = env_main.entries.get("NGINX_PROXY_RUNTIME_CONFIG_PATH", (None, None))[1]
     desired_runtime_path = str((ctx.config_dir / Path(defaults["nginx_proxy_config"]).name).resolve())
