@@ -3060,14 +3060,13 @@ bundles:
                 # resolves these); the target apps ship built-in, so a fresh
                 # install demonstrates the delegated surface — consent-gated,
                 # dropping until the user connects accounts and grants this agent.
-                - name: memories
-                  kind: mcp
-                  server_id: memories
-                  url: "https://<PUBLIC_HOST>/api/integrations/bundles/<TENANT>/<PROJECT>/user-memories@2026-06-26/public/mcp/memories"
-                  resource: "*/api/integrations/bundles/*/*/user-memories@2026-06-26/public/mcp/memories*"
-                  transport: streamable_http
-                  delegated: true
-                  scopes: [memories:read]
+                # Memory comes through the `mem` namespace of the named-services
+                # door below, not user-memories' own MCP surface: one resident
+                # agent has one Card and one credential, so every resource on it
+                # shares one identity scope. user-memories' MCP runs under
+                # grantor_identity_family and the door under grantor, so the two
+                # together refuse every sync. `mem` keeps identity-family reads:
+                # the memory service resolves the family itself.
                 # PER-SERVICE SHAPE — the named-services bridge for ONE service
                 # (Slack on the user's connected account), scoped to its claims:
                 # the per-agent grant admits the agent into the KDCube namespace
@@ -3084,23 +3083,28 @@ bundles:
                 #   delegated: true
                 #   scopes: [named_services:use]   # Slack's real claims consent per account, not in scopes
                 # WHOLE-SURFACE SHAPE — one delegated connection to the SAME door
-                # serves ALL namespaces the grant's scopes allow: one consent, one
-                # picker toggle; per-namespace control lives in `scopes`, and
+                # serves every namespace the companion roster declares: one
+                # consent, one picker toggle; per-namespace control lives in the
+                # roster's `namespaces` and their `allowed` operations (Connection
+                # Hub derives each namespace's grants from them), and
                 # `named_services_list` is the runtime source of truth. The
                 # companion `kind: named_service` roster entry binds NO tools —
-                # it declares the consumed namespaces so the system prompt gets
-                # the namespace roster (+ the conversation-recovery block when
-                # `conv` is declared). Trade-offs:
+                # it declares the consumed namespaces and operations, which also
+                # give the system prompt the namespace roster (+ the
+                # conversation-recovery block when `conv` is declared). Trade-offs:
                 # docs/agents/lg-react-named-services-config.md (in the bundle).
-                # Ships scoped to CONV only — the conversation namespace is
-                # built-in (served by kdcube-services), so it works on a fresh
-                # install with no extra setup. Provider namespaces (slack, mail)
+                # Ships with CONV and MEM (read only) — both namespaces are
+                # built-in (served by kdcube-services), so they work on a fresh
+                # install with no extra setup; a memory write is refused. Provider namespaces (slack, mail)
                 # need their OAuth app configured in Connection Hub first; then
                 # declare the namespace under the roster. Account-backed claims
                 # (Slack's real `slack:search`/`slack:post`/…, mail's agnostic
                 # `mail:read`/`mail:send`) consent PER ACCOUNT in Connection Hub —
-                # they do NOT go in `scopes`. Only internal namespaces (conv,
-                # memories, tasks) carry a namespace claim like `conv:read` here.
+                # they do NOT go in `scopes`. Internal namespaces' grants
+                # (conversations:read, memories:read) need not go there either:
+                # Connection Hub adds them from the roster below, per operation.
+                # A scope the door's catalog row does not offer (`conv:read` is
+                # no grant) is refused when the agent's descriptor is published.
                 - name: named_services
                   kind: mcp
                   server_id: named_services
@@ -3109,12 +3113,13 @@ bundles:
                   resource: "*/api/integrations/bundles/*/*/kdcube-services@1-0/public/mcp/named_services*"
                   transport: streamable_http
                   delegated: true
-                  scopes: [named_services:use, conv:read]
+                  scopes: [named_services:use]
                 - name: named_services_roster
                   kind: named_service
                   alias: named_services
                   namespaces:
                     conv:  { allowed: [provider.about, object.search, object.get] }
+                    mem:   { allowed: [provider.about, object.schema, object.search, object.list, object.get] }
       ui:
         main_view:
           src_folder: ui/scene

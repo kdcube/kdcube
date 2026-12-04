@@ -10,6 +10,12 @@ import yaml
 from connection_hub.delegated_credentials.access_map import (
     build_delegated_access_map,
 )
+from connection_hub.delegated_credentials.named_service_policy import (
+    configured_named_service_operations,
+)
+from connection_hub.delegated_credentials.oauth.config import (
+    oauth_delegated_config_from_connections,
+)
 
 
 DELEGABLE_PLATFORM_ROLES = [
@@ -75,3 +81,67 @@ def test_default_descriptor_uses_one_role_ceiling_for_application_downscoping() 
         for grant in access_map["grants"]
         if grant["grant"] in DELEGABLE_PLATFORM_ROLES
     }["kdcube:role:registered"] == DELEGABLE_PLATFORM_ROLES
+
+
+def _consumer_agents() -> list[tuple[str, str, list]]:
+    agents = []
+    for bundle in (_deployment_descriptor().get("bundles") or {}).get("items") or []:
+        surfaces = ((bundle.get("config") or {}).get("surfaces") or {}).get("as_consumer") or {}
+        for agent_id, agent in (surfaces.get("agents") or {}).items():
+            agents.append((bundle["id"], agent_id, list((agent or {}).get("tools") or [])))
+    return agents
+
+
+def test_default_agents_delegated_doors_ask_only_for_grants_the_catalog_allows() -> None:
+    """Every default agent's delegated MCP door publishes against the default catalog.
+
+    When an agent's descriptor is published, Connection Hub refuses a door
+    whose ``scopes`` hold a grant its catalog row does not allow
+    (``delegated resource grants invalid``), and the agent's application never
+    becomes ready. A namespace's own grants come from the roster, per
+    operation, never from ``scopes``. Each roster namespace must resolve to one
+    catalog row that offers every operation the agent lists.
+    """
+    catalog = oauth_delegated_config_from_connections(
+        {"delegated_credentials": {"oauth": _connection_hub_oauth()}}
+    )
+    checked: list[str] = []
+    for bundle_id, agent_id, tools in _consumer_agents():
+        doors = [
+            tool for tool in tools
+            if isinstance(tool, dict) and tool.get("kind") == "mcp" and tool.get("delegated")
+        ]
+        if not doors:
+            continue
+        where = f"{bundle_id} agent {agent_id}"
+        for door in doors:
+            row = catalog.card_selector_config(door["resource"])
+            assert row is not None, f"{where}: door {door['name']!r} is not in the catalog"
+            asked = set(door.get("claims") or door.get("scopes") or ())
+            allowed = set(catalog.resource_grants(row.resource))
+            assert asked <= allowed, (
+                f"{where}: door {door['name']!r} asks for {sorted(asked - allowed)}, "
+                f"which its catalog row does not allow (allowed: {sorted(allowed)})"
+            )
+            checked.append(f"{where} door {door['name']}")
+        for roster in (tool for tool in tools if isinstance(tool, dict) and tool.get("kind") == "named_service"):
+            for namespace, policy in (roster.get("namespaces") or {}).items():
+                offering = [
+                    offered[namespace]
+                    for row in catalog.resources
+                    if isinstance(row.named_services, dict)
+                    for offered in [configured_named_service_operations(row.named_services)]
+                    if namespace in offered
+                ]
+                assert len(offering) == 1, (
+                    f"{where}: namespace {namespace!r} is offered by {len(offering)} catalog rows"
+                )
+                missing = set((policy or {}).get("allowed") or ()) - offering[0]
+                assert not missing, f"{where}: namespace {namespace!r} does not offer {sorted(missing)}"
+                checked.append(f"{where} namespace {namespace}")
+    # The default install declares lg-react's door and its conv and mem namespaces.
+    assert {
+        "ported-langgraph-agents@2026-07-13 agent lg-react door named_services",
+        "ported-langgraph-agents@2026-07-13 agent lg-react namespace conv",
+        "ported-langgraph-agents@2026-07-13 agent lg-react namespace mem",
+    } <= set(checked), checked
