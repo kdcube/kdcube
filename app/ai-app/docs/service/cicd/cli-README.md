@@ -1366,7 +1366,8 @@ Local bundle root contract:
 - runtime code now reads these promoted values via `get_settings()` when it needs host/container path translation
 
 Applying configuration to an initialized runtime preserves its configured
-`paths.host_*` mounts. `config apply --dry-run` renders in disposable files using
+`paths.host_*` mounts, with an explicit local host storage URI selecting its
+replacement as described above. `config apply --dry-run` renders in disposable files using
 the original runtime's topology. Its output names a mount-root change explicitly,
 including the current and proposed `HOST_*` value; JSON output carries
 `mount_root_changes` and `path_warnings` alongside descriptor diffs.
