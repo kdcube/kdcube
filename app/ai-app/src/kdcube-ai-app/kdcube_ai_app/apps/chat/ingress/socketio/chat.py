@@ -299,6 +299,7 @@ class SocketIOChatHandler:
             if getattr(self, "_live_leases", None) is not None:
                 await self._live_leases.stop_all()
         finally:
+            self._exact_live_delivery = None
             self._stopping = False
         logger.info("Socket.IO chat handler stopped")
 

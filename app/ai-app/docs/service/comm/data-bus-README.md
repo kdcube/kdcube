@@ -485,7 +485,8 @@ still repeats shared authority and local-registration checks before emit.
 Handler shutdown closes admission before awaiting cleanup. Cleanup errors and
 cancellation propagate while clearing the transient shutdown flag, so a later
 explicit `start()` can initialize the handler again. Exact admission stays
-closed until that explicit start.
+closed until that explicit start. The previous queue is detached even if its
+close fails, so a restarted handler creates a fresh delivery queue.
 
 `publish_exact()` accepts a private JSON payload of at most 64 KiB, copied before
 the first await. It uses transient Pub/Sub and keeps no payload in Data Bus
