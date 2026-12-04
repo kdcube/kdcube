@@ -357,7 +357,11 @@ def test_config_apply_stops_on_invalid_inactive_json_before_any_frontend_file_ch
     broken = (config / RUNTIME_NAMES["cognito"]) if artifact_set == "runtime" else (dev_ui / DEV_UI_NAMES["cognito"])
     broken.write_text(content)
     before = _snapshot(_frontend_files(config, dev_ui))
-    env_before = (config / ".env").read_bytes()
+
+    def frontend_path():
+        return installer.load_env_file(config / ".env").entries["PATH_TO_FRONTEND_CONFIG_JSON"][1]
+
+    path_before = frontend_path()
 
     with pytest.raises(SystemExit, match="No frontend configuration file was changed") as stopped:
         apply_mode(monkeypatch, workdir, "delegated")
@@ -365,8 +369,9 @@ def test_config_apply_stops_on_invalid_inactive_json_before_any_frontend_file_ch
 
     # The failure boundary: every frontend file of both sets is exactly as it was
     # (bytes, inode, mtime), the env still selects the previous file, nothing restarted.
+    # Other env values may already be saved by earlier render steps (not claimed).
     assert _snapshot(_frontend_files(config, dev_ui)) == before
-    assert (config / ".env").read_bytes() == env_before
+    assert frontend_path() == path_before == str(config / RUNTIME_NAMES["hardcoded"])
     assert starts == ["start"] * 3
 
     # After the file is fixed, the same apply completes, and a fresh return to

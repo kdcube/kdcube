@@ -946,12 +946,12 @@ rule: the selected one is regenerated, and the others lose only `auth.token`, in
 
 Before it writes any frontend configuration file, the apply checks every retained
 inactive file of both sets. If one is not a JSON object, the apply stops with that
-file's path, and no frontend configuration file or env file has been changed: the
-selected files, the inactive files and `PATH_TO_FRONTEND_CONFIG_JSON` are as they
-were, and nothing restarts. The apply is not atomic beyond that. `kdcube config apply`
-has already saved `assembly.yaml` with the new method, and the earlier render steps
-may already have written descriptors and the UI build files. Fix or remove the named
-file, then run the same apply again to complete it.
+file's path before any frontend configuration file changes: the selected files and
+the inactive files are as they were, `PATH_TO_FRONTEND_CONFIG_JSON` still names the
+previous file, and nothing restarts. The apply is not atomic beyond that.
+`kdcube config apply` has already saved `assembly.yaml` with the new method, and the
+earlier render steps may already have saved descriptors, other env values and the UI
+build files. Fix or remove the named file, then run the same apply again to complete it.
 
 Use the apply/restart path to update a running frontend's bind configuration;
 retaining a file alone does not switch the running container. Compose applies
