@@ -2068,6 +2068,11 @@ def _write_frontend_config_file(path: Path, **kwargs):
     return write_frontend_config_file(path, **kwargs)
 
 
+def _dev_ui_frontend_config_dir(ctx: "PathsContext") -> Path:
+    """Folder of the dev UI's own (gitignored) frontend configuration copies."""
+    return ctx.ai_app_root / "ui/chat-web-app/public/private"
+
+
 def write_frontend_config(
     path: Path,
     tenant: str,
@@ -5547,6 +5552,31 @@ def gather_configuration(
         _set_nested(assembly_data, ["proxy", "route_prefix"], proxy_route_prefix)
     turnstile_development_token = _as_str(_get_nested(assembly_data, "auth", "turnstile_development_token"))
 
+    # The dev UI reads its own copy of the selected mode file.
+    dev_ui_dir = _dev_ui_frontend_config_dir(ctx)
+    if auth_provider in {"simple", "bundle"}:
+        dev_ui_config = dev_ui_dir / "config.hardcoded.json"
+    elif auth_mode == "delegated":
+        dev_ui_config = dev_ui_dir / "config.delegated.json"
+    else:
+        dev_ui_config = dev_ui_dir / "config.cognito.demo.json"
+    # Check every retained inactive frontend file of both sets before any
+    # frontend file is rendered: an unreadable one stops the apply while every
+    # frontend configuration file is still as it was.
+    from kdcube_cli.frontend_config import (
+        DEV_UI_FRONTEND_MODE_FILES,
+        check_inactive_frontend_configs,
+        scrub_inactive_frontend_tokens,
+    )
+    try:
+        check_inactive_frontend_configs(ctx.config_dir, compose_ui_config)
+        check_inactive_frontend_configs(dev_ui_dir, dev_ui_config, DEV_UI_FRONTEND_MODE_FILES)
+    except ValueError as exc:
+        raise SystemExit(
+            f"{exc}. No frontend configuration file was changed; "
+            "fix or remove that file, then run the apply again."
+        ) from exc
+
     write_frontend_config(
         compose_ui_config,
         tenant,
@@ -5563,7 +5593,6 @@ def gather_configuration(
         assembly=assembly_data,
     )
     # Keep other bind sources in place while removing their inactive credential.
-    from kdcube_cli.frontend_config import scrub_inactive_frontend_tokens
     scrub_inactive_frontend_tokens(ctx.config_dir, compose_ui_config)
     routes_prefix = proxy_route_prefix or normalize_routes_prefix(_load_json_file(compose_ui_config).get("routesPrefix"))
     runtime_proxy_path = env_main.entries.get("NGINX_PROXY_RUNTIME_CONFIG_PATH", (None, None))[1]
@@ -5626,12 +5655,6 @@ def gather_configuration(
     except Exception:
         pass
 
-    if auth_provider in {"simple", "bundle"}:
-        dev_ui_config = ctx.ai_app_root / "ui/chat-web-app/public/private/config.hardcoded.json"
-    elif auth_mode == "delegated":
-        dev_ui_config = ctx.ai_app_root / "ui/chat-web-app/public/private/config.delegated.json"
-    else:
-        dev_ui_config = ctx.ai_app_root / "ui/chat-web-app/public/private/config.cognito.demo.json"
     write_frontend_config(
         dev_ui_config,
         tenant,
@@ -5647,6 +5670,8 @@ def gather_configuration(
         id_token_cookie_name=id_token_cookie_name_val,
         assembly=assembly_data,
     )
+    # The dev-UI copies follow the same rule as the runtime bind sources.
+    scrub_inactive_frontend_tokens(dev_ui_dir, dev_ui_config, DEV_UI_FRONTEND_MODE_FILES)
 
     proxy_build_context = env_main.entries.get("PROXY_BUILD_CONTEXT", (None, None))[1]
     default_proxy_context = defaults.get("proxy_build_context", "")
