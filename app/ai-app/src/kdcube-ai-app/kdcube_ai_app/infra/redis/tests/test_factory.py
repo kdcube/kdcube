@@ -38,7 +38,7 @@ def test_factory_creates_shared_standalone_async_client(monkeypatch):
         calls.append((url, kwargs))
         return _FakeAsyncRedis(url, **kwargs)
 
-    monkeypatch.setattr(redis_factory.ObservedRedis, "from_url", _fake_from_url)
+    monkeypatch.setattr(redis_factory, "open_async_redis_client", _fake_from_url)
     factory = redis_factory.RedisClientFactory(default_topology="standalone")
 
     request = factory.request(
@@ -72,7 +72,7 @@ def test_factory_creates_dedicated_clients_without_cache(monkeypatch):
         calls.append((url, kwargs))
         return _FakeAsyncRedis(url, **kwargs)
 
-    monkeypatch.setattr(redis_factory.ObservedRedis, "from_url", _fake_from_url)
+    monkeypatch.setattr(redis_factory, "open_async_redis_client", _fake_from_url)
     factory = redis_factory.RedisClientFactory(default_topology="standalone")
     request = factory.request("redis://localhost:6379/0", runtime="async", shared=False)
 
@@ -99,7 +99,7 @@ def test_factory_uses_max_connections_resolver(monkeypatch):
         calls.append((url, kwargs))
         return _FakeAsyncRedis(url, **kwargs)
 
-    monkeypatch.setattr(redis_factory.ObservedRedis, "from_url", _fake_from_url)
+    monkeypatch.setattr(redis_factory, "open_async_redis_client", _fake_from_url)
     factory = redis_factory.RedisClientFactory(
         default_topology="standalone",
         max_connections_resolver=lambda value: 17 if value is None else value,
@@ -115,7 +115,7 @@ def test_factory_rejects_cluster_until_cluster_impl_is_integrated(monkeypatch):
     def _fake_from_url(_url, **_kwargs):
         raise AssertionError("standalone client constructor must not be called for cluster mode")
 
-    monkeypatch.setattr(redis_factory.ObservedRedis, "from_url", _fake_from_url)
+    monkeypatch.setattr(redis_factory, "open_async_redis_client", _fake_from_url)
     factory = redis_factory.RedisClientFactory(default_topology="cluster")
     request = factory.request("redis://localhost:6379/0", runtime="async")
 
@@ -140,7 +140,7 @@ async def test_factory_close_closes_cached_clients(monkeypatch):
         async_clients.append(client)
         return client
 
-    monkeypatch.setattr(redis_factory.ObservedRedis, "from_url", _fake_async_from_url)
+    monkeypatch.setattr(redis_factory, "open_async_redis_client", _fake_async_from_url)
     factory = redis_factory.RedisClientFactory(default_topology="standalone")
 
     factory.client(factory.request("redis://localhost:6379/0", runtime="async"))

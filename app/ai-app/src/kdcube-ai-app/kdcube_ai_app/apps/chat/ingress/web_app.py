@@ -300,6 +300,9 @@ async def lifespan(app: FastAPI):
                                                 channel="chat.events",
                                                 )
     app.state.pg_pool = await get_pg_pool()
+    from kdcube_ai_app.infra.redis.client import get_control_redis_client
+
+    app.state.redis_control = get_control_redis_client(REDIS_URL)
     from kdcube_ai_app.auth.session_authority_runtime import (
         prepare_configured_session_authority,
     )
@@ -307,7 +310,7 @@ async def lifespan(app: FastAPI):
     app.state.session_authority = await prepare_configured_session_authority(
         pg_pool=app.state.pg_pool,
         settings=settings,
-        redis=app.state.redis_async,
+        redis=app.state.redis_control,
     )
     try:
         from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.authentication_surface import (
@@ -316,7 +319,7 @@ async def lifespan(app: FastAPI):
 
         maybe_install_connection_hub_authentication_surface(
             app.state.gateway_adapter,
-            redis=getattr(app.state, "redis_async", None),
+            redis=app.state.redis_control,
             pg_pool=app.state.pg_pool,
             tenant=settings.TENANT,
             project=settings.PROJECT,
@@ -434,6 +437,7 @@ async def lifespan(app: FastAPI):
                     "async": app.state.redis_async,
                     "async_decode": app.state.redis_async_decode,
                     "sync": app.state.redis_sync,
+                    "control": app.state.redis_control,
                 },
             )
 
@@ -441,7 +445,7 @@ async def lifespan(app: FastAPI):
             service_type="chat",
             service_name="rest",
             port=port,
-            redis_client=redis_async,
+            redis_client=app.state.redis_control,
             metadata_provider=_heartbeat_metadata,
         )
         health_checker = service_health_checker(middleware)

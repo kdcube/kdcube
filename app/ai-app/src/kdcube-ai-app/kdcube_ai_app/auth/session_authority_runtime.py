@@ -277,9 +277,9 @@ async def prepare_configured_session_authority(
             raise SessionAuthorityUnavailable(
                 "durable_session_authority_requires_redis_projection"
             )
-        from kdcube_ai_app.infra.redis.client import get_async_redis_client
+        from kdcube_ai_app.infra.redis.client import get_control_redis_client
 
-        projection_redis = get_async_redis_client(redis_url)
+        projection_redis = get_control_redis_client(redis_url)
 
     from kdcube_ai_app.auth.bundle.session_projection import (
         ProjectedBundleSessionStore,

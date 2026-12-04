@@ -10,6 +10,7 @@ import logging
 from time import monotonic
 from typing import Any
 
+from kdcube_ai_app.infra.metrics.pool_stats import redis_pool_stats
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.live_session_lease import (
     transport_lease_seconds,
 )
@@ -46,10 +47,25 @@ class DataBusSocketLeases:
     ) -> None:
         await self.stop(session.socket_id)
         self._sessions[session.socket_id] = session
-        self._tasks[session.socket_id] = asyncio.create_task(self._renew(
+        task = asyncio.create_task(self._renew(
             registry=registry, session=session, tenant=tenant,
             project=project, bundle_id=bundle_id,
         ))
+        self._tasks[session.socket_id] = task
+        task.add_done_callback(lambda completed: self._consume_task_result(completed, registry))
+
+    @staticmethod
+    def _consume_task_result(task: asyncio.Task, registry: Any) -> None:
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            stats = redis_pool_stats(getattr(registry, "redis", None)) or {}
+            logger.warning(
+                "Data Bus transport lease task failed error_type=%s pool_max=%s in_use=%s available=%s",
+                type(error).__name__, stats.get("max_connections"),
+                stats.get("in_use"), stats.get("available"),
+            )
 
     async def _transport_refusal_reason(self, sid: str) -> str | None:
         manager = self.sio.manager
@@ -124,7 +140,12 @@ class DataBusSocketLeases:
             try:
                 await registry.unregister(socket_id=sid, registration_id=session.registration_id)
             except Exception as exc:
-                logger.warning("Data Bus transport lease cleanup unavailable: %s", type(exc).__name__[:64])
+                stats = redis_pool_stats(getattr(registry, "redis", None)) or {}
+                logger.warning(
+                    "Data Bus transport lease cleanup unavailable error_type=%s pool_max=%s in_use=%s available=%s",
+                    type(exc).__name__, stats.get("max_connections"),
+                    stats.get("in_use"), stats.get("available"),
+                )
 
     async def stop(self, sid: str) -> None:
         task = self._tasks.pop(sid, None)

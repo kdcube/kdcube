@@ -24,7 +24,7 @@ from kdcube_ai_app.auth.session_authority_runtime import (
     platform_session_store_for,
 )
 from kdcube_ai_app.infra.namespaces import REDIS, ns_key
-from kdcube_ai_app.infra.redis.client import get_async_redis_client
+from kdcube_ai_app.infra.redis.client import get_control_redis_client
 
 logger = logging.getLogger(__name__)
 
@@ -529,7 +529,7 @@ class SessionManager:
 
     async def init_redis(self):
         if not self.redis:
-            self.redis = get_async_redis_client(self.redis_url)
+            self.redis = get_control_redis_client(self.redis_url)
 
     async def get_or_create_session(
             self,

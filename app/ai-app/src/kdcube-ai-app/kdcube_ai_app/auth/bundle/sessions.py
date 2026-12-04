@@ -32,7 +32,7 @@ from kdcube_ai_app.auth.session_authority_runtime import (
     bundle_session_store_for,
 )
 from kdcube_ai_app.infra.namespaces import ns_key
-from kdcube_ai_app.infra.redis.client import get_async_redis_client
+from kdcube_ai_app.infra.redis.client import get_control_redis_client
 
 logger = logging.getLogger(__name__)
 
@@ -304,7 +304,7 @@ class BundleSessionAuthority:
             self._redis_url = get_settings().REDIS_URL
         if not self._redis_url:
             raise BundleSessionInvalid("redis url is required for bundle sessions")
-        self._redis = get_async_redis_client(self._redis_url)
+        self._redis = get_control_redis_client(self._redis_url)
         return self._redis
 
     async def _resolve_secret(self) -> str | bytes:

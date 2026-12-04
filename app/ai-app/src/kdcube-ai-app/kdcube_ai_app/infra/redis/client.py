@@ -58,6 +58,17 @@ def _resolve_max_connections(default: Optional[int] = None) -> Optional[int]:
     return None
 
 
+def _service_pool_setting(name: str, default):
+    from kdcube_ai_app.apps.chat.sdk.config import get_settings
+
+    service = getattr(getattr(get_settings(), "PLATFORM", None), "SERVICE", None)
+    return getattr(service, name, default)
+
+
+def _resolve_pool_wait_timeout(default: Optional[float] = None) -> float:
+    return float(default if default is not None else _service_pool_setting("REDIS_POOL_WAIT_TIMEOUT_SEC", 5.0))
+
+
 def _get_client_factory() -> RedisClientFactory:
     global _CLIENT_FACTORY
     if _CLIENT_FACTORY is None:
@@ -73,6 +84,7 @@ def _get_client_factory() -> RedisClientFactory:
         _CLIENT_FACTORY = RedisClientFactory(
             default_topology=topology,
             max_connections_resolver=_resolve_max_connections,
+            pool_wait_timeout_resolver=_resolve_pool_wait_timeout,
         )
     return _CLIENT_FACTORY
 
@@ -121,6 +133,18 @@ def get_async_redis_client(
     return factory.client(request)
 
 
+def get_control_redis_client(redis_url: str) -> AsyncRedis:
+    """Reserve a small process-owned pool for session and health operations."""
+    factory = _get_client_factory()
+    request = factory.request(
+        redis_url, runtime=RedisClientRuntime.ASYNC, shared=True,
+        client_name_kind="control",
+        max_connections=int(_service_pool_setting("REDIS_CONTROL_POOL_MAX_CONNECTIONS", 2)),
+        pool_wait_timeout_sec=float(_service_pool_setting("REDIS_CONTROL_POOL_WAIT_TIMEOUT_SEC", 0.25)),
+    )
+    return factory.client(request)
+
+
 async def close_async_redis_clients() -> None:
     if _CLIENT_FACTORY is not None:
         await _CLIENT_FACTORY.close_async_clients()
@@ -147,7 +171,7 @@ class RedisConnectionMonitor:
         self.redis_url = redis_url
         self.interval_sec = float(interval_sec)
         self.timeout_sec = float(timeout_sec)
-        self._client = get_async_redis_client(redis_url)
+        self._client = get_control_redis_client(redis_url)
         self._listeners: List[Callable[[str, Optional[Exception]], Any]] = []
         self._task: Optional[asyncio.Task] = None
         self._stop_event = asyncio.Event()
