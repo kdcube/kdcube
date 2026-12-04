@@ -46,6 +46,8 @@ async def test_failed_unsubscribe_on_reconnect_does_not_exhaust_the_command_pool
                 self.connection = None
             self.closed = True
 
+        close = aclose  # The pre-fix listeners use redis-py's legacy alias.
+
     class Client:
         _kdcube_shared = True
 
