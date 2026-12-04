@@ -22,10 +22,12 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install CLI and test dependencies
-        run: python -m pip install ./app/ai-app/src/kdcube-ai-app/kdcube_cli pytest pytest-asyncio
+        run: |
+          python -m pip install -r app/ai-app/src/kdcube-ai-app/requirements-chat.txt
+          python -m pip install ./app/ai-app/src/kdcube-ai-app/kdcube_cli pytest pytest-asyncio
       - name: Run CLI suite from this checkout
         env:
-          PYTHONPATH: app/ai-app/src/kdcube-ai-app/kdcube_cli/src
+          PYTHONPATH: app/ai-app/src/kdcube-ai-app/kdcube_cli/src:app/ai-app/src/kdcube-ai-app
         run: |
           python - <<'PY'
           import sys
