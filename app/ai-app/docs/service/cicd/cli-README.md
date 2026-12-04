@@ -2372,13 +2372,13 @@ the same way, is kept in `~/.kdcube/instances/<name>/logs/provision.log`
 ### The receipt (`kdcube.instance-receipt.v1`)
 
 `kdcube info --instance <name> --json` prints the receipt; `provision --json`
-includes it. One shape serves a local instance and, later, a deployment read
-remotely: what only a local instance has sits in `local`.
+includes it. One shape serves a local instance and a deployment read remotely
+(`kdcube info --remote`, below): what only a local instance has sits in `local`.
 
 | Field | Meaning |
 | --- | --- |
 | `schema` | `kdcube.instance-receipt.v1` |
-| `kind` | `local` (a remote reading would say `remote`) |
+| `kind` | `local`, or `remote` for `kdcube info --remote` |
 | `name` | instance or deployment name |
 | `endpoints` | `ui`, `ingress` URLs |
 | `running.platform_source` | the platform source the running images were built from, as attestation names it (`git:<commit>`, `release:<namespace>@<ref>`, or a dirty-tree digest) |
@@ -2400,6 +2400,61 @@ every URL host reduced to `<host>` and every absolute path to `<path>`; secrets
 by key name only (the key paths of `secrets.yaml` and `bundles.secrets.yaml`, the
 relative names in `secrets/`). It changes when the configuration changes, never
 with a secret value, the host, the ports or the folder.
+
+### A remote deployment's receipt (`kdcube info --remote`)
+
+```bash
+kdcube info --remote <name> --region <region> --cluster <ecs-cluster> \
+  --descriptors <the deployment's descriptor folder> \
+  --endpoint https://<host>/health [--aws-profile <read-only profile>] --json
+```
+
+It reads a deployment that is already running on AWS ECS, changes nothing, and
+prints the same receipt with `kind: remote` and no `local` section:
+
+- `running.components[]`: per ECS service, each running task's platform image as
+  ECS reports it (`DescribeTasks`): `service`, `container`, `task`, `image`
+  (repository and tag), `image_digest`, `source_version` (the tag) and
+  `attestation`. That's `MATCH` when the tag equals the descriptor's
+  `platform.ref`, and `MISMATCH` otherwise. `running.attestation` is `MATCH` only when
+  every component matches and every service runs one deployment at its desired
+  count; otherwise `running.unsettled_services` names the others.
+- `running.apps[]`: per git app in the descriptor's `bundles.yaml`, the newest
+  `[git.bundle] cache marker written` (or, on newer platforms, `cache marker
+  reused`) line of each running chat-proc task, read from its awslogs stream. Only `bundle`, `ref` and `commit` are taken from the
+  line, each checked against its expected shape (`commit=unknown` is kept as a
+  `null` commit). An app is `MATCH` only when **every** running chat-proc task
+  has a marker on the descriptor's ref, and `MISMATCH` when any task names
+  another ref. A task without a marker is no evidence, so the app is `UNKNOWN`
+  with its `reason` (each unproven task with its start time), never "not loaded":
+  - `partial_evidence`: some tasks have markers, others have none;
+  - `no_marker_in_scanned_window`: the task started before the scanned window;
+  - `no_marker_since_task_start`: the app may have been reused from the shared
+    app cache by a platform that logs no reuse line.
+
+  A scan cut by the event cap attests no app (`log_scan_truncated`): CloudWatch
+  returns the oldest events first, so the newest marker may be the one left out.
+- `requested.platform_ref` and `requested.refs` come from the descriptors;
+  `config_digest` is computed over the descriptor folder exactly as above.
+- `health`: each ECS service's running/desired count and each `--endpoint`'s
+  HTTP status. `ready` requires every service settled and every endpoint `200`.
+- `logs.chat_proc_log_group` and `logs.scan` (`from`, `task_started`,
+  `events_read`, `max_events`, `truncated`), `observed_at`, `teardown: none`,
+  `ownership` (`environment`, `descriptor_digest`), `policy`
+  (`allow_unattested_apps`) and `remote` (`aws-ecs`, region, cluster).
+- **Exit code:** 0 when ready and every component and app is `MATCH`. An
+  `UNKNOWN` app fails unless `--allow-unattested-apps` is given; a `MISMATCH`
+  always fails.
+
+**The log scan is bounded:** it reads from the chat-proc task's start, at most
+`--log-window-minutes` back (default 180) and at most `--log-max-events` events
+(default 1000), filtered to the marker lines by CloudWatch itself.
+
+**Access:** the caller's AWS profile needs only `ecs:ListServices`,
+`ecs:DescribeServices`, `ecs:ListTasks`, `ecs:DescribeTasks`,
+`ecs:DescribeTaskDefinition`, and `logs:FilterLogEvents` on the chat-proc log
+group. No exec into a container, and no secret is read. A refused AWS read exits
+2 with `aws_read_failed` and the error's first line only.
 
 ### Exit codes
 
