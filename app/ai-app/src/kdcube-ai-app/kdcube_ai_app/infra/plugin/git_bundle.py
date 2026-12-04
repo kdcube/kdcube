@@ -864,6 +864,14 @@ async def ensure_git_bundle(
                     )
                     if status.current:
                         _clear_fail(fail_key)
+                        # The same allow-listed fields as "cache marker written", so a deployment's log attests
+                        # the app after a restart or a scale-out that reused the shared cache (W51).
+                        reused_commit = _clean_marker_value((status.marker or {}).get("commit"))
+                        log.log(
+                            f"[git.bundle] cache marker reused bundle={bundle_id} ref={git_ref or 'head'} "
+                            f"subdir={git_subdir or ''} commit={reused_commit or 'unknown'} cache=reused",
+                            level="INFO",
+                        )
                         return paths
                     log.log(
                         f"[git.bundle] existing cache is not current for {bundle_id}: "

@@ -575,3 +575,52 @@ def test_bundle_file_lock_writes_observable_metadata(monkeypatch, tmp_path):
     lock_files = list((tmp_path / ".bundle-locks").glob("*.lock"))
     assert len(lock_files) == 1
     assert lock_files[0].read_text(encoding="utf-8") == ""
+
+
+@pytest.mark.asyncio
+async def test_ensure_git_bundle_logs_the_allow_listed_fields_when_it_reuses_a_current_cache(monkeypatch, tmp_path):
+    """A cache hit writes no "cache marker written" line; a deployment's log must still name the app's ref and commit
+    after a restart or a scale-out that reused the shared cache (W51)."""
+    lines = []
+
+    class _Logger:
+        def log(self, message, level="INFO"):
+            lines.append((level, message))
+
+    @asynccontextmanager
+    async def _no_lock(**kwargs):
+        del kwargs
+        yield
+
+    async def _no_env():
+        return {}
+
+    async def _git_must_not_run(*args, **kwargs):
+        raise AssertionError("a current cache must not run git")
+
+    commit = "b88847b028da0e69a742f9009a7879bf96d9de0f"
+
+    async def _current(**kwargs):
+        paths = git_bundle.compute_git_bundle_paths(
+            bundle_id=kwargs["bundle_id"], git_url=kwargs["git_url"], git_ref=kwargs["git_ref"],
+            git_subdir=kwargs["git_subdir"], bundles_root=kwargs["bundles_root"], sparse=kwargs["sparse"])
+        return git_bundle.GitBundleCacheStatus(True, "current", paths, marker={"commit": commit, "token": "x"})
+
+    monkeypatch.setattr(git_bundle, "_async_redis_bundle_lock", _no_lock)
+    monkeypatch.setattr(git_bundle, "_async_bundle_lock", _no_lock)
+    monkeypatch.setattr(git_bundle, "_build_git_env", _no_env)
+    monkeypatch.setattr(git_bundle, "_run_git_async", _git_must_not_run)
+    monkeypatch.setattr(git_bundle, "git_bundle_cache_status", _current)
+    paths = git_bundle.compute_git_bundle_paths(
+        bundle_id="board@1-0", git_url="https://example.com/apps.git", git_ref="2026.12.04.0302",
+        git_subdir="apps/board", bundles_root=tmp_path)
+    (paths.repo_root / ".git").mkdir(parents=True)
+
+    await git_bundle.ensure_git_bundle(
+        bundle_id="board@1-0", git_url="https://example.com/apps.git", git_ref="2026.12.04.0302",
+        git_subdir="apps/board", bundles_root=tmp_path, logger=_Logger())
+
+    reused = [message for level, message in lines if "cache marker reused" in message]
+    assert reused == [f"[git.bundle] cache marker reused bundle=board@1-0 ref=2026.12.04.0302 subdir=apps/board "
+                      f"commit={commit} cache=reused"]
+    assert "token" not in reused[0]
