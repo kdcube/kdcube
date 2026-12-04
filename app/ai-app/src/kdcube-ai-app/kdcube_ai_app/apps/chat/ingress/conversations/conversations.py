@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Body
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from kdcube_ai_app.apps.utils.request_trace import request_id_or_new
 from kdcube_ai_app.apps.chat.ingress.resolvers import (
     require_auth,
     get_conversation_system,
@@ -472,7 +473,7 @@ async def delete_conversation(
 
     async def _announce_deleted() -> None:
         await router.state.chat_comm.emit_conversation_status(
-            request_id=str(uuid.uuid4()),
+            request_id=request_id_or_new(),
             tenant=tenant,
             project=project,
             bundle_id=inferred_bundle_id,

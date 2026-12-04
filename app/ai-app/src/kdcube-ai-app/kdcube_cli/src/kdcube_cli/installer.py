@@ -27,6 +27,8 @@ from rich.prompt import Prompt
 from rich.table import Table
 from rich.text import Text
 
+from kdcube_cli.bundle_paths import normalize_local_bundle_paths
+from kdcube_cli.compose_project import compose_command, compose_project, image_tag
 from kdcube_cli.compose_profiles import (
     PROXYLOGIN_PROFILE,
     PROXYLOGIN_SERVICE,
@@ -97,6 +99,49 @@ class PathsContext:
     workdir: Path
     config_dir: Path
     data_dir: Path
+
+
+# W48: compose's host ports for the three app services. ports.<name> in assembly.yaml is the service's
+# IN-CONTAINER listen port (sdk config reads it; compose maps a fixed container side that the web proxy also
+# uses). ports.<name>_host, when set, is the host side only, so a runtime can bind other host ports while every
+# service still listens where compose maps (an instance from a port base sets it).
+SERVICE_PORTS = (("CHAT_APP_PORT", "ingress", "8010"), ("CHAT_PROCESSOR_PORT", "proc", "8020"),
+                 ("METRICS_PORT", "metrics", "8090"))
+# Host ports of the all-in-one infrastructure services. Compose binds them as "<address>:${KEY:-default}:<container
+# port>", so only the host side moves: a runtime whose assembly names none of these keys renders today's ports.
+INFRA_HOST_PORTS = (("KDCUBE_POSTGRES_HOST_PORT", "postgres", "5432"), ("KDCUBE_REDIS_HOST_PORT", "redis", "6379"),
+                    ("KDCUBE_CLAMAV_HOST_PORT", "clamav", "3310"), ("KDCUBE_PGADMIN_HOST_PORT", "pgadmin", "5050"))
+
+
+def apply_service_host_ports(env_main: "EnvFile", ports_block: Dict[str, Any]) -> None:
+    """Write CHAT_APP_PORT, CHAT_PROCESSOR_PORT and METRICS_PORT into config/.env (read by Compose only) from
+    assembly ports.<name>_host when set, else ports.<name>, else the default; record the value back under the
+    key it came from, never moving the listen port."""
+    for env_key, port_key, default_val in SERVICE_PORTS:
+        host_key = f"{port_key}_host"
+        host_value = ports_block.get(host_key)
+        source = host_key if host_value is not None and not is_placeholder(str(host_value)) else port_key
+        current = env_main.entries.get(env_key, (None, None))[1]
+        value = ports_block.get(source)
+        if value is not None and not is_placeholder(str(value)):
+            update_env_value(env_main, env_key, str(value))
+            current = str(value)
+        if is_placeholder(current):
+            update_env_value(env_main, env_key, default_val)
+            current = default_val
+        ports_block[source] = str(current)
+
+
+def apply_infra_host_ports(env_main: "EnvFile", ports_block: Dict[str, Any]) -> None:
+    """Write the infrastructure host ports into config/.env (read by Compose only) from assembly ``ports.postgres``,
+    ``ports.redis``, ``ports.clamav`` and ``ports.pgadmin``. A key the assembly does not name is removed from
+    ``.env``, so Compose falls back to the port it always used."""
+    for env_key, port_key, _default_val in INFRA_HOST_PORTS:
+        value = ports_block.get(port_key)
+        if value is not None and not is_placeholder(str(value)):
+            update_env_value(env_main, env_key, str(value).strip())
+        else:
+            remove_env_key(env_main, env_key)
 
 
 def is_placeholder(value: Optional[str]) -> bool:
@@ -2023,6 +2068,11 @@ def _write_frontend_config_file(path: Path, **kwargs):
     return write_frontend_config_file(path, **kwargs)
 
 
+def _dev_ui_frontend_config_dir(ctx: "PathsContext") -> Path:
+    """Folder of the dev UI's own (gitignored) frontend configuration copies."""
+    return ctx.ai_app_root / "ui/chat-web-app/public/private"
+
+
 def write_frontend_config(
     path: Path,
     tenant: str,
@@ -2513,10 +2563,7 @@ def list_compose_services(
     try:
         output = subprocess.check_output(
             [
-                "docker",
-                "compose",
-                "--env-file",
-                str(env_file),
+                *compose_command(env_file),
                 *profile_args,
                 "config",
                 "--services",
@@ -2536,7 +2583,7 @@ def remove_proxy_login_if_running(
     ctx: PathsContext,
     env_file: Path,
 ) -> None:
-    base_command = ["docker", "compose", "--env-file", str(env_file)]
+    base_command = [*compose_command(env_file)]
     running = subprocess.run(
         [
             *base_command,
@@ -2584,10 +2631,7 @@ def apply_runtime_secrets(console: Console, ctx: PathsContext, secrets: Dict[str
         try:
             subprocess.run(
                 [
-                    "docker",
-                    "compose",
-                    "--env-file",
-                    str(env_file),
+                    *compose_command(env_file),
                     "exec",
                     "-T",
                     "kdcube-secrets",
@@ -2617,10 +2661,7 @@ def wait_for_secrets_ready(console: Console, ctx: PathsContext, env_file: Path, 
         try:
             subprocess.run(
                 [
-                    "docker",
-                    "compose",
-                    "--env-file",
-                    str(env_file),
+                    *compose_command(env_file),
                     "exec",
                     "-T",
                     "kdcube-secrets",
@@ -2672,6 +2713,9 @@ def write_env_overlay(base_env: Path, overrides: Dict[str, str]) -> Path:
         remove_env_key(env, key)
     for key, value in {**overrides, **runtime, **_default_runtime_scope_overrides(assembly, overrides)}.items():
         update_env_value(env, key, value)
+    # The overlay is Compose's --env-file only (never a service's env_file), so it can carry the project name an
+    # existing runtime recorded in install-meta.json without changing any container's environment.
+    update_env_value(env, "KDCUBE_COMPOSE_PROJECT", compose_project(base_env))
     fd, tmp_path = tempfile.mkstemp(prefix="kdcube-env-", suffix=".env")
     os.close(fd)
     env.path = Path(tmp_path)
@@ -2702,6 +2746,37 @@ def _default_runtime_scope_overrides(assembly: dict, overrides: Dict[str, str]) 
     return result
 
 
+# W53: the uid KDCube's service images create ``appuser`` with.
+CONTAINER_APP_UID = 1000
+RUN_IDENTITY_KEYS = ("KDCUBE_RUN_UID", "KDCUBE_RUN_GID", "KDCUBE_RUN_HOME")
+
+
+def run_identity_environment(
+    *,
+    platform: Optional[str] = None,
+    uid: Optional[int] = None,
+    gid: Optional[int] = None,
+) -> Dict[str, str]:
+    """The Compose variables that run the containers as the host user (W53).
+
+    On a Linux host whose user is neither root nor the images' ``appuser`` (uid 1000), the files the CLI creates
+    (``config/``, the secret descriptors at 0600, ``config/secrets`` at 0700, the storage paths) are that user's,
+    and a uid-1000 container can neither read nor write them. The services then run as the host user: Compose
+    ``user:`` for the services without a root entrypoint, and chat-proc's entrypoint re-maps ``appuser``. Nothing
+    on the host is re-owned, so the host CLI keeps reading and writing its own config after a start. Elsewhere
+    (macOS, where Docker Desktop maps ownership; uid 1000; root) this returns nothing, and the images' default
+    applies.
+    """
+    platform = sys.platform if platform is None else platform
+    if not platform.startswith("linux"):
+        return {}
+    uid = os.getuid() if uid is None else int(uid)
+    gid = os.getgid() if gid is None else int(gid)
+    if uid in (0, CONTAINER_APP_UID):
+        return {}
+    return {"KDCUBE_RUN_UID": str(uid), "KDCUBE_RUN_GID": str(gid), "KDCUBE_RUN_HOME": "/tmp"}
+
+
 def prepare_runtime_secrets(config_dir: Path) -> dict:
     """Migrate local runtime composition before refresh stops any service."""
     from . import host_vault
@@ -2726,6 +2801,11 @@ def prepare_runtime_secrets(config_dir: Path) -> dict:
             for key in ("KDCUBE_SECRETS_RUNTIME_ROOT", "HOST_KDCUBE_RUNTIME_SECRETS_ROOT"):
                 remove_env_key(env, key)
             for key, value in runtime.items():
+                update_env_value(env, key, value)
+            # Every start re-derives the run identity from the user running it (W53).
+            for key in RUN_IDENTITY_KEYS:
+                remove_env_key(env, key)
+            for key, value in run_identity_environment().items():
                 update_env_value(env, key, value)
         save_env_file(env)
     return assembly
@@ -3349,6 +3429,8 @@ def gather_configuration(
     use_descriptor_frontend: Optional[bool] = None,
     use_bundles_descriptor: Optional[bool] = None,
     use_bundles_secrets: Optional[bool] = None,
+    runtime_workdir: Optional[Path] = None,
+    path_warnings: Optional[list[str]] = None,
 ) -> Tuple[Dict[str, str], Dict[str, str]]:
     force_prompt = os.getenv("KDCUBE_RESET_CONFIG", "").lower() in {"1", "true", "yes", "on"}
     env_main = load_env_file(ctx.config_dir / ".env")
@@ -3469,147 +3551,118 @@ def gather_configuration(
         else:
             update_if_placeholder(env, key, value)
 
-    defaults = compute_paths(ctx.ai_app_root, ctx.lib_root, ctx.workdir, compose_mode)
+    topology_workdir = runtime_workdir or ctx.workdir
+    defaults = compute_paths(ctx.ai_app_root, ctx.lib_root, topology_workdir, compose_mode)
+    if runtime_workdir is not None:
+        defaults["host_bundles"] = str(topology_workdir / "data/bundles")
+    preview_paths = runtime_workdir is not None and runtime_workdir.resolve() != ctx.workdir.resolve()
 
-    def _normalize_local_path_bundles_for_workspace(
-        host_bundles_fallback: str,
-    ) -> str:
-        if not bundles_path or not isinstance(bundles_data, dict):
-            return ensure_directory_root(host_bundles_fallback, label="Host bundles root")
+    def _directory_root(value: str, *, label: str) -> str:
+        if not preview_paths:
+            return ensure_directory_root(value, label=label)
+        path = Path(value).expanduser().resolve()
+        if path.exists() and not path.is_dir():
+            raise ValueError(f"{label} must be a directory path, got existing file: {path}")
+        return str(path)
 
-        bundle_specs = _iter_bundle_specs(bundles_data)
-        local_specs = [spec for spec in bundle_specs if spec.get("path") and not spec.get("repo")]
-        if not local_specs:
-            return ensure_directory_root(host_bundles_fallback, label="Host bundles root")
+    def _preserved_host_path(key: str, fallback: object) -> str:
+        value = _get_nested(assembly_data, "paths", key) if runtime_workdir is not None else None
+        if isinstance(value, str) and value.strip() and not is_placeholder(value):
+            if not Path(value).expanduser().is_absolute():
+                raise ValueError(f"assembly.paths.{key} must be an absolute host directory")
+            return value
+        return str(fallback)
 
-        seed_root_raw = _get_nested(assembly_data, "paths", "host_bundles_path")
-        seed_root: Optional[Path] = None
-        if isinstance(seed_root_raw, str) and seed_root_raw.strip() and not is_placeholder(seed_root_raw):
-            candidate = Path(seed_root_raw).expanduser()
-            if candidate.is_absolute():
-                seed_root = candidate.resolve()
-        fallback_root = Path(host_bundles_fallback).expanduser().resolve()
-        bundles_root_raw = _get_nested(
-            assembly_data,
-            "platform",
-            "services",
-            "proc",
-            "bundles",
-            "bundles_root",
+    def _normalize_local_path_bundles_for_workspace(host_bundles_fallback: str) -> str:
+        if runtime_workdir is None and not any(
+            spec.get("path") and not spec.get("repo")
+            for spec in _iter_bundle_specs(bundles_data if bundles_path else {})
+        ):
+            # A new empty/git-only installation stages its own workspace;
+            # existing runtimes retain their explicit mount even without apps.
+            return _directory_root(host_bundles_fallback, label="Host bundles root")
+        seed = _get_nested(assembly_data, "paths", "host_bundles_path")
+        seed_path = Path(seed).expanduser() if isinstance(seed, str) and seed.strip() and not is_placeholder(seed) else None
+        if seed_path is not None and not seed_path.is_absolute():
+            raise ValueError("assembly.paths.host_bundles_path must be an absolute host directory")
+        bundles_root = str(_get_nested(assembly_data, "platform", "services", "proc", "bundles", "bundles_root") or "/bundles").strip() or "/bundles"
+        managed_root = str(_get_nested(assembly_data, "platform", "services", "proc", "bundles", "managed_bundles_root") or "/managed-bundles").strip() or "/managed-bundles"
+        root, warnings = normalize_local_bundle_paths(
+            bundles_data if bundles_path else {}, host_root=seed_path,
+            fallback_root=Path(host_bundles_fallback),
+            descriptor_dir=bundles_path.parent if bundles_path else ctx.config_dir,
+            bundles_root=bundles_root, managed_root=managed_root,
+            allow_root_inference=runtime_workdir is None,
         )
-        bundles_root = str(bundles_root_raw or "/bundles").strip() or "/bundles"
-        bundles_root_path = Path(bundles_root)
-        managed_root_raw = _get_nested(
-            assembly_data,
-            "platform",
-            "services",
-            "proc",
-            "bundles",
-            "managed_bundles_root",
-        )
-        managed_root = str(managed_root_raw or "/managed-bundles").strip() or "/managed-bundles"
-        managed_root_path = Path(managed_root)
-
-        resolved_pairs: list[tuple[dict, Path]] = []
-        for spec in local_specs:
-            raw_path = str(spec.get("path") or "").strip()
-            if not raw_path:
-                continue
-            candidate = Path(raw_path).expanduser()
-            if candidate.is_absolute() and (candidate == managed_root_path or managed_root_path in candidate.parents):
-                continue
-            if candidate.is_absolute() and candidate == bundles_root_path:
-                base_root = seed_root or fallback_root
-                resolved = base_root.resolve()
-            elif candidate.is_absolute() and bundles_root_path in candidate.parents:
-                base_root = seed_root or fallback_root
-                rel = candidate.relative_to(bundles_root_path)
-                resolved = (base_root / rel).resolve()
-            elif candidate.is_absolute():
-                resolved = candidate.resolve()
-            elif seed_root is not None:
-                resolved = (seed_root / candidate).resolve()
-            else:
-                resolved = (bundles_path.parent / candidate).resolve()
-            resolved_pairs.append((spec, resolved))
-
-        if not resolved_pairs:
-            return ensure_directory_root(host_bundles_fallback, label="Host bundles root")
-
-        resolved_paths = [path for _spec, path in resolved_pairs]
-        if seed_root is not None:
-            try:
-                if all(path.is_relative_to(seed_root) for path in resolved_paths):
-                    host_bundles_root = seed_root
-                else:
-                    host_bundles_root = Path(os.path.commonpath([str(path) for path in resolved_paths])).resolve()
-            except Exception:
-                host_bundles_root = Path(os.path.commonpath([str(path) for path in resolved_paths])).resolve()
-        else:
-            host_bundles_root = Path(os.path.commonpath([str(path) for path in resolved_paths])).resolve()
-
-        host_bundles_root_str = ensure_directory_root(str(host_bundles_root), label="Host bundles root")
-        host_bundles_root = Path(host_bundles_root_str).resolve()
-
-        for spec, resolved in resolved_pairs:
-            rel = os.path.relpath(str(resolved), str(host_bundles_root))
-            spec["path"] = posixpath.join("/bundles", rel.replace(os.sep, "/"))
-
-        return host_bundles_root_str
+        for warning in warnings:
+            console.print(warning, markup=False)
+        if path_warnings is not None:
+            path_warnings.extend(warnings)
+        return _directory_root(str(root), label="Host bundles root")
 
     def _apply_workspace_local_topology() -> Tuple[str, str, str, str, str, str]:
+        """Stage init defaults; preserve explicit host mounts when applying an existing runtime."""
         storage_kdcube_value = _get_nested(assembly_data, "storage", "kdcube")
         storage_bundles_value = _get_nested(assembly_data, "storage", "bundles")
         storage_kdcube_path = _local_storage_uri_to_path(storage_kdcube_value)
         storage_bundles_path = _local_storage_uri_to_path(storage_bundles_value)
-        host_storage_local = ensure_directory_root(
-            str(
-                storage_kdcube_path
-                if storage_kdcube_path and not _is_container_storage_path(storage_kdcube_path)
-                else defaults.get("host_kb_storage")
-                or (ctx.workdir / "data/kdcube-storage")
-            ),
-            label="Host system storage path",
+
+        def host_directory(
+            key: str, fallback: object, label: str, *, storage_uri_path: Optional[Path] = None,
+        ) -> str:
+            # A host file URI is an explicit mount change. Canonical container
+            # storage URIs instead reuse the runtime's configured host mount.
+            value = (
+                str(storage_uri_path)
+                if storage_uri_path is not None and not _is_container_storage_path(storage_uri_path)
+                else _preserved_host_path(key, fallback)
+            )
+            return _directory_root(value, label=label)
+
+        storage_default = (
+            storage_kdcube_path
+            if storage_kdcube_path and not _is_container_storage_path(storage_kdcube_path)
+            else defaults.get("host_kb_storage") or (topology_workdir / "data/kdcube-storage")
         )
-        host_bundles_default = str(defaults.get("host_bundles") or (ctx.workdir / "data/bundles"))
+        bundle_storage_default = (
+            storage_bundles_path
+            if storage_bundles_path and not _is_container_storage_path(storage_bundles_path)
+            else defaults.get("host_bundle_storage") or (topology_workdir / "data/bundle-storage")
+        )
+        host_storage_local = host_directory(
+            "host_kdcube_storage_path", storage_default, "Host system storage path",
+            storage_uri_path=storage_kdcube_path,
+        )
+        host_bundles_default = str(defaults.get("host_bundles") or (topology_workdir / "data/bundles"))
         host_bundles_descriptor_value = _get_nested(assembly_data, "paths", "host_bundles_path")
         host_bundles_descriptor_default = host_bundles_descriptor_value or host_bundles_default
-        if default_local_bootstrap_mode and not force_prompt:
+        if runtime_workdir is None and default_local_bootstrap_mode and not force_prompt:
             host_bundles_seed = ensure_absolute(
-                console,
-                "Host bundles root (local path bundles)",
-                _as_str(host_bundles_descriptor_default),
-                host_bundles_default,
-                force_prompt=True,
+                console, "Host bundles root (local path bundles)",
+                _as_str(host_bundles_descriptor_default), host_bundles_default, force_prompt=True,
             )
         else:
             host_bundles_seed = host_bundles_default
         host_bundles_local = _normalize_local_path_bundles_for_workspace(host_bundles_seed)
-        host_managed_bundles_local = ensure_directory_root(
-            str(defaults.get("host_managed_bundles") or (ctx.workdir / "data/managed-bundles")),
-            label="Host managed bundles root",
+        host_managed_bundles_local = host_directory(
+            "host_managed_bundles_path",
+            defaults.get("host_managed_bundles") or (topology_workdir / "data/managed-bundles"),
+            "Host managed bundles root",
         )
-        host_bundle_storage_local = ensure_directory_root(
-            str(
-                storage_bundles_path
-                if storage_bundles_path and not _is_container_storage_path(storage_bundles_path)
-                else defaults.get("host_bundle_storage")
-                or (ctx.workdir / "data/bundle-storage")
-            ),
-            label="Host bundle local storage path",
+        host_bundle_storage_local = host_directory(
+            "host_bundle_storage_path", bundle_storage_default, "Host bundle local storage path",
+            storage_uri_path=storage_bundles_path,
         )
-        host_exec_local = ensure_directory_root(
-            str(defaults.get("host_exec_workspace") or (ctx.workdir / "data/exec-workspace")),
-            label="Host exec workspace path",
+        host_exec_local = host_directory(
+            "host_exec_workspace_path",
+            defaults.get("host_exec_workspace") or (topology_workdir / "data/exec-workspace"),
+            "Host exec workspace path",
         )
-        host_react_debug_local = ensure_directory_root(
-            str(defaults.get("host_react_debug") or (ctx.workdir / "data/react-debug")),
-            label="Host React debug path",
+        host_react_debug_local = host_directory(
+            "host_react_debug_path",
+            defaults.get("host_react_debug") or (topology_workdir / "data/react-debug"),
+            "Host React debug path",
         )
-
-        # In descriptor-workspace mode the staged workspace is authoritative.
-        # Ignore seed descriptor local runtime topology and derive it from the
-        # selected workdir so the entire local runtime stays self-contained.
         _set_nested(assembly_data, ["paths", "host_kdcube_storage_path"], host_storage_local)
         _set_nested(assembly_data, ["paths", "host_bundles_path"], host_bundles_local)
         _set_nested(assembly_data, ["paths", "host_managed_bundles_path"], host_managed_bundles_local)
@@ -3622,20 +3675,17 @@ def gather_configuration(
         _set_nested(assembly_data, ["platform", "services", "proc", "react_debug", "debug_root"], "/react-debug")
         if _get_nested(assembly_data, "platform", "services", "proc", "react_debug", "keep_files") is None:
             _set_nested(assembly_data, ["platform", "services", "proc", "react_debug", "keep_files"], 100)
-        _set_nested(assembly_data, ["platform", "services", "proc", "bundles", "bundles_root"], "/bundles")
-        _set_nested(assembly_data, ["platform", "services", "proc", "bundles", "managed_bundles_root"], "/managed-bundles")
+        for key, default in (("bundles_root", "/bundles"), ("managed_bundles_root", "/managed-bundles")):
+            if runtime_workdir is None or not _get_nested(assembly_data, "platform", "services", "proc", "bundles", key):
+                _set_nested(assembly_data, ["platform", "services", "proc", "bundles", key], default)
         _set_nested(assembly_data, ["platform", "services", "proc", "bundles", "bundle_storage_root"], "/bundle-storage")
         if storage_kdcube_path is not None or not storage_kdcube_value:
             _set_nested(assembly_data, ["storage", "kdcube"], "file:///kdcube-storage")
         if storage_bundles_path is not None or not storage_bundles_value:
             _set_nested(assembly_data, ["storage", "bundles"], "file:///bundle-storage")
         return (
-            host_storage_local,
-            host_bundles_local,
-            host_managed_bundles_local,
-            host_bundle_storage_local,
-            host_exec_local,
-            host_react_debug_local,
+            host_storage_local, host_bundles_local, host_managed_bundles_local,
+            host_bundle_storage_local, host_exec_local, host_react_debug_local,
         )
 
     if gateway_data:
@@ -3740,7 +3790,7 @@ def gather_configuration(
     else:
         default_auth = "cognito" if (existing_auth or "").strip().lower() == "cognito" else "simple"
     current_proxy_cfg = env_main.entries.get("NGINX_PROXY_RUNTIME_CONFIG_PATH", (None, None))[1] or ""
-    if "delegated" in current_proxy_cfg:
+    if descriptor_auth_type not in auth_options and "delegated" in current_proxy_cfg:
         default_auth = "delegated"
     # The shipped descriptor and the fresh-install picker both select server-side
     # login by default. Keep the picker recommendation for older staged defaults, while an
@@ -4968,8 +5018,8 @@ def gather_configuration(
     ):
         remove_env_key(env_main, obsolete_key)
     if descriptor_workspace_mode:
-        update_env_value(env_main, "BUNDLES_ROOT", "/bundles")
-        update_env_value(env_main, "MANAGED_BUNDLES_ROOT", "/managed-bundles")
+        update_env_value(env_main, "BUNDLES_ROOT", str(_get_nested(assembly_data, "platform", "services", "proc", "bundles", "bundles_root") or "/bundles"))
+        update_env_value(env_main, "MANAGED_BUNDLES_ROOT", str(_get_nested(assembly_data, "platform", "services", "proc", "bundles", "managed_bundles_root") or "/managed-bundles"))
         update_env_value(env_main, "BUNDLE_STORAGE_ROOT", "/bundle-storage")
     elif is_placeholder(env_main.entries.get("BUNDLES_ROOT", (None, None))[1]):
         update_env_value(env_main, "BUNDLES_ROOT", "/bundles")
@@ -4999,9 +5049,8 @@ def gather_configuration(
             current_env = default_val
         ports_block[port_key] = str(current_env)
 
-    _set_port("CHAT_APP_PORT", "ingress", "8010")
-    _set_port("CHAT_PROCESSOR_PORT", "proc", "8020")
-    _set_port("METRICS_PORT", "metrics", "8090")
+    apply_service_host_ports(env_main, ports_block)
+    apply_infra_host_ports(env_main, ports_block)
     ui_port_current = env_main.entries.get("KDCUBE_UI_PORT", (None, None))[1]
     ui_port_from_assembly = ports_block.get("ui")
     if descriptor_workspace_mode and ui_port_from_assembly is not None and not is_placeholder(str(ui_port_from_assembly)):
@@ -5503,6 +5552,31 @@ def gather_configuration(
         _set_nested(assembly_data, ["proxy", "route_prefix"], proxy_route_prefix)
     turnstile_development_token = _as_str(_get_nested(assembly_data, "auth", "turnstile_development_token"))
 
+    # The dev UI reads its own copy of the selected mode file.
+    dev_ui_dir = _dev_ui_frontend_config_dir(ctx)
+    if auth_provider in {"simple", "bundle"}:
+        dev_ui_config = dev_ui_dir / "config.hardcoded.json"
+    elif auth_mode == "delegated":
+        dev_ui_config = dev_ui_dir / "config.delegated.json"
+    else:
+        dev_ui_config = dev_ui_dir / "config.cognito.demo.json"
+    # Check every retained inactive frontend file of both sets before any
+    # frontend file is rendered: an unreadable one stops the apply while every
+    # frontend configuration file is still as it was.
+    from kdcube_cli.frontend_config import (
+        DEV_UI_FRONTEND_MODE_FILES,
+        check_inactive_frontend_configs,
+        scrub_inactive_frontend_tokens,
+    )
+    try:
+        check_inactive_frontend_configs(ctx.config_dir, compose_ui_config)
+        check_inactive_frontend_configs(dev_ui_dir, dev_ui_config, DEV_UI_FRONTEND_MODE_FILES)
+    except ValueError as exc:
+        raise SystemExit(
+            f"{exc}. No frontend configuration file was changed; "
+            "fix or remove that file, then run the apply again."
+        ) from exc
+
     write_frontend_config(
         compose_ui_config,
         tenant,
@@ -5518,19 +5592,8 @@ def gather_configuration(
         id_token_cookie_name=id_token_cookie_name_val,
         assembly=assembly_data,
     )
-    # Remove frontend config files for other auth types so reconfiguring does not
-    # leave stale copies next to the active one.
-    for stale_name in (
-        "frontend.config.hardcoded.json",
-        "frontend.config.cognito.json",
-        "frontend.config.delegated.json",
-    ):
-        stale_path = ctx.config_dir / stale_name
-        if stale_path.exists() and stale_path.resolve() != compose_ui_config.resolve():
-            try:
-                stale_path.unlink()
-            except OSError:
-                pass
+    # Keep other bind sources in place while removing their inactive credential.
+    scrub_inactive_frontend_tokens(ctx.config_dir, compose_ui_config)
     routes_prefix = proxy_route_prefix or normalize_routes_prefix(_load_json_file(compose_ui_config).get("routesPrefix"))
     runtime_proxy_path = env_main.entries.get("NGINX_PROXY_RUNTIME_CONFIG_PATH", (None, None))[1]
     desired_runtime_path = str((ctx.config_dir / Path(defaults["nginx_proxy_config"]).name).resolve())
@@ -5592,12 +5655,6 @@ def gather_configuration(
     except Exception:
         pass
 
-    if auth_provider in {"simple", "bundle"}:
-        dev_ui_config = ctx.ai_app_root / "ui/chat-web-app/public/private/config.hardcoded.json"
-    elif auth_mode == "delegated":
-        dev_ui_config = ctx.ai_app_root / "ui/chat-web-app/public/private/config.delegated.json"
-    else:
-        dev_ui_config = ctx.ai_app_root / "ui/chat-web-app/public/private/config.cognito.demo.json"
     write_frontend_config(
         dev_ui_config,
         tenant,
@@ -5613,6 +5670,8 @@ def gather_configuration(
         id_token_cookie_name=id_token_cookie_name_val,
         assembly=assembly_data,
     )
+    # The dev-UI copies follow the same rule as the runtime bind sources.
+    scrub_inactive_frontend_tokens(dev_ui_dir, dev_ui_config, DEV_UI_FRONTEND_MODE_FILES)
 
     proxy_build_context = env_main.entries.get("PROXY_BUILD_CONTEXT", (None, None))[1]
     default_proxy_context = defaults.get("proxy_build_context", "")
@@ -5723,6 +5782,8 @@ def run_setup(
     release_ref: Optional[str] = None,
     docker_namespace: Optional[str] = None,
     dry_run: bool = False,
+    runtime_workdir: Optional[Path] = None,
+    path_warnings: Optional[list[str]] = None,
 ) -> None:
     install_mode = (install_mode or os.getenv("KDCUBE_INSTALL_MODE", "upstream")).strip().lower()
     if not dry_run:
@@ -6087,6 +6148,8 @@ def run_setup(
         use_descriptor_frontend=use_descriptor_frontend,
         use_bundles_descriptor=use_bundles_descriptor,
         use_bundles_secrets=use_bundles_secrets,
+        runtime_workdir=runtime_workdir,
+        path_warnings=path_warnings,
     )
     env_main = load_env_file(config_dir / ".env")
     env_proc = load_env_file(config_dir / ".env.proc")
@@ -6122,6 +6185,13 @@ def run_setup(
             "workspace_root": str(base_workdir),
             "runtime_workdir": str(workdir),
         }
+        # Keep the compose project name an earlier start recorded (compose_project.record_project).
+        try:
+            previous = json.loads((config_dir / "install-meta.json").read_text())
+        except (OSError, ValueError):
+            previous = {}
+        if isinstance(previous, dict) and previous.get("compose_project"):
+            meta["compose_project"] = previous["compose_project"]
         (config_dir / "install-meta.json").write_text(json.dumps(meta, indent=2))
     except Exception:
         pass
@@ -6207,7 +6277,8 @@ def run_setup(
                         check=True,
                     )
                     subprocess.run(
-                        ["docker", "tag", f"{docker_namespace}/{image}:{tag}", f"{image}:latest"],
+                        ["docker", "tag", f"{docker_namespace}/{image}:{tag}",
+                         f"{image}:{image_tag(config_dir / '.env')}"],
                         check=True,
                     )
             except FileNotFoundError:
@@ -6243,7 +6314,7 @@ def run_setup(
                         ),
                         services=release_services,
                         profile_args=profile_args,
-                        extra_images={"py-code-exec": "py-code-exec:latest"},
+                        extra_images={"py-code-exec": f"py-code-exec:{image_tag(config_dir / '.env')}"},
                     )
                 except DeploymentProvenanceError as exc:
                     raise SystemExit(
@@ -6281,10 +6352,7 @@ def run_setup(
                         build_services.append("web-ui")
                     subprocess.run(
                         [
-                            "docker",
-                            "compose",
-                            "--env-file",
-                            str(config_dir / ".env"),
+                            *compose_command(config_dir / ".env"),
                             *profile_args,
                             "build",
                             *build_services,
@@ -6300,7 +6368,8 @@ def run_setup(
                     console.print("[red]Docker compose build failed. Check the output and retry.[/red]")
                 try:
                     subprocess.run(
-                        ["docker", "build", "-t", "py-code-exec:latest", "-f", "Dockerfile_Exec", "../../.."],
+                        ["docker", "build", "-t", f"py-code-exec:{image_tag(config_dir / '.env')}",
+                         "-f", "Dockerfile_Exec", "../../.."],
                         cwd=ctx.docker_dir,
                         check=True,
                     )
@@ -6323,7 +6392,7 @@ def run_setup(
                             repo_root=repo_root,
                             services=build_services,
                             profile_args=profile_args,
-                            extra_images={"py-code-exec": "py-code-exec:latest"},
+                            extra_images={"py-code-exec": f"py-code-exec:{image_tag(config_dir / '.env')}"},
                         )
                     except DeploymentProvenanceError as exc:
                         raise SystemExit(
@@ -6359,10 +6428,7 @@ def run_setup(
             )
             use_secrets_service_runtime = runtime_secrets_provider == "secrets-service"
             base_cmd = [
-                "docker",
-                "compose",
-                "--env-file",
-                str(runtime_env),
+                *compose_command(runtime_env),
                 *profile_args,
             ]
             if not use_proxy_login:

@@ -30,7 +30,6 @@ from kdcube_ai_app.auth.bundle.login_lane import (
     login_authenticator_is_oidc,
 )
 from kdcube_ai_app.auth.tests.test_bundle_sessions import FakeRedis
-from kdcube_ai_app.infra.secrets import InMemorySecretsManager, KDCubeEphemeralSecretStore
 
 
 class Clock:
@@ -70,14 +69,8 @@ def _identity(**overrides) -> VerifiedIdentity:
     return VerifiedIdentity(**base)
 
 
-def _attempt_store(authority: BundleSessionAuthority, manager: InMemorySecretsManager):
-    return RedisLoginAttemptStore(
-        authority,
-        secret_store=KDCubeEphemeralSecretStore(
-            manager,
-            namespace="login-attempts",
-        ),
-    )
+def _attempt_store(authority: BundleSessionAuthority) -> RedisLoginAttemptStore:
+    return RedisLoginAttemptStore(authority)
 
 
 # ---- the authority: idle bound and touch ------------------------------------
@@ -166,7 +159,6 @@ async def test_flow_over_the_platform_backend_issues_a_platform_session(monkeypa
     monkeypatch.setattr("kdcube_ai_app.auth.bundle.login_lane.time.time", clock)
     redis = FakeRedis()
     authority = _authority(redis)
-    secrets = InMemorySecretsManager()
     policy = SessionPolicy(idle_ttl_seconds=600, max_ttl_seconds=3600, touch_interval_seconds=60, attempt_ttl_seconds=120)
     seen: list[VerifiedIdentity] = []
 
@@ -179,7 +171,7 @@ async def test_flow_over_the_platform_backend_issues_a_platform_session(monkeypa
     upstream = FakeUpstream(_identity())
     flow = BrowserSessionFlow(
         backend=backend,
-        attempts=_attempt_store(authority, secrets),
+        attempts=_attempt_store(authority),
         upstream=upstream,
         cookies=StandardCookiePolicy(session_name="__Secure-LATC", secure=True),
         policy=policy,
@@ -227,8 +219,7 @@ async def test_flow_over_the_platform_backend_issues_a_platform_session(monkeypa
 async def test_attempt_store_take_is_get_and_delete_and_respects_expiry():
     redis = FakeRedis()
     authority = _authority(redis)
-    manager = InMemorySecretsManager()
-    store = _attempt_store(authority, manager)
+    store = _attempt_store(authority)
     live = LoginAttempt(state="s1", binding="b", nonce="n", code_verifier="v", next_path="/x", created_at=1, expires_at=int(time.time()) + 60)
     await store.put(live)
     assert (await store.take("s1")).next_path == "/x"
@@ -242,8 +233,7 @@ async def test_attempt_store_take_is_get_and_delete_and_respects_expiry():
 async def test_attempt_store_rejects_a_pointer_restored_from_an_older_redis_run():
     redis = FakeRedis()
     authority = _authority(redis)
-    manager = InMemorySecretsManager()
-    store = _attempt_store(authority, manager)
+    store = _attempt_store(authority)
     attempt = LoginAttempt(
         state="restored",
         binding="b",
@@ -258,9 +248,116 @@ async def test_attempt_store_rejects_a_pointer_restored_from_an_older_redis_run(
     redis.run_id = "new-redis-run"
 
     assert await store.take(attempt.state) is None
-    assert await manager.list_secret_keys(
-        "platform.runtime.login-attempts.__keys"
-    ) == []
+    assert _payload_keys(redis) == []
+
+
+def _payload_keys(redis: FakeRedis) -> list[str]:
+    return [key for key in redis.values if ":payload:login-attempts:" in key]
+
+
+@pytest.mark.asyncio
+async def test_an_abandoned_attempt_leaves_only_redis_keys_that_expire_with_it():
+    """W80 regression: an attempt nobody completes must not outlive itself.
+
+    Before the fix each attempt's payload became a record in the deployment's
+    secret manager (one AWS Secrets Manager secret per attempt on AWS), which
+    has no expiry; the abandoned ones accumulated and were billed monthly.
+    """
+    redis = FakeRedis()
+    authority = _authority(redis)
+    store = _attempt_store(authority)
+    ttl = 600
+    attempt = LoginAttempt(
+        state="abandoned-state",
+        binding="b",
+        nonce="nonce-value",
+        code_verifier="verifier-value",
+        next_path="/x",
+        created_at=1,
+        expires_at=int(time.time()) + ttl,
+    )
+
+    await store.put(attempt)
+
+    written = list(redis.values)
+    assert len(written) == 2
+    pointer = authority._ns(f"kdcube:auth:browser-login:{state_digest(attempt.state)}")
+    assert pointer in written
+    assert len(_payload_keys(redis)) == 1
+    for key in written:
+        assert 0 < redis.ttls[key] <= ttl
+        for plain in (attempt.state, attempt.nonce, attempt.code_verifier, attempt.next_path):
+            assert plain not in redis.values[key]
+
+
+@pytest.mark.asyncio
+async def test_a_completed_attempt_leaves_nothing_behind():
+    redis = FakeRedis()
+    authority = _authority(redis)
+    store = _attempt_store(authority)
+    attempt = LoginAttempt(state="done", binding="b", nonce="n", code_verifier="v", next_path="/x", created_at=1, expires_at=int(time.time()) + 60)
+    await store.put(attempt)
+
+    assert (await store.take("done")).code_verifier == "v"
+    assert redis.values == {}
+
+
+@pytest.mark.asyncio
+async def test_an_attempt_started_before_the_redis_custody_is_refused_and_restarts():
+    """An attempt whose payload was written to the secret provider by an older
+    release cannot be completed after the move to Redis: the pointer is
+    consumed, the attempt is unknown, and the browser starts a new sign-in."""
+    from connection_hub.one_time_state import RedisRunBoundPointerStore, SecretBackedOneTimeStateStore
+
+    from kdcube_ai_app.infra.secrets import InMemorySecretsManager, KDCubeEphemeralSecretStore
+
+    redis = FakeRedis()
+    authority = _authority(redis)
+    legacy = SecretBackedOneTimeStateStore(
+        pointers=RedisRunBoundPointerStore(redis, prefix=authority._ns("kdcube:auth:browser-login")),
+        secrets=KDCubeEphemeralSecretStore(InMemorySecretsManager(), namespace="login-attempts"),
+        purpose="browser-login",
+    )
+    await legacy.put("in-flight", {"state": "in-flight", "expires_at": int(time.time()) + 60}, ttl_seconds=60)
+
+    assert await _attempt_store(authority).take("in-flight") is None
+    assert redis.values == {}
+
+
+class _UnreachableRedis:
+    def __getattr__(self, name):
+        from redis.exceptions import ConnectionError as RedisConnectionError
+
+        def refuse(*_args, **_kwargs):
+            raise RedisConnectionError("Connection refused")
+
+        return refuse
+
+
+@pytest.mark.asyncio
+async def test_an_unreachable_store_raises_one_coded_safe_error():
+    from kdcube_ai_app.auth.bundle.login_lane import LOGIN_ATTEMPT_STORE_UNAVAILABLE
+    from kdcube_ai_app.infra.redis.one_time_state import OneTimeStateUnavailable
+
+    store = _attempt_store(_authority(_UnreachableRedis()))
+    attempt = LoginAttempt(state="s", binding="b", nonce="n", code_verifier="v", next_path="/x", created_at=1, expires_at=int(time.time()) + 60)
+
+    for call in (lambda: store.put(attempt), lambda: store.take("s")):
+        with pytest.raises(OneTimeStateUnavailable) as raised:
+            await call()
+        assert raised.value.code == LOGIN_ATTEMPT_STORE_UNAVAILABLE
+        assert "Connection refused" not in str(raised.value) + raised.value.reason
+        assert raised.value.__cause__ is not None
+
+
+def test_the_login_lane_never_builds_a_secret_manager_store():
+    import inspect
+
+    from kdcube_ai_app.auth.bundle import login_lane
+
+    source = inspect.getsource(login_lane)
+    assert "ephemeral_secret_store" not in source
+    assert "secret_store=" not in source
 
 
 # ---- the lane's configuration ------------------------------------------------
@@ -471,3 +568,26 @@ def test_accepted_cognito_providers_come_from_the_lane_authenticator():
 
     platform_auth["provider"]["input"]["accept_authenticator_tokens"] = False
     assert accepted_cognito_providers(bundle_login_config(settings), settings) == []
+
+
+@pytest.mark.asyncio
+async def test_a_missing_session_secret_raises_the_same_coded_error():
+    """The payload is sealed with the session signing secret; when it is not
+    configured the store answers the coded outcome, not BundleSessionInvalid."""
+    from kdcube_ai_app.auth.bundle.login_lane import LOGIN_ATTEMPT_STORE_UNAVAILABLE
+    from kdcube_ai_app.auth.bundle.sessions import BundleSessionInvalid
+    from kdcube_ai_app.infra.redis.one_time_state import OneTimeStateUnavailable
+
+    authority = _authority(FakeRedis())
+
+    async def missing_secret():
+        raise BundleSessionInvalid("bundle session secret is not configured")
+
+    authority._resolve_secret = missing_secret
+    store = _attempt_store(authority)
+    attempt = LoginAttempt(state="s", binding="b", nonce="n", code_verifier="v", next_path="/x", created_at=1, expires_at=int(time.time()) + 60)
+
+    with pytest.raises(OneTimeStateUnavailable) as raised:
+        await store.put(attempt)
+    assert raised.value.code == LOGIN_ATTEMPT_STORE_UNAVAILABLE
+    assert isinstance(raised.value.__cause__, BundleSessionInvalid)

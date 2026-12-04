@@ -503,3 +503,5 @@ bundle because `acme:` is owned by the provider subsystem, not by canvas.
 6. Mount the UI component and pass read/patch/object-action functions.
 7. Keep cards as canonical refs; never store transport-only download handles as
    card identity.
+
+Board lifecycle, outcome reporting and how far the store's locks reach: [pin operations](pin-operations-README.md#board-targeting).

@@ -70,6 +70,7 @@ def build_pool_metadata(pg_pool=None, redis_clients: Optional[Dict[str, Any]] = 
                 "async": redis_pool_stats((redis_clients or {}).get("async")),
                 "async_decode": redis_pool_stats((redis_clients or {}).get("async_decode")),
                 "sync": redis_pool_stats((redis_clients or {}).get("sync")),
+                **({"health": redis_pool_stats(redis_clients["health"])} if redis_clients and "health" in redis_clients else {}),
             },
         }
     }

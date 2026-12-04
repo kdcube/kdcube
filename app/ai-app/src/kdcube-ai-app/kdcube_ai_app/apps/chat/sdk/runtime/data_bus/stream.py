@@ -216,6 +216,21 @@ def _json_load(value: Any) -> Any:
     return json.loads(value)
 
 
+# W1052: keep a message this consumer is still processing owned by it. XAUTOCLAIM takes a pending entry whose idle
+# time passed DATA_BUS_AUTOCLAIM_IDLE_MS, and nothing else resets that time while a handler runs, so a handler
+# running past it could be taken and run a second time. One atomic call: only while the entry is still pending for
+# this exact consumer, reset its idle time (XCLAIM to itself, JUSTID: the delivery count is not raised). An entry
+# another consumer already took is never taken back. Returns 1 when kept, 0 when no longer ours.
+_KEEP_CLAIM_SCRIPT = """
+local pending = redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[3], ARGV[3], 1)
+if (not pending[1]) or pending[1][2] ~= ARGV[2] then
+  return 0
+end
+redis.call('XCLAIM', KEYS[1], ARGV[1], ARGV[2], 0, ARGV[3], 'JUSTID')
+return 1
+"""
+
+
 @dataclass(frozen=True)
 class DataBusClaim:
     stream_key: str
@@ -521,6 +536,18 @@ class RedisDataBusStream:
             logger.warning("[data_bus.retention] DLQ trim refused stream=%s", self.dlq_key, exc_info=True)
             return None
         return int(removed or 0)
+
+    async def keep_claim(self, claim: DataBusClaim) -> bool:
+        """Reset the idle time of a message this consumer is still processing; False when it is no longer ours.
+
+        Atomic (one script): an entry already acknowledged, or taken by another consumer, is left as it is.
+        """
+        evaluate = getattr(self.redis, "eval", None)
+        if not callable(evaluate):
+            return True  # nothing to keep against (a client without scripts): the caller's behaviour is unchanged
+        kept = await evaluate(_KEEP_CLAIM_SCRIPT, 1, self.messages_key, self.group_name, claim.consumer_name,
+                              claim.stream_id)
+        return bool(int(kept or 0))
 
     async def ack(self, claim: DataBusClaim) -> None:
         await self.ack_stream_id(stream_id=claim.stream_id)

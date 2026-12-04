@@ -63,29 +63,6 @@ def _b64url(data: bytes) -> str:
 ABSENT = object()
 
 
-class _MemorySecretStore:
-    """The host's one-time secret custody, in memory for the test."""
-
-    def __init__(self) -> None:
-        self.records: dict[str, tuple[str, int]] = {}
-
-    async def set(self, *, secret_ref: str, value: str, expires_at: int) -> None:
-        self.records[secret_ref] = (value, int(expires_at))
-
-    async def get(self, *, secret_ref: str) -> str | None:
-        record = self.records.get(secret_ref)
-        return record[0] if record and record[1] > int(time.time()) else None
-
-    async def delete(self, *, secret_ref: str) -> None:
-        self.records.pop(secret_ref, None)
-
-    async def purge_expired(self, *, now: int, limit: int) -> int:
-        expired = [key for key, (_value, at) in self.records.items() if at <= now][:limit]
-        for key in expired:
-            self.records.pop(key, None)
-        return len(expired)
-
-
 class MockIssuer:
     """An OIDC issuer: discovery, authorize, token, JWKS, end-session."""
 
@@ -242,7 +219,7 @@ class Harness:
         self.upstream = OidcCodeFlow(client, verifier=PyJwtVerifier(f"{mock.issuer}/jwks"))
         self.flow = BrowserSessionFlow(
             backend=PlatformSessionBackend(self.authority, grants=grants, policy=self.policy),
-            attempts=RedisLoginAttemptStore(self.authority, secret_store=_MemorySecretStore()),
+            attempts=RedisLoginAttemptStore(self.authority),
             upstream=self.upstream,
             cookies=StandardCookiePolicy(session_name="__Secure-LATC", secure=True),
             policy=self.policy,

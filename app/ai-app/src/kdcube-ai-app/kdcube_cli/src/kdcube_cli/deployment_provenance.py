@@ -12,6 +12,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
+from kdcube_cli.compose_project import compose_command
+
 RECEIPT_SCHEMA = "kdcube.deployment-images.v1"
 RECEIPT_RELATIVE_PATH = Path(".kdcube") / "deployment-images.v1.json"
 SOURCE_MARKER_SCHEMA = "kdcube.platform-source.v1"
@@ -313,10 +315,7 @@ def _compose_configuration(
 ) -> dict[str, Any]:
     raw = _run_output(
         [
-            "docker",
-            "compose",
-            "--env-file",
-            str(env_file),
+            *compose_command(env_file),
             *profile_args,
             "config",
             "--format",
@@ -465,10 +464,7 @@ def _json_records(raw: str) -> list[dict[str, Any]]:
 def _compose_processes(*, docker_dir: Path, env_file: Path) -> list[dict[str, Any]]:
     raw = _run_output(
         [
-            "docker",
-            "compose",
-            "--env-file",
-            str(env_file),
+            *compose_command(env_file),
             "ps",
             "--format",
             "json",

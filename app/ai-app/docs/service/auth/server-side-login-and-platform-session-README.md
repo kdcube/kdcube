@@ -93,8 +93,8 @@ Platform UserSession
 | Browser cookies | Connection Hub provider config | Carry the `kst1.*` auth token under configured cookie names. |
 | Gateway auth manager | Platform | Validates the token and projected session against current PostgreSQL state, user version, and roles on each request. |
 | PostgreSQL | Platform | Authoritative bundle users, user versions, bundle sessions, platform sessions, revocation state, and expiry. |
-| Redis | Platform | Stores generation-scoped session projections with native TTL plus digest-only login-attempt pointers bound to the current Redis run. Cache misses rebuild from PostgreSQL. |
-| Deployment secret provider | Deployment | Stores `platform.services.session_token.secret` and short-lived login-attempt payloads. Local runtimes use the host vault; hosted runtimes use dedicated Secrets Manager records. |
+| Redis | Platform | Stores generation-scoped session projections with native TTL, digest-only login-attempt pointers bound to the current Redis run, and the sealed login-attempt payloads, each expiring with its attempt. Cache misses rebuild from PostgreSQL. |
+| Deployment secret provider | Deployment | Stores `platform.services.session_token.secret`. It holds no login-attempt state. |
 
 ## Recoverable Committed Session Issuance
 
@@ -405,26 +405,61 @@ extends it by the idle limit, never past the maximum since sign-in.
 The session itself is the host-neutral `connection_hub.server_side_login`
 (one-time browser-bound login attempt with PKCE and nonce, the same-origin
 `next` guard, sliding renewal, and an OIDC code-flow authenticator with a Cognito
-preset). The platform supplies the backend over `BundleSessionAuthority`, a
-secret-backed attempt store with a digest-only Redis pointer, and the routes
+preset). The platform supplies the backend over `BundleSessionAuthority`, an
+attempt store in Redis (a digest-only pointer and a sealed payload), and the routes
 (`kdcube_ai_app/auth/bundle/login_lane.py`,
 `kdcube_ai_app/apps/chat/ingress/platform_session.py`).
 
-The raw state, browser binding, nonce, PKCE verifier, return path, and metadata
-remain in one short-lived deployment secret. Redis stores only a SHA-256 state
-digest, an opaque secret reference, expiry, purpose, and the Redis `run_id` that
-created the pointer. Callback consumption transactionally reads the current run,
-claims the pointer once, and deletes it before reading and deleting the secret.
-A Redis restart or restored snapshot therefore invalidates the old attempt; the
-browser starts a new login instead of reviving earlier state.
+An attempt is two Redis keys, both with a native TTL equal to the attempt's
+expiry (`attempt_ttl_seconds`, 600 s by default):
 
-Expired attempt secrets are removed on a best-effort maintenance path. Each
-runtime process scans a namespace at most once every five minutes. AWS scans at
-most three Secrets Manager pages per pass, then resumes on a later pass. The
-local host-vault inventory is deterministic and bounded by its 1,024-name
-response limit; exceeding that limit fails the cleanup closed and leaves the
-records for operator remediation rather than returning a partial inventory.
-Creating and consuming an individual attempt does not depend on cleanup.
+- **The pointer** holds only a SHA-256 state digest, an opaque payload
+  reference, expiry, purpose, and the Redis `run_id` that created it.
+- **The payload** holds the raw state, browser binding, nonce, PKCE verifier,
+  return path, and metadata, sealed with AES-GCM
+  (`kdcube_ai_app/infra/redis/one_time_state.py`). The key is derived from the
+  session signing secret and the namespace, and the value is bound to its
+  reference, so a Redis read alone does not reveal it.
+
+Callback consumption transactionally reads the current run, claims the pointer
+once, and deletes it before reading and deleting the payload. A Redis restart or
+restored snapshot therefore invalidates the old attempt; the browser starts a
+new login instead of reviving earlier state.
+
+An abandoned attempt (a visitor who opens the sign-in page and never returns)
+expires with its TTL and leaves nothing behind. No cleanup, listing permission
+or per-record cost is involved. Login-attempt payloads are deliberately **not**
+kept in the deployment's secret provider: a secret manager has no expiry and
+bills each record for a month, so abandoned attempts would accumulate there.
+
+When the attempt store itself fails (Redis unreachable or erroring, or the
+session signing secret missing), the login and callback routes answer `503`
+with the stable reason code `login_attempt_store_unavailable`, a short sentence
+asking the person to start the sign-in again, and a retry link. The underlying
+error is logged by type only and never shown.
+
+**Moving a deployment from an older release.** Older releases wrote one
+payload record per attempt to the `login-attempts` runtime namespace of the
+secret provider. After the move nothing writes that namespace, and nothing
+purges it either: the purge used to run through the attempt store, and the
+Redis store has nothing to purge.
+
+- **Attempts in flight during the move:** an attempt started before the move
+  and completed after it is refused with `attempt_missing` and the usual retry
+  link. The person signs in again. No action is needed.
+- **The leftover records:** the deployment's operator owns them and removes
+  them once, after the release is live there.
+  - **On AWS,** list the secrets named
+    `<deployment-prefix>/runtime/login-attempts/` with
+    `aws secretsmanager list-secrets --include-planned-deletion --filters
+    Key=name,Values=<deployment-prefix>/runtime/login-attempts/`, and select
+    those created before the release went live. Review the count, then run
+    `aws secretsmanager delete-secret --secret-id <arn>
+    --recovery-window-in-days 7` for each, and recount by prefix. The task
+    role needs no listing permission; the operator's own credentials do the
+    listing. Within the window, `restore-secret` undoes a deletion.
+  - **On a local host vault,** the records are local files that cost nothing.
+    They may stay.
 
 For Cognito and OIDC, identity is the verified issuer plus the upstream `sub`.
 Connection Hub resolves that identity through a connection edge. The first
@@ -873,7 +908,7 @@ This is a restart-time deployment choice, not a live toggle or a migration.
 | Disposable platform-session record and index (`platform.backend: redis`) | `{tenant}:{project}:kdcube:session:<principal>` and `{tenant}:{project}:kdcube:session:index:<sid>` | Native Redis TTL, 24 hours by default | Existing atomic session merge/create and lookup; no PostgreSQL platform-session writes. |
 | Principal edge projection | `{tenant}:{project}:kdcube:connection-edge:principal:<identity-hash>` | Rebuildable | Resolve a verified issuer/subject to its platform user without reading bundle storage. |
 | Login-attempt pointer | `{tenant}:{project}:kdcube:auth:browser-login:<state-sha256>` | Attempt TTL and current Redis run | Single-use lookup containing no raw state, PKCE verifier, or browser binding. |
-| Login-attempt secret | host vault `platform.runtime.login-attempts.<ref>` or AWS `<prefix>/runtime/login-attempts/<ref>` | Attempt TTL | Raw one-time browser-login payload; consumed with forced deletion. |
+| Login-attempt payload | `{tenant}:{project}:kdcube:auth:browser-login:payload:login-attempts:<ref>` | Native Redis TTL to the attempt expiry | Sealed raw one-time browser-login payload; deleted when the pointer is claimed. |
 | Signing secret | `platform.services.session_token.secret` | Deployment secret lifecycle | HMAC signature verification. |
 | Browser auth cookie | descriptor-configured name | Cookie lifecycle | Transport from browser to gateway. |
 

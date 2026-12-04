@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
+from kdcube_cli.compose_project import compose_command
+
 
 AddQuietArgument = Callable[[argparse.ArgumentParser], None]
 EnvironmentLoader = Callable[..., Mapping[str, str]]
@@ -99,7 +101,7 @@ def _compose_base(runtime: AuthorityCutoverRuntime) -> list[str]:
             f"Compose environment is missing: {runtime.env_file}\n"
             "Initialize the selected runtime before preparing the authority cutover."
         )
-    return ["docker", "compose", "--env-file", str(runtime.env_file)]
+    return [*compose_command(runtime.env_file)]
 
 
 def _run(

@@ -161,12 +161,13 @@ def test_config_apply_auth_switch_materializes_service_url_before_regeneration(m
     _config_apply(monkeypatch, config)
     calls = []
 
-    def regenerate(*args):
+    def regenerate(*args, runtime_workdir):
         # The real installer producer is covered by test_cli_descriptors. This
         # pins the actual config-apply command boundary before it invokes it.
         assembly = yaml.safe_load((config / "assembly.yaml").read_text())
         assert assembly["auth"]["type"] == "cognito"
         assert assembly["secrets"]["url"] == "http://kdcube-secrets:7777"
+        assert runtime_workdir == config.parent
         calls.append("regenerate")
 
     monkeypatch.setattr(cli, "run_installer", regenerate)

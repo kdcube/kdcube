@@ -237,3 +237,55 @@ def test_sign_in_and_signed_out_return_to_a_listed_website_origin(harness):
     assert client.get("/api/platform/session/signed-out", follow_redirects=False).headers["location"] == "https://www.kdcube.example/pricing"
     client.cookies.set("__Host-kdcube-return", "https://evil.example/pricing")
     assert client.get("/api/platform/session/signed-out", follow_redirects=False).headers["location"] == "/?signed_out=1"
+
+
+# ---- the attempt store failing: a stable, safe outcome ----------------------
+
+class _UnreachableRedis:
+    """A Redis that refuses every call, as when the server is down."""
+
+    def __getattr__(self, name):
+        from redis.exceptions import ConnectionError as RedisConnectionError
+
+        def refuse(*_args, **_kwargs):
+            raise RedisConnectionError("Error 111 connecting to redis:6379. Connection refused.")
+
+        return refuse
+
+
+def _flow_with_an_unreachable_attempt_store(upstream, policy):
+    from kdcube_ai_app.auth.bundle import BundleSessionAuthority
+    from kdcube_ai_app.auth.bundle.login_lane import RedisLoginAttemptStore
+
+    authority = BundleSessionAuthority(tenant="t", project="p", redis=_UnreachableRedis(), secret="s3cret")
+    return BrowserSessionFlow(
+        backend=MemorySessionBackend(secret="s"),
+        attempts=RedisLoginAttemptStore(authority),
+        upstream=upstream,
+        cookies=StandardCookiePolicy(session_name="__Secure-LATC", secure=True),
+        policy=policy,
+    )
+
+
+@pytest.mark.parametrize("route", ["login", "callback"])
+def test_an_unavailable_attempt_store_answers_a_coded_safe_page(harness, route):
+    client, upstream, state = harness
+    state["flow"] = _flow_with_an_unreachable_attempt_store(upstream, state["flow"].policy)
+
+    if route == "login":
+        response = client.get("/api/platform/session/login", params={"next": "/chat"}, follow_redirects=False)
+    else:
+        client.cookies.set("__Host-kdcube-login", "binding")
+        response = client.get(
+            "/api/platform/session/callback",
+            params={"code": "c", "state": "s"},
+            follow_redirects=False,
+        )
+
+    assert response.status_code == 503
+    assert response.headers["cache-control"] == "no-store"
+    assert "<code>login_attempt_store_unavailable</code>" in response.text
+    assert "Start the sign-in again." in response.text
+    assert "/api/platform/session/login" in response.text
+    assert "Connection refused" not in response.text
+    assert "Traceback" not in response.text

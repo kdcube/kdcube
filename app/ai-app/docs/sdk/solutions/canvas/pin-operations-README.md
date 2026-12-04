@@ -63,6 +63,50 @@ recoverable), and delete (entry removed, artifacts purged) — is owned by the
 canvas storage layer and surfaced through the Pin Board toolbar; archived and
 deleted boards drop out of active resolution.
 
+Board operations report their outcome in the response body, not the HTTP
+status. `canvas_delete` and `canvas_archive` answer `{"ok": false, "error":
+"canvas not found"}` when the board is not there, so a client treats `ok:
+false` as a failure: the Pin Board shows the error instead of dropping the
+board from its list. A pin save keeps the rest of the board list as it is: the
+last-active board and each board's archived state survive any save. A delete
+removes the board's documents and objects, so a later pin to the same name
+starts a new, empty board; if the removal fails, the delete reports it, and the
+next pin to that name still starts a new board.
+
+One board name is one board. Whatever `canvas_id` a caller passes (the id a
+board document carries, an empty one, or none, so the store derives
+`cnv:<user>:<name>`), a read, save, patch, archive or delete acts on the board
+already listed under that name, and a saved document records the id it is
+stored under. An id that belongs to a board of another name never renames that
+board: the named board is a board of its own. An earlier version could list one
+name twice, under two ids; such a name shows once in the board list (the entry
+with the highest revision), a delete removes every entry of the name
+(`removed_entries` counts them), and the next save folds the other entries into
+the listed board without changing what the user sees: their pins are carried
+onto the board (for a pin on both, the later edit wins), the entries leave the
+list (recorded under `merged` with the id they were folded into), and their
+files stay where they are, since the carried pins' objects live there, until a
+delete of the board removes them with it.
+
+A save never continues a board that is not in the board list. If it finds
+documents left from such a board (one deleted by an earlier version, or a live
+board an earlier version dropped from the list), it first moves them aside to
+`<canvas prefix>/users/<user>/orphaned/<board>-<UTC time>-<random>/`, checking
+that the copy holds every file and writing a `COMPLETE` marker last, and then
+starts the board new. Nothing is discarded: to restore a board, take an
+orphaned folder that has the `COMPLETE` marker, move its contents back under
+`canvases/`, and re-add its entry to the board list. A copy that fails is
+removed, so a folder without the marker is never a board to restore. If the
+leftover cannot be removed after a complete copy, the save is refused, so a new
+board never sits beside the old board's revisions. If the move fails, the save is refused and the
+leftover stays where it was. Until then, reading such a board returns it as
+absent, so its leftover pins never show as the board. Changes to the board list are serialised per user,
+and a delete waits for a save of the same board that is in progress. The locks
+live under the app's storage root, so they serialise every process that shares
+that filesystem (one host, or containers sharing an EFS app storage mount) and
+no further. A runtime that provides no app storage falls back to the current
+directory, where the locks are local to one container.
+
 ## Canvas-Owned vs Provider-Owned Refs
 
 A pin's `object_ref` is always passed to an owner resolver.

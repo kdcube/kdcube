@@ -853,6 +853,8 @@ def _delegated_runtime_projection(
             "issuer_authenticator_id": envelope.issuer_authenticator_id,
             "credential_kind": envelope.credential_kind,
             "credential_id": envelope.credential_id,
+            "credential_session_id": envelope.session_id,
+            "credential_expires_at": envelope.exp,
             "delegate_identity": delegate_identity,
             "actor_identity": delegate_identity,
             "actor_user_id": delegate_identity,

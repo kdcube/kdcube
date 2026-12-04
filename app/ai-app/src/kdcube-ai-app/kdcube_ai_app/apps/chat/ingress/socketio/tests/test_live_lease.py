@@ -192,3 +192,43 @@ async def test_scheduling_lag_warning_is_throttled_per_task(monkeypatch, caplog)
     assert caplog.text.count("reason=scheduling_lag") == 2
     assert registry.renew.await_count == 3
     sio.disconnect.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_spontaneous_lease_task_failure_is_retrieved_and_redacted(monkeypatch, caplog):
+    import gc
+
+    original_sleep = asyncio.sleep
+
+    async def next_tick(interval):
+        await original_sleep(0)
+
+    monkeypatch.setattr(live_lease.asyncio, 'sleep', next_tick)
+    sio, _ = server()
+    sio.manager.is_connected.side_effect = RuntimeError('private-payload')
+    leases = DataBusSocketLeases(sio)
+    cleaned = asyncio.Event()
+
+    async def cleanup(**kwargs):
+        cleaned.set()
+
+    pool = SimpleNamespace(max_connections=20, _in_use_connections={1}, _available_connections=[2])
+    registry = SimpleNamespace(redis=SimpleNamespace(connection_pool=pool), unregister=AsyncMock(side_effect=cleanup))
+    session = DataBusLiveSession('private-principal', 'private-session', 'private-socket', 2000000000, 'private-generation')
+    loop = asyncio.get_running_loop()
+    previous_handler = loop.get_exception_handler()
+    unhandled = []
+    loop.set_exception_handler(lambda loop, context: unhandled.append(context))
+    try:
+        await leases.start(registry=registry, session=session, tenant='tenant', project='project', bundle_id='bundle')
+        await asyncio.wait_for(cleaned.wait(), timeout=1)
+        await original_sleep(0)
+        await original_sleep(0)
+        gc.collect()
+        assert 'lease task failed error_type=RuntimeError pool_max=20 in_use=1 available=1' in caplog.text
+        assert 'private-' not in caplog.text
+        assert not unhandled
+        assert not leases._tasks and not leases._sessions
+    finally:
+        await leases.stop_all()
+        loop.set_exception_handler(previous_handler)

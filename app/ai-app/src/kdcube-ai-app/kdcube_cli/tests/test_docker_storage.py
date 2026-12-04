@@ -5,6 +5,11 @@ from kdcube_cli.docker_storage import (
     builder_cache_prune_command,
 )
 
+SCOPED_IMAGE_PRUNES = (
+    ("docker", "image", "prune", "-f", "--filter", "label=com.docker.compose.project=all_in_one_kdcube"),
+    ("docker", "image", "prune", "-f", "--filter", "label=com.docker.compose.project=custom-ui-managed-infra"),
+)
+
 
 def test_modern_builder_cleanup_bounds_cache_and_reserves_free_space():
     command = builder_cache_prune_command(
@@ -57,7 +62,7 @@ def test_build_cleanup_never_prunes_named_images_or_volumes():
         "--max-used-space bytes\n--min-free-space bytes",
     )
 
-    assert commands[0] == ("docker", "image", "prune", "-f")
+    assert commands[:2] == SCOPED_IMAGE_PRUNES
     flattened = " ".join(part for command in commands for part in command)
     assert " volume " not in f" {flattened} "
     assert "--all" not in flattened
@@ -83,7 +88,7 @@ def test_build_storage_maintenance_reports_concise_results(monkeypatch):
     cli_mod._maintain_docker_build_storage(console, phase="after")
 
     assert [call[0] for call in calls] == [
-        ("docker", "image", "prune", "-f"),
+        *SCOPED_IMAGE_PRUNES,
         (
             "docker",
             "builder",
@@ -97,4 +102,17 @@ def test_build_storage_maintenance_reports_concise_results(monkeypatch):
     ]
     output = console.file.getvalue()
     assert "deleted: sha256:old" not in output
-    assert output.count("Total reclaimed space: 4.2GB") == 2
+    assert output.count("Total reclaimed space: 4.2GB") == 3
+
+
+def test_the_image_prune_is_always_scoped_to_kdcube_compose_projects():
+    """W48 trial 1: an unscoped `docker image prune -f` removed 62 dangling images of another project on a shared
+    host. Every image prune now carries a KDCube compose-project label filter."""
+    for include_build_cache in (True, False):
+        commands = build_storage_maintenance_commands("--keep-storage", include_build_cache=include_build_cache)
+        image_prunes = [command for command in commands if command[:3] == ("docker", "image", "prune")]
+        assert tuple(image_prunes) == SCOPED_IMAGE_PRUNES
+    assert not any(
+        command[:2] == ("docker", "builder")
+        for command in build_storage_maintenance_commands("--keep-storage", include_build_cache=False)
+    )

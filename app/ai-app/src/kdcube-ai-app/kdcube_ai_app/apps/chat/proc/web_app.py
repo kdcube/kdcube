@@ -44,6 +44,8 @@ if not _IN_CONTAINER:
 os.environ.setdefault("INSTANCE_ID", f"proc-{uuid.uuid4().hex[:8]}")
 
 from kdcube_ai_app.apps.utils.cors import configure_cors
+from kdcube_ai_app.apps.middleware.request_trace import RequestTraceMiddleware
+from kdcube_ai_app.apps.utils.request_trace import update_trace
 from kdcube_ai_app.apps.middleware.gateway import (
     STATE_FLAG,
     STATE_AUTH_MODE,
@@ -580,7 +582,12 @@ async def lifespan(app: FastAPI):
             )
 
     try:
+        # The lifespan below uses this name for the shared async client (the
+        # application lifecycle, the request processor, the bundle registry).
         redis_async = app.state.redis_async
+        from kdcube_ai_app.infra.redis.client import get_health_redis_client
+
+        app.state.redis_health = get_health_redis_client(REDIS_URL)
         from kdcube_ai_app.infra.metrics.pool_stats import build_pool_metadata
 
         def _heartbeat_metadata():
@@ -588,6 +595,7 @@ async def lifespan(app: FastAPI):
                 pg_pool=app.state.pg_pool,
                 redis_clients={
                     "async": app.state.redis_async,
+                    "health": app.state.redis_health,
                 },
             )
             processor = getattr(app.state, "processor", None)
@@ -599,7 +607,8 @@ async def lifespan(app: FastAPI):
             service_type="chat",
             service_name="proc",
             port=port,
-            redis_client=redis_async,
+            redis_client=app.state.redis_async,
+            heartbeat_redis_client=app.state.redis_health,
             metadata_provider=_heartbeat_metadata,
         )
         health_checker = service_health_checker(middleware)
@@ -871,6 +880,7 @@ async def gateway_middleware(request: Request, call_next):
             connection_hub=(CONNECTION_HUB_DELEGATED_BEARER_ONLY if mcp_route else None),
         )
         setattr(request.state, STATE_SESSION, session)
+        update_trace(user_id=session.user_id, session_id=session.session_id)
         setattr(request.state, STATE_USER_TYPE, session.user_type.value)
         setattr(request.state, STATE_FLAG, True)
         setattr(request.state, STATE_AUTH_MODE, "headers_only" if mcp_route else "default")
@@ -907,6 +917,12 @@ async def gateway_middleware(request: Request, call_next):
             content=e.detail if isinstance(e.detail, dict) else {"detail": e.detail},
             headers=headers,
         )
+
+
+# Outermost middleware (added last): binds the request id for everything the
+# request runs, authentication and rejections included, and echoes it in the
+# X-Request-ID response header. See docs/service/observability/request-tracing-README.md.
+app.add_middleware(RequestTraceMiddleware)
 
 
 @app.get("/health")

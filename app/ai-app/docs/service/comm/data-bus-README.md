@@ -1,10 +1,10 @@
 ---
 id: repo:kdcube-ai-app/app/ai-app/docs/service/comm/data-bus-README.md
 title: "Data Bus"
-summary: "Runtime contract for bundle-scoped Data Bus messages, including direct delegated-Card admission, handler registration, ordering, correlated results, and live-session fanout."
+summary: "Runtime contract for bundle-scoped Data Bus messages, delegated-Card admission, handlers, correlated results, live-session fanout and exact socket delivery."
 status: active
 tags: ["service", "comm", "data-bus", "socketio", "sse", "redis-streams", "bundle-runtime"]
-updated_at: 2026-09-19
+updated_at: 2026-12-04
 keywords:
   [
     "data bus",
@@ -404,6 +404,111 @@ entered the bundle stream. The later `kdcube.data_bus.result`, `.conflict`, or
 the outcome is unknown and a retry must preserve both `message_id` and
 `idempotency_key`.
 
+### Exact Delivery To One Socket Registration
+
+Use `publish()` for a compact reconciliation wake intended for every live
+session of a principal. Use `publish_exact()` when an admitted application
+request selects one delegated-Card Socket.IO registration, for example a private
+live response to one enrolled resident. The application still authorizes the
+request, enrollment and payload separately.
+
+Exact sending and final delivery are off by default. After every ingress and
+processor replica carries this implementation, enable the service descriptor
+keys `platform.services.ingress.service.data_bus_exact_delivery_enabled` and
+`platform.services.proc.service.data_bus_exact_delivery_enabled` on those replicas.
+The SDK reads `Settings.PLATFORM.SERVICE.DATA_BUS_EXACT_DELIVERY_ENABLED`, using
+the normal descriptor > environment > default resolver. The default is `false`;
+the default `deployment/assembly.yaml` sets both service keys explicitly to `false`.
+`KDCUBE_DATA_BUS_EXACT_DELIVERY_ENABLED` is the environment fallback when the
+descriptor key is absent. Apply changes through the normal settings reload or
+service restart; changing the raw environment does not invalidate cached settings.
+Keep it off throughout a mixed-version rollout; older relay implementations
+cannot enforce the guard. Disabling it refuses new exact sends and pending
+final checks. Guarded envelopes never fall back to ordinary transport fanout.
+
+Ingress captures the original credential session from the verified credential
+envelope and caps the registration at that credential's expiry. The
+server-normalized message's `reply.registration_id`, `reply.socket_id`,
+`reply.session_id` and actor identify the connection. In an admitted handler:
+
+```python
+route = await publisher.registry.exact_route_for_message(message)
+# Keep this non-secret binding with the application's authorized request.
+await publisher.publish_exact(
+    route=route,
+    event_type="example.answer.v1",
+    data={"request_id": request_id, "answer": answer},
+)
+```
+
+For trusted ingress integrations that already hold these coordinates,
+`registry.exact_route(tenant=..., project=..., bundle_id=..., principal=...,
+session_id=..., socket_id=..., registration_id=...)` returns the same
+`DataBusExactRoute`. `to_dict()` and `from_mapping()` serialize its bounded,
+non-secret metadata. A route constructed from caller JSON confers no authority;
+bind it only to authenticated ingress and the application's authorized state.
+
+Each send checks the scoped shared Redis record, exact registration and index
+lease, current Card/Control resource authority, and original credential session
+against the scoped authoritative session store. A revoked or expired original
+session fails even when a reissued Card keeps its access id. A registration
+replaced during an authority lookup also fails. The original-session metadata
+lookup resolves no bearer or signing key. An unavailable authoritative store,
+including a migration-only deployment without that store, refuses exact sends.
+Older registrations without original-session metadata require reconnect.
+This registration cap also applies to ordinary delegated-Card sockets: renewal
+does not extend the original bearer's expiry. Clients must reauthenticate and
+reconnect when that credential expires (often about an hour, depending on its
+issued lifetime); a still-live Card does not extend an old bearer.
+
+The event crosses the existing tenant/project/session Redis Pub/Sub channel
+with an internal delivery binding. The replica holding the socket repeats the
+registration, lease, credential-session and current-authority checks immediately
+before emit. Other subscribed replicas ignore it. The holding replica uses
+`target_sid`, `broadcast=False` and a local Socket.IO emit with
+`ignore_queue=True`, so Socket.IO's Redis manager does not redistribute the
+event. A sibling socket of the same principal or even the same runtime session
+receives no copy. The internal binding stays outside the browser envelope.
+The SSE relay excludes these guarded Socket.IO events, including when a
+caller's SSE stream id happens to match the socket id.
+The shared chat relay drops guarded envelopes for every transport listener
+unless it explicitly opts in as the Socket.IO exact-delivery guard. Telegram
+and ordinary listeners receive none, including malformed guarded envelopes.
+
+Final authority checks run outside the shared Pub/Sub listener in an ordered
+queue per socket. Each handler admits at most 256 pending events, at most 16
+per socket, with at most 16 concurrent checks and a two-second deadline that
+includes queueing. The complete internal envelope is bounded at 128 KiB.
+Timeout, overload and shutdown discard payloads and release capacity; slow
+authority stores do not block unrelated ordinary relay traffic. A queued event
+still repeats shared authority and local-registration checks before emit.
+Handler shutdown closes admission before awaiting cleanup. Cleanup errors and
+cancellation propagate while clearing the transient shutdown flag, so a later
+explicit `start()` can initialize the handler again. Exact admission stays
+closed until that explicit start. The previous queue is detached even if its
+close fails, so a restarted handler creates a fresh delivery queue.
+
+`publish_exact()` accepts a private JSON payload of at most 64 KiB, copied before
+the first await. It uses transient Pub/Sub and keeps no payload in Data Bus
+Streams, result storage or DLQ. Engine.IO packet logging is disabled because it
+contains packet bodies. Errors and delivery-refusal logs contain fixed reason
+codes, including `exact_registration_mismatch`, `exact_transport_lease_expired`,
+`exact_credential_session_inactive`, `exact_credential_authority_unavailable`,
+`exact_route_scope_mismatch`, `exact_delivery_timeout`,
+`exact_delivery_overloaded`, and `exact_delivery_disabled`. Payload and
+credential values are omitted.
+
+Successful return means the transient event was queued, rather than an
+acknowledgement from the socket. Delivery-time refusal or a lost subscription
+can drop it. A Redis publish reporting zero subscribers fails with
+`exact_delivery_no_subscribers`; a positive count still proves no socket
+delivery. Applications use their own bounded request expiry and retry
+identity. Authority decisions are fresh invocation checks across the Card,
+session and route stores; they are not one transaction across those stores.
+The default-off rollout gate is not proof that all replicas were upgraded;
+deployment coordination must establish that before enabling it. Exact delivery currently supports
+delegated-Card Socket.IO connections. The existing fanout API keeps its contract.
+
 ## Core Envelope
 
 Each message is normalized by ingress before it is written to the stream.
@@ -513,6 +618,44 @@ for example a future `ordering="fifo_per_partition"`.
 For collaborative objects such as board state, the durable storage remains the
 authority. A patch must include `base_revision`, and the storage layer must
 reject stale updates or return a conflict.
+
+### Concurrent messages per application (opt-in)
+
+By default an application's worker runs one message at a time: it claims the
+next only after the current one finishes. A handler may ask for more:
+
+```python
+@data_bus_handler(
+    subject="speech.transcribe",
+    operation_id="speech.transcribe",
+    max_concurrency=4,        # up to 4 of this handler's messages at once
+)
+async def transcribe(ctx, message):
+    ...
+```
+
+The time limit of an application's handlers is an application property,
+`data_bus.handler_timeout_seconds` (for example 900); without it
+`DATA_BUS_HANDLER_TIMEOUT_SECONDS` (120) applies. A value that is not a number
+of seconds above 0 and at most one day is logged and ignored. Changing it
+restarts that application's worker.
+
+- The worker's capacity is the largest `max_concurrency` among the
+  application's handlers. With capacity 1 (every handler at the default) the
+  worker keeps the serial loop, unchanged.
+- With capacity N it claims a new message whenever fewer than N are in
+  progress, and runs each in its own task. Each handler still runs at most its
+  own `max_concurrency` messages at once.
+- Partition locks still apply: with `serial_per_partition`, two messages of
+  the same partition never run at the same time, even with free capacity. The
+  second one finds the lock busy and is requeued, as before.
+- On stop, in-flight messages get `DATA_BUS_DRAIN_SECONDS` (30) to finish. On
+  cancel (a reload or shutdown) they are cancelled at once, as the serial
+  loop's message is. A cancelled message stays pending and is reclaimed.
+- `max_concurrency` is between 1 and 64.
+
+The application's work must tolerate the concurrency it asks for: storage
+idempotency and optimistic concurrency checks stay required.
 
 ## Handler Registration
 
@@ -743,6 +886,20 @@ Processing flow:
 13. Retryable failures remain pending or are requeued according to the runtime
    retry policy.
 14. Non-retryable failures or exhausted retries go to the DLQ.
+
+**A message in progress stays with its worker.** A pending entry whose idle
+time passes `DATA_BUS_AUTOCLAIM_IDLE_MS` (60 s) is taken by another worker
+with `XAUTOCLAIM`. That recovers the messages of a worker that stopped, but
+before W1052 nothing reset the idle time while a handler ran, so a handler
+running past it (the default handler timeout is 120 s) could be claimed and run a
+second time; with a partition lock, the second worker requeued a copy that ran
+again later. Now, while a message is processed, the worker resets its idle
+time every `min(20, DATA_BUS_AUTOCLAIM_IDLE_MS / 3)` seconds. It uses one
+atomic script: only while the entry is still pending for this exact consumer,
+`XCLAIM` it to the same consumer with `JUSTID`, which does not raise the
+delivery count. An entry already acknowledged, or taken by another consumer,
+is left as it is, so a late refresh never takes a message back. The partition
+lock's own renewal is unchanged.
 
 A terminal result is completed in this order: result record, optional DLQ
 record, correlated reply, stream acknowledgement. If result persistence or
@@ -994,6 +1151,12 @@ Core tests should cover:
 - disconnected clients still relying on durable state reads;
 - two messages for the same `object_ref` not running concurrently when the
   handler requests `serial_per_partition`;
+- default `max_concurrency` 1 running one message at a time, N running up to N
+  at once, each handler keeping to its own limit, and drain or cancel on stop;
+- the application's `data_bus.handler_timeout_seconds` being read, checked and
+  honoured;
+- a message running past the autoclaim idle time not being taken by a second
+  worker, and a late refresh never taking back a message another worker took;
 - stale `base_revision` returning conflict;
 - federated token/session rejection at ingress.
 

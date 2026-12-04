@@ -1294,6 +1294,14 @@ class Settings(PLATFORM_CONFIG):
         exec_p = f"{svc}.exec"
         bundles_p = f"{svc}.bundles"
         git_p = f"{bundles_p}.git"
+        redis_pool_policy = {
+            name.upper(): value
+            for name in (
+                "redis_pool_wait_timeout_sec", "redis_health_pool_wait_timeout_sec",
+                "redis_health_pool_max_connections",
+            )
+            if (value := _load_assembly_plain(f"{svc_p}.{name}")) is not None
+        }
 
         self.PLATFORM = PlatformConfig(
             LOG=LOGConfig(
@@ -1302,9 +1310,14 @@ class Settings(PLATFORM_CONFIG):
                 LOG_BACKUP_COUNT=self._resolve_int("LOG_BACKUP_COUNT", f"{log_p}.log_backup_count", 10),
                 LOG_DIR=self._resolve_str("LOG_DIR", f"{log_p}.log_dir"),
                 LOG_FILE_PREFIX=self._resolve_str("LOG_FILE_PREFIX", f"{log_p}.log_file_prefix"),
+                LOG_FORMAT=self._resolve_str("LOG_FORMAT", f"{log_p}.log_format"),
             ),
             SERVICE=ServiceConfig(
                 DATA_BUS_TIMING=DataBusTimingConfig.from_descriptor(f"{svc_p}.data_bus_timing"),
+                DATA_BUS_EXACT_DELIVERY_ENABLED=self._resolve_bool(
+                    "KDCUBE_DATA_BUS_EXACT_DELIVERY_ENABLED",
+                    f"{svc_p}.data_bus_exact_delivery_enabled", False),
+                **redis_pool_policy,
                 UVICORN_RELOAD=self._resolve_bool("UVICORN_RELOAD", f"{svc_p}.uvicorn_reload", False),
                 HEARTBEAT_INTERVAL=self._resolve_int("HEARTBEAT_INTERVAL", f"{svc_p}.heartbeat_interval", 5),
                 CB_RELAY_IDENTITY=self._resolve_str("CB_RELAY_IDENTITY", f"{svc_p}.cb_relay_identity"),
@@ -1333,6 +1346,7 @@ class Settings(PLATFORM_CONFIG):
                     LOG_BACKUP_COUNT=self._resolve_int("LOG_BACKUP_COUNT", f"{metrics_log_p}.log_backup_count", 10),
                     LOG_DIR=self._resolve_str("LOG_DIR", f"{metrics_log_p}.log_dir"),
                     LOG_FILE_PREFIX=self._resolve_str("LOG_FILE_PREFIX", f"{metrics_log_p}.log_file_prefix", "metrics"),
+                    LOG_FORMAT=self._resolve_str("LOG_FORMAT", f"{metrics_log_p}.log_format"),
                 ),
                 SERVICE=MetricsRuntimeConfig(
                     METRICS_MODE=(self._resolve_str("METRICS_MODE", f"{metrics_service_p}.metrics_mode", "redis") or "redis").strip().lower(),

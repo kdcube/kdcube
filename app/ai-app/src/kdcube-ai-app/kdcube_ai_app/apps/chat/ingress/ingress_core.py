@@ -14,6 +14,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Literal
 from fastapi import HTTPException, Request  # only if you put this in a place where FastAPI is available
 
+from kdcube_ai_app.apps.utils.request_trace import request_id_or_new, update_trace
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
 from kdcube_ai_app.apps.chat.external_events import build_conversation_external_event_source
 from kdcube_ai_app.apps.chat.sdk.util import _iso
@@ -812,13 +813,24 @@ async def process_chat_message(
     )
     project_id = message_data.get("project") or settings.PROJECT
 
-    request_id = str(uuid.uuid4())
+    request_id = request_id_or_new()
     provided_bundle_id = message_data.get("bundle_id")
 
     # Ingress only reads the active registry; it does not mutate descriptors.
     reg = await _load_active_registry(app, tenant_id, project_id)
 
     svc = ServiceCtx(request_id=request_id, user=session.user_id, project=project_id, tenant=tenant_id)
+    # Ingress logs of this message carry the ids the worker will log too.
+    update_trace(
+        request_id=request_id,
+        tenant=tenant_id,
+        project=project_id,
+        user_id=session.user_id,
+        session_id=session.session_id,
+        conversation_id=conversation_id,
+        turn_id=turn_id,
+        task_id=task_id,
+    )
     conv = ConversationCtx(
         session_id=session.session_id,
         conversation_id=conversation_id,
@@ -2085,6 +2097,14 @@ async def get_conversation_status(
     """
     Shared implementation for conv_status.get for SSE + WS.
     """
+    # Both transports' status lines carry who asked and about which conversation.
+    update_trace(
+        tenant=tenant,
+        project=project,
+        user_id=session.user_id,
+        session_id=session.session_id,
+        conversation_id=conversation_id or session.session_id,
+    )
     reg = await _load_active_registry(app, tenant, project)
     allowed_bundle_ids = list((getattr(reg, "bundles", None) or {}).keys())
     if not allowed_bundle_ids:
@@ -2152,7 +2172,7 @@ async def get_conversation_status(
             socket_id=stream_id,
             bundle_id=bundle_id_val,
         )
-        svc = ServiceCtx(request_id=str(uuid.uuid4()), user=session.user_id, tenant=tenant, project=project)
+        svc = ServiceCtx(request_id=request_id_or_new(), user=session.user_id, tenant=tenant, project=project)
         conv = ConversationCtx(
             session_id=session.session_id,
             conversation_id=conv_id,
@@ -2305,7 +2325,7 @@ async def upgrade_session_from_tokens(
             )
         )
     except AuthenticationError as e:
-        svc = ServiceCtx(request_id=str(uuid.uuid4()), user=session.user_id or session.fingerprint)
+        svc = ServiceCtx(request_id=request_id_or_new(), user=session.user_id or session.fingerprint)
         conv = ConversationCtx(
             session_id=session.session_id,
             conversation_id=session.session_id,

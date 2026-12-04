@@ -17,6 +17,7 @@ from kdcube_ai_app.apps.chat.sdk.config import get_settings
 
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
 from kdcube_ai_app.infra.redis.client import get_async_redis_client
+from kdcube_ai_app.infra.redis.pubsub import close_pubsub
 
 # Load environment
 # load_dotenv(find_dotenv())
@@ -26,6 +27,12 @@ logger = logging.getLogger("ServiceCommunicator")
 
 # Queue prefix to match web server expectations
 KDCUBE_ORCHESTRATOR_QUEUES_PREFIX = "kdcube_orch_"
+
+
+class NoExactDeliverySubscribers(RuntimeError):
+    def __init__(self):
+        super().__init__("exact_delivery_no_subscribers")
+
 
 class ServiceCommunicator:
     """
@@ -127,6 +134,7 @@ class ServiceCommunicator:
             data: dict,
             channel: str = "kb.process_resource_out",
             session_id: str | None = None,
+            delivery_binding: dict | None = None,
     ):
         message = {
             "target_sid": target_sid,
@@ -135,6 +143,8 @@ class ServiceCommunicator:
             "data": data,
             "timestamp": time.time(),
         }
+        if delivery_binding is not None:
+            message["delivery_binding"] = delivery_binding
 
         # Shard chat events by session
         logical_channel = channel
@@ -142,22 +152,30 @@ class ServiceCommunicator:
         await self._ensure_async()
 
         payload = json.dumps(message, ensure_ascii=False)
+        # Event data is never formatted into a log record, at any level: it can
+        # carry what a caller passes through and deliberately never stores.
         logger.debug(
-            "Publishing event '%s' to '%s' (sid=%s, session=%s): %s",
+            "Publishing event '%s' to '%s' (sid=%s, session=%s, chars=%d)",
             event,
             full_channel,
             target_sid,
             session_id,
-            data,
+            len(payload),
         )
         try:
-            await self._aioredis.publish(full_channel, payload)
+            receivers = await self._aioredis.publish(full_channel, payload)
         except Exception as e:
+            if delivery_binding is not None:
+                # Redis exception text can contain command arguments.
+                raise RuntimeError("exact_delivery_transport_unavailable") from None
             logger.error(
                 "[ServiceCommunicator] async publish failed to %s: %s",
                 full_channel,
                 e,
             )
+            return
+        if delivery_binding is not None and not receivers:
+            raise NoExactDeliverySubscribers()
 
     async def pub(
             self,
@@ -166,8 +184,10 @@ class ServiceCommunicator:
             data: dict,
             channel: str = "kb.process_resource_out",
             session_id: str | None = None,
+            delivery_binding: dict | None = None,
     ):
-        await self._pub_async(event, target_sid, data, channel=channel, session_id=session_id)
+        options = {"delivery_binding": delivery_binding} if delivery_binding is not None else {}
+        await self._pub_async(event, target_sid, data, channel=channel, session_id=session_id, **options)
 
     # ---------- subscriber API (async) ----------
 
@@ -180,7 +200,7 @@ class ServiceCommunicator:
         pubsub, self._pubsub = self._pubsub, None
         if pubsub is not None:
             with contextlib.suppress(Exception):
-                await pubsub.close()
+                await close_pubsub(pubsub)
 
     async def _create_pubsub_locked(self):
         """Publish a replacement only after restoring every logical subscription."""
@@ -194,7 +214,7 @@ class ServiceCommunicator:
         except BaseException:
             # Cancellation also releases a candidate's pooled connection.
             with contextlib.suppress(Exception):
-                await pubsub.close()
+                await close_pubsub(pubsub)
             raise
         self._pubsub = pubsub
 
@@ -294,7 +314,9 @@ class ServiceCommunicator:
                 try:
                     payload = json.loads(data)
                 except Exception as e:
-                    logger.error(f"[ServiceCommunicator] JSON decode error: {e} ({data[:200]!r})")
+                    # The message's bytes are event data: only their size and the error class.
+                    logger.error("[ServiceCommunicator] JSON decode error error=%s bytes=%d",
+                                 type(e).__name__, len(data))
                     continue
             elif isinstance(data, dict):
                 payload = data
@@ -336,7 +358,9 @@ class ServiceCommunicator:
                                 if asyncio.iscoroutine(res):
                                     await res
                             except Exception as cb_err:
-                                logger.error("[ServiceCommunicator] on_message error: %s", cb_err)
+                                # A subscriber's exception text can carry payload values: only its class.
+                                logger.error("[ServiceCommunicator] on_message error error=%s",
+                                             type(cb_err).__name__)
 
                     if not self._has_active_subscriptions():
                         logger.debug(

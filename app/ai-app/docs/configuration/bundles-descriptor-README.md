@@ -790,6 +790,46 @@ bundles:
           news: true
 ```
 
+### Git checkout scope
+
+An entry with `subdir` materializes that directory with sparse checkout. Named
+branch and tag refs use a depth-one fetch, including tags on older commits.
+The registry loader, processor prefetch and isolated executor use the same
+source policy. Each app keeps its existing lock identity; sparse checkouts use a distinct
+cache directory that includes a digest of the selected subdirectory.
+
+An app that imports sibling paths can select a parent `subdir`, as below, or
+set `sparse: false` on its entry to keep the complete repository checkout and
+ordinary history fetching:
+
+```yaml
+      subdir: "src/marketing_bundle"
+      sparse: false
+```
+
+`sparse` is a boolean source property. Its default follows `subdir`; an entry
+without a subdirectory keeps its full-checkout behavior. Clone shape is selected
+from the descriptor and is carried into isolated execution. Process environment
+variables do not select it.
+
+A bare commit is fetched directly when the Git server permits it. A server or
+Git version that cannot perform partial/sparse fetching uses a complete clone;
+commit checkout and bundle-directory validation still apply. Use an immutable
+release tag for the normal shallow release path.
+
+Existing full caches remain available while the sparse variant materializes
+under the existing Redis and filesystem locks. The modes and selected sparse
+paths have separate directories, so a rollout does not remove files from a
+previously loaded checkout. The opt-out reuses the full-cache lane. Historical
+objects already held by an old full cache are retained until normal cache cleanup. The app directory's
+content hash and Git commit attestation retain the same meaning for either shape.
+
+A marker with a different or missing `requested_sparse` policy is stale. The
+first use after rollout revalidates and fetches in the selected cache, reusing
+an existing `.git` directory. Retention counts and TTL cleanup apply within
+each repository/ref/checkout shape; full-cache cleanup leaves sparse variants
+available under their own cleanup policy. Active paths remain protected.
+
 Parent-subdir example:
 
 ```yaml

@@ -14,6 +14,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Prot
 import logging
 import os
 
+from kdcube_ai_app.apps.utils.request_trace import trace_headers
 from kdcube_ai_app.apps.chat.sdk.runtime.mcp.client import (
     mcp_tool_schema,
     normalize_mcp_tool_result,
@@ -266,7 +267,10 @@ async def _adapter_client_context(adapter: PythonSDKMCPAdapter):
         command=server.command,
         args=server.args,
         env=await _resolve_stdio_env(server),
-        headers=await adapter._auth_headers(),
+        # The request id goes with HTTP calls so an MCP server that logs it (a
+        # KDCube app's MCP endpoint does) joins the same trace. It is separate
+        # from the per-call invocation id in call_tool's request metadata.
+        headers=trace_headers(await adapter._auth_headers()),
         mode=server.protocol_mode,
         read_timeout_seconds=server.read_timeout_seconds,
         follow_redirects=server.follow_redirects,

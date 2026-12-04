@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Protocol
 
+from kdcube_cli.compose_project import compose_command
 from kdcube_cli import installer as installer_mod
 from kdcube_cli.host_vault import (
     HOST_VAULT_BACKEND,
@@ -204,7 +205,7 @@ class ComposeHostVaultPrepareRuntime:
         self._poll = poll_seconds
 
     def _base(self, env_file: Path | None = None) -> list[str]:
-        return ["docker", "compose", "--env-file", str(env_file or self._env_file)]
+        return [*compose_command(env_file or self._env_file)]
 
     def _run(
         self,

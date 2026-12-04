@@ -17,6 +17,7 @@ from typing import Optional, Dict, Any, List, Tuple
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, UploadFile, File, Form
 from fastapi.responses import StreamingResponse
 
+from kdcube_ai_app.apps.utils.request_trace import request_id_or_new
 from kdcube_ai_app.apps.chat.ingress.resolvers import require_auth
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
 from kdcube_ai_app.apps.chat.sdk.util import _iso
@@ -66,7 +67,7 @@ async def _reject_anonymous(
     if session.user_type != UserType.ANONYMOUS:
         return
 
-    svc = ServiceCtx(request_id=str(uuid.uuid4()), user=session.user_id or session.fingerprint)
+    svc = ServiceCtx(request_id=request_id_or_new(), user=session.user_id or session.fingerprint)
     conv = ConversationCtx(
         session_id=session.session_id,
         conversation_id=session.session_id,
@@ -373,6 +374,10 @@ class SSEHub:
         """
         message = { event, data, target_sid?, session_id? }
         """
+        # Exact Socket.IO bindings belong to that transport's final admission.
+        # An SSE client's caller-chosen stream id is never that socket proof.
+        if "delivery_binding" in message:
+            return
         try:
             event = message.get("event")
             data = message.get("data") or {}
@@ -380,7 +385,9 @@ class SSEHub:
             room = message.get("session_id")
 
             if not event or not room:
-                logger.warning(f"[SSEHub._on_relay] unrouted message {message}")
+                # Routing fields only: the message's data is never formatted into a log record.
+                logger.warning("[SSEHub._on_relay] unrouted message event=%s session=%s target_sid=%s",
+                               event, room, target_sid)
                 return  # we only fan-out messages scoped to a session room. ignore malformed / global messages
 
             if room == PROJECT_BROADCAST_ROOM:
@@ -388,7 +395,8 @@ class SSEHub:
                 tenant = service.get("tenant")
                 project = service.get("project")
                 if not tenant or not project:
-                    logger.warning("[SSEHub._on_relay] project event missing tenant/project: %s", message)
+                    logger.warning("[SSEHub._on_relay] project event missing tenant/project event=%s type=%s",
+                                   event, (data or {}).get("type"))
                     return
                 async with self._lock:
                     recipients = [
@@ -641,7 +649,7 @@ def create_sse_router(
         # )
         # if gw_res.kind != "ok":
         #     mapped = map_gateway_error(gw_res)
-        #     svc = ServiceCtx(request_id=str(uuid.uuid4()), user=session.user_id)
+        #     svc = ServiceCtx(request_id=request_id_or_new(), user=session.user_id)
         #     conv = ConversationCtx(
         #         session_id=session.session_id,
         #         conversation_id=session.session_id,
@@ -814,7 +822,7 @@ def create_sse_router(
         project = client.project if client else settings.PROJECT
         if gw_res.kind != "ok":
             mapped = map_gateway_error(gw_res)
-            svc = ServiceCtx(request_id=str(uuid.uuid4()), user=session.user_id, tenant=tenant, project=project)
+            svc = ServiceCtx(request_id=request_id_or_new(), user=session.user_id, tenant=tenant, project=project)
             conv = ConversationCtx(
                 session_id=session.session_id,
                 conversation_id=session.session_id,

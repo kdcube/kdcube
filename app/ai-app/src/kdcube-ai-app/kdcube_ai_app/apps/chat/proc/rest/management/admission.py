@@ -14,6 +14,8 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
+
+from kdcube_ai_app.apps.utils.request_trace import trace_headers
 from connection_hub.delegated_credentials.admission import (
     SERVICE_ID_HEADER,
     SERVICE_NONCE_HEADER,
@@ -199,6 +201,8 @@ class ConnectionHubAdmissionClient:
             SERVICE_NONCE_HEADER: nonce,
             SERVICE_SIGNATURE_HEADER: signature,
         }
+        # Not signed: the request id only lets Connection Hub log the same trace.
+        headers = trace_headers(headers)
         owns_client = self._client is None
         client = self._client or httpx.AsyncClient(timeout=self._timeout_seconds)
         try:

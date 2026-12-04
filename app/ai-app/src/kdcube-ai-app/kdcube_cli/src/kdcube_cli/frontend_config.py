@@ -4,7 +4,7 @@ from __future__ import annotations
 import copy
 import json
 from pathlib import Path
-from typing import Any, Mapping, Optional, Union
+from typing import Any, Iterable, Mapping, Optional, Union
 
 import yaml
 
@@ -24,6 +24,7 @@ __all__ = [
     "build_frontend_config",
     "build_frontend_config_from_assembly",
     "write_frontend_config_file",
+    "scrub_inactive_frontend_tokens",
 ]
 
 
@@ -414,3 +415,59 @@ def write_frontend_config_file(path: Union[Path, str], **kwargs: Any) -> dict[st
     )
     target.write_text(json.dumps(config, indent=2) + "\n")
     return config
+
+
+# Retained per-mode frontend configuration files. Simple and bundle auth share
+# the hardcoded file; only the known names are inspected, never other files.
+RUNTIME_FRONTEND_MODE_FILES = (
+    "frontend.config.hardcoded.json",
+    "frontend.config.cognito.json",
+    "frontend.config.delegated.json",
+)
+DEV_UI_FRONTEND_MODE_FILES = (
+    "config.hardcoded.json",
+    "config.cognito.demo.json",
+    "config.delegated.json",
+)
+
+
+def _inactive_frontend_configs(
+    config_dir: Path, active_path: Path, names: Iterable[str]
+) -> list[tuple[Path, dict[str, Any]]]:
+    """Parse every retained inactive mode file; raise before returning any."""
+    active = Path(active_path).resolve()
+    found: list[tuple[Path, dict[str, Any]]] = []
+    for name in names:
+        target = Path(config_dir) / name
+        if not target.is_file() or target.resolve() == active:
+            continue
+        try:
+            config = json.loads(target.read_text())
+        except (ValueError, UnicodeError) as exc:
+            raise ValueError(f"Inactive frontend configuration is not valid JSON: {target}") from exc
+        if not isinstance(config, dict):
+            raise ValueError(f"Inactive frontend configuration must be a JSON object: {target}")
+        found.append((target, config))
+    return found
+
+
+def check_inactive_frontend_configs(
+    config_dir: Path, active_path: Path, names: Iterable[str] = RUNTIME_FRONTEND_MODE_FILES
+) -> None:
+    """Raise ValueError if a retained inactive mode file is not a JSON object. Writes nothing."""
+    _inactive_frontend_configs(config_dir, active_path, names)
+
+
+def scrub_inactive_frontend_tokens(
+    config_dir: Path, active_path: Path, names: Iterable[str] = RUNTIME_FRONTEND_MODE_FILES
+) -> None:
+    """Remove only auth.token from retained mode files, preserving file identity.
+
+    Every inactive file is parsed before any is written, so an invalid one leaves
+    the whole set untouched.
+    """
+    for target, config in _inactive_frontend_configs(config_dir, active_path, names):
+        auth = config.get("auth")
+        if isinstance(auth, dict) and "token" in auth:
+            auth.pop("token")
+            target.write_text(json.dumps(config, indent=2) + "\n")

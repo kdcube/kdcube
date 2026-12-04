@@ -3199,8 +3199,11 @@ async def oauth_logout(request: Request) -> Response:
         getattr(auth_cfg, "ID_TOKEN_COOKIE_NAME", ""),
         getattr(auth_cfg, "MASQUERADED_TOKEN_COOKIE_NAME", ""),
     }
-    for name in sorted(item for item in cookie_names if item):
-        response.delete_cookie(name, path="/")
+    # Expired with matching attributes: a bare delete_cookie(name) has no
+    # Secure, and the browser ignores it for the __Secure- session cookies.
+    from kdcube_ai_app.auth.cookie_expiry import expire_cookies, request_is_secure
+
+    expire_cookies(response, cookie_names, secure=request_is_secure(request))
     LOGGER.info("[connection-hub.oauth] logout cleared platform cookies next=%s", next_url)
     return response
 

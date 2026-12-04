@@ -1,3 +1,5 @@
+import copy
+from dataclasses import replace
 import json
 import os
 import subprocess
@@ -3852,7 +3854,34 @@ def test_gather_configuration_rewrites_local_bundle_paths_into_staged_descriptor
     assert bundle_item_2["path"] == "/bundles/ops/admin.bundle"
 
 
-def test_gather_configuration_reuses_existing_container_bundle_paths_from_runtime_descriptor(monkeypatch, tmp_path: Path):
+@pytest.mark.parametrize("runtime_mode", ["init", "apply", "preview", "apply-no-root", "preview-no-root"])
+@pytest.mark.parametrize("storage_uri_override", [False, True])
+@pytest.mark.parametrize("secondary_path", [
+    "/managed-bundles/managed.bundle__latest__abc",
+    "/app/kdcube_ai_app/examples/image.bundle",
+    "/unmapped-host-root/other.bundle",
+    "/bundles/stale.bundle",
+])
+def test_gather_configuration_reuses_existing_container_bundle_paths_from_runtime_descriptor(
+    monkeypatch, tmp_path: Path, capsys, secondary_path: str, runtime_mode: str, storage_uri_override: bool,
+):
+    _check_configuration_path_preservation(
+        monkeypatch, tmp_path, capsys, secondary_path, runtime_mode, storage_uri_override,
+    )
+
+
+@pytest.mark.parametrize("runtime_mode", ["apply", "preview"])
+def test_config_apply_canonical_storage_uris_keep_host_mounts(monkeypatch, tmp_path: Path, capsys, runtime_mode):
+    _check_configuration_path_preservation(
+        monkeypatch, tmp_path, capsys, "/app/kdcube_ai_app/examples/image.bundle", runtime_mode,
+        storage_uri_override=False, canonical_storage=True,
+    )
+
+
+def _check_configuration_path_preservation(
+    monkeypatch, tmp_path: Path, capsys, secondary_path: str, runtime_mode: str,
+    storage_uri_override: bool, canonical_storage: bool = False,
+):
     config_dir = tmp_path / "config"
     config_dir.mkdir()
     for name in (
@@ -3874,6 +3903,29 @@ def test_gather_configuration_reuses_existing_container_bundle_paths_from_runtim
 
     host_bundle_root = tmp_path / "src"
     (host_bundle_root / "marketing" / "demo.bundle").mkdir(parents=True)
+
+    runtime_workdir = None if runtime_mode == "init" else (
+        workdir if runtime_mode.startswith("apply") else tmp_path / "original-runtime"
+    )
+    missing_root = runtime_mode.endswith("-no-root")
+    expected_bundle_root = runtime_workdir / "data/bundles" if missing_root else host_bundle_root
+    runtime_bundle_root = "/bundles" if runtime_mode == "init" else "/existing-bundles"
+    runtime_managed_root = "/managed-bundles" if runtime_mode == "init" else "/existing-managed"
+    if secondary_path.startswith("/managed-bundles/"):
+        secondary_path = secondary_path.replace("/managed-bundles/", runtime_managed_root + "/", 1)
+    preserved_paths = {} if runtime_mode == "init" else {
+        key: str(tmp_path / "configured-mounts" / key)
+        for key in ("host_kdcube_storage_path", "host_managed_bundles_path", "host_bundle_storage_path",
+                    "host_exec_workspace_path", "host_react_debug_path")
+    }
+    requested_storage = {
+        "host_kdcube_storage_path": str(tmp_path / "requested-storage"),
+        "host_bundle_storage_path": str(tmp_path / "requested-bundle-storage"),
+    } if storage_uri_override else {}
+    expected_paths = {**preserved_paths, **requested_storage}
+    first_app_path = str(host_bundle_root / "marketing/demo.bundle") if missing_root else (
+        f"{runtime_bundle_root}/marketing/demo.bundle"
+    )
 
     assembly_path = config_dir / "assembly.yaml"
     assembly_path.write_text("x: 1\n")
@@ -3934,9 +3986,7 @@ def test_gather_configuration_reuses_existing_container_bundle_paths_from_runtim
         data_dir=tmp_path / "data",
     )
 
-    gather_configuration(
-        Console(file=None),
-        ctx,
+    gather_options = dict(
         release_descriptor_path=str(assembly_path),
         release_descriptor={
             "context": {"tenant": "demo-tenant", "project": "demo-project"},
@@ -3945,15 +3995,24 @@ def test_gather_configuration_reuses_existing_container_bundle_paths_from_runtim
                 "services": {
                     "proc": {
                         "bundles": {
-                            "bundles_root": "/bundles",
+                            "bundles_root": runtime_bundle_root,
+                            "managed_bundles_root": runtime_managed_root,
                         }
                     }
                 },
             },
             "secrets": {"provider": "secrets-file"},
             "paths": {
-                "host_bundles_path": str(host_bundle_root),
+                **({} if missing_root else {"host_bundles_path": str(host_bundle_root)}),
+                **preserved_paths,
             },
+            "storage": {
+                "kdcube": f"file://{requested_storage['host_kdcube_storage_path']}",
+                "bundles": f"file://{requested_storage['host_bundle_storage_path']}",
+            } if storage_uri_override else ({
+                "kdcube": "file:///kdcube-storage",
+                "bundles": "file:///bundle-storage",
+            } if canonical_storage else {}),
             "auth": {"type": "simple"},
             "proxy": {"ssl": False},
         },
@@ -3965,12 +4024,12 @@ def test_gather_configuration_reuses_existing_container_bundle_paths_from_runtim
                 "items": [
                     {
                         "id": "demo.bundle@1.0.0",
-                        "path": "/bundles/marketing/demo.bundle",
+                        "path": first_app_path,
                         "module": "entrypoint",
                     },
                     {
                         "id": "managed.bundle@1.0.0",
-                        "path": "/managed-bundles/managed.bundle__latest__abc",
+                        "path": secondary_path,
                         "module": "entrypoint",
                     }
                 ]
@@ -3981,19 +4040,73 @@ def test_gather_configuration_reuses_existing_container_bundle_paths_from_runtim
         gateway_descriptor={"gateway": {"tenant": "demo-tenant", "project": "demo-project"}},
         use_bundles_descriptor=True,
         use_bundles_secrets=True,
+        runtime_workdir=runtime_workdir,
     )
 
-    env_main = (config_dir / ".env").read_text()
-    assert f"HOST_BUNDLES_PATH={host_bundle_root.resolve()}" in env_main
-    assert "BUNDLES_ROOT=/bundles" in env_main
+    preview_result = None
+    if runtime_mode.startswith("preview"):
+        current_mounts = {**preserved_paths, "host_bundles_path": str(expected_bundle_root)}
+        (config_dir / ".env").write_text("".join(f"{key.upper()}={value}\n" for key, value in current_mounts.items()))
+        original = {p.name: p.read_bytes() for p in config_dir.iterdir()}
+        rendered = {}
 
-    assembly_data = yaml.safe_load(assembly_path.read_text())
-    assert assembly_data["paths"]["host_bundles_path"] == str(host_bundle_root.resolve())
+        def render(console, *, workdir, runtime_workdir, path_warnings, **kwargs):
+            staged = workdir / "config"
+            options = copy.deepcopy(gather_options)
+            for key, value in options.items():
+                if key.endswith("_path") and value:
+                    options[key] = str(staged / Path(value).name)
+            options["runtime_workdir"] = runtime_workdir
+            options["path_warnings"] = path_warnings
+            gather_configuration(console, replace(ctx, workdir=workdir, config_dir=staged,
+                data_dir=workdir / "data"), **options)
+            rendered["env"] = (staged / ".env").read_text()
+            rendered["assembly"] = yaml.safe_load((staged / "assembly.yaml").read_text())
+            rendered["bundles"] = yaml.safe_load((staged / "bundles.yaml").read_text())
 
-    bundles_data = yaml.safe_load(bundles_path.read_text())
+        monkeypatch.setattr(cli_mod.installer_mod, "run_setup", render)
+        cli_mod._config_apply_dry_run(Console(file=StringIO()), repo=tmp_path / "repo",
+            workdir=runtime_workdir, config_dir=config_dir,
+            assembly_with_flags=copy.deepcopy(gather_options["release_descriptor"]), json_output=True)
+        preview_result = json.loads(capsys.readouterr().out)
+        assert {p.name: p.read_bytes() for p in config_dir.iterdir()} == original
+        assert {change["field"]: (change["current"], change["proposed"])
+                for change in preview_result["mount_root_changes"]} == {
+            f"paths.{key}": (preserved_paths[key], value) for key, value in requested_storage.items()
+        }
+        assert all("kdcube-config-apply-" not in value for value in rendered["assembly"]["paths"].values())
+        env_main, assembly_data, bundles_data = rendered["env"], rendered["assembly"], rendered["bundles"]
+    else:
+        gather_configuration(Console(file=None), ctx, **gather_options)
+        env_main = (config_dir / ".env").read_text()
+        assembly_data = yaml.safe_load(assembly_path.read_text())
+        bundles_data = yaml.safe_load(bundles_path.read_text())
+    assert f"HOST_BUNDLES_PATH={expected_bundle_root.resolve()}" in env_main
+    assert f"BUNDLES_ROOT={runtime_bundle_root}" in env_main
+    assert f"MANAGED_BUNDLES_ROOT={runtime_managed_root}" in env_main
+
+    assert assembly_data["paths"]["host_bundles_path"] == str(expected_bundle_root.resolve())
+    for key, value in expected_paths.items():
+        assert assembly_data["paths"][key] == value
+        assert f"{key.upper()}={value}" in env_main
+        if runtime_mode.startswith("preview"):
+            assert not Path(value).exists()
+    if storage_uri_override or canonical_storage:
+        assert assembly_data["storage"]["kdcube"] == "file:///kdcube-storage"
+        assert assembly_data["storage"]["bundles"] == "file:///bundle-storage"
+    if runtime_mode.startswith("preview") and missing_root:
+        assert not expected_bundle_root.exists()
+
     bundle_items = bundles_data["bundles"]["items"]
-    assert bundle_items[0]["path"] == "/bundles/marketing/demo.bundle"
-    assert bundle_items[1]["path"] == "/managed-bundles/managed.bundle__latest__abc"
+    assert bundle_items[0]["path"] == first_app_path
+    assert bundle_items[1]["path"] == secondary_path
+    if secondary_path.startswith("/unmapped-host-root/") or (
+        runtime_mode != "init" and secondary_path.startswith("/bundles/")
+    ):
+        output = " ".join((" ".join(preview_result["path_warnings"]) if preview_result is not None else capsys.readouterr().out).split())
+        assert "managed.bundle@1.0.0" in output
+        assert ("outside the configured host bundles root" if secondary_path.startswith("/unmapped-host-root/")
+                else "not under the configured container mounts") in output
 
 
 def test_apply_runtime_secrets_to_file_descriptors_updates_secrets_files(tmp_path: Path):
@@ -5194,7 +5307,7 @@ def test_bootstrap_repo_for_defaults_raises_when_deployment_missing(tmp_path: Pa
 
 
 def test_check_before_start_passes_without_lock(monkeypatch):
-    monkeypatch.setattr("kdcube_cli.cli._read_cli_lock", lambda: None)
+    monkeypatch.setattr("kdcube_cli.cli._read_cli_lock", lambda *_args: None)
 
     _check_before_start(Console(quiet=True), tenant="tenant-a", project="project-a")
 
@@ -5202,7 +5315,7 @@ def test_check_before_start_passes_without_lock(monkeypatch):
 def test_check_before_start_passes_for_same_locked_deployment(monkeypatch):
     monkeypatch.setattr(
         "kdcube_cli.cli._read_cli_lock",
-        lambda: {"tenant": "tenant-a", "project": "project-a"},
+        lambda *_args: {"tenant": "tenant-a", "project": "project-a"},
     )
 
     _check_before_start(Console(quiet=True), tenant="tenant-a", project="project-a")
@@ -5211,7 +5324,7 @@ def test_check_before_start_passes_for_same_locked_deployment(monkeypatch):
 def test_check_before_start_refuses_when_different_locked_deployment_is_running(monkeypatch):
     monkeypatch.setattr(
         "kdcube_cli.cli._read_cli_lock",
-        lambda: {
+        lambda *_args: {
             "tenant": "tenant-a",
             "project": "project-a",
             "workdir": "/tmp/workspace/tenant-a__project-a",
@@ -5234,14 +5347,14 @@ def test_check_before_start_clears_stale_different_lock(monkeypatch):
     cleared = []
     monkeypatch.setattr(
         "kdcube_cli.cli._read_cli_lock",
-        lambda: {
+        lambda *_args: {
             "tenant": "tenant-a",
             "project": "project-a",
             "workdir": "/tmp/workspace/tenant-a__project-a",
         },
     )
     monkeypatch.setattr("kdcube_cli.cli._lock_running_services", lambda _lock: set())
-    monkeypatch.setattr("kdcube_cli.cli._clear_cli_lock", lambda: cleared.append(True))
+    monkeypatch.setattr("kdcube_cli.cli._clear_cli_lock", lambda *_args: cleared.append(True))
 
     _check_before_start(Console(quiet=True), tenant="tenant-b", project="project-b")
 

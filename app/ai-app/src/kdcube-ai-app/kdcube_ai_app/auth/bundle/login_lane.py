@@ -47,7 +47,7 @@ from connection_hub.server_side_login.model import (
 from connection_hub.server_side_login.oidc import OidcClientConfig, OidcCodeFlow, OidcEndpoints
 from connection_hub.server_side_login.protocols import UpstreamIdentity
 from connection_hub.one_time_state import (
-    OneTimeStateSecretStore,
+    OneTimeStateError,
     RedisRunBoundPointerStore,
     SecretBackedOneTimeStateStore,
 )
@@ -55,7 +55,13 @@ from connection_hub.one_time_state import (
 from kdcube_ai_app.auth.bundle.sessions import (
     BundleSessionAuthority,
     BundleSessionError,
+    BundleSessionInvalid,
     get_bundle_session_authority,
+)
+from kdcube_ai_app.infra.redis.one_time_state import (
+    OneTimeStateUnavailable,
+    RedisOneTimeStatePayloadStore,
+    is_custody_failure,
 )
 from kdcube_ai_app.auth.bundle.platform_principal import (
     PlatformPrincipalResolution,
@@ -223,29 +229,48 @@ class PlatformSessionBackend:
             return False
 
 
-# ---- secret-backed one-time login attempts -----------------------------------
+# ---- one-time login attempts in Redis -----------------------------------------
+
+LOGIN_ATTEMPT_NAMESPACE = "login-attempts"
+LOGIN_ATTEMPT_STORE_UNAVAILABLE = "login_attempt_store_unavailable"
+_LOGIN_ATTEMPT_STORE_REASON = (
+    "The sign-in attempt could not be stored or read right now. Start the sign-in again."
+)
+
+
+def _attempt_store_unavailable(exc: BaseException, *, operation: str) -> OneTimeStateUnavailable:
+    logger.warning(
+        "[platform-session] login attempt store unavailable code=%s operation=%s error=%s",
+        LOGIN_ATTEMPT_STORE_UNAVAILABLE,
+        operation,
+        type(exc).__name__,
+    )
+    return OneTimeStateUnavailable(LOGIN_ATTEMPT_STORE_UNAVAILABLE, reason=_LOGIN_ATTEMPT_STORE_REASON)
+
 
 class RedisLoginAttemptStore:
-    """``LoginAttemptStore`` with a run-bound Redis pointer and secret payload."""
+    """``LoginAttemptStore`` with a run-bound Redis pointer and a sealed Redis
+    payload that expires with the attempt.
 
-    def __init__(
-        self,
-        authority: BundleSessionAuthority,
-        *,
-        secret_store: OneTimeStateSecretStore,
-    ) -> None:
+    Most attempts are abandoned (a visitor opens the sign-in page and leaves),
+    so nothing here may outlive the attempt or cost anything per record: the
+    payload is never written to the deployment's secret manager.
+    """
+
+    def __init__(self, authority: BundleSessionAuthority) -> None:
         self._authority = authority
-
-        self._secret_store = secret_store
 
     async def _store(self) -> SecretBackedOneTimeStateStore:
         redis = await self._authority._redis_client()
+        prefix = self._authority._ns("kdcube:auth:browser-login")
         return SecretBackedOneTimeStateStore(
-            pointers=RedisRunBoundPointerStore(
+            pointers=RedisRunBoundPointerStore(redis, prefix=prefix),
+            secrets=RedisOneTimeStatePayloadStore(
                 redis,
-                prefix=self._authority._ns("kdcube:auth:browser-login"),
+                prefix=prefix,
+                namespace=LOGIN_ATTEMPT_NAMESPACE,
+                seal_secret=self._authority._resolve_secret,
             ),
-            secrets=self._secret_store,
             purpose="browser-login",
         )
 
@@ -262,14 +287,30 @@ class RedisLoginAttemptStore:
             "upstream": attempt.upstream,
             "metadata": dict(attempt.metadata or {}),
         }
-        await (await self._store()).put(
-            attempt.state,
-            payload,
-            ttl_seconds=ttl,
-        )
+        try:
+            await (await self._store()).put(
+                attempt.state,
+                payload,
+                ttl_seconds=ttl,
+            )
+        except Exception as exc:
+            if is_custody_failure(exc, OneTimeStateError, BundleSessionInvalid):
+                raise _attempt_store_unavailable(exc, operation="put") from exc
+            raise
 
     async def take(self, state: str) -> LoginAttempt | None:
-        data = await (await self._store()).pop(_str(state))
+        """The attempt, once; ``None`` when it is unknown, used or expired.
+
+        An attempt started before a deployment that changed the store (for
+        example from the secret provider to Redis) is unknown here, so its
+        callback is refused and the browser starts a new sign-in.
+        """
+        try:
+            data = await (await self._store()).pop(_str(state))
+        except Exception as exc:
+            if is_custody_failure(exc, OneTimeStateError, BundleSessionInvalid):
+                raise _attempt_store_unavailable(exc, operation="take") from exc
+            raise
         if data is None:
             return None
         if int(data.get("expires_at") or 0) <= int(time.time()):
@@ -599,7 +640,6 @@ async def platform_login_flow(*, origin: str, settings: Any | None = None) -> Br
     configured. The redirect URI is the registry's when set, else this
     origin's callback route (the Cognito app client must list it)."""
     from kdcube_ai_app.apps.chat.sdk.config import get_settings
-    from kdcube_ai_app.infra.secrets import ephemeral_secret_store
     config = bundle_login_config(settings)
     if config is None:
         return None
@@ -626,13 +666,7 @@ async def platform_login_flow(*, origin: str, settings: Any | None = None) -> Br
     )
     return BrowserSessionFlow(
         backend=backend,
-        attempts=RedisLoginAttemptStore(
-            authority,
-            secret_store=ephemeral_secret_store(
-                namespace="login-attempts",
-                settings=settings,
-            ),
-        ),
+        attempts=RedisLoginAttemptStore(authority),
         upstream=upstream,
         cookies=cookies,
         policy=config.policy,
@@ -642,6 +676,7 @@ async def platform_login_flow(*, origin: str, settings: Any | None = None) -> Br
 __all__ = [
     "CALLBACK_ROUTE",
     "LOGIN_ROUTE",
+    "LOGIN_ATTEMPT_STORE_UNAVAILABLE",
     "LOGOUT_ROUTE",
     "PROFILE_ROUTE",
     "RETURN_COOKIE_TTL_SECONDS",

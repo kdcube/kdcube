@@ -691,9 +691,8 @@ async def _run_bundle_cleanup_once() -> None:
             load_registry,
         )
         from kdcube_ai_app.infra.plugin.git_bundle import (
-            cleanup_old_git_bundles_async,
+            cleanup_git_bundle_versions_async,
             resolve_managed_bundles_root,
-            bundle_dir_for_git,
         )
         from kdcube_ai_app.infra.plugin.bundle_refs import get_active_paths
 
@@ -705,9 +704,12 @@ async def _run_bundle_cleanup_once() -> None:
             repo = getattr(entry, "repo", None)
             if not repo:
                 continue
-            base_dir = bundle_dir_for_git(bid, getattr(entry, "ref", None))
-            removed = await cleanup_old_git_bundles_async(
-                bundle_id=base_dir,
+            removed = await cleanup_git_bundle_versions_async(
+                bundle_id=bid,
+                git_url=repo,
+                git_ref=getattr(entry, "ref", None),
+                git_subdir=getattr(entry, "subdir", None),
+                sparse=getattr(entry, "sparse", None),
                 bundles_root=resolve_managed_bundles_root(),
                 active_paths=active_paths,
             )

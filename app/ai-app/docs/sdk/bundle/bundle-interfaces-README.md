@@ -503,6 +503,45 @@ async def preferences_exec_report(self, recency: int = 10, kwords: str = "", **k
     ...
 ```
 
+### Operations only other apps may call (`peer_callers`, `peer_callers_config`)
+
+An operation can be closed to direct HTTP and MCP requests and opened only to
+named applications calling it through a platform peer call (the local
+operation bridge, or the REST and MCP peer callers):
+
+```python
+# Fixed in code: only Connection Hub may call it.
+@api(alias="project_authorize_decide", peer_callers=("connection-hub@1-0",))
+async def project_authorize_decide(self, **kwargs): ...
+
+# Named by the deployment: the apps listed at this props path may call it.
+@api(alias="transcription_done", peer_callers_config="hooks.transcription_done.peer_callers")
+async def transcription_done(self, **kwargs): ...
+```
+
+```yaml
+# the application's props (bundles.yaml or bundle props)
+hooks:
+  transcription_done:
+    peer_callers: ["problem-board@1-0"]
+```
+
+- Any other caller, and every direct request, is refused before the method
+  runs with HTTP 403 `{"code": "bundle_operation_caller_not_allowed", "caller":
+  "<caller app id>"}`, or `BundleOperationCallerNotAllowed` on the local
+  bridge.
+- An operation that declares `peer_callers_config` is peer-only even when the
+  props value is missing, empty or not a list of application ids: nobody may
+  call it then (fail closed). An invalid value is logged.
+- With both, the allowed callers are the literal list plus the configured
+  list. Props add callers only to an operation whose code declared
+  `peer_callers_config`; they cannot widen a literal-only `peer_callers`.
+- The props are read on every call, so a change applies on the next call
+  after the props reload.
+- The target reads its immediate caller with `current_peer_caller_bundle_id()`.
+  See [Peer Caller Identity And `peer_callers`](../../runtime/cross-app-surface-interoperability-README.md#peer-caller-identity-and-peer_callers)
+  for the threat model.
+
 ### File uploads (multipart) into an operation
 
 A POST operation also accepts `multipart/form-data`. The ingress parses the

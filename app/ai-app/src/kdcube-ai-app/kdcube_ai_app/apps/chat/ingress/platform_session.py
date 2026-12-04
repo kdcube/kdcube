@@ -48,6 +48,7 @@ from kdcube_ai_app.auth.bundle.login_lane import (
     platform_login_flow,
     public_origin,
 )
+from kdcube_ai_app.infra.redis.one_time_state import OneTimeStateUnavailable
 from kdcube_ai_app.auth.sessions import UserType
 from kdcube_ai_app.apps.middleware.gateway import STATE_SESSION
 
@@ -138,7 +139,10 @@ def create_platform_session_router(*, flow_provider: FlowProvider | None = None)
         flow = await provider(request)
         if flow is None:
             return JSONResponse({"detail": "platform session sign-in is not configured"}, status_code=404, headers=NO_STORE)
-        start = await flow.begin_login(request.query_params.get("next"))
+        try:
+            start = await flow.begin_login(request.query_params.get("next"))
+        except OneTimeStateUnavailable as exc:
+            return _failure_page(exc.code, exc.reason, retry_url=LOGIN_ROUTE, status_code=503)
         if not start.redirect_url:
             return JSONResponse({"detail": "the configured authenticator does not redirect"}, status_code=500, headers=NO_STORE)
         response = RedirectResponse(start.redirect_url, status_code=302, headers=NO_STORE)
@@ -180,6 +184,8 @@ def create_platform_session_router(*, flow_provider: FlowProvider | None = None)
         binding = request.cookies.get(flow.cookies.clear_attempt_cookie().name)
         try:
             done = await flow.complete_login(dict(request.query_params), attempt_binding=binding)
+        except OneTimeStateUnavailable as exc:
+            return _failure_page(exc.code, exc.reason, retry_url=LOGIN_ROUTE, status_code=503)
         except LoginAttemptRejected as exc:
             logger.info("platform session sign-in refused: %s", exc.reason)
             return _failure_page(exc.reason, "The sign-in attempt is unknown, expired, or was started in another browser.", retry_url=LOGIN_ROUTE)
