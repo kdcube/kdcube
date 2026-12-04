@@ -190,6 +190,12 @@ freely selectable. Because the card element itself is draggable, the text
 zones cancel the native drag so a text-drag selects; the card still drags
 from its header row, kind strip, and grip.
 
+Open card and trash panel. A card's details flyout opens on an explicit expand
+(a single click or the info button). A new revision of the same board (the
+user's own save, an agent's patch, another tab's) keeps that card open while it
+is still on the board, and keeps the trash panel open while the board still has
+trashed cards; switching to another board closes both.
+
 Media pins. A pin whose mime is `image/*` shows a framed thumbnail in the
 card body and a larger view in the expanded flyout; a `text/html` pin renders
 its document live in the flyout inside a sandboxed iframe

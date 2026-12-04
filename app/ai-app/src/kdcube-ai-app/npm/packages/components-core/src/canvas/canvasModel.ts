@@ -384,6 +384,21 @@ export function upsertCanvasDefinition(
   return next
 }
 
+/** What a board view keeps when the board it shows is updated. A new revision of the same board (the person's own
+ * save, an agent's patch, another tab's) keeps the open card open while it is still on the board, and the trash
+ * panel open while the board still has trashed cards; showing another board starts closed. */
+export function boardViewAfterUpdate(
+  view: { boardName: string; openCardId: string; trashOpen: boolean },
+  next: { boardName: string; cardIds: Iterable<string>; trashedCount: number },
+): { openCardId: string; trashOpen: boolean } {
+  if (canvasNameValue(view.boardName) !== canvasNameValue(next.boardName)) return { openCardId: '', trashOpen: false }
+  const cardIds = new Set(next.cardIds)
+  return {
+    openCardId: view.openCardId && cardIds.has(view.openCardId) ? view.openCardId : '',
+    trashOpen: view.trashOpen && next.trashedCount > 0,
+  }
+}
+
 export function findCanvas(canvases: CanvasDefinition[], name: string): CanvasDefinition {
   return canvases.find((canvas) => canvas.name === name) ??
     canvases.find((canvas) => canvas.id === name) ??

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
+  boardViewAfterUpdate,
   canvasFromListItem,
   canvasFromPatchEvent,
   canvasFromReadResponse,
@@ -35,6 +36,25 @@ test('a placeholder merged after the server id never replaces it', () => {
   const boards = upsertCanvasDefinition(listed, emptyCanvasDefinition('main'))
   assert.equal(boards.length, 1)
   assert.equal(boards[0].id, 'cnv:user:main')
+})
+
+test('a new revision of the same board keeps the open card and the trash panel', () => {
+  // A save (the person's own, an agent's, another tab's) must not throw the person out of the card they work in.
+  const view = { boardName: 'Trip ideas', openCardId: 'T1', trashOpen: true }
+  assert.deepEqual(boardViewAfterUpdate(view, { boardName: 'Trip ideas', cardIds: ['T1', 'T2'], trashedCount: 1 }),
+    { openCardId: 'T1', trashOpen: true })
+})
+
+test('the open card closes when it leaves the board, the trash panel when the trash is empty', () => {
+  const view = { boardName: 'Trip ideas', openCardId: 'T1', trashOpen: true }
+  assert.deepEqual(boardViewAfterUpdate(view, { boardName: 'Trip ideas', cardIds: ['T2'], trashedCount: 0 }),
+    { openCardId: '', trashOpen: false })
+})
+
+test('another board starts with no open card and the trash panel closed', () => {
+  const view = { boardName: 'Trip ideas', openCardId: 'T1', trashOpen: true }
+  assert.deepEqual(boardViewAfterUpdate(view, { boardName: 'main', cardIds: ['T1'], trashedCount: 3 }),
+    { openCardId: '', trashOpen: false })
 })
 
 test('canvasFromPatchEvent preserves comment bodies and counts', () => {

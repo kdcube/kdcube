@@ -20,7 +20,7 @@ import {
 } from 'lucide-react'
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent as ReactClipboardEvent, type CSSProperties, type DragEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import type { CanvasObjectActionName, CanvasObjectActionResponse, CanvasPatchInput, CanvasPatchOp, CanvasPatchResponse, CanvasReadInput, CanvasReadResponse, CanvasSearchInput, CanvasSearchItem, CanvasSearchResponse } from '@kdcube/components-core/canvas'
-import { namespacePresentationCandidates, namespaceStyleForKey, normalizeContext, normalizeContextMessage, type CanvasContextItem } from '@kdcube/components-core/canvas'
+import { boardViewAfterUpdate, namespacePresentationCandidates, namespaceStyleForKey, normalizeContext, normalizeContextMessage, type CanvasContextItem } from '@kdcube/components-core/canvas'
 import { parseIngressMessage, type CanvasIngressMessage } from '@kdcube/components-core/canvas'
 import {
   canvasContext,
@@ -976,6 +976,8 @@ export function CanvasBoard({
   const cardsRef = useRef<CanvasCard[]>(cards)
   const canvasIdRef = useRef<string>(canvasId)
   const canvasNameRef = useRef<string>(activeCanvas.name)
+  // The board the view state (open card, trash panel) belongs to; set only where that state is carried over.
+  const viewBoardNameRef = useRef<string>(activeCanvas.name)
   const canvasRevisionRef = useRef<number>(canvasRevision)
   const pendingResizeRectRef = useRef<CanvasCard['rect'] | null>(null)
   const descriptionHoldTimerRef = useRef<number | null>(null)
@@ -1233,8 +1235,12 @@ export function CanvasBoard({
     setCanvasRef(activeCanvas.ref)
     setSelectedCardIds(setFromIds(activeCanvas.cards.filter((card) => card.selected).map((card) => card.id)))
     setTrashedCards(split.trashed)
-    setTrashOpen(false)
-    setExpandedCardId('')
+    // A new revision of the same board keeps the open card and the trash panel; another board starts closed.
+    const previousBoard = viewBoardNameRef.current
+    viewBoardNameRef.current = activeCanvas.name
+    const next = { boardName: activeCanvas.name, cardIds: nextCards.map((card) => card.id), trashedCount: split.trashed.length }
+    setExpandedCardId((openCardId) => boardViewAfterUpdate({ boardName: previousBoard, openCardId, trashOpen: false }, next).openCardId)
+    setTrashOpen((trashOpen) => boardViewAfterUpdate({ boardName: previousBoard, openCardId: '', trashOpen }, next).trashOpen)
     setPatchError('')
     setRevisionConflict(null)
   }, [activeCanvas])
