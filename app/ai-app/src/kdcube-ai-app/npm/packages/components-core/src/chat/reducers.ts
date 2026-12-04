@@ -313,6 +313,7 @@ function connectedAccountConsentBanner(data: Record<string, unknown> | undefined
         accountId,
         accountClaim,
         accountProviderId: firstString(consent.account_provider_id, urlParams.account_provider_id),
+        conversationId: firstString(consent.conversation_id, urlParams.conversation_id),
         url,
       }),
       // The supersession prefix runs through the FIRST '|': keep agent AND

@@ -1985,6 +1985,9 @@ class ContextRAGClient:
                 "turns": data["turns"],  # keep dict for now (turn_id -> {...})
             })
 
+        hidden = await self._conversations_being_deleted(user_id, [c["conversation_id"] for c in conv_list])
+        if hidden:
+            conv_list = [c for c in conv_list if c["conversation_id"] not in hidden]
         conv_list.sort(key=lambda x: (x.get("last_activity_at") or ""), reverse=True)
 
         # ------- pagination over conversations -------
@@ -2212,6 +2215,13 @@ class ContextRAGClient:
         )
         return {"mode": "update", "id": int(existing["id"]), "message_id": message_id, "hosted_uri": hosted_uri}
 
+    async def _conversations_being_deleted(self, user_id: str, conversation_ids: Sequence[str]) -> set:
+        """Conversations with an open deletion: hidden from listings until the deletion finishes."""
+        checker = getattr(self.idx, "conversations_being_deleted", None)
+        if checker is None or not conversation_ids:
+            return set()
+        return await checker(user_id=user_id, conversation_ids=list(conversation_ids))
+
     async def list_conversations(
             self,
             user_id: str,
@@ -2294,6 +2304,9 @@ class ContextRAGClient:
             by_conv[cid] = item
 
         items = list(by_conv.values())
+        hidden = await self._conversations_being_deleted(user_id, [i["conversation_id"] for i in items])
+        if hidden:
+            items = [i for i in items if i["conversation_id"] not in hidden]
         if started_after is not None:
             try:
                 cutoff = ts_key(started_after)
@@ -3098,6 +3111,45 @@ class ContextRAGClient:
             "row": res.get("row"),
         }
 
+    async def register_conversation(
+            self,
+            *,
+            tenant: str,
+            project: str,
+            user_id: str,
+            conversation_id: str,
+            bundle_id: str,
+            user_type: str = "system",
+    ) -> Optional[dict]:
+        """Make a conversation known (owner, application) before its first turn.
+
+        Connection Hub seeds a conversation's capability slice only after the
+        registry shows the conversation owned by this user in this application;
+        the picker can write before the first message, so it registers the
+        conversation first. An existing state row is returned unchanged (its
+        state, turn and application are never overwritten).
+        """
+        row = await self.idx.get_conversation_state_row(user_id=user_id, conversation_id=conversation_id)
+        if row:
+            return row
+        if await self.idx.open_conversation_deletion(user_id=user_id, conversation_id=conversation_id):
+            # Registering it now would leave state behind the deletion.
+            return None
+        now_iso = datetime.datetime.utcnow().isoformat() + "Z"
+        hosted_uri, _message_id, _rn = await self.store.put_message(
+            tenant=tenant, project=project, user=user_id, fingerprint=None,
+            conversation_id=conversation_id, turn_id="conv", role="artifact", text="",
+            id="conversation.state", bundle_id=bundle_id,
+            payload={"state": "idle", "updated_at": now_iso, "registered_by": "capability_selection"},
+            meta={"kind": "conversation.state"},
+            embedding=None, user_type=user_type,
+            msg_ts=now_iso.replace(":", "-"),
+        )
+        return await self.idx.register_conversation_state(
+            user_id=user_id, conversation_id=conversation_id, bundle_id=bundle_id,
+            hosted_uri=hosted_uri, now_ts=now_iso,
+        )
+
     async def delete_conversation(
             self,
             *,
@@ -3178,6 +3230,7 @@ class ContextRAGClient:
             )
 
         return {
+            "deletion_id": str(deleted.get("deletion_id") or ""),
             "deleted_messages": int(deleted_rows or 0),
             "deleted_storage_messages": int(storage_counts.get("messages", 0) or 0),
             "deleted_storage_attachments": int(storage_counts.get("attachments", 0) or 0),

@@ -360,7 +360,7 @@ def connect_required_envelope(
     offering EVERY mail provider rather than a hard-coded one. The consent
     block itself names one provider action (the hub deep link is per
     provider); the message and ``ret.providers`` carry the whole choice."""
-    from connection_hub.delegated_to_kdcube.preflight import (
+    from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_to_kdcube.preflight import (
         connected_account_consent_payload,
     )
     from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.connection_edges import (

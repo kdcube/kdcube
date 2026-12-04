@@ -1,6 +1,8 @@
 
 from types import SimpleNamespace
 
+import json
+
 import pytest
 
 from kdcube_ai_app.apps.chat.ingress.conversations import conversations
@@ -108,17 +110,41 @@ class _FakeChatComm:
         self.calls.append(kwargs)
 
 
+class _FakeLockRedis:
+    """SET NX / compare-and-renew / compare-and-delete, as the conversation lock uses them."""
+
+    def __init__(self):
+        self.values = {}
+
+    async def set(self, key, value, nx=False, ex=None):
+        if nx and key in self.values:
+            return None
+        self.values[key] = value
+        return True
+
+    async def eval(self, script, numkeys, key, token, *args):
+        if self.values.get(key) != token:
+            return 0
+        if "DEL" in script:
+            del self.values[key]
+        return 1
+
+    async def get(self, key):
+        return self.values.get(key)
+
+
 @pytest.fixture
 def _router_state(monkeypatch):
     browser = _FakeConversationBrowser()
     chat_comm = _FakeChatComm()
+    redis = _FakeLockRedis()
     monkeypatch.setattr(
         conversations.router,
         "state",
-        SimpleNamespace(conversation_browser=browser, chat_comm=chat_comm),
+        SimpleNamespace(conversation_browser=browser, chat_comm=chat_comm, redis_async=redis),
         raising=False,
     )
-    return SimpleNamespace(browser=browser, chat_comm=chat_comm)
+    return SimpleNamespace(browser=browser, chat_comm=chat_comm, redis=redis)
 
 
 @pytest.mark.asyncio
@@ -642,3 +668,175 @@ async def test_submit_turn_feedback_clear_does_not_resolve_default_bundle(monkey
     assert _router_state.browser.calls[1][0] == "remove_user_reaction"
     assert _router_state.browser.calls[2][0] == "clear_user_feedback_in_turn_log"
     assert _router_state.browser.calls[2][1]["bundle_id"] is None
+
+
+
+def _scoped_registry(monkeypatch):
+    async def _load_registry(runtime_ctx, tenant, project):
+        return SimpleNamespace(bundles={"bundle.from.db": object()})
+
+    monkeypatch.setattr(conversations, "load_persisted_registry_from_runtime_ctx", _load_registry)
+
+
+@pytest.mark.asyncio
+async def test_a_running_conversation_cannot_be_deleted(monkeypatch, _router_state):
+    """While a turn holds the conversation lock the delete refuses with 409 and deletes nothing."""
+    from fastapi import HTTPException
+
+    from kdcube_ai_app.apps.chat.sdk.runtime.conversation_lock import conversation_lock_key
+
+    _scoped_registry(monkeypatch)
+    key = conversation_lock_key(tenant="tenant-a", project="project-a", user_id="user-1", conversation_id="conv-1")
+    _router_state.redis.values[key] = "processor-turn"
+    session = SimpleNamespace(user_id="user-1", session_id="s", user_type="standard", fingerprint="fp")
+    with pytest.raises(HTTPException) as refused:
+        await conversations.delete_conversation(tenant="tenant-a", project="project-a", conversation_id="conv-1",
+                                                session=session)
+    assert refused.value.status_code == 409
+    assert refused.value.detail["code"] == "conversation_turn_running"
+    assert not any(name == "delete_conversation" for name, _ in _router_state.browser.calls)
+    assert _router_state.redis.values[key] == "processor-turn"
+
+
+@pytest.mark.asyncio
+async def test_no_turn_starts_while_the_conversation_is_being_deleted(monkeypatch, _router_state):
+    """The delete holds the processor's conversation lock until it is done, then releases it."""
+    from kdcube_ai_app.apps.chat.sdk.runtime.conversation_lock import conversation_lock_key
+
+    _scoped_registry(monkeypatch)
+    key = conversation_lock_key(tenant="tenant-a", project="project-a", user_id="user-1", conversation_id="conv-1")
+    seen = []
+    deleting = _router_state.browser.delete_conversation
+
+    async def delete_while_a_turn_tries_to_start(**kwargs):
+        seen.append(await _router_state.redis.set(key, "processor-turn", nx=True, ex=300))
+        return await deleting(**kwargs)
+
+    _router_state.browser.delete_conversation = delete_while_a_turn_tries_to_start
+    session = SimpleNamespace(user_id="user-1", session_id="s", user_type="standard", fingerprint="fp")
+    await conversations.delete_conversation(tenant="tenant-a", project="project-a", conversation_id="conv-1",
+                                            session=session)
+    assert seen == [None]
+    assert key not in _router_state.redis.values
+
+
+
+class _DeletingIndex:
+    def __init__(self, deleting):
+        self.deleting = set(deleting)
+
+    async def open_conversation_deletion(self, *, user_id, conversation_id):
+        return {"deletion_id": "del_1", "state": "started"} if conversation_id in self.deleting else None
+
+
+@pytest.mark.asyncio
+async def test_a_conversation_being_deleted_is_gone_for_readers_and_writers(monkeypatch, _router_state):
+    """Status, details, fetch, feedback and the other by-id routes answer 404 while a deletion is open."""
+    from fastapi import HTTPException
+
+    _scoped_registry(monkeypatch)
+    _router_state.browser.idx = _DeletingIndex({"conv-1"})
+    with pytest.raises(HTTPException) as gone:
+        await conversations._ensure_conversation_in_scope_or_404("tenant-a", "project-a", user_id="user-1",
+                                                                 conversation_id="conv-1")
+    assert gone.value.status_code == 404
+    _router_state.browser.idx = _DeletingIndex(set())
+    assert await conversations._ensure_conversation_in_scope_or_404(
+        "tenant-a", "project-a", user_id="user-1", conversation_id="conv-1") == ["bundle.from.db"]
+
+
+@pytest.mark.asyncio
+async def test_deleting_again_reaches_a_conversation_being_deleted(monkeypatch, _router_state):
+    _scoped_registry(monkeypatch)
+    _router_state.browser.idx = _DeletingIndex({"conv-1"})
+    session = SimpleNamespace(user_id="user-1", session_id="s", user_type="standard", fingerprint="fp")
+    await conversations.delete_conversation(tenant="tenant-a", project="project-a", conversation_id="conv-1",
+                                            session=session)
+    assert any(name == "delete_conversation" for name, _ in _router_state.browser.calls)
+
+
+
+@pytest.mark.asyncio
+async def test_a_recorded_delete_that_did_not_finish_is_accepted_with_its_id(monkeypatch, _router_state):
+    """202: the conversation is already hidden and the deletion finishes automatically."""
+    from kdcube_ai_app.apps.chat.sdk.context.vector.conv_retention import ConversationDeleteIncomplete
+
+    _scoped_registry(monkeypatch)
+
+    async def incomplete(**kwargs):
+        raise ConversationDeleteIncomplete("del_7", "RuntimeError: storage unavailable")
+
+    _router_state.browser.delete_conversation = incomplete
+    session = SimpleNamespace(user_id="user-1", session_id="s", user_type="standard", fingerprint="fp")
+    resp = await conversations.delete_conversation(tenant="tenant-a", project="project-a", conversation_id="conv-1",
+                                                   session=session)
+    assert resp.status_code == 202
+    body = json.loads(resp.body)
+    assert body["status"] == "accepted" and body["deletion_id"] == "del_7" and body["conversation_id"] == "conv-1"
+    assert _router_state.chat_comm.calls[-1]["state"] == "deleted"
+
+
+@pytest.mark.asyncio
+async def test_deleting_again_finishes_a_deletion_whose_messages_are_already_gone(monkeypatch, _router_state):
+    """An open deletion is finished even when no turns are left to show; no 404."""
+    async def _allowed(tenant, project, bundle_id=None):
+        return ["bundle.from.db"]
+
+    async def _no_turns(**kwargs):
+        _router_state.browser.calls.append(("get_conversation_details", kwargs))
+        return {"turns": []}
+
+    async def _finished(**kwargs):
+        _router_state.browser.calls.append(("delete_conversation", kwargs))
+        _router_state.browser.idx.deleting.discard("conv-1")  # the run closed the open deletion
+        return {"deletion_id": "del_8", "deleted_messages": 0, "deleted_storage_messages": 2,
+                "deleted_storage_attachments": 0, "deleted_storage_executions": 0}
+
+    monkeypatch.setattr(conversations, "_resolve_allowed_bundle_ids_or_404", _allowed)
+    _router_state.browser.get_conversation_details = _no_turns
+    _router_state.browser.delete_conversation = _finished
+    _router_state.browser.idx = _DeletingIndex({"conv-1"})
+    session = SimpleNamespace(user_id="user-1", session_id="s", user_type="standard", fingerprint="fp")
+    resp = await conversations.delete_conversation(tenant="tenant-a", project="project-a", conversation_id="conv-1",
+                                                   session=session)
+    assert resp.deletion_id == "del_8" and resp.deleted_storage_messages == 2
+
+
+
+@pytest.mark.asyncio
+async def test_deleting_again_answers_202_when_an_earlier_wider_deletion_stays_open(monkeypatch, _router_state):
+    """The run covers the bundles allowed now; a deletion recorded with more stays for the resume job."""
+    async def _allowed(tenant, project, bundle_id=None):
+        return ["bundle.from.db"]
+
+    async def _no_turns(**kwargs):
+        return {"turns": []}
+
+    async def _finished(**kwargs):
+        return {"deletion_id": "del_9", "deleted_messages": 0, "deleted_storage_messages": 0,
+                "deleted_storage_attachments": 0, "deleted_storage_executions": 0}
+
+    monkeypatch.setattr(conversations, "_resolve_allowed_bundle_ids_or_404", _allowed)
+    _router_state.browser.get_conversation_details = _no_turns
+    _router_state.browser.delete_conversation = _finished
+    _router_state.browser.idx = _DeletingIndex({"conv-1"})
+    session = SimpleNamespace(user_id="user-1", session_id="s", user_type="standard", fingerprint="fp")
+    resp = await conversations.delete_conversation(tenant="tenant-a", project="project-a", conversation_id="conv-1",
+                                                   session=session)
+    assert resp.status_code == 202 and json.loads(resp.body)["deletion_id"] == "del_1"
+
+
+@pytest.mark.asyncio
+async def test_a_conversation_already_being_deleted_is_not_reported_as_running(monkeypatch, _router_state):
+    from fastapi import HTTPException
+
+    from kdcube_ai_app.apps.chat.sdk.runtime.conversation_lock import conversation_lock_key
+
+    _scoped_registry(monkeypatch)
+    key = conversation_lock_key(tenant="tenant-a", project="project-a", user_id="user-1", conversation_id="conv-1")
+    _router_state.redis.values[key] = "conversation-deletion-resume:abc"
+    session = SimpleNamespace(user_id="user-1", session_id="s", user_type="standard", fingerprint="fp")
+    with pytest.raises(HTTPException) as refused:
+        await conversations.delete_conversation(tenant="tenant-a", project="project-a", conversation_id="conv-1",
+                                                session=session)
+    assert refused.value.status_code == 409 and refused.value.detail["code"] == "conversation_delete_in_progress"

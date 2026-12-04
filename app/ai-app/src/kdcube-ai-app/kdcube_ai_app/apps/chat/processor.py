@@ -382,6 +382,10 @@ async def prefetch_git_bundles(registry: Optional[Any] = None) -> dict[str, str]
     return errors
 
 
+# Pauses between tries to remove the state a dropped message left while the retention lock is busy.
+DROPPED_TASK_STATE_RETRY_DELAYS_S = (0.5, 1.0, 2.0)
+
+
 class EnhancedChatRequestProcessor:
     """
     Queue worker that:
@@ -1378,6 +1382,121 @@ class EnhancedChatRequestProcessor:
         if not decision.scheduled:
             raise ExternalEventLaneWakeIgnored(decision.reason)
         return self._payload_for_lane_wakeup(payload, wakeup=wakeup, event=event)
+
+    async def _drop_task_of_deleted_conversation(
+        self,
+        task_data: Dict[str, Any],
+        payload: Any,
+        *,
+        conversation_lock_key: Optional[str],
+        conversation_lock_token: Optional[str],
+    ) -> bool:
+        """Drop a message to a conversation that is being, or was, deleted; True when dropped.
+
+        A message that waited in the queue while its conversation was deleted
+        must not start a turn: the turn would bring the deleted conversation
+        back. A message sent after a completed deletion starts a new
+        conversation. When the deletion ledger cannot be read, the task goes
+        back to the queue.
+        """
+        if str(getattr(payload.request, "operation", "") or "") == BACKGROUND_JOB_OPERATION:
+            return False
+        index = getattr(self.conversation_ctx, "idx", None)
+        checker = getattr(index, "conversation_deletion_since", None)
+        if checker is None:
+            return False
+        since = None
+        try:
+            created_at = float(getattr(payload.meta, "created_at", None) or 0)
+            since = datetime.fromtimestamp(created_at, tz=timezone.utc) if created_at else None
+        except Exception:
+            since = None
+        try:
+            deletion = await checker(user_id=payload.user.user_id,
+                                     conversation_id=payload.routing.conversation_id, since=since)
+        except Exception:
+            logger.warning("Cannot read the conversation deletion ledger; task %s goes back to the queue",
+                           self._task_logical_id(task_data), exc_info=True)
+            await self._release_unstarted_claimed_work(task_data, reason="conversation-deletion-unreadable")
+            return True
+        if not deletion:
+            return False
+        logger.info("Dropping task %s: conversation %s is deleted (deletion %s, %s)",
+                    self._task_logical_id(task_data), payload.routing.conversation_id,
+                    deletion.get("deletion_id"), deletion.get("state"))
+        try:
+            _, _, _, comm = self._build_runtime_context(payload)
+            await comm.error(
+                message="This conversation was deleted.",
+                data={"task_id": payload.meta.task_id, "error_type": "conversation_deleted",
+                      "deletion_id": deletion.get("deletion_id")},
+            )
+        except Exception:
+            logger.debug("Failed to emit conversation_deleted for task %s", payload.meta.task_id, exc_info=True)
+        if deletion.get("state") == "completed":
+            await self._remove_state_left_by_dropped_task(payload)
+        try:
+            await self._ack_claimed_task(task_data)
+        finally:
+            self._current_load = max(0, self._current_load - 1)
+            if conversation_lock_key:
+                try:
+                    await self._release_redis_lock(conversation_lock_key, conversation_lock_token)
+                except Exception:
+                    logger.debug("Failed to release conversation lock after a dropped task", exc_info=True)
+        return True
+
+    async def _remove_state_left_by_dropped_task(self, payload: Any) -> None:
+        """Delete the conversation state a dropped message wrote after its conversation was deleted.
+
+        Ingress marks the conversation in progress when it accepts a message.
+        For a message accepted while the deletion ran, that write recreates the
+        deleted conversation's state; left alone it shows the conversation again
+        and keeps it "in progress", so the next message under the id is refused.
+        Only a state row naming this message's turn is removed, never a newer
+        conversation that already took the id. Runs with the conversation lock held.
+
+        The removal does not wait for the retention lock, so a deletion or an
+        archive step holding it makes it busy; it is then tried again a few
+        times, checking the row again before each try. The deletion resume job
+        does not take it over: it deletes a conversation by id and would remove
+        a newer conversation that took the id in the meantime.
+        """
+        from kdcube_ai_app.apps.chat.sdk.context.vector.conv_retention import ConversationDeleteBusy
+
+        index = getattr(self.conversation_ctx, "idx", None)
+        turn_id = str(getattr(payload.routing, "turn_id", "") or "")
+        conversation_id = payload.routing.conversation_id
+        delays = DROPPED_TASK_STATE_RETRY_DELAYS_S
+        for attempt in range(len(delays) + 1):
+            try:
+                row = await index.get_conversation_state_row(user_id=payload.user.user_id,
+                                                             conversation_id=conversation_id)
+            except Exception:
+                logger.warning("Cannot read the state left by a dropped task", exc_info=True)
+                return
+            if not row or not turn_id or f"conv.turn:{turn_id}" not in (row.get("tags") or []):
+                return
+            try:
+                await self.conversation_ctx.delete_conversation(
+                    tenant=payload.actor.tenant_id, project=payload.actor.project_id,
+                    user_id=payload.user.user_id, conversation_id=conversation_id,
+                    user_type=str(getattr(payload.user, "user_type", "") or "registered"),
+                    bundle_id=payload.routing.bundle_id, actor="processor:dropped-task",
+                    reason="state written by a message to a deleted conversation", lock_wait_s=0,
+                )
+                return
+            except ConversationDeleteBusy:
+                if attempt < len(delays):
+                    await asyncio.sleep(delays[attempt])
+                    continue
+                logger.warning("The state a dropped task left for conversation %s stays: the retention lock "
+                               "stayed busy over %s tries", conversation_id, len(delays) + 1)
+                return
+            except Exception:
+                logger.warning("Could not remove the state a dropped task left for conversation %s",
+                               conversation_id, exc_info=True)
+                return
 
     async def _mark_task_interrupted(self, task_dict: Dict[str, Any], *, reason: str) -> None:
         try:
@@ -2997,6 +3116,12 @@ class EnhancedChatRequestProcessor:
                 task_data,
                 reason=f"application-not-ready:{exc.snapshot.application_id}",
             )
+            return
+
+        if await self._drop_task_of_deleted_conversation(
+            task_data, payload, conversation_lock_key=conversation_lock_key,
+            conversation_lock_token=conversation_lock_token,
+        ):
             return
 
         if current_processor_task is not None:

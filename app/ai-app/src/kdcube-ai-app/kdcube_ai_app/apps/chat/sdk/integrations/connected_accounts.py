@@ -265,6 +265,7 @@ async def _announce_agent_grant_demand(
     )
     from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.mcp_consent import (
         CONSENT_KIND_AGENT_GRANT,
+        demand_conversation_id,
         mcp_consent_from_denial,
     )
 
@@ -286,6 +287,7 @@ async def _announce_agent_grant_demand(
         account_claim=missing,
         account_provider_id=_clean(result.provider_id),
         agent_card_consent=True,
+        conversation_id=demand_conversation_id(),
     )
     # Keep provider claims out of the door grant. The complete deep link names
     # the account permission separately for the Card consent review.
