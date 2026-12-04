@@ -102,7 +102,8 @@ async def test_subscribe_gateway_config_updates_uses_shared_async_client_and_byt
     )
 
     assert pubsub.subscribed
-    assert pubsub.unsubscribed
+    # Full transport close removes subscriptions without an UNSUBSCRIBE RPC.
+    assert not pubsub.unsubscribed
     assert pubsub.closed is True
     assert applied["config"]["data"] == {
         "profile": "production",

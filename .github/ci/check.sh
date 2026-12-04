@@ -21,6 +21,16 @@ WEB_APP="$ROOT/app/ai-app/ui/chat-web-app"
 # passes here; one that needs a service stays out until it has its own job.
 BACKEND_SUITES=(
   kdcube_ai_app/storage/tests
+  kdcube_ai_app/infra/redis/tests/test_factory.py
+  kdcube_ai_app/infra/redis/tests/test_client_factory_integration.py
+  kdcube_ai_app/infra/redis/tests/test_pubsub_close.py
+  kdcube_ai_app/infra/redis/tests/test_observed_client.py
+  kdcube_ai_app/infra/gateway/tests/test_config_async_pool.py
+  kdcube_ai_app/infra/platform_settings/tests
+  kdcube_ai_app/apps/chat/tests/test_relay_pubsub_lifecycle.py
+  kdcube_ai_app/apps/chat/tests/test_config_pubsub_lifecycle.py
+  kdcube_ai_app/apps/chat/sdk/solutions/sites/tests/test_runtime.py
+  kdcube_ai_app/apps/chat/sdk/solutions/sites/tests/test_catalog_convergence.py
   kdcube_ai_app/infra/plugin/tests/test_git_bundle_checkout.py
   kdcube_ai_app/infra/plugin/tests/test_git_bundle_process.py
   kdcube_ai_app/infra/plugin/tests/test_git_bundle_sparse.py

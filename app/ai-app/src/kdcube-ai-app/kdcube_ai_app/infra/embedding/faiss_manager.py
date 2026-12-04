@@ -15,6 +15,7 @@ import faiss
 from kdcube_ai_app.storage.storage import IStorageBackend, create_storage_backend
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
 from kdcube_ai_app.infra.redis.client import create_async_redis_client
+from kdcube_ai_app.infra.redis.pubsub import close_pubsub
 
 
 class FaissProjectCache:
@@ -240,7 +241,9 @@ class FaissProjectCache:
                                 del ent["idx"]
                                 gc.collect()
             finally:
-                await pubsub.aclose()
-                await redis.aclose()
+                try:
+                    await close_pubsub(pubsub)
+                finally:
+                    await redis.aclose()
 
         asyncio.run(_listen())

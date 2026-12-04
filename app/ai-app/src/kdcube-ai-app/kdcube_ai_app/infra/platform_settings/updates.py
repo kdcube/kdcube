@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
 from kdcube_ai_app.infra.namespaces import CONFIG
+from kdcube_ai_app.infra.redis.pubsub import close_pubsub
 
 logger = logging.getLogger(__name__)
 
@@ -306,15 +307,7 @@ class PlatformSettingsUpdateListener:
             finally:
                 if pubsub is not None:
                     try:
-                        await pubsub.unsubscribe(self.channel, *self.channel_handlers)
-                    except Exception:
-                        pass
-                    try:
-                        close = getattr(pubsub, "aclose", None) or getattr(pubsub, "close", None)
-                        if close is not None:
-                            result = close()
-                            if inspect.isawaitable(result):
-                                await result
+                        await close_pubsub(pubsub)
                     except Exception:
                         pass
 

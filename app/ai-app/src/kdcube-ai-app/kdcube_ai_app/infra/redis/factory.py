@@ -14,11 +14,12 @@ import asyncio
 import contextlib
 import logging
 import os
+import socket
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Dict, Iterable, Optional, Tuple
 
-import redis.asyncio as aioredis
+from kdcube_ai_app.infra.redis.observed_client import ObservedRedis
 
 logger = logging.getLogger(__name__)
 
@@ -55,13 +56,14 @@ def _sanitize_client_name(raw: str) -> str:
 
 
 def build_redis_client_name(kind: str) -> str:
-    pid = os.getpid()
-    return _sanitize_client_name(f"kdcube:local:{pid}:{kind}")
+    return _sanitize_client_name(f"{redis_client_name_prefix()}:{kind}")
 
 
 def redis_client_name_prefix() -> str:
-    pid = os.getpid()
-    return _sanitize_client_name(f"kdcube:local:{pid}")
+    # Container PIDs repeat across services. Keep the hostname in the name so
+    # server-side socket counts can be attributed to the owning container.
+    host = _sanitize_client_name(socket.gethostname())[:64] or "local"
+    return f"kdcube:{host}:{os.getpid()}"
 
 
 def safe_redis_url(url: str) -> str:
@@ -210,7 +212,7 @@ class RedisClientFactory:
 
     def _open_standalone(self, request: RedisClientRequest) -> Any:
         options = self._client_options(request)
-        client = aioredis.from_url(request.url, **options)
+        client = ObservedRedis.from_url(request.url, **options)
         _set_shared_marker(client, request.shared)
         logger.info(
             "Created %s %s Redis client topology=%s url=%s decode_responses=%s max_connections=%s client_name=%s",

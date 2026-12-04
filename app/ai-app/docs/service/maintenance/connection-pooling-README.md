@@ -12,9 +12,8 @@ see_also:
 **Connection Pooling (Chat Services)**
 
 This doc describes how **Redis** and **Postgres** pools are created, shared, and closed **per worker (process)** in the chat services.
-It also calls out an important difference in the current architecture:
-- `ingress` still starts the legacy three-client Redis bundle
-- `proc` now runs on a **single steady-state shared async Redis pool per worker**
+Ingress starts two shared async Redis pools. Proc starts one steady-state shared
+async pool, plus dedicated clients for owners such as Data Bus blocking readers.
 
 ---
 
@@ -72,6 +71,9 @@ During startup, proc may touch Redis while loading gateway config from cache; th
 **Important**
 - Pub/sub and blocking Redis calls consume connections **from the pool**; they are not an extra cap on top of `max_connections`.
 - Separate code-executor containers or Fargate tasks are **not** part of the proc worker pool and may open their own Redis connection(s).
+- Data Bus workers create dedicated `data_bus` clients for blocking stream reads.
+  Other dedicated clients, such as FAISS update watchers, also need a separate
+  connection budget. Each dedicated client's configured cap applies to that client.
 
 **Size control**
 - `pools.<component>.redis_max_connections` in the effective gateway config caps the pool size selected for that component.
@@ -81,36 +83,62 @@ Approx steady-state Redis connections per process:
 - Ingress / metrics:
 
 ```
-max_redis_conns_per_process ≈ 3 * redis_max_connections
+shared_redis_capacity_per_process = 2 * redis_max_connections
 ```
 
 - Proc:
 
 ```
-max_redis_conns_per_process ≈ redis_max_connections
+shared_redis_capacity_per_process = redis_max_connections
 ```
 
-If `redis_max_connections` is **unset**, the pool size is unbounded and can grow with load.
+These are shared-pool capacity bounds, not current socket counts. Add dedicated
+clients to the service budget. If `redis_max_connections` is **unset**, redis-py's
+default is effectively unbounded for service sizing and can grow with load.
 
 **Client names (for `CLIENT LIST`)**
 
-All pools set a Redis client name automatically so you can group them by service:
+The Redis factory generates names that identify the host/container and process:
 
 ```
-<REDIS_CLIENT_NAME or SERVICE_NAME or APP_NAME>:<INSTANCE_ID or HOSTNAME>:<PID>:<pool_kind>
+kdcube:<sanitized socket.gethostname()>:<PID>:<pool_kind>
 ```
 
 Pool kinds:
 - `async`
 - `async_decode`
-- `sync`
+- `data_bus` (dedicated blocking readers)
+- other explicit `client_name_kind` values supplied by dedicated-client owners
 
 In proc, the normal steady-state client name you should expect is `...:async`.
 
-To override the prefix, set `REDIS_CLIENT_NAME`.
+The hostname is sanitized and bounded to 64 characters; the whole name is bounded
+to 128. Callers may supply an explicit `client_name` to the factory. Older workers
+use `kdcube:local:<PID>:<pool_kind>`: PIDs may collide across containers, so those
+names alone cannot identify the service holding a socket.
+
+**Pub/Sub ownership and teardown**
+
+An owned Pub/Sub transport keeps a connection borrowed until it closes. Use
+`infra.redis.pubsub.close_pubsub()` from the owner's `finally` block when the
+whole transport is retired. It calls `aclose()` (or legacy `close()`), completing
+cleanup before propagating caller cancellation, including repeated cancellation.
+Closing the transport removes its server subscriptions. A preceding network
+`UNSUBSCRIBE` can fail during an outage and skip close when both operations share
+one `try` block; repeated reconnects then exhaust the finite command pool.
+Partial channel release still uses the subscription owner's unsubscribe path.
+Closing a Pub/Sub transport leaves a shared Redis client and its pool available
+to other owners. A dedicated client must additionally be closed by its owner,
+even if Pub/Sub teardown raises. Close failures log exception type and numeric
+pool counts; a failure is not proof that the connection was returned.
+
+The shared helper is used by gateway config, processor config, application site
+catalog, platform-settings updates, the chat relay, and FAISS update watchers.
 
 **Where implemented**
 - `kdcube_ai_app/infra/redis/client.py`
+- `kdcube_ai_app/infra/redis/factory.py`
+- `kdcube_ai_app/infra/redis/pubsub.py`
 - `src/kdcube-ai-app/kdcube_ai_app/apps/chat/ingress/resolvers.py`
 - `src/kdcube-ai-app/kdcube_ai_app/apps/chat/ingress/web_app.py`
 - `src/kdcube-ai-app/kdcube_ai_app/apps/chat/proc/web_app.py`
@@ -151,15 +179,11 @@ Where:
 
 ---
 
-**Postgres Env Quicklist**
+**Configuration**
 
-- `PGHOST` / `POSTGRES_HOST` → database host.
-- `PGPORT` / `POSTGRES_PORT` → database port.
-- `PGUSER` / `POSTGRES_USER` → database user.
-- `PGPASSWORD` / `POSTGRES_PASSWORD` → database password.
-- `PGDATABASE` / `POSTGRES_DATABASE` → database name.
-- `PGSSL` / `POSTGRES_SSL` → SSL mode.
-- Pool sizing is controlled via `pools.<component>.*` in the effective gateway config.
+Configure deployment connections through descriptors and secret references; see
+[the descriptor guide](../../configuration/bundles-descriptor-README.md).
+Pool sizing is controlled via `pools.<component>.*` in the effective gateway config.
 
 ---
 
@@ -167,8 +191,8 @@ Where:
 
 - Redis and Postgres pools are **per process**. Total connections scale with worker count.
 - When you raise `service_capacity.<component>.processes_per_instance`, you also raise total Postgres and Redis connections.
-- Proc connection budgeting should assume **one shared async Redis pool per worker**.
-- Ingress and metrics connection budgeting should still assume the legacy **three-pool** Redis layout.
+- Proc connection budgeting includes **one shared async Redis pool per worker** plus dedicated clients.
+- Ingress and metrics shared-pool budgeting includes **two async pools per worker**.
 - If `pools.<component>.redis_max_connections` changes at runtime, existing workers keep the pool size they started with until restart.
 - For Redis max clients, ensure:
 
@@ -182,16 +206,17 @@ python -m kdcube_ai_app.infra.tools.gateway_config_dump
 For proc:
 
 ```
-total_redis_connections_proc ≈ processes * redis_max_connections
+shared_redis_capacity_proc = processes * redis_max_connections
 ```
 
 For ingress / metrics:
 
 ```
-total_redis_connections ≈ processes * 3 * redis_max_connections
+shared_redis_capacity_ingress = processes * 2 * redis_max_connections
 ```
 
-fits within Elasticache `maxclients`.
+Add all dedicated clients and other services, then compare the total with
+ElastiCache `maxclients`.
 
 - For Postgres, ensure:
 
@@ -210,7 +235,8 @@ Total per instance:
 total_sse_connections_per_instance ≈ max_sse_connections_per_instance * processes_per_instance
 ```
 
-fits within `max_connections` on the DB.
+SSE sessions share the relay's Pub/Sub transport; this session limit is not a
+database-connection count.
 
 ---
 
@@ -222,26 +248,11 @@ Chat starts a lightweight Redis health monitor in-process:
 - Emits **up/down** events to registered listeners.
 - Useful for components that need to **resubscribe** (e.g., pubsub listeners).
 
-Env:
-- `REDIS_HEALTHCHECK_INTERVAL_SEC` (default: `5`)
-- `REDIS_HEALTHCHECK_TIMEOUT_SEC` (default: `2`)
-
 Shared Redis clients also set:
 - `socket_connect_timeout=5`
 - `health_check_interval=30`
 - `socket_keepalive=True`
 - `retry_on_timeout=True`
-
-**Redis Env Quicklist**
-
-- `REDIS_URL` sets the Redis endpoint used by all shared pools and monitors.
-- `pools.<component>.redis_max_connections` caps the per-process Redis pool size.
-- `REDIS_CLIENT_NAME` sets the client name prefix shown in `CLIENT LIST`.
-- `REDIS_HEALTHCHECK_INTERVAL_SEC` sets the Redis health poll interval.
-- `REDIS_HEALTHCHECK_TIMEOUT_SEC` sets the Redis health poll timeout.
-- `CB_RELAY_IDENTITY` / `CB_ORCHESTRATOR_TYPE` control the relay channel namespace.
-- `SSE_CLIENT_QUEUE` controls per-client SSE queue size (burst safety).
-- `CHAT_SSE_REJECT_ANONYMOUS` rejects anonymous SSE connections when `1`.
 
 Access:
 - `app.state.redis_monitor` (created during FastAPI lifespan)
@@ -376,6 +387,18 @@ Check:
 - `total_connections_received` (how many connections were opened since start)
 
 **Who is holding connections (snapshot)**
+
+Compare both sides of the limit. Server `connected_clients` and `maxclients`
+describe all sockets; a healthy server can coexist with an exhausted client pool.
+An idle socket in `CLIENT LIST` may be available in its client's cache, so server
+socket count and age alone do not prove a leak. Inspect client-pool `max_connections`,
+`in_use`, `available`, and `total` from `infra.metrics.pool_stats.redis_pool_stats()`.
+The observed command client logs these numeric fields with PID, decode mode, and
+exception type on a connection failure. It omits command arguments, keys, URLs,
+and exception text. The command pool and Pub/Sub transport can share the same cap.
+Use the owning container's logs or process heartbeat pool metadata to correlate
+the counts. A snapshot after a recovery restart cannot establish the previous
+pool's in-use count or the original cause of exhaustion.
 
 ```bash
 redis-cli -h <host> -p 6379 -a "<password>" CLIENT LIST

@@ -11,6 +11,7 @@ from kdcube_ai_app.apps.chat.sdk.solutions.sites.registry import (
     build_application_site_catalog,
 )
 from kdcube_ai_app.infra.namespaces import CONFIG
+from kdcube_ai_app.infra.redis.pubsub import close_pubsub
 
 
 logger = logging.getLogger(__name__)
@@ -270,8 +271,7 @@ async def subscribe_application_site_catalog_updates(
         finally:
             if pubsub is not None:
                 try:
-                    await pubsub.unsubscribe(channel)
-                    await pubsub.close()
+                    await close_pubsub(pubsub)
                 except Exception:
                     logger.debug("Application site catalog pubsub cleanup failed", exc_info=True)
 
