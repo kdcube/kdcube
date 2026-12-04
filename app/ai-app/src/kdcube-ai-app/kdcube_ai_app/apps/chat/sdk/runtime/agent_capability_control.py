@@ -1409,19 +1409,28 @@ def _raise_sync_failure(response: Any) -> None:
         control_committed=failure.get("control_committed"), card_committed=failure.get("card_committed"))
 
 
+def connection_hub_operation(kind: str) -> str:
+    """The Connection Hub operation one call kind uses, named by the Hub's own contract."""
+    from connection_hub.contract import (
+        AGENT_CAPABILITY_CONVERSATION, AGENT_CAPABILITY_PUBLISH, AGENT_CAPABILITY_SYNC, AGENT_CAPABILITY_TURN,
+    )
+
+    return {"publish": AGENT_CAPABILITY_PUBLISH, "turn": AGENT_CAPABILITY_TURN,
+            # The conversation picker's write.
+            "conversation": AGENT_CAPABILITY_CONVERSATION}.get(kind, AGENT_CAPABILITY_SYNC)
+
+
 async def _call_connection_hub(
     entrypoint: Any, kind: str, payload: Mapping[str, Any], *, tenant: str, project: str,
 ) -> Any:
-    from connection_hub.contract import AGENT_CAPABILITY_PUBLISH, AGENT_CAPABILITY_SYNC, AGENT_CAPABILITY_TURN, NAMESPACE
+    from connection_hub.contract import NAMESPACE
     from kdcube_ai_app.apps.chat.sdk.infra.bundle_operations import call_bundle_named_service
     from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.connection_edges import (
         connection_hub_bundle_id_from_entrypoint,
     )
     from kdcube_ai_app.apps.chat.sdk.solutions.named_services_providers.types import NamedServiceResponse
 
-    operation = {"publish": AGENT_CAPABILITY_PUBLISH, "turn": AGENT_CAPABILITY_TURN,
-                 # The conversation picker's write (a local provider operation).
-                 "conversation": "agent_capability.conversation"}.get(kind, AGENT_CAPABILITY_SYNC)
+    operation = connection_hub_operation(kind)
     try:
         result = await call_bundle_named_service(
             bundle_id=connection_hub_bundle_id_from_entrypoint(entrypoint),
