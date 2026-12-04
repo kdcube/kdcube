@@ -29,6 +29,8 @@ BACKEND_SUITES=(
   kdcube_ai_app/infra/platform_settings/tests
   kdcube_ai_app/apps/chat/tests/test_relay_pubsub_lifecycle.py
   kdcube_ai_app/apps/chat/tests/test_config_pubsub_lifecycle.py
+  kdcube_ai_app/apps/chat/tests/test_processor.py
+  kdcube_ai_app/apps/chat/tests/test_secret_write_broadcast.py
   kdcube_ai_app/apps/chat/sdk/solutions/sites/tests/test_runtime.py
   kdcube_ai_app/apps/chat/sdk/solutions/sites/tests/test_catalog_convergence.py
   kdcube_ai_app/infra/plugin/tests/test_git_bundle_checkout.py
@@ -46,10 +48,12 @@ backend() {
   cd "$SDK"
   PYTHONPATH="$SDK${PYTHONPATH:+:$PYTHONPATH}" python - <<'PYORIGINS'
 import sys
+import redis
 import app_foundation
 import connection_hub
 from kdcube_ai_app.infra.plugin import git_bundle
 print("Python:", sys.executable)
+print("Redis version:", redis.__version__)
 print("KDCube Git source:", git_bundle.__file__)
 print("App Foundation:", app_foundation.__file__)
 print("Connection Hub:", connection_hub.__file__)

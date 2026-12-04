@@ -17,10 +17,16 @@ class FakeRedis:
         self.renewed = asyncio.Queue()
         self.failure = None
         self.hang = False
+        self.failures_remaining = 0
+        self.eval_calls = 0
 
     async def eval(self, script, count, key, value, ttl):
         assert "get" in script and "expire" in script
         assert count == 1 and key == "lease"
+        self.eval_calls += 1
+        if self.failures_remaining:
+            self.failures_remaining -= 1
+            raise ConnectionError("transient outage")
         if self.failure:
             raise self.failure
         if self.hang:
@@ -81,6 +87,32 @@ class RedisLeaseTests(unittest.IsolatedAsyncioTestCase):
                 self.fail("work continued after losing the lease")
         self.assertEqual(self.client.value, "other")
         self.assertEqual(self.client.expires, 20)
+        self.assertEqual(self.client.eval_calls, 1)
+        self.assert_no_renewer()
+
+    async def test_one_transient_rpc_failure_retries_without_cancelling_work(self):
+        self.client.failures_remaining = 1
+        async with self.lease():
+            self.ticks.put_nowait(None)
+            await asyncio.wait_for(self.client.renewed.get(), timeout=1)
+            self.assertEqual(self.client.eval_calls, 2)
+            self.assertEqual(asyncio.current_task().cancelling(), 0)
+        self.assert_no_renewer()
+
+    async def test_handled_lease_loss_clears_its_cancellation_before_structured_work(self):
+        owner = asyncio.current_task()
+        before = owner.cancelling()
+        self.client.failure = ConnectionError("unavailable")
+        with self.assertRaises(redis_lease.RedisLeaseLost):
+            async with self.lease():
+                self.ticks.put_nowait(None)
+                await asyncio.Event().wait()
+        self.assertEqual(owner.cancelling(), before)
+        async with asyncio.timeout(1):
+            async with asyncio.TaskGroup() as group:
+                child = group.create_task(asyncio.sleep(0, result="continued"))
+        self.assertEqual(child.result(), "continued")
+        self.assertEqual(self.client.eval_calls, 2)
         self.assert_no_renewer()
 
     async def test_redis_failure_cancels_the_operation(self):

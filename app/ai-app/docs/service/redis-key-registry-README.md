@@ -380,8 +380,13 @@ source specifications. The existing bundle/ref Git lock serializes both lanes;
 its key and acquisition order are unchanged. See [Git checkout scope](../configuration/bundles-descriptor-README.md#git-checkout-scope).
 
 The Git materializer renews only its acquired Redis value while work holds the
-lock, including filesystem-lock waits and compatibility fallbacks. A failed or
-timed-out renewal cancels the operation. On POSIX, Git and its transport/pack
+lock, including filesystem-lock waits and compatibility fallbacks. Each renewal
+cycle reserves a total RPC budget of one third of the TTL. A transient RPC error
+gets one retry within that same deadline; an ownership mismatch cancels work
+immediately. A failed retry or exhausted deadline also cancels the operation.
+When translating its own cancellation to lease loss, the context consumes that
+cancellation request, preserving unrelated caller cancellations and later
+structured-concurrency use. On POSIX, Git and its transport/pack
 children run in a separate process group; cancellation or command timeout kills
 that group and reaps the Git process before the filesystem lock is released. The acquiring
 context retains ownership-checked release.
