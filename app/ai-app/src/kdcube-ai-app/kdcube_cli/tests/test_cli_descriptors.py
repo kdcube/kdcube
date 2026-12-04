@@ -4020,7 +4020,6 @@ def test_gather_configuration_reuses_existing_container_bundle_paths_from_runtim
         if runtime_mode == "preview":
             assert not Path(value).exists()
 
-
     bundles_data = yaml.safe_load(bundles_path.read_text())
     bundle_items = bundles_data["bundles"]["items"]
     assert bundle_items[0]["path"] == f"{runtime_bundle_root}/marketing/demo.bundle"
@@ -4029,7 +4028,6 @@ def test_gather_configuration_reuses_existing_container_bundle_paths_from_runtim
         output = " ".join(capsys.readouterr().out.split())
         assert "managed.bundle@1.0.0" in output
         assert "outside the configured host bundles root" in output
-
 
 
 def test_apply_runtime_secrets_to_file_descriptors_updates_secrets_files(tmp_path: Path):

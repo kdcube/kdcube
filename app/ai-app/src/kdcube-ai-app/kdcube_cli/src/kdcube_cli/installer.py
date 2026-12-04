@@ -3569,6 +3569,13 @@ def gather_configuration(
         return str(fallback)
 
     def _normalize_local_path_bundles_for_workspace(host_bundles_fallback: str) -> str:
+        if runtime_workdir is None and not any(
+            spec.get("path") and not spec.get("repo")
+            for spec in _iter_bundle_specs(bundles_data if bundles_path else {})
+        ):
+            # A new empty/git-only installation stages its own workspace;
+            # existing runtimes retain their explicit mount even without apps.
+            return _directory_root(host_bundles_fallback, label="Host bundles root")
         seed = _get_nested(assembly_data, "paths", "host_bundles_path")
         seed_path = Path(seed).expanduser() if isinstance(seed, str) and seed.strip() and not is_placeholder(seed) else None
         if seed_path is not None and not seed_path.is_absolute():
