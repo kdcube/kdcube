@@ -418,6 +418,7 @@ keys `platform.services.ingress.service.data_bus_exact_delivery_enabled` and
 `platform.services.proc.service.data_bus_exact_delivery_enabled` on those replicas.
 The SDK reads `Settings.PLATFORM.SERVICE.DATA_BUS_EXACT_DELIVERY_ENABLED`, using
 the normal descriptor > environment > default resolver. The default is `false`;
+the default `deployment/assembly.yaml` sets both service keys explicitly to `false`.
 `KDCUBE_DATA_BUS_EXACT_DELIVERY_ENABLED` is the environment fallback when the
 descriptor key is absent. Apply changes through the normal settings reload or
 service restart; changing the raw environment does not invalidate cached settings.
@@ -481,6 +482,10 @@ includes queueing. The complete internal envelope is bounded at 128 KiB.
 Timeout, overload and shutdown discard payloads and release capacity; slow
 authority stores do not block unrelated ordinary relay traffic. A queued event
 still repeats shared authority and local-registration checks before emit.
+Handler shutdown closes admission before awaiting cleanup. Cleanup errors and
+cancellation propagate while clearing the transient shutdown flag, so a later
+explicit `start()` can initialize the handler again. Exact admission stays
+closed until that explicit start.
 
 `publish_exact()` accepts a private JSON payload of at most 64 KiB, copied before
 the first await. It uses transient Pub/Sub and keeps no payload in Data Bus

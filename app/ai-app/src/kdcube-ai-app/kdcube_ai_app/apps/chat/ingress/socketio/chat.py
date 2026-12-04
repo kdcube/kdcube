@@ -291,13 +291,15 @@ class SocketIOChatHandler:
         self._stopping = True
         self._exact_delivery_stopped = True
         self._listener_started = False
-        exact = getattr(self, "_exact_live_delivery", None)
-        if exact is not None:
-            await exact.close()
-            self._exact_live_delivery = None
-        if getattr(self, "_live_leases", None) is not None:
-            await self._live_leases.stop_all()
-        self._stopping = False
+        try:
+            exact = getattr(self, "_exact_live_delivery", None)
+            if exact is not None:
+                await exact.close()
+                self._exact_live_delivery = None
+            if getattr(self, "_live_leases", None) is not None:
+                await self._live_leases.stop_all()
+        finally:
+            self._stopping = False
         logger.info("Socket.IO chat handler stopped")
 
     # ---------- CONNECT with GATING (restored) ----------
