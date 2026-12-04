@@ -208,10 +208,14 @@ async def test_handler_shutdown_fences_lazy_queue_during_lease_teardown(authorit
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure_point", ["queue", "leases"])
 @pytest.mark.parametrize("cancelled", [False, True])
-async def test_handler_can_restart_after_shutdown_cleanup_raises(failure_point, cancelled):
+async def test_handler_can_restart_after_shutdown_cleanup_raises(authority, failure_point, cancelled):
+    wire, live, route, holder, message = await pending()
     failure = asyncio.CancelledError() if cancelled else RuntimeError("cleanup failed")
+    queue = ExactLiveDeliveryQueue(holder)
+    close = queue.close
 
     async def close_queue():
+        await close()
         if failure_point == "queue":
             raise failure
 
@@ -219,12 +223,12 @@ async def test_handler_can_restart_after_shutdown_cleanup_raises(failure_point, 
         if failure_point == "leases":
             raise failure
 
-    holder = SimpleNamespace(
-        sio=object(), _listener_started=True, _stopping=False,
-        _exact_delivery_stopped=False,
-        _exact_live_delivery=SimpleNamespace(close=close_queue),
-        _live_leases=SimpleNamespace(stop_all=stop_leases),
-    )
+    queue.close = close_queue
+    holder._exact_live_delivery = queue
+    holder._listener_started = True
+    holder._stopping = False
+    holder._exact_delivery_stopped = False
+    holder._live_leases.stop_all = stop_leases
     with pytest.raises(type(failure)) as caught:
         await SocketIOChatHandler.stop(holder)
     assert caught.value is failure
@@ -232,6 +236,15 @@ async def test_handler_can_restart_after_shutdown_cleanup_raises(failure_point, 
     assert holder._exact_delivery_stopped and not holder._listener_started
     await SocketIOChatHandler.start(holder)
     assert holder._listener_started and not holder._exact_delivery_stopped
+    await SocketIOChatHandler._on_pubsub_message(holder, message)
+    restarted_queue = holder._exact_live_delivery
+    try:
+        await asyncio.wait_for(restarted_queue.join(), 1)
+        assert [row[1]["data"]["answer"] for row in holder.sent] == [MARKER]
+    finally:
+        # Close through the class so the control's retained, fault-injected
+        # instance cannot replace the delivery assertion with a cleanup error.
+        await ExactLiveDeliveryQueue.close(restarted_queue)
 
 
 @pytest.mark.asyncio
