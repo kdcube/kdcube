@@ -170,6 +170,12 @@ class _RecordingScope:
             self._restore()
 
 
+def exact_live_delivery_listener(callback):
+    """Opt in a trusted Socket.IO guard; ordinary transports never see its envelopes."""
+    callback._kdcube_exact_live_delivery = True
+    return callback
+
+
 class ChatRelayCommunicator:
     """
     Single interface for publishing and subscribing chat events (via Redis).
@@ -374,12 +380,17 @@ class ChatRelayCommunicator:
         self._listener_started = True
 
     async def _dispatch(self, message: dict):
-        # Fan-out to every registered transport callback
+        guarded = "delivery_binding" in message
         for cb in list(self._callbacks):
+            if guarded and getattr(getattr(cb, "__func__", cb), "_kdcube_exact_live_delivery", False) is not True:
+                continue
             try:
                 await cb(message)
             except Exception:
-                logger.exception("Relay callback failed")
+                if guarded:
+                    logger.warning("Exact relay callback failed reason=exact_delivery_listener_unavailable")
+                else:
+                    logger.exception("Relay callback failed")
 
     async def _release_transport_if_idle(self) -> None:
         """Return the pubsub's pooled Redis connection once nothing is subscribed.
@@ -666,6 +677,7 @@ class ChatRelayCommunicator:
             room: Optional[str] = None,
             target_sid: Optional[str] = None,
             session_id: Optional[str] = None,
+            delivery_binding: Optional[dict] = None,
     ):
         sid = session_id or room
         if not sid:
@@ -681,6 +693,7 @@ class ChatRelayCommunicator:
             target_sid=target_sid,
             session_id=sid,
             channel=self._session_channel(sid, tenant=tenant, project=project),
+            **({"delivery_binding": delivery_binding} if delivery_binding is not None else {}),
         )
 
 
@@ -701,6 +714,7 @@ class ChatCommunicator:
     conversation: Dict[str, Any]             # {session_id, conversation_id, turn_id, socket_id?}
     room: Optional[str] = None               # default fan-out room (session_id)
     target_sid: Optional[str] = None         # optional exact socket target
+    delivery_binding: Optional[dict] = None # server-derived exact registration proof
     event_filter: Optional[IEventFilter] = None
     event_sink: Optional[Callable[..., Any]] = None
     activity_listeners: Set[Callable[[dict], Awaitable[None]]] = field(default_factory=set, init=False, repr=False)
@@ -1145,6 +1159,8 @@ class ChatCommunicator:
             route=d.get("route")
         )
     async def emit(self, event: str, data: dict, broadcast: bool = False):
+        if self.delivery_binding is not None and (broadcast or not self.target_sid):
+            raise RuntimeError("exact_delivery_target_required")
         # Single choke point
         ev_in = self._build_filter_input(event, data, broadcast)
         try:
@@ -1168,6 +1184,7 @@ class ChatCommunicator:
             session_id=self.conversation.get("session_id"),
             tenant=self.tenant,
             project=self.project,
+            **({"delivery_binding": self.delivery_binding} if self.delivery_binding is not None else {}),
         )
         typ = ""
         try:

@@ -41,7 +41,7 @@ from kdcube_ai_app.apps.chat.ingress.socketio.live_lease import DataBusSocketLea
 from kdcube_ai_app.apps.chat.sdk.protocol import (
     ServiceCtx, ConversationCtx,
 )
-from kdcube_ai_app.apps.chat.emitters import ChatRelayCommunicator
+from kdcube_ai_app.apps.chat.emitters import ChatRelayCommunicator, exact_live_delivery_listener
 from kdcube_ai_app.apps.chat.ids import new_turn_id
 
 from kdcube_ai_app.apps.chat.ingress.ingress_core import (
@@ -151,6 +151,8 @@ class SocketIOChatHandler:
             orchestrator_identity=get_settings().PLATFORM.SERVICE.CB_RELAY_IDENTITY,
         )
         self._listener_started = False
+        self._exact_delivery_stopped = False
+        self._stopping = False
 
         self.sio = self._create_socketio_server()
         self._setup_event_handlers()
@@ -178,7 +180,8 @@ class SocketIOChatHandler:
                 async_mode="asgi",
                 client_manager=mgr,
                 logger=True,
-                engineio_logger=True,
+                # Engine.IO packet logging includes full transient payloads.
+                engineio_logger=False,
                 max_http_buffer_size=max_bytes
             )
             return sio
@@ -216,11 +219,23 @@ class SocketIOChatHandler:
 
     # ---------- Relay (pub/sub -> socket) ----------
 
+    @exact_live_delivery_listener
     async def _on_pubsub_message(self, message: dict):
         """
         Relay events published by workers/processors to connected sockets.
         { event, data, target_sid?, session_id? }
         """
+        if "delivery_binding" in message:
+            if getattr(self, "_exact_delivery_stopped", False):
+                logger.debug("[socketio.relay] exact_delivery_stopped")
+                return
+            from kdcube_ai_app.apps.chat.ingress.socketio.exact_delivery import ExactLiveDeliveryQueue
+
+            queue = getattr(self, "_exact_live_delivery", None)
+            if queue is None:
+                queue = self._exact_live_delivery = ExactLiveDeliveryQueue(self)
+            queue.submit(message)  # No authority await on the shared listener loop.
+            return  # guarded messages never enter the legacy fan-out path
         try:
             event = message.get("event")
             data = message.get("data") or {}
@@ -258,10 +273,11 @@ class SocketIOChatHandler:
         Initialize WS relay. We no longer subscribe to a global channel here.
         Subscriptions are done lazily per-session in _ensure_session_subscription.
         """
-        if self._listener_started or not self.sio:
+        if self._listener_started or getattr(self, "_stopping", False) or not self.sio:
             return
 
         # Nothing to subscribe yet; just mark initialized.
+        self._exact_delivery_stopped = False
         self._listener_started = True
         logger.info("Socket.IO chat handler initialized (dynamic session subscriptions enabled).")
 
@@ -270,9 +286,18 @@ class SocketIOChatHandler:
         WS shutdown hook. We don't stop the shared Redis listener here, because
         SSE may still be using it. Global stop is handled by SSEHub.stop() / app shutdown.
         """
+        # Fence lazy queue creation before the first await and throughout lease
+        # teardown. A concurrent start must not reopen admission during stop.
+        self._stopping = True
+        self._exact_delivery_stopped = True
         self._listener_started = False
+        exact = getattr(self, "_exact_live_delivery", None)
+        if exact is not None:
+            await exact.close()
+            self._exact_live_delivery = None
         if getattr(self, "_live_leases", None) is not None:
             await self._live_leases.stop_all()
+        self._stopping = False
         logger.info("Socket.IO chat handler stopped")
 
     # ---------- CONNECT with GATING (restored) ----------
@@ -524,6 +549,8 @@ class SocketIOChatHandler:
                     registry=registry, session=live_session, tenant=str(tenant or ""),
                     project=str(project or ""), bundle_id=str(auth.get("bundle_id") or ""),
                 )
+                socket_meta["data_bus_registration_id"] = live_session.registration_id
+                await self.sio.save_session(sid, socket_meta)
 
             await self.sio.emit("session_info", {
                 "session_id": session.session_id,

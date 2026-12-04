@@ -1306,6 +1306,9 @@ class Settings(PLATFORM_CONFIG):
             ),
             SERVICE=ServiceConfig(
                 DATA_BUS_TIMING=DataBusTimingConfig.from_descriptor(f"{svc_p}.data_bus_timing"),
+                DATA_BUS_EXACT_DELIVERY_ENABLED=self._resolve_bool(
+                    "KDCUBE_DATA_BUS_EXACT_DELIVERY_ENABLED",
+                    f"{svc_p}.data_bus_exact_delivery_enabled", False),
                 UVICORN_RELOAD=self._resolve_bool("UVICORN_RELOAD", f"{svc_p}.uvicorn_reload", False),
                 HEARTBEAT_INTERVAL=self._resolve_int("HEARTBEAT_INTERVAL", f"{svc_p}.heartbeat_interval", 5),
                 CB_RELAY_IDENTITY=self._resolve_str("CB_RELAY_IDENTITY", f"{svc_p}.cb_relay_identity"),

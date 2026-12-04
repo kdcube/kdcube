@@ -28,6 +28,12 @@ logger = logging.getLogger("ServiceCommunicator")
 # Queue prefix to match web server expectations
 KDCUBE_ORCHESTRATOR_QUEUES_PREFIX = "kdcube_orch_"
 
+
+class NoExactDeliverySubscribers(RuntimeError):
+    def __init__(self):
+        super().__init__("exact_delivery_no_subscribers")
+
+
 class ServiceCommunicator:
     """
     Unified Redis Pub/Sub helper.
@@ -128,6 +134,7 @@ class ServiceCommunicator:
             data: dict,
             channel: str = "kb.process_resource_out",
             session_id: str | None = None,
+            delivery_binding: dict | None = None,
     ):
         message = {
             "target_sid": target_sid,
@@ -136,6 +143,8 @@ class ServiceCommunicator:
             "data": data,
             "timestamp": time.time(),
         }
+        if delivery_binding is not None:
+            message["delivery_binding"] = delivery_binding
 
         # Shard chat events by session
         logical_channel = channel
@@ -154,13 +163,19 @@ class ServiceCommunicator:
             len(payload),
         )
         try:
-            await self._aioredis.publish(full_channel, payload)
+            receivers = await self._aioredis.publish(full_channel, payload)
         except Exception as e:
+            if delivery_binding is not None:
+                # Redis exception text can contain command arguments.
+                raise RuntimeError("exact_delivery_transport_unavailable") from None
             logger.error(
                 "[ServiceCommunicator] async publish failed to %s: %s",
                 full_channel,
                 e,
             )
+            return
+        if delivery_binding is not None and not receivers:
+            raise NoExactDeliverySubscribers()
 
     async def pub(
             self,
@@ -169,8 +184,10 @@ class ServiceCommunicator:
             data: dict,
             channel: str = "kb.process_resource_out",
             session_id: str | None = None,
+            delivery_binding: dict | None = None,
     ):
-        await self._pub_async(event, target_sid, data, channel=channel, session_id=session_id)
+        options = {"delivery_binding": delivery_binding} if delivery_binding is not None else {}
+        await self._pub_async(event, target_sid, data, channel=channel, session_id=session_id, **options)
 
     # ---------- subscriber API (async) ----------
 

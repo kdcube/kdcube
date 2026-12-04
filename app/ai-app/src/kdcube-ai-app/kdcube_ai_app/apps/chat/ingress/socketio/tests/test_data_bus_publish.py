@@ -1077,6 +1077,34 @@ async def test_socketio_connect_uses_card_bearer_directly_for_data_bus():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("expired", [False, True])
+async def test_socketio_card_scope_keeps_verified_original_session_and_actual_expiry(expired):
+    handler, _ = await _delegated_handler()
+    original = handler.gateway_adapter.request_auth_resolver.resolve_delegated_resource_session
+    expiry = int(time.time()) + (-1 if expired else 30)
+
+    async def resolve(**kwargs):
+        session = await original(**kwargs)
+        session.identity_authority.update(credential_session_id="bsn-current", credential_expires_at=expiry)
+        return session
+
+    handler.gateway_adapter.request_auth_resolver.resolve_delegated_resource_session = resolve
+    ok = await handler._handle_connect(
+        "socket-original", {"REMOTE_ADDR": "127.0.0.1", "HTTP_USER_AGENT": "pytest"},
+        {"tenant": "tenant-a", "project": "project-a", "bundle_id": "task-tracker@1-0",
+         "delegated_bearer_token": "card-bearer-secret",
+         "delegated_resource": "https://board.example/api/integrations/bundles/tenant-a/project-a/task-tracker@1-0/public/mcp/problem_board"},
+    )
+    assert ok is (not expired)
+    if not expired:
+        saved = handler.sio.saved_sessions["socket-original"]
+        assert saved["data_bus_scope"]["credential_session_id"] == "bsn-current"
+        assert saved["data_bus_scope"]["expires_at"] == expiry
+        assert saved["data_bus_registration_id"]
+        assert "card-bearer-secret" not in json.dumps(saved)
+
+
+@pytest.mark.asyncio
 async def test_socketio_session_metadata_excludes_login_bearers(monkeypatch):
     handler, grant = await _federated_handler(monkeypatch)
     session_manager = handler.gateway_adapter.gateway.session_manager

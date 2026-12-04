@@ -404,6 +404,7 @@ class DataBusTimingConfig(BaseModel):
 
 class ServiceConfig(BaseModel):
     DATA_BUS_TIMING: DataBusTimingConfig = Field(default_factory=DataBusTimingConfig)
+    DATA_BUS_EXACT_DELIVERY_ENABLED: bool = False
     UVICORN_RELOAD: bool = False
     HEARTBEAT_INTERVAL: int = 5
     CB_RELAY_IDENTITY: str | None = None

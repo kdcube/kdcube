@@ -1,10 +1,10 @@
 ---
 id: repo:kdcube-ai-app/app/ai-app/docs/service/comm/data-bus-README.md
 title: "Data Bus"
-summary: "Runtime contract for bundle-scoped Data Bus messages, including direct delegated-Card admission, handler registration, ordering, correlated results, and live-session fanout."
+summary: "Runtime contract for bundle-scoped Data Bus messages, delegated-Card admission, handlers, correlated results, live-session fanout and exact socket delivery."
 status: active
 tags: ["service", "comm", "data-bus", "socketio", "sse", "redis-streams", "bundle-runtime"]
-updated_at: 2026-09-19
+updated_at: 2026-12-04
 keywords:
   [
     "data bus",
@@ -403,6 +403,105 @@ entered the bundle stream. The later `kdcube.data_bus.result`, `.conflict`, or
 `.error` event proves the handler outcome. If that terminal event is not seen,
 the outcome is unknown and a retry must preserve both `message_id` and
 `idempotency_key`.
+
+### Exact Delivery To One Socket Registration
+
+Use `publish()` for a compact reconciliation wake intended for every live
+session of a principal. Use `publish_exact()` when an admitted application
+request selects one delegated-Card Socket.IO registration, for example a private
+live response to one enrolled resident. The application still authorizes the
+request, enrollment and payload separately.
+
+Exact sending and final delivery are off by default. After every ingress and
+processor replica carries this implementation, enable the service descriptor
+keys `platform.services.ingress.service.data_bus_exact_delivery_enabled` and
+`platform.services.proc.service.data_bus_exact_delivery_enabled` on those replicas.
+The SDK reads `Settings.PLATFORM.SERVICE.DATA_BUS_EXACT_DELIVERY_ENABLED`, using
+the normal descriptor > environment > default resolver. The default is `false`;
+`KDCUBE_DATA_BUS_EXACT_DELIVERY_ENABLED` is the environment fallback when the
+descriptor key is absent. Apply changes through the normal settings reload or
+service restart; changing the raw environment does not invalidate cached settings.
+Keep it off throughout a mixed-version rollout; older relay implementations
+cannot enforce the guard. Disabling it refuses new exact sends and pending
+final checks. Guarded envelopes never fall back to ordinary transport fanout.
+
+Ingress captures the original credential session from the verified credential
+envelope and caps the registration at that credential's expiry. The
+server-normalized message's `reply.registration_id`, `reply.socket_id`,
+`reply.session_id` and actor identify the connection. In an admitted handler:
+
+```python
+route = await publisher.registry.exact_route_for_message(message)
+# Keep this non-secret binding with the application's authorized request.
+await publisher.publish_exact(
+    route=route,
+    event_type="example.answer.v1",
+    data={"request_id": request_id, "answer": answer},
+)
+```
+
+For trusted ingress integrations that already hold these coordinates,
+`registry.exact_route(tenant=..., project=..., bundle_id=..., principal=...,
+session_id=..., socket_id=..., registration_id=...)` returns the same
+`DataBusExactRoute`. `to_dict()` and `from_mapping()` serialize its bounded,
+non-secret metadata. A route constructed from caller JSON confers no authority;
+bind it only to authenticated ingress and the application's authorized state.
+
+Each send checks the scoped shared Redis record, exact registration and index
+lease, current Card/Control resource authority, and original credential session
+against the scoped authoritative session store. A revoked or expired original
+session fails even when a reissued Card keeps its access id. A registration
+replaced during an authority lookup also fails. The original-session metadata
+lookup resolves no bearer or signing key. An unavailable authoritative store,
+including a migration-only deployment without that store, refuses exact sends.
+Older registrations without original-session metadata require reconnect.
+This registration cap also applies to ordinary delegated-Card sockets: renewal
+does not extend the original bearer's expiry. Clients must reauthenticate and
+reconnect when that credential expires (often about an hour, depending on its
+issued lifetime); a still-live Card does not extend an old bearer.
+
+The event crosses the existing tenant/project/session Redis Pub/Sub channel
+with an internal delivery binding. The replica holding the socket repeats the
+registration, lease, credential-session and current-authority checks immediately
+before emit. Other subscribed replicas ignore it. The holding replica uses
+`target_sid`, `broadcast=False` and a local Socket.IO emit with
+`ignore_queue=True`, so Socket.IO's Redis manager does not redistribute the
+event. A sibling socket of the same principal or even the same runtime session
+receives no copy. The internal binding stays outside the browser envelope.
+The SSE relay excludes these guarded Socket.IO events, including when a
+caller's SSE stream id happens to match the socket id.
+The shared chat relay drops guarded envelopes for every transport listener
+unless it explicitly opts in as the Socket.IO exact-delivery guard. Telegram
+and ordinary listeners receive none, including malformed guarded envelopes.
+
+Final authority checks run outside the shared Pub/Sub listener in an ordered
+queue per socket. Each handler admits at most 256 pending events, at most 16
+per socket, with at most 16 concurrent checks and a two-second deadline that
+includes queueing. The complete internal envelope is bounded at 128 KiB.
+Timeout, overload and shutdown discard payloads and release capacity; slow
+authority stores do not block unrelated ordinary relay traffic. A queued event
+still repeats shared authority and local-registration checks before emit.
+
+`publish_exact()` accepts a private JSON payload of at most 64 KiB, copied before
+the first await. It uses transient Pub/Sub and keeps no payload in Data Bus
+Streams, result storage or DLQ. Engine.IO packet logging is disabled because it
+contains packet bodies. Errors and delivery-refusal logs contain fixed reason
+codes, including `exact_registration_mismatch`, `exact_transport_lease_expired`,
+`exact_credential_session_inactive`, `exact_credential_authority_unavailable`,
+`exact_route_scope_mismatch`, `exact_delivery_timeout`,
+`exact_delivery_overloaded`, and `exact_delivery_disabled`. Payload and
+credential values are omitted.
+
+Successful return means the transient event was queued, rather than an
+acknowledgement from the socket. Delivery-time refusal or a lost subscription
+can drop it. A Redis publish reporting zero subscribers fails with
+`exact_delivery_no_subscribers`; a positive count still proves no socket
+delivery. Applications use their own bounded request expiry and retry
+identity. Authority decisions are fresh invocation checks across the Card,
+session and route stores; they are not one transaction across those stores.
+The default-off rollout gate is not proof that all replicas were upgraded;
+deployment coordination must establish that before enabling it. Exact delivery currently supports
+delegated-Card Socket.IO connections. The existing fanout API keeps its contract.
 
 ## Core Envelope
 
