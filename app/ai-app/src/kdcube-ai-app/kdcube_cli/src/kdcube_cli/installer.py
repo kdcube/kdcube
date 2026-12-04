@@ -3602,8 +3602,17 @@ def gather_configuration(
         storage_kdcube_path = _local_storage_uri_to_path(storage_kdcube_value)
         storage_bundles_path = _local_storage_uri_to_path(storage_bundles_value)
 
-        def host_directory(key: str, fallback: object, label: str) -> str:
-            return _directory_root(_preserved_host_path(key, fallback), label=label)
+        def host_directory(
+            key: str, fallback: object, label: str, *, storage_uri_path: Optional[Path] = None,
+        ) -> str:
+            # A host file URI is an explicit mount change. Canonical container
+            # storage URIs instead reuse the runtime's configured host mount.
+            value = (
+                str(storage_uri_path)
+                if storage_uri_path is not None and not _is_container_storage_path(storage_uri_path)
+                else _preserved_host_path(key, fallback)
+            )
+            return _directory_root(value, label=label)
 
         storage_default = (
             storage_kdcube_path
@@ -3617,6 +3626,7 @@ def gather_configuration(
         )
         host_storage_local = host_directory(
             "host_kdcube_storage_path", storage_default, "Host system storage path",
+            storage_uri_path=storage_kdcube_path,
         )
         host_bundles_default = str(defaults.get("host_bundles") or (topology_workdir / "data/bundles"))
         host_bundles_descriptor_value = _get_nested(assembly_data, "paths", "host_bundles_path")
@@ -3636,6 +3646,7 @@ def gather_configuration(
         )
         host_bundle_storage_local = host_directory(
             "host_bundle_storage_path", bundle_storage_default, "Host bundle local storage path",
+            storage_uri_path=storage_bundles_path,
         )
         host_exec_local = host_directory(
             "host_exec_workspace_path",

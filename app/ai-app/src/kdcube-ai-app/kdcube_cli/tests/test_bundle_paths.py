@@ -72,6 +72,21 @@ class BundlePathTests(unittest.TestCase):
         self.normalize(data)
         self.assertEqual(data["bundles"]["app"], {"path": "/bundles/app", "module": "entrypoint"})
 
+    def test_unmounted_default_container_paths_are_preserved_with_named_warnings(self):
+        data = {"bundles": {"items": [
+            {"id": "stale", "path": "/bundles/app"},
+            {"id": "stale-managed", "path": "/managed-bundles/app"},
+            {"id": "mounted", "path": "/custom/app"},
+            {"id": "image", "path": "/app/image"},
+        ]}}
+        before = copy.deepcopy(data)
+        root, warnings = self.normalize(data, bundles_root="/custom", managed_root="/managed-custom")
+        self.assertEqual((root, data), (self.root, before))
+        self.assertEqual(len(warnings), 2)
+        self.assertIn("App stale:", warnings[0])
+        self.assertIn("App stale-managed:", warnings[1])
+        self.assertTrue(all("not under the configured container mounts" in warning for warning in warnings))
+
     def test_empty_managed_and_git_only_descriptors_keep_configured_root(self):
         for items in ([], [{"id": "managed", "path": "/managed-bundles/app"}],
                       [{"id": "git", "repo": "https://example.test/apps.git"}]):

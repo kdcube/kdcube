@@ -42,6 +42,7 @@ def normalize_local_bundle_paths(
     """
     specs = _local_specs(payload)
     root = (host_root or fallback_root).expanduser().resolve()
+    configured_roots = tuple(Path(value) for value in (bundles_root, managed_root, "/app"))
     container_roots = tuple(Path(value) for value in dict.fromkeys(
         (bundles_root, managed_root, "/bundles", "/managed-bundles", "/app")
     ))
@@ -74,6 +75,11 @@ def normalize_local_bundle_paths(
             owning_mounts = [mount for mount in container_roots if _under(path, mount)]
             if not any(_under(normalized, mount) for mount in owning_mounts):
                 warnings.append(f"App {bundle_id}: path {raw!r} escapes its container mount; preserved unchanged.")
+            elif not any(_under(path, mount) for mount in configured_roots):
+                warnings.append(
+                    f"App {bundle_id}: path {raw!r} is not under the configured container mounts "
+                    f"{bundles_root!r} or {managed_root!r}; preserved unchanged."
+                )
             continue
         resolved = host_path(path)
         if not resolved.is_relative_to(root):

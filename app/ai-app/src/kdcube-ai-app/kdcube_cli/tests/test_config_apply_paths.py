@@ -57,15 +57,17 @@ def test_preview_preserves_logical_paths_reports_mount_change_and_keeps_source_b
     assert not old_root.exists() and not new_root.exists()
 
 
-def test_preview_json_names_root_change_without_exposing_other_env_values(monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize("field", ["host_bundles_path", "host_kdcube_storage_path", "host_bundle_storage_path"])
+def test_preview_json_names_root_change_without_exposing_other_env_values(monkeypatch, tmp_path, capsys, field):
     workdir = tmp_path / "runtime"
     config = workdir / "config"
     config.mkdir(parents=True)
     (config / "assembly.yaml").write_text("paths: {}\n")
-    (config / ".env").write_text("HOST_BUNDLES_PATH=/old\nPRIVATE_VALUE=hidden-value\n")
+    key = field.upper()
+    (config / ".env").write_text(f"{key}=/old\nPRIVATE_VALUE=hidden-value\n")
 
     def render(console, *, workdir, runtime_workdir, path_warnings, **kwargs):
-        (workdir / "config" / ".env").write_text("HOST_BUNDLES_PATH=/new\nPRIVATE_VALUE=changed-hidden-value\n")
+        (workdir / "config" / ".env").write_text(f"{key}=/new\nPRIVATE_VALUE=changed-hidden-value\n")
         path_warnings.append("App outside: path preserved unchanged.")
 
     monkeypatch.setattr(cli.installer_mod, "run_setup", render)
@@ -74,7 +76,7 @@ def test_preview_json_names_root_change_without_exposing_other_env_values(monkey
     text = capsys.readouterr().out
     result = json.loads(text)
     assert result["changed_descriptors"] == []
-    assert result["mount_root_changes"] == [{"field": "paths.host_bundles_path", "env_key": "HOST_BUNDLES_PATH",
+    assert result["mount_root_changes"] == [{"field": f"paths.{field}", "env_key": key,
         "current": "/old", "proposed": "/new"}]
     assert result["path_warnings"] == ["App outside: path preserved unchanged."]
     assert "hidden-value" not in text
