@@ -43,6 +43,51 @@ def _settings_for_roots(*, host_bundles=None, host_managed=None, managed_root="/
 
 
 @pytest.mark.asyncio
+async def test_git_redis_lock_renews_the_acquired_value_until_work_finishes(monkeypatch):
+    from kdcube_ai_app.infra.redis import client as redis_client
+
+    events = []
+
+    async def close():
+        events.append("close")
+
+    client = SimpleNamespace(aclose=close)
+
+    @asynccontextmanager
+    async def acquired(**kwargs):
+        assert kwargs["client"] is client
+        assert kwargs["ttl_seconds"] == 9
+        events.append("acquire")
+        try:
+            yield "encoded-owner-value"
+        finally:
+            events.append("release")
+
+    @asynccontextmanager
+    async def renewed(**kwargs):
+        assert kwargs == dict(client=client, key="lease", value="encoded-owner-value", ttl_seconds=9)
+        events.append("renew")
+        try:
+            yield
+        finally:
+            events.append("stop-renew")
+
+    monkeypatch.setattr(redis_client, "create_async_redis_client", lambda *args, **kwargs: client)
+    monkeypatch.setattr(git_bundle, "get_settings", lambda: SimpleNamespace(REDIS_URL="redis://example.invalid"))
+    monkeypatch.setattr(git_bundle, "_redis_lock_enabled", lambda: True)
+    monkeypatch.setattr(git_bundle, "_redis_lock_ttl", lambda: 9)
+    monkeypatch.setattr(git_bundle, "_redis_lock_wait", lambda: 2)
+    monkeypatch.setattr(git_bundle, "_redis_lock_key", lambda *args: "lease")
+    monkeypatch.setattr(git_bundle, "observed_redis_lock_async", acquired)
+    monkeypatch.setattr(git_bundle, "renew_redis_lease", renewed)
+
+    async with git_bundle._async_redis_bundle_lock(bundle_id="example", git_ref="main"):
+        events.append("work")
+
+    assert events == ["acquire", "renew", "work", "stop-renew", "release", "close"]
+
+
+@pytest.mark.asyncio
 async def test_ensure_git_bundle_holds_local_lock_during_git_operations(monkeypatch, tmp_path):
     state = {"redis_lock_held": False, "bundle_lock_held": False, "run_git_calls": 0}
 

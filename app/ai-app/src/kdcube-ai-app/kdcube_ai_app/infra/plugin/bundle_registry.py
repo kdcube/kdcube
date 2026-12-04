@@ -185,8 +185,7 @@ async def _apply_git_resolution(reg: Dict[str, Dict[str, Any]], source: str = "u
         from kdcube_ai_app.infra.plugin.git_bundle import (
             ensure_git_bundle,
             resolve_managed_bundles_root,
-            cleanup_old_git_bundles_async,
-            bundle_dir_for_git,
+            cleanup_git_bundle_versions_async,
             git_bundle_cache_status,
         )
         from kdcube_ai_app.infra.plugin.bundle_refs import get_local_active_paths
@@ -303,10 +302,12 @@ async def _apply_git_resolution(reg: Dict[str, Dict[str, Any]], source: str = "u
             )
             resolved += 1
             if atomic:
-                base_dir = bundle_dir_for_git(bid, entry.get("ref"), repo,
-                    sparse_subdir=entry.get("subdir") if source_sparse(entry.get("subdir"), entry.get("sparse")) else None)
-                await cleanup_old_git_bundles_async(
-                    bundle_id=base_dir,
+                await cleanup_git_bundle_versions_async(
+                    bundle_id=bid,
+                    git_url=repo,
+                    git_ref=entry.get("ref"),
+                    git_subdir=entry.get("subdir"),
+                    sparse=entry.get("sparse"),
                     bundles_root=resolve_managed_bundles_root(),
                     active_paths=get_local_active_paths(),
                 )

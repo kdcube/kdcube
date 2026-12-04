@@ -250,6 +250,7 @@ async def test_apply_git_resolution_materializes_stale_existing_git_path(monkeyp
     materialized_root = tmp_path / "repo-new"
     materialized_bundle = materialized_root / "bundle"
     ensure_calls = []
+    cleanup_calls = []
 
     async def _git_bundle_cache_status(**kwargs):
         assert kwargs["bundle_id"] == "demo.git"
@@ -269,6 +270,7 @@ async def test_apply_git_resolution_materializes_stale_existing_git_path(monkeyp
         )
 
     async def _cleanup_old_git_bundles_async(**kwargs):
+        cleanup_calls.append(kwargs)
         return None
 
     async def _fake_create_subprocess_exec(*args, **kwargs):
@@ -303,6 +305,9 @@ async def test_apply_git_resolution_materializes_stale_existing_git_path(monkeyp
 
     assert [call["bundle_id"] for call in ensure_calls] == ["demo.git"]
     assert ensure_calls[0]["sparse"] is True
+    assert [call["bundle_id"] for call in cleanup_calls] == [git_bundle.bundle_dir_for_git(
+        "demo.git", "new-ref", "https://example.invalid/repo.git", sparse_subdir="bundle",
+    )]
     assert resolved["demo.git"]["path"] == str(materialized_bundle)
     assert resolved["demo.git"]["git_commit"] == "new-commit"
 

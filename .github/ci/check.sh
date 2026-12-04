@@ -22,6 +22,7 @@ WEB_APP="$ROOT/app/ai-app/ui/chat-web-app"
 BACKEND_SUITES=(
   kdcube_ai_app/storage/tests
   kdcube_ai_app/infra/plugin/tests/test_git_bundle_checkout.py
+  kdcube_ai_app/infra/plugin/tests/test_git_bundle_process.py
   kdcube_ai_app/infra/plugin/tests/test_git_bundle_sparse.py
   kdcube_ai_app/infra/plugin/tests/test_git_bundle_locking.py
   kdcube_ai_app/infra/plugin/tests/test_git_bundle_invalidate.py

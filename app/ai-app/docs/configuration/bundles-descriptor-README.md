@@ -824,6 +824,12 @@ previously loaded checkout. The opt-out reuses the full-cache lane. Historical
 objects already held by an old full cache are retained until normal cache cleanup. The app directory's
 content hash and Git commit attestation retain the same meaning for either shape.
 
+A marker with a different or missing `requested_sparse` policy is stale. The
+first use after rollout revalidates and fetches in the selected cache, reusing
+an existing `.git` directory. Retention counts and TTL cleanup apply within
+each repository/ref/checkout shape; full-cache cleanup leaves sparse variants
+available under their own cleanup policy. Active paths remain protected.
+
 Parent-subdir example:
 
 ```yaml

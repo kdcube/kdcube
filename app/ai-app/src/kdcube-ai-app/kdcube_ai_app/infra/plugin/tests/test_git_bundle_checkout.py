@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -221,6 +223,148 @@ class MaterializerTests(GitRepositoryFixture):
         self.assertEqual(self.git("rev-list", "--count", "HEAD", cwd=paths.repo_root), "2")
         self.assertTrue((paths.repo_root / "apps/other/large.bin").is_file())
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=paths.repo_root), self.git("rev-parse", "HEAD"))
+
+    def _assert_policy_refresh(self, *, missing):
+        for sparse in (True, False):
+            with self.subTest(sparse=sparse):
+                paths = self.materialize(sparse=sparse)
+                git_inode = (paths.repo_root / ".git").stat().st_ino
+                marker_path = paths.repo_root / self.materializer._CACHE_MARKER_FILE
+                marker = json.loads(marker_path.read_text())
+                if missing:
+                    marker.pop("requested_sparse")
+                else:
+                    marker["requested_sparse"] = not sparse
+                marker_path.write_text(json.dumps(marker))
+                status_args = dict(
+                    bundle_id="example", git_url=self.repo.as_uri(), git_ref="main",
+                    git_subdir="apps/wanted", bundles_root=self.root / "cache", sparse=sparse,
+                )
+                status = asyncio.run(self.materializer.git_bundle_cache_status(**status_args))
+                self.assertFalse(status.current)
+                self.assertEqual(status.reason, "sparse_policy_mismatch")
+
+                content = f"missing={missing}, sparse={sparse}\n"
+                (self.repo / "apps/wanted/entry.py").write_text(content)
+                self.commit("advance after policy mismatch")
+                latest = self.git("rev-parse", "HEAD")
+                commands = []
+                original_run = self.materializer._run_git_async
+
+                async def capture(args, **kwargs):
+                    commands.append(args)
+                    return await original_run(args, **kwargs)
+
+                with patch.object(self.materializer, "_run_git_async", capture), patch.object(
+                    self.materializer, "_clone_maybe_sparse",
+                    side_effect=AssertionError("an existing Git directory must be reused"),
+                ):
+                    refreshed = self.materialize(sparse=sparse)
+                self.assertEqual(refreshed.repo_root, paths.repo_root)
+                self.assertEqual((refreshed.repo_root / ".git").stat().st_ino, git_inode)
+                self.assertTrue(any("fetch" in command for command in commands))
+                self.assertEqual(self.git("rev-parse", "HEAD", cwd=refreshed.repo_root), latest)
+                self.assertEqual((refreshed.bundle_root / "entry.py").read_text(), content)
+                self.assertTrue(asyncio.run(self.materializer.git_bundle_cache_status(**status_args)).current)
+
+    def test_different_marker_policy_revalidates_and_fetches_existing_repo(self):
+        self._assert_policy_refresh(missing=False)
+
+    def test_legacy_marker_without_policy_revalidates_and_fetches_existing_repo(self):
+        self._assert_policy_refresh(missing=True)
+
+    def _cache_dir(self, root, name, *, age=0):
+        directory = root / name
+        directory.mkdir(parents=True)
+        timestamp = time.time() - age
+        os.utime(directory, (timestamp, timestamp))
+        return directory
+
+    def test_full_cleanup_retention_never_counts_sparse_shapes(self):
+        root = self.root / "cleanup"
+        base = self.materializer.bundle_dir_for_git("example", "main", self.repo.as_uri())
+        newest = self._cache_dir(root, base + "__20260102-000000")
+        oldest = self._cache_dir(root, base + "__20260101-000000")
+        sparse = self._cache_dir(root, base + "__sparse-0123456789ab")
+        sparse_version = self._cache_dir(root, sparse.name + "__20270101-000000")
+
+        removed = self.materializer.cleanup_old_git_bundles(
+            bundle_id=base, bundles_root=root, keep=1, ttl_hours=0, logger=self.log,
+        )
+
+        self.assertEqual(removed, 1)
+        self.assertTrue(newest.exists())
+        self.assertFalse(oldest.exists())
+        self.assertTrue(sparse.exists())
+        self.assertTrue(sparse_version.exists())
+
+    def test_full_cleanup_ttl_leaves_sparse_shapes_and_active_versions(self):
+        root = self.root / "cleanup"
+        base = self.materializer.bundle_dir_for_git("example", "main", self.repo.as_uri())
+        stale = self._cache_dir(root, base + "__20260101-000000", age=7200)
+        active = self._cache_dir(root, base + "__20260102-000000", age=7200)
+        sparse = self._cache_dir(root, base + "__sparse-0123456789ab", age=7200)
+        sparse_version = self._cache_dir(root, sparse.name + "__20260101-000000", age=7200)
+
+        removed = self.materializer.cleanup_old_git_bundles(
+            bundle_id=base, bundles_root=root, keep=0, ttl_hours=1,
+            active_paths=[str(active / "apps/wanted")], logger=self.log,
+        )
+
+        self.assertEqual(removed, 1)
+        self.assertFalse(stale.exists())
+        self.assertTrue(active.exists())
+        self.assertTrue(sparse.exists())
+        self.assertTrue(sparse_version.exists())
+
+    def test_source_cleanup_selects_repository_ref_and_descriptor_shape(self):
+        for policy in (None, False, True):
+            with self.subTest(sparse=policy):
+                root = self.root / f"cleanup-{policy}"
+                paths = self.materializer.compute_git_bundle_paths(
+                    bundle_id="example", git_url=self.repo.as_uri(), git_ref="main",
+                    git_subdir="apps/wanted", bundles_root=root,
+                    sparse=source_sparse("apps/wanted", policy),
+                )
+                current = self._cache_dir(root, paths.repo_root.name)
+                old = self._cache_dir(root, paths.repo_root.name + "__20260101-000000")
+                other_shape = self.materializer.compute_git_bundle_paths(
+                    bundle_id="example", git_url=self.repo.as_uri(), git_ref="main",
+                    git_subdir="apps/wanted", bundles_root=root,
+                    sparse=not source_sparse("apps/wanted", policy),
+                )
+                sibling = self._cache_dir(root, other_shape.repo_root.name + "__20260101-000000")
+                other_ref = self._cache_dir(root, "source__example__release-one__20260101-000000")
+
+                removed = asyncio.run(self.materializer.cleanup_git_bundle_versions_async(
+                    bundle_id="example", git_url=self.repo.as_uri(), git_ref="main",
+                    git_subdir="apps/wanted", sparse=policy, bundles_root=root,
+                    keep=0, ttl_hours=0, logger=self.log,
+                ))
+
+                self.assertEqual(removed, 1)
+                self.assertFalse(old.exists())
+                self.assertTrue(current.exists())
+                self.assertTrue(sibling.exists())
+                self.assertTrue(other_ref.exists())
+
+    def test_cleanup_resolves_symlinked_root_before_checking_active_paths(self):
+        target = self.root / "actual-cache"
+        target.mkdir()
+        root = self.root / "linked-cache"
+        root.symlink_to(target, target_is_directory=True)
+        base = self.materializer.bundle_dir_for_git("example", "main", self.repo.as_uri())
+        active = self._cache_dir(root, base + "__20260102-000000", age=7200)
+        stale = self._cache_dir(root, base + "__20260101-000000", age=7200)
+
+        removed = self.materializer.cleanup_old_git_bundles(
+            bundle_id=base, bundles_root=root, keep=0, ttl_hours=1,
+            active_paths=[str(active / "apps/wanted")], logger=self.log,
+        )
+
+        self.assertEqual(removed, 1)
+        self.assertTrue(active.exists())
+        self.assertFalse(stale.exists())
 
 
 if __name__ == "__main__":
