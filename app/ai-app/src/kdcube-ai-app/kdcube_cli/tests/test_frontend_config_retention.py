@@ -222,6 +222,21 @@ def test_frontend_template_inventory_excludes_unused_generic_config():
         assert (frontend / f"config.{name}.json").is_file()
 
 
+@pytest.mark.parametrize("content", ["not-json", "[]"])
+def test_inactive_token_scrub_refuses_invalid_configuration_without_overwriting(tmp_path, content):
+    from kdcube_cli.frontend_config import scrub_inactive_frontend_tokens
+
+    inactive = tmp_path / "frontend.config.cognito.json"
+    inactive.write_text(content)
+    inode = inactive.stat().st_ino
+
+    with pytest.raises(ValueError, match="Inactive frontend configuration"):
+        scrub_inactive_frontend_tokens(tmp_path, tmp_path / "frontend.config.hardcoded.json")
+
+    assert inactive.read_text() == content
+    assert inactive.stat().st_ino == inode
+
+
 def test_legacy_delegated_proxy_hint_is_used_without_a_descriptor_auth_type(runtime_factory):
     workdir, config = runtime_factory("all-in-one")
     assembly = installer.load_release_descriptor_soft(config / "assembly.yaml")
