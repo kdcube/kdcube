@@ -10,6 +10,7 @@ from typing import Any
 from kdcube_ai_app.infra.metrics.pool_stats import redis_pool_stats
 
 logger = logging.getLogger(__name__)
+PUBSUB_CLOSE_TIMEOUT_SEC = 10.0
 
 
 async def close_pubsub(pubsub: Any) -> None:
@@ -29,7 +30,9 @@ async def close_pubsub(pubsub: Any) -> None:
         try:
             result = close()
             if inspect.isawaitable(result):
-                await result
+                # Bound cooperative async close so shutdown can complete even
+                # when a custom transport never finishes its normal close.
+                await asyncio.wait_for(result, timeout=PUBSUB_CLOSE_TIMEOUT_SEC)
         except Exception as error:
             stats = redis_pool_stats(pubsub) or {}
             logger.warning(
