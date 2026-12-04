@@ -9,7 +9,7 @@ from redis.asyncio import Connection
 
 from kdcube_ai_app.apps.chat.sdk import config as sdk_config
 from kdcube_ai_app.auth.platform_session_projection import RedisPlatformSessionProjection
-from kdcube_ai_app.auth.sessions import UserSessionManager
+from kdcube_ai_app.auth.sessions import SessionManager
 from kdcube_ai_app.infra.availability.health_and_heartbeat import MultiprocessDistributedMiddleware
 from kdcube_ai_app.infra.redis import client as redis_client
 from kdcube_ai_app.infra.redis.factory import RedisClientFactory
@@ -68,7 +68,7 @@ async def test_profile_projection_and_heartbeat_run_while_lifecycle_pool_is_full
     try:
         await asyncio.sleep(0)
         assert not waiting.done()
-        sessions = UserSessionManager('redis://localhost:6379/0', 'tenant', 'project')
+        sessions = SessionManager('redis://localhost:6379/0', 'tenant', 'project')
         await sessions.init_redis()
         assert sessions.redis is control
         monitor = redis_client.RedisConnectionMonitor('redis://localhost:6379/0')

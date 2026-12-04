@@ -34,6 +34,9 @@ BACKEND_SUITES=(
   kdcube_ai_app/apps/chat/tests/test_config_plain_provider.py
   kdcube_ai_app/apps/chat/ingress/socketio/tests/test_live_lease.py
   kdcube_ai_app/apps/chat/ingress/socketio/tests/test_redis_bursts.py
+  kdcube_ai_app/apps/chat/sdk/runtime/tests/data_bus/test_exact_delivery_settings.py
+  kdcube_ai_app/apps/chat/sdk/runtime/tests/data_bus/test_exact_live_delivery.py
+  kdcube_ai_app/apps/chat/sdk/runtime/tests/data_bus/test_exact_delivery_dispatch.py
   kdcube_ai_app/apps/chat/tests/test_processor.py
   kdcube_ai_app/apps/chat/tests/test_secret_write_broadcast.py
   kdcube_ai_app/apps/chat/sdk/solutions/sites/tests/test_runtime.py
