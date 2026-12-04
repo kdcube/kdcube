@@ -939,6 +939,20 @@ kdcube config apply --tenant <t> --project <p> \
   --auth-type bundle --client-id <google-client-id> --restart
 ```
 
+The dev UI's own copies under
+`app/ai-app/ui/chat-web-app/public/private/` (`config.hardcoded.json`,
+`config.cognito.demo.json`, `config.delegated.json`, gitignored) follow the same
+rule: the selected one is regenerated, and the others lose only `auth.token`, in place.
+
+Before it writes any frontend configuration file, the apply checks every retained
+inactive file of both sets. If one is not a JSON object, the apply stops with that
+file's path, and no frontend configuration file or env file has been changed: the
+selected files, the inactive files and `PATH_TO_FRONTEND_CONFIG_JSON` are as they
+were, and nothing restarts. The apply is not atomic beyond that. `kdcube config apply`
+has already saved `assembly.yaml` with the new method, and the earlier render steps
+may already have written descriptors and the UI build files. Fix or remove the named
+file, then run the same apply again to complete it.
+
 Use the apply/restart path to update a running frontend's bind configuration;
 retaining a file alone does not switch the running container. Compose applies
 changed service configuration by [recreating the container](https://docs.docker.com/reference/cli/docker/compose/up/).
