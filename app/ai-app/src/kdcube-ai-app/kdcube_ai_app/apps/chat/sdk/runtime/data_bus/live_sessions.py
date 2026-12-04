@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.exact_route import (
-    DataBusExactRoute, DataBusExactRouteError, require_current_credential_session,
+    DataBusExactRoute, DataBusExactRouteError, require_current_credential_session, exact_delivery_enabled,
 )
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.exact_route_store import read_exact_record
 
@@ -701,6 +701,8 @@ class DataBusLiveSessionPublisher:
         Return means queued, not delivered. The holding replica independently
         validates the proof immediately before emitting to that socket.
         """
+        if not exact_delivery_enabled():
+            raise DataBusExactRouteError("exact_delivery_disabled")
         if type(route) is not DataBusExactRoute:
             raise DataBusExactRouteError("exact_route_invalid")
         try:
@@ -714,6 +716,8 @@ class DataBusLiveSessionPublisher:
             route, tenant=self.tenant, project=self.project,
             bundle_id=self.bundle_id, principal=route.principal,
         )
+        if not exact_delivery_enabled():
+            raise DataBusExactRouteError("exact_delivery_disabled")
         factory = self.communicator_factory
         if factory is None:
             from kdcube_ai_app.apps.chat.emitters import ChatCommunicator
@@ -735,7 +739,11 @@ class DataBusLiveSessionPublisher:
             await comm.service_event(type=event_type, step="data_bus.push", status=status,
                                      data=private_data, agent="data_bus",
                                      auto_markdown=False, broadcast=False)
-        except Exception:
+        except Exception as exc:
+            from kdcube_ai_app.infra.orchestration.app.communicator import NoExactDeliverySubscribers
+
+            if isinstance(exc, NoExactDeliverySubscribers):
+                raise DataBusExactRouteError("exact_delivery_no_subscribers") from None
             raise DataBusExactRouteError("exact_delivery_transport_unavailable") from None
 
 

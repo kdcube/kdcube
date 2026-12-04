@@ -170,6 +170,12 @@ class _RecordingScope:
             self._restore()
 
 
+def exact_live_delivery_listener(callback):
+    """Opt in a trusted Socket.IO guard; ordinary transports never see its envelopes."""
+    callback._kdcube_exact_live_delivery = True
+    return callback
+
+
 class ChatRelayCommunicator:
     """
     Single interface for publishing and subscribing chat events (via Redis).
@@ -374,12 +380,17 @@ class ChatRelayCommunicator:
         self._listener_started = True
 
     async def _dispatch(self, message: dict):
-        # Fan-out to every registered transport callback
+        guarded = "delivery_binding" in message
         for cb in list(self._callbacks):
+            if guarded and getattr(getattr(cb, "__func__", cb), "_kdcube_exact_live_delivery", False) is not True:
+                continue
             try:
                 await cb(message)
             except Exception:
-                logger.exception("Relay callback failed")
+                if guarded:
+                    logger.warning("Exact relay callback failed reason=exact_delivery_listener_unavailable")
+                else:
+                    logger.exception("Relay callback failed")
 
     async def _release_transport_if_idle(self) -> None:
         """Return the pubsub's pooled Redis connection once nothing is subscribed.

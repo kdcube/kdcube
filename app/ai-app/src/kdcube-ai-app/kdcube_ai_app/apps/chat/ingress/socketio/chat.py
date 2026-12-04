@@ -41,7 +41,7 @@ from kdcube_ai_app.apps.chat.ingress.socketio.live_lease import DataBusSocketLea
 from kdcube_ai_app.apps.chat.sdk.protocol import (
     ServiceCtx, ConversationCtx,
 )
-from kdcube_ai_app.apps.chat.emitters import ChatRelayCommunicator
+from kdcube_ai_app.apps.chat.emitters import ChatRelayCommunicator, exact_live_delivery_listener
 from kdcube_ai_app.apps.chat.ids import new_turn_id
 
 from kdcube_ai_app.apps.chat.ingress.ingress_core import (
@@ -217,21 +217,19 @@ class SocketIOChatHandler:
 
     # ---------- Relay (pub/sub -> socket) ----------
 
+    @exact_live_delivery_listener
     async def _on_pubsub_message(self, message: dict):
         """
         Relay events published by workers/processors to connected sockets.
         { event, data, target_sid?, session_id? }
         """
         if "delivery_binding" in message:
-            from kdcube_ai_app.apps.chat.ingress.socketio.exact_delivery import deliver_exact_live_message
-            from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.exact_route import DataBusExactRouteError
+            from kdcube_ai_app.apps.chat.ingress.socketio.exact_delivery import ExactLiveDeliveryQueue
 
-            try:
-                await deliver_exact_live_message(self, message)
-            except DataBusExactRouteError as exc:
-                logger.warning("[socketio.relay] exact delivery refused reason=%s", exc.code)
-            except Exception:
-                logger.warning("[socketio.relay] exact delivery refused reason=exact_delivery_unavailable")
+            queue = getattr(self, "_exact_live_delivery", None)
+            if queue is None:
+                queue = self._exact_live_delivery = ExactLiveDeliveryQueue(self)
+            queue.submit(message)  # No authority await on the shared listener loop.
             return  # guarded messages never enter the legacy fan-out path
         try:
             event = message.get("event")
@@ -283,6 +281,10 @@ class SocketIOChatHandler:
         SSE may still be using it. Global stop is handled by SSEHub.stop() / app shutdown.
         """
         self._listener_started = False
+        exact = getattr(self, "_exact_live_delivery", None)
+        if exact is not None:
+            await exact.close()
+            self._exact_live_delivery = None
         if getattr(self, "_live_leases", None) is not None:
             await self._live_leases.stop_all()
         logger.info("Socket.IO chat handler stopped")

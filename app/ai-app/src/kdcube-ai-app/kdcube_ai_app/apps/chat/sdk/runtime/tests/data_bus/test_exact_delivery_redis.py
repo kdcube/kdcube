@@ -147,6 +147,9 @@ async def test_two_real_replicas_share_redis_but_only_exact_socket_receives(redi
         if serving:
             await asyncio.wait_for(asyncio.gather(*serving), 10)
         for handler in handlers:
+            exact = getattr(handler, "_exact_live_delivery", None)
+            if exact is not None:
+                await exact.close()
             await handler.sio.shutdown()
             manager = handler.sio.manager
             task = getattr(manager, "thread", None)

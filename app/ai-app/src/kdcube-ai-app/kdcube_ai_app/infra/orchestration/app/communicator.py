@@ -27,6 +27,12 @@ logger = logging.getLogger("ServiceCommunicator")
 # Queue prefix to match web server expectations
 KDCUBE_ORCHESTRATOR_QUEUES_PREFIX = "kdcube_orch_"
 
+
+class NoExactDeliverySubscribers(RuntimeError):
+    def __init__(self):
+        super().__init__("exact_delivery_no_subscribers")
+
+
 class ServiceCommunicator:
     """
     Unified Redis Pub/Sub helper.
@@ -156,7 +162,7 @@ class ServiceCommunicator:
             len(payload),
         )
         try:
-            await self._aioredis.publish(full_channel, payload)
+            receivers = await self._aioredis.publish(full_channel, payload)
         except Exception as e:
             if delivery_binding is not None:
                 # Redis exception text can contain command arguments.
@@ -166,6 +172,9 @@ class ServiceCommunicator:
                 full_channel,
                 e,
             )
+            return
+        if delivery_binding is not None and not receivers:
+            raise NoExactDeliverySubscribers()
 
     async def pub(
             self,

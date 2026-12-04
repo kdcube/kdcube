@@ -68,6 +68,7 @@ class Wire(_Redis):
 
 @pytest.fixture
 def authority(monkeypatch):
+    monkeypatch.setenv("KDCUBE_DATA_BUS_EXACT_DELIVERY_ENABLED", "true")
     clock = [1000]
     monkeypatch.setattr(live_sessions.time, "time", lambda: clock[0])
     state = BundleSessionValidationState(
@@ -131,6 +132,13 @@ def replica(wire, live=None):
     )
 
 
+async def receive(handler, message):
+    await SocketIOChatHandler._on_pubsub_message(handler, message)
+    queue = getattr(handler, "_exact_live_delivery", None)
+    if queue is not None:
+        await queue.join()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("same_session", [False, True])
 async def test_two_replicas_and_two_sockets_of_one_card_only_selected_socket_receives(authority, same_session):
@@ -148,8 +156,8 @@ async def test_two_replicas_and_two_sockets_of_one_card_only_selected_socket_rec
     assert message["target_sid"] == second.socket_id
     assert message["session_id"] == second.session_id
     assert message["delivery_binding"] == route.to_dict()
-    await SocketIOChatHandler._on_pubsub_message(a, message)
-    await SocketIOChatHandler._on_pubsub_message(b, message)
+    await receive(a, message)
+    await receive(b, message)
     assert not a.sent
     assert len(b.sent) == 1
     _, envelope, options = b.sent[0]
@@ -186,7 +194,7 @@ async def test_changes_after_publish_are_checked_on_holding_replica(authority, c
         authority.state = replace(authority.state, version=2)
     else:
         authority.card = None if change == "unavailable" else False
-    await SocketIOChatHandler._on_pubsub_message(holder, message)
+    await receive(holder, message)
     assert not holder.sent
     assert reason in caplog.text
     assert MARKER not in caplog.text
@@ -242,7 +250,7 @@ async def test_missing_original_session_and_malformed_guard_fail_closed(authorit
         await registry.exact_route(**SCOPE, session_id=live.session_id, socket_id=live.socket_id,
                                    registration_id=live.registration_id)
     holder = replica(wire, live)
-    await SocketIOChatHandler._on_pubsub_message(holder, {
+    await receive(holder, {
         "delivery_binding": None, "event": "chat_service", "session_id": "runtime-a",
         "target_sid": "socket-a", "data": {"answer": MARKER},
     })
