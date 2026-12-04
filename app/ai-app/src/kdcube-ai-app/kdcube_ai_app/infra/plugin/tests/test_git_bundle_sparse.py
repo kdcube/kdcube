@@ -59,7 +59,7 @@ def _clone(source: pathlib.Path, dest: pathlib.Path, subdir: str | None,
            sparse: bool = False) -> _Log:
     log = _Log()
     asyncio.run(git_bundle._clone_maybe_sparse(
-        git_url=str(source), dest=dest, git_subdir=subdir,
+        git_url=source.as_uri(), dest=dest, git_subdir=subdir,
         depth=None, logger=log, env=None, sparse=sparse,
     ))
     return log
@@ -150,3 +150,73 @@ def test_nothing_here_reads_the_environment(source_repo, tmp_path, monkeypatch):
     asked = tmp_path / "asked"
     _clone(source_repo, asked, "publications/wanted", sparse=True)
     assert not (asked / "publications" / "unwanted").exists()
+
+
+def test_sparse_and_full_caches_attest_the_same_app_without_mutating_each_other(source_repo, tmp_path, monkeypatch):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from kdcube_ai_app.infra.plugin.bundle_snapshot import describe_mounted_source
+    from kdcube_ai_app.apps.chat.sdk.runtime.external.distributed_snapshot import compute_dir_sha256
+
+    held = set()
+
+    @asynccontextmanager
+    async def redis_lock(**kwargs):
+        held.add("redis")
+        try:
+            yield
+        finally:
+            held.remove("redis")
+
+    @asynccontextmanager
+    async def file_lock(**kwargs):
+        assert "redis" in held
+        held.add("file")
+        try:
+            yield
+        finally:
+            held.remove("file")
+
+    async def env():
+        return None
+
+    async def normalize(url):
+        return url
+
+    original_run = git_bundle._run_git_async
+
+    async def locked_run(args, **kwargs):
+        assert held == {"redis", "file"}
+        return await original_run(args, **kwargs)
+
+    monkeypatch.setattr(git_bundle, "get_settings", lambda: SimpleNamespace(
+        PLATFORM=SimpleNamespace(APPLICATIONS=SimpleNamespace(GIT=SimpleNamespace(BUNDLE_GIT_ALWAYS_PULL=False)))))
+    monkeypatch.setattr(git_bundle, "_async_redis_bundle_lock", redis_lock)
+    monkeypatch.setattr(git_bundle, "_async_bundle_lock", file_lock)
+    monkeypatch.setattr(git_bundle, "_build_git_env", env)
+    monkeypatch.setattr(git_bundle, "normalize_git_remote_url", normalize)
+    monkeypatch.setattr(git_bundle, "_run_git_async", locked_run)
+
+    args = dict(bundle_id="example", git_url=source_repo.as_uri(), git_ref="main",
+                git_subdir="publications/wanted", bundles_root=tmp_path / "cache", logger=_Log())
+    assert asyncio.run(git_bundle.git_bundle_cache_status(**{k: v for k, v in args.items() if k != "logger"}, sparse=True)).reason == "repo_missing"
+    full = asyncio.run(git_bundle.ensure_git_bundle(**args, sparse=False))
+    sparse = asyncio.run(git_bundle.ensure_git_bundle(**args, sparse=True))
+    assert full.repo_root != sparse.repo_root
+    assert (full.repo_root / "publications/unwanted/big.md").is_file()
+    assert not (sparse.repo_root / "publications/unwanted").exists()
+    assert compute_dir_sha256(full.bundle_root) == compute_dir_sha256(sparse.bundle_root)
+    for paths in [full, sparse]:
+        attestation = asyncio.run(describe_mounted_source(paths.bundle_root))
+        assert attestation["head"] == subprocess.check_output(["git", "-C", str(source_repo), "rev-parse", "HEAD"], text=True).strip()
+        assert attestation["dirty"] is False
+    status_args = {k: v for k, v in args.items() if k != "logger"}
+    assert asyncio.run(git_bundle.git_bundle_cache_status(**status_args, sparse=True)).current
+    (sparse.repo_root / git_bundle._CACHE_MARKER_FILE).unlink()
+    assert asyncio.run(git_bundle.git_bundle_cache_status(**status_args, sparse=True)).reason == "missing_marker"
+    restored = asyncio.run(git_bundle.ensure_git_bundle(**args, sparse=True))
+    assert restored.repo_root == sparse.repo_root
+    assert asyncio.run(git_bundle.git_bundle_cache_status(**status_args, sparse=True)).current
+    opted_out = asyncio.run(git_bundle.ensure_git_bundle(**args, sparse=False))
+    assert opted_out.repo_root == full.repo_root
+    assert (full.repo_root / "publications/unwanted/big.md").is_file()

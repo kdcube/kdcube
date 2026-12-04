@@ -21,11 +21,28 @@ WEB_APP="$ROOT/app/ai-app/ui/chat-web-app"
 # passes here; one that needs a service stays out until it has its own job.
 BACKEND_SUITES=(
   kdcube_ai_app/storage/tests
+  kdcube_ai_app/infra/plugin/tests/test_git_bundle_checkout.py
+  kdcube_ai_app/infra/plugin/tests/test_git_bundle_sparse.py
+  kdcube_ai_app/infra/plugin/tests/test_git_bundle_locking.py
+  kdcube_ai_app/infra/plugin/tests/test_git_bundle_invalidate.py
+  kdcube_ai_app/infra/plugin/tests/test_bundle_git_path_derivation.py
+  kdcube_ai_app/infra/plugin/tests/test_bundle_registry_runtime_ctx.py
+  kdcube_ai_app/infra/plugin/tests/test_bundle_snapshot.py
   kdcube_ai_app/apps/chat/sdk/integrations/connection_hub/tests
 )
 
 backend() {
   cd "$SDK"
+  PYTHONPATH="$SDK${PYTHONPATH:+:$PYTHONPATH}" python - <<'PYORIGINS'
+import sys
+import app_foundation
+import connection_hub
+from kdcube_ai_app.infra.plugin import git_bundle
+print("Python:", sys.executable)
+print("KDCube Git source:", git_bundle.__file__)
+print("App Foundation:", app_foundation.__file__)
+print("Connection Hub:", connection_hub.__file__)
+PYORIGINS
   PYTHONPATH="$SDK${PYTHONPATH:+:$PYTHONPATH}" python -m pytest -q -p no:cacheprovider "${BACKEND_SUITES[@]}"
 }
 
