@@ -99,6 +99,11 @@ async def admit_delegated_data_bus_bearer(
 
     selected_resource = normalize_resource(resource)
     authority = dict(session.identity_authority or {})
+    credential_expiry = int(authority.get("credential_expires_at") or 0)
+    if credential_expiry > 0:
+        expires_at = min(expires_at, credential_expiry)
+    if expires_at <= int(time.time()):
+        raise PermissionError("delegated credential is expired")
     authority["delegated_resource"] = selected_resource
     session.identity_authority = authority
 
@@ -115,6 +120,7 @@ async def admit_delegated_data_bus_bearer(
             "client_id": _text(binding.get("client_id")),
             "grantor_user_id": _text(binding.get("grantor_user_id")),
             "delegate_identity": _text(binding.get("delegate_identity")),
+            "credential_session_id": _text(authority.get("credential_session_id")),
             "expires_at": expires_at,
         },
     )

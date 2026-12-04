@@ -3,6 +3,11 @@
 
 from __future__ import annotations
 
+from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.exact_route import (
+    DataBusExactRoute,
+    DataBusExactRouteError,
+)
+
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.types import (
     DATA_BUS_IDEMPOTENCY_OPTIONAL,
     DATA_BUS_IDEMPOTENCY_REQUIRED,
@@ -53,6 +58,8 @@ __all__ = [
     "DATA_BUS_PARTITION_OBJECT_REF",
     "DATA_BUS_RESULT_SCHEMA",
     "DataBusContext",
+    "DataBusExactRoute",
+    "DataBusExactRouteError",
     "DataBusHandlerSpec",
     "DataBusLiveSession",
     "DataBusLiveSessionPublisher",

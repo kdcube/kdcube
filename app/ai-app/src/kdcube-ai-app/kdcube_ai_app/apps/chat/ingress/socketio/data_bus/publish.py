@@ -418,6 +418,7 @@ class DataBusSocketIOIngress:
                     session=session,
                     sid=sid,
                     reply_transport=reply_transport,
+                    registration_id=(socket_session or {}).get("data_bus_registration_id"),
                 )
                 result = await stream.publish(message)
                 # W875: one DEBUG line per accepted message; idle clients publish
@@ -493,6 +494,7 @@ class DataBusSocketIOIngress:
         session: UserSession,
         sid: str,
         reply_transport: str,
+        registration_id: str | None = None,
     ) -> DataBusMessage:
         if not isinstance(item, Mapping):
             raise ValueError("message must be an object")
@@ -521,6 +523,8 @@ class DataBusSocketIOIngress:
         }
         if sid:
             reply["socket_id"] = sid
+            if reply_transport == "socketio" and registration_id:
+                reply["registration_id"] = str(registration_id)
             if str(reply_transport or "").strip().lower() == "sse":
                 reply["stream_id"] = sid
 

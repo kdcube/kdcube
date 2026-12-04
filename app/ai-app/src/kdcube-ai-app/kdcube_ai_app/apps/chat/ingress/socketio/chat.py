@@ -178,7 +178,8 @@ class SocketIOChatHandler:
                 async_mode="asgi",
                 client_manager=mgr,
                 logger=True,
-                engineio_logger=True,
+                # Engine.IO packet logging includes full transient payloads.
+                engineio_logger=False,
                 max_http_buffer_size=max_bytes
             )
             return sio
@@ -221,6 +222,17 @@ class SocketIOChatHandler:
         Relay events published by workers/processors to connected sockets.
         { event, data, target_sid?, session_id? }
         """
+        if "delivery_binding" in message:
+            from kdcube_ai_app.apps.chat.ingress.socketio.exact_delivery import deliver_exact_live_message
+            from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.exact_route import DataBusExactRouteError
+
+            try:
+                await deliver_exact_live_message(self, message)
+            except DataBusExactRouteError as exc:
+                logger.warning("[socketio.relay] exact delivery refused reason=%s", exc.code)
+            except Exception:
+                logger.warning("[socketio.relay] exact delivery refused reason=exact_delivery_unavailable")
+            return  # guarded messages never enter the legacy fan-out path
         try:
             event = message.get("event")
             data = message.get("data") or {}
@@ -524,6 +536,8 @@ class SocketIOChatHandler:
                     registry=registry, session=live_session, tenant=str(tenant or ""),
                     project=str(project or ""), bundle_id=str(auth.get("bundle_id") or ""),
                 )
+                socket_meta["data_bus_registration_id"] = live_session.registration_id
+                await self.sio.save_session(sid, socket_meta)
 
             await self.sio.emit("session_info", {
                 "session_id": session.session_id,

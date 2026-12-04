@@ -1,0 +1,300 @@
+"""Exact delivery across the real publisher/Redis-envelope/ingress boundaries.
+
+Transport and authority doubles hold synthetic state. Real Redis Lua and
+Socket.IO transport proofs are separate from this deterministic regression.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+
+from kdcube_ai_app.apps.chat.emitters import ChatRelayCommunicator
+from kdcube_ai_app.apps.chat.ingress.socketio.chat import SocketIOChatHandler
+from kdcube_ai_app.apps.chat.sdk.runtime.data_bus import (
+    DataBusExactRoute, DataBusExactRouteError, DataBusLiveSessionPublisher,
+    DataBusLiveSessionRegistry,
+)
+from kdcube_ai_app.apps.chat.sdk.runtime.tests.data_bus.test_live_sessions import _Redis
+from kdcube_ai_app.auth.bundle.session_store import BundleSessionValidationState
+from kdcube_ai_app.infra.orchestration.app.communicator import ServiceCommunicator
+
+import kdcube_ai_app.auth.session_authority_runtime as session_runtime
+import kdcube_ai_app.apps.chat.sdk.runtime.data_bus.live_sessions as live_sessions
+
+SCOPE = dict(tenant="tenant-a", project="project-a", bundle_id="example@1-0",
+             principal="card:access-a")
+AUTH = dict(credential_kind="delegated_card", access_id="access-a", client_id="client-a",
+            resource="https://example.test/api/integrations/bundles/tenant-a/project-a/example@1-0/mcp",
+            grantor_user_id="owner-a", delegate_identity="integration:delegate-a",
+            credential_session_id="bsn-original")
+MARKER = "private-exact-delivery-marker"
+
+
+class Wire(_Redis):
+    def __init__(self):
+        super().__init__()
+        self.messages = []
+
+    async def zscore(self, key, member):
+        return self.sorted.get(key, {}).get(member)
+
+    async def publish(self, channel, value):
+        self.messages.append((channel, json.loads(value)))
+        return 2
+
+
+@pytest.fixture
+def authority(monkeypatch):
+    clock = [1000]
+    monkeypatch.setattr(live_sessions.time, "time", lambda: clock[0])
+    state = BundleSessionValidationState(
+        session={"session_id": "bsn-original", "sub": AUTH["delegate_identity"],
+                 "version": 1, "active": True},
+        session_state="active", idle_expires_at=1200, hard_expires_at=1300,
+        user={"sub": AUTH["delegate_identity"], "disabled": False},
+        user_state="active", user_disabled=False, version=1,
+    )
+    control = SimpleNamespace(state=state, card=True, before_read=None, clock=clock,
+                              monkeypatch=monkeypatch)
+
+    async def read(session_id):
+        assert session_id == "bsn-original"
+        if control.before_read:
+            await control.before_read()
+        return control.state
+
+    def store_for(*, tenant, project):
+        assert (tenant, project) == (SCOPE["tenant"], SCOPE["project"])
+        return SimpleNamespace(get_validation_state=read)
+
+    async def live(self, **kwargs):
+        return control.card
+
+    monkeypatch.setattr(session_runtime, "bundle_session_store_for", store_for)
+    monkeypatch.setattr(DataBusLiveSessionRegistry, "_live_authority", live)
+    return control
+
+
+async def register(registry, *, socket="socket-a", session="runtime-a", auth=None):
+    live = await registry.register(**SCOPE, session_id=session, socket_id=socket,
+                                   expires_at=1200, authorization_scope=auth or AUTH)
+    route = await registry.exact_route(**SCOPE, session_id=session, socket_id=socket,
+                                       registration_id=live.registration_id)
+    return live, route
+
+
+def publisher(wire):
+    transport = ServiceCommunicator(redis_url="redis://synthetic", orchestrator_identity="synthetic")
+    transport._aioredis = wire
+    relay = ChatRelayCommunicator(comm=transport)
+    return DataBusLiveSessionPublisher(redis=wire, relay=relay,
+                                      **{k: SCOPE[k] for k in ("tenant", "project", "bundle_id")})
+
+
+def replica(wire, live=None):
+    sent = []
+
+    async def emit(event, data, **options):
+        sent.append((event, data, options))
+
+    return SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(redis_async=wire)),
+        sio=SimpleNamespace(emit=emit), sent=sent,
+        _sid_to_session_id={live.socket_id: live.session_id} if live else {},
+        _sid_to_tenant_project={live.socket_id: {
+            "tenant": SCOPE["tenant"], "project": SCOPE["project"]}} if live else {},
+        _live_leases=SimpleNamespace(registration_id=lambda sid:
+            live.registration_id if live and live.socket_id == sid else None),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_session", [False, True])
+async def test_two_replicas_and_two_sockets_of_one_card_only_selected_socket_receives(authority, same_session):
+    wire = Wire()
+    registry = DataBusLiveSessionRegistry(wire)
+    first, _ = await register(registry)
+    second, route = await register(registry, socket="socket-b",
+                                   session="runtime-a" if same_session else "runtime-b")
+    a, b = replica(wire, first), replica(wire, second)
+    data = {"answer": MARKER}
+    await publisher(wire).publish_exact(route=route, event_type="example.answer", data=data)
+    data["answer"] = "mutated"
+    channel, message = wire.messages.pop()
+    assert SCOPE["tenant"] in channel and SCOPE["project"] in channel
+    assert message["target_sid"] == second.socket_id
+    assert message["session_id"] == second.session_id
+    assert message["delivery_binding"] == route.to_dict()
+    await SocketIOChatHandler._on_pubsub_message(a, message)
+    await SocketIOChatHandler._on_pubsub_message(b, message)
+    assert not a.sent
+    assert len(b.sent) == 1
+    _, envelope, options = b.sent[0]
+    assert envelope["data"] == {"answer": MARKER}
+    assert options == {"room": second.socket_id, "ignore_queue": True}
+    assert "delivery_binding" not in envelope
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change,reason", [
+    ("lease", "exact_transport_lease_expired"),
+    ("registration", "exact_registration_mismatch"),
+    ("credential", "exact_credential_session_inactive"),
+    ("version", "exact_credential_session_inactive"),
+    ("card", "exact_card_authority_refused"),
+    ("unavailable", "exact_card_authority_unavailable"),
+])
+async def test_changes_after_publish_are_checked_on_holding_replica(authority, caplog, change, reason):
+    wire = Wire()
+    registry = DataBusLiveSessionRegistry(wire)
+    live, route = await register(registry)
+    holder = replica(wire, live)
+    await publisher(wire).publish_exact(route=route, event_type="example.answer", data={"answer": MARKER})
+    message = wire.messages[-1][1]
+    if change == "lease":
+        authority.clock[0] = 1076
+    elif change == "registration":
+        await registry.register(**SCOPE, session_id=live.session_id, socket_id=live.socket_id,
+                                expires_at=1200, authorization_scope=AUTH)
+    elif change == "credential":
+        # A reissue can keep access-a and its live Card while retiring bsn-original.
+        authority.state = replace(authority.state, session_state="revoked")
+    elif change == "version":
+        authority.state = replace(authority.state, version=2)
+    else:
+        authority.card = None if change == "unavailable" else False
+    await SocketIOChatHandler._on_pubsub_message(holder, message)
+    assert not holder.sent
+    assert reason in caplog.text
+    assert MARKER not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("coordinate", ["tenant", "project", "bundle_id", "principal"])
+async def test_another_scope_cannot_send_to_captured_route(authority, coordinate):
+    wire = Wire()
+    _, route = await register(DataBusLiveSessionRegistry(wire))
+    scope = {k: SCOPE[k] for k in ("tenant", "project", "bundle_id")}
+    if coordinate == "principal":
+        with pytest.raises(DataBusExactRouteError, match="exact_route_principal_mismatch"):
+            replace(route, principal="card:another")
+        return
+    scope[coordinate] = "another"
+    target = DataBusLiveSessionPublisher(redis=wire, relay=object(), **scope)
+    with pytest.raises(DataBusExactRouteError, match="exact_route_scope_mismatch"):
+        await target.publish_exact(route=route, event_type="example.answer", data={"answer": MARKER})
+    assert not wire.messages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["reconnect", "expiry", "cancel"])
+async def test_authority_await_cannot_reuse_a_replaced_or_expired_route(authority, change):
+    wire = Wire()
+    registry = DataBusLiveSessionRegistry(wire)
+    live, route = await register(registry)
+
+    async def during_read():
+        if change == "reconnect":
+            await registry.register(**SCOPE, session_id=live.session_id, socket_id=live.socket_id,
+                                    expires_at=1200, authorization_scope=AUTH)
+        elif change == "expiry":
+            authority.clock[0] = 1201
+        else:
+            raise asyncio.CancelledError()
+
+    authority.before_read = during_read
+    expected = asyncio.CancelledError if change == "cancel" else DataBusExactRouteError
+    with pytest.raises(expected):
+        await publisher(wire).publish_exact(route=route, event_type="example.answer", data={"answer": MARKER})
+    assert not wire.messages
+
+
+@pytest.mark.asyncio
+async def test_missing_original_session_and_malformed_guard_fail_closed(authority, caplog):
+    wire = Wire()
+    registry = DataBusLiveSessionRegistry(wire)
+    live = await registry.register(**SCOPE, session_id="runtime-a", socket_id="socket-a",
+                                   expires_at=1200, authorization_scope={**AUTH, "credential_session_id": ""})
+    with pytest.raises(DataBusExactRouteError, match="exact_route_invalid"):
+        await registry.exact_route(**SCOPE, session_id=live.session_id, socket_id=live.socket_id,
+                                   registration_id=live.registration_id)
+    holder = replica(wire, live)
+    await SocketIOChatHandler._on_pubsub_message(holder, {
+        "delivery_binding": None, "event": "chat_service", "session_id": "runtime-a",
+        "target_sid": "socket-a", "data": {"answer": MARKER},
+    })
+    assert not holder.sent and MARKER not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_credential_store_unavailable_has_fixed_reason_and_no_payload(authority, monkeypatch):
+    wire = Wire()
+    _, route = await register(DataBusLiveSessionRegistry(wire))
+    monkeypatch.setattr(session_runtime, "bundle_session_store_for", lambda **kw: None)
+    with pytest.raises(DataBusExactRouteError, match="^exact_credential_authority_unavailable$"):
+        await publisher(wire).publish_exact(route=route, event_type="example.answer", data={"answer": MARKER})
+    assert not wire.messages
+
+
+@pytest.mark.asyncio
+async def test_transport_exception_is_not_logged_or_exposed(authority, caplog):
+    wire = Wire()
+    _, route = await register(DataBusLiveSessionRegistry(wire))
+
+    async def broken(*args):
+        raise RuntimeError(MARKER)
+
+    wire.publish = broken
+    with pytest.raises(RuntimeError, match="^exact_delivery_transport_unavailable$") as error:
+        await publisher(wire).publish_exact(route=route, event_type="example.answer", data={"answer": MARKER})
+    assert MARKER not in str(error.value) and MARKER not in caplog.text
+
+
+def test_route_wire_round_trip_rejects_extra_fields():
+    value = dict(**SCOPE, session_id="runtime-a", socket_id="socket-a", registration_id="reg-a",
+                 **{k: v for k, v in AUTH.items() if k != "credential_kind"},
+                 expires_at=1200, lease_expires_at=1075)
+    route = DataBusExactRoute(**value)
+    assert DataBusExactRoute.from_mapping(route.to_dict()) == route
+    with pytest.raises(DataBusExactRouteError, match="exact_route_invalid"):
+        DataBusExactRoute.from_mapping({**route.to_dict(), "payload": MARKER})
+
+
+def test_normalized_ingress_reply_captures_registration_and_ignores_client_reply():
+    from kdcube_ai_app.apps.chat.ingress.socketio.data_bus.publish import DataBusSocketIOIngress
+
+    session = SimpleNamespace(
+        session_id="runtime-a", user_type=SimpleNamespace(value="registered"),
+        user_id="delegate-a", username=None, email=None, fingerprint="synthetic",
+        roles=[], permissions=[], timezone="UTC", identity_authority={},
+        rate_limit_subject=SCOPE["principal"],
+    )
+    ingress = DataBusSocketIOIngress(app=SimpleNamespace())
+    message = ingress._normalize_message(
+        {"subject": "example.open", "payload": {},
+         "reply": {"socket_id": "another", "registration_id": "forged"}},
+        index=0, **{k: SCOPE[k] for k in ("tenant", "project", "bundle_id")},
+        session=session, sid="socket-a", reply_transport="socketio", registration_id="reg-a",
+    )
+    assert message.reply == {"transport": "socketio", "session_id": "runtime-a",
+                             "socket_id": "socket-a", "registration_id": "reg-a"}
+
+
+@pytest.mark.asyncio
+async def test_ingress_message_binds_only_its_authenticated_session_and_registration(authority):
+    wire = Wire()
+    registry = DataBusLiveSessionRegistry(wire)
+    live, route = await register(registry)
+    message = SimpleNamespace(**{k: SCOPE[k] for k in ("tenant", "project", "bundle_id")},
+        actor={"rate_limit_subject": SCOPE["principal"], "session_id": live.session_id},
+        reply={"transport": "socketio", "session_id": live.session_id,
+               "socket_id": live.socket_id, "registration_id": live.registration_id})
+    assert await registry.exact_route_for_message(message) == route
+    message.actor["session_id"] = "another-session"
+    with pytest.raises(DataBusExactRouteError, match="exact_ingress_binding_missing"):
+        await registry.exact_route_for_message(message)

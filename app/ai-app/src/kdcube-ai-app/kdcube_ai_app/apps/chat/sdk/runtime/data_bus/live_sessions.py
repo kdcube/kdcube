@@ -14,6 +14,10 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
+from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.exact_route import (
+    DataBusExactRoute, DataBusExactRouteError, require_current_credential_session,
+)
+
 from connection_hub.delegated_credentials.live_grant import (
     LiveGrantCardError,
     live_grants_for_resource,
@@ -117,6 +121,8 @@ class DataBusLiveSessionRegistry:
                     authority.get("delegate_identity") or ""
                 ),
             }
+            if authority.get("credential_session_id"):
+                record["authorization"]["credential_session_id"] = str(authority["credential_session_id"])
         member = routing_member(session_id=session_id, socket_id=socket_id)
         index_key = self._index_key(
             tenant=tenant,
@@ -483,6 +489,106 @@ class DataBusLiveSessionRegistry:
     async def connected(self, **scope: Any) -> bool:
         return bool(await self.sessions(**scope))
 
+    async def exact_route(
+        self, *, tenant: str, project: str, bundle_id: str, principal: str,
+        session_id: str, socket_id: str, registration_id: str,
+    ) -> DataBusExactRoute:
+        """Bind only coordinates captured by trusted ingress, never caller JSON."""
+        route = await self._exact_record(
+            tenant=tenant, project=project, bundle_id=bundle_id, principal=principal,
+            session_id=session_id, socket_id=socket_id, registration_id=registration_id,
+        )
+        return await self.validate_exact(route, tenant=tenant, project=project,
+                                         bundle_id=bundle_id, principal=principal)
+
+    async def exact_route_for_message(self, message: Any) -> DataBusExactRoute:
+        """Resolve a server-normalized DataBusMessage's authenticated reply route.
+
+        Use inside an admitted handler. Application authorization and enrollment
+        remain the handler's responsibility; constructing a message is no proof.
+        """
+        reply = message.reply or {}
+        actor = message.actor or {}
+        if (reply.get("transport") != "socketio"
+                or actor.get("session_id") != reply.get("session_id")):
+            raise DataBusExactRouteError("exact_ingress_binding_missing")
+        return await self.exact_route(
+            tenant=message.tenant, project=message.project, bundle_id=message.bundle_id,
+            principal=actor.get("rate_limit_subject"), session_id=reply.get("session_id"),
+            socket_id=reply.get("socket_id"), registration_id=reply.get("registration_id"),
+        )
+
+    async def _exact_record(
+        self, *, tenant: str, project: str, bundle_id: str, principal: str,
+        session_id: str, socket_id: str, registration_id: str,
+    ) -> DataBusExactRoute:
+        try:
+            raw = await self.redis.get(self._socket_key(socket_id))
+            record = json.loads(raw) if raw else {}
+            expected = dict(tenant=tenant, project=project, bundle_id=bundle_id,
+                            principal=principal, session_id=session_id,
+                            socket_id=socket_id, registration_id=registration_id)
+            if (not all(type(v) is str and v for v in expected.values())
+                    or not isinstance(record, Mapping)
+                    or record.get("schema") != LIVE_SESSION_SCHEMA
+                    or any(record.get(k) != v for k, v in expected.items())):
+                raise DataBusExactRouteError("exact_registration_mismatch")
+            auth = record.get("authorization")
+            if not isinstance(auth, Mapping) or auth.get("credential_kind") != "delegated_card":
+                raise DataBusExactRouteError("exact_credential_binding_missing")
+            route = DataBusExactRoute(
+                **expected,
+                **{name: auth.get(name) for name in (
+                    "credential_session_id", "access_id", "client_id", "resource",
+                    "grantor_user_id", "delegate_identity")},
+                expires_at=record.get("expires_at"),
+                lease_expires_at=record.get("lease_expires_at"),
+            )
+            index = self._index_key(tenant=tenant, project=project,
+                                    bundle_id=bundle_id, principal=principal)
+            member = routing_member(session_id=session_id, socket_id=socket_id)
+            if record.get("lease_index_key") != index or record.get("lease_member") != member:
+                raise DataBusExactRouteError("exact_registration_mismatch")
+            score = await self.redis.zscore(index, member)
+            now = int(time.time())
+            if (score is None or float(score) != route.lease_expires_at
+                    or not now < route.lease_expires_at <= route.expires_at):
+                raise DataBusExactRouteError("exact_transport_lease_expired")
+            return route
+        except DataBusExactRouteError:
+            raise
+        except (TypeError, ValueError, UnicodeError):
+            raise DataBusExactRouteError("exact_route_invalid") from None
+        except Exception:
+            raise DataBusExactRouteError("exact_route_store_unavailable") from None
+
+    async def validate_exact(
+        self, route: DataBusExactRoute, *, tenant: str, project: str,
+        bundle_id: str, principal: str,
+    ) -> DataBusExactRoute:
+        """Recheck registration, lease, original session and current Card authority."""
+        if type(route) is not DataBusExactRoute:
+            raise DataBusExactRouteError("exact_route_invalid")
+        if (route.tenant, route.project, route.bundle_id, route.principal) != (
+                tenant, project, bundle_id, principal):
+            raise DataBusExactRouteError("exact_route_scope_mismatch")
+        expected = {name: getattr(route, name) for name in (
+            "tenant", "project", "bundle_id", "principal", "session_id", "socket_id", "registration_id")}
+        current = await self._exact_record(**expected)
+        if not route.same_binding(current):
+            raise DataBusExactRouteError("exact_registration_mismatch")
+        live = await self._live_authority(socket_id=route.socket_id)
+        if live is not True:
+            raise DataBusExactRouteError("exact_card_authority_unavailable" if live is None
+                                         else "exact_card_authority_refused")
+        await require_current_credential_session(route)
+        # A disconnect/reconnect or expiry during either authority await fences
+        # this invocation, even when it kept the same principal/session/socket.
+        current = await self._exact_record(**expected)
+        if not route.same_binding(current):
+            raise DataBusExactRouteError("exact_registration_mismatch")
+        return current
+
 
 class DataBusLiveSessionPublisher:
     """Send a compact service event to every live session for one principal."""
@@ -580,6 +686,52 @@ class DataBusLiveSessionPublisher:
                 broadcast=True,
             )
         return len(sessions)
+
+    async def publish_exact(
+        self, *, route: DataBusExactRoute, event_type: str,
+        data: Mapping[str, Any], status: str = "running",
+    ) -> None:
+        """Queue transient delivery to one current registration through Redis.
+
+        Return means queued, not delivered. The holding replica independently
+        validates the proof immediately before emitting to that socket.
+        """
+        if type(route) is not DataBusExactRoute:
+            raise DataBusExactRouteError("exact_route_invalid")
+        try:
+            payload = json.dumps(dict(data), allow_nan=False, ensure_ascii=True)
+            if len(payload.encode("utf-8")) > 65536:
+                raise ValueError()
+            private_data = json.loads(payload)
+        except Exception:
+            raise DataBusExactRouteError("exact_payload_invalid") from None
+        current = await self.registry.validate_exact(
+            route, tenant=self.tenant, project=self.project,
+            bundle_id=self.bundle_id, principal=route.principal,
+        )
+        factory = self.communicator_factory
+        if factory is None:
+            from kdcube_ai_app.apps.chat.emitters import ChatCommunicator
+
+            factory = ChatCommunicator
+        comm = factory(
+            emitter=self.relay, tenant=self.tenant, project=self.project,
+            user_id=current.principal, user_type="external",
+            service={"request_id": str(uuid.uuid4()), "tenant": self.tenant,
+                     "project": self.project, "user": current.principal,
+                     "bundle_id": self.bundle_id},
+            conversation={"session_id": current.session_id,
+                          "conversation_id": current.session_id,
+                          "socket_id": current.socket_id, "turn_id": None},
+            room=current.session_id, target_sid=current.socket_id,
+            delivery_binding=current.to_dict(),
+        )
+        try:
+            await comm.service_event(type=event_type, step="data_bus.push", status=status,
+                                     data=private_data, agent="data_bus",
+                                     auto_markdown=False, broadcast=False)
+        except Exception:
+            raise DataBusExactRouteError("exact_delivery_transport_unavailable") from None
 
 
 __all__ = [
