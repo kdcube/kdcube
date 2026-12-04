@@ -20,6 +20,7 @@ WEB_APP="$ROOT/app/ai-app/ui/chat-web-app"
 # Suites that need no PostgreSQL, Redis, network or credentials. A suite joins this list once it
 # passes here; one that needs a service stays out until it has its own job.
 BACKEND_SUITES=(
+  kdcube_ai_app/apps/chat/ingress/socketio/tests/test_redis_bursts.py::test_four_socket_lifecycle_burst_with_occupied_pool
   kdcube_ai_app/storage/tests
   kdcube_ai_app/infra/redis/tests/test_factory.py
   kdcube_ai_app/infra/redis/tests/test_client_factory_integration.py
@@ -48,6 +49,8 @@ backend() {
   cd "$SDK"
   PYTHONPATH="$SDK${PYTHONPATH:+:$PYTHONPATH}" python - <<'PYORIGINS'
 import sys
+import redis
+print("Redis version:", redis.__version__)
 import redis
 import app_foundation
 import connection_hub
