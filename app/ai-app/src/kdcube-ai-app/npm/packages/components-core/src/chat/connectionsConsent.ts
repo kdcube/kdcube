@@ -109,6 +109,8 @@ export function agentGrantConsentOpen(args: {
   accountId?: string
   accountClaim?: string
   accountProviderId?: string
+  /** The conversation the demand was raised in (never the UI's current one). */
+  conversationId?: string
   url?: string
 }): ConnectionsConsentOpen {
   const url = String(args.url || '').trim()
@@ -148,6 +150,8 @@ export function agentGrantConsentOpen(args: {
   if (accountClaim) params.account_claim = accountClaim
   const accountProvider = String(args.accountProviderId || '').trim()
   if (accountProvider) params.account_provider_id = accountProvider
+  const conversationId = String(args.conversationId || '').trim()
+  if (conversationId) params.conversation_id = conversationId
   return { tab: 'delegated_by_kdcube', params, url }
 }
 

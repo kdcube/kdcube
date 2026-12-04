@@ -5,11 +5,12 @@
 from __future__ import annotations
 
 import uuid
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 import logging
 import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Body
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from kdcube_ai_app.apps.utils.request_trace import request_id_or_new
@@ -21,7 +22,10 @@ from kdcube_ai_app.apps.chat.ingress.resolvers import (
 from kdcube_ai_app.auth.AuthManager import RequireUser
 from kdcube_ai_app.auth.sessions import UserSession
 from kdcube_ai_app.apps.chat.sdk.tools.citations import strip_base64_from_citables_artifact
-from kdcube_ai_app.apps.chat.sdk.context.vector.conv_retention import ConversationDeleteUnavailable
+from kdcube_ai_app.apps.chat.sdk.context.vector.conv_retention import (
+    ConversationDeleteIncomplete,
+    ConversationDeleteUnavailable,
+)
 from kdcube_ai_app.infra.plugin.bundle_registry import (
     load_persisted_registry_from_runtime_ctx,
     resolve_default_bundle_id_from_runtime_ctx,
@@ -155,6 +159,7 @@ class ConversationStatus(BaseModel):
 
 class ConversationDeleteResponse(BaseModel):
     conversation_id: str
+    deletion_id: str = Field("", description="The deletion's record in the conversation deletion ledger")
     deleted_messages: int = Field(..., description="Rows deleted from conv_messages")
     deleted_storage_messages: int = Field(
         ..., description="Message blobs removed from storage (best-effort)"
@@ -218,7 +223,22 @@ async def _ensure_conversation_in_scope_or_404(
     )
     if not (details or {}).get("turns"):
         raise HTTPException(status_code=404, detail="Conversation not found")
+    if await _conversation_being_deleted(user_id=user_id, conversation_id=conversation_id):
+        # A conversation being deleted is gone for every reader and writer.
+        raise HTTPException(status_code=404, detail="Conversation not found")
     return allowed_bundle_ids
+
+
+async def _open_conversation_deletion(*, user_id: str, conversation_id: str) -> Optional[Dict[str, Any]]:
+    index = getattr(router.state.conversation_browser, "idx", None)
+    checker = getattr(index, "open_conversation_deletion", None)
+    if checker is None:
+        return None
+    return await checker(user_id=user_id, conversation_id=conversation_id)
+
+
+async def _conversation_being_deleted(*, user_id: str, conversation_id: str) -> bool:
+    return bool(await _open_conversation_deletion(user_id=user_id, conversation_id=conversation_id))
 
 @router.get("/{tenant}/{project}", response_model=ConversationListResponse)
 async def list_conversations(
@@ -419,12 +439,18 @@ async def delete_conversation(
     """
     if not session.user_id:
         raise HTTPException(status_code=401, detail="No user in session")
-    allowed_bundle_ids = await _ensure_conversation_in_scope_or_404(
-        tenant,
-        project,
-        user_id=session.user_id,
-        conversation_id=conversation_id,
-    )
+    # Deleting again finishes a deletion that did not complete, even when its
+    # messages are already gone.
+    finishing = await _conversation_being_deleted(user_id=session.user_id, conversation_id=conversation_id)
+    if finishing:
+        allowed_bundle_ids = await _resolve_allowed_bundle_ids_or_404(tenant, project, None)
+    else:
+        allowed_bundle_ids = await _ensure_conversation_in_scope_or_404(
+            tenant,
+            project,
+            user_id=session.user_id,
+            conversation_id=conversation_id,
+        )
 
     # Resolve user_type as the string used when writing messages (e.g. "standard")
     raw_user_type = getattr(session, "user_type", "standard")
@@ -442,21 +468,72 @@ async def delete_conversation(
         inferred_bundle_id = (details or {}).get("bundle_id")
     except Exception:
         inferred_bundle_id = None
-    if not (details or {}).get("turns"):
+    if not finishing and not (details or {}).get("turns"):
         raise HTTPException(status_code=404, detail="Conversation not found")
 
-    try:
-        result = await router.state.conversation_browser.delete_conversation(
+    async def _announce_deleted() -> None:
+        await router.state.chat_comm.emit_conversation_status(
+            request_id=request_id_or_new(),
             tenant=tenant,
             project=project,
-            user_id=session.user_id,
+            bundle_id=inferred_bundle_id,
+            user_id=session.user_id or session.fingerprint,
+            session_id=session.session_id,
             conversation_id=conversation_id,
-            user_type=user_type_str,
-            bundle_id=None,
-            bundle_ids=allowed_bundle_ids,
+            state="deleted",
+            target_sid=None,  # session-broadcast
+        )
+
+    from kdcube_ai_app.apps.chat.sdk.runtime.conversation_lock import (
+        ConversationDeleteInProgress, ConversationTurnRunning, conversation_lock_key, hold_conversation_lock,
+    )
+
+    try:
+        # A conversation cannot be deleted while a turn runs: the turn would keep
+        # writing to it. Holding the processor's conversation lock refuses at
+        # once while a turn runs, and keeps any new turn from starting until
+        # the deletion is done.
+        async with hold_conversation_lock(
+            router.state.redis_async,
+            conversation_lock_key(tenant=tenant, project=project, user_id=session.user_id,
+                                  conversation_id=conversation_id),
+            owner="conversation-delete",
+        ):
+            result = await router.state.conversation_browser.delete_conversation(
+                tenant=tenant,
+                project=project,
+                user_id=session.user_id,
+                conversation_id=conversation_id,
+                user_type=user_type_str,
+                bundle_id=None,
+                bundle_ids=allowed_bundle_ids,
+            )
+    except ConversationDeleteInProgress as e:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": e.code, "message": "This conversation is already being deleted."},
+        )
+    except ConversationTurnRunning as e:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": e.code,
+                    "message": "The conversation is still running and cannot be deleted. "
+                               "Wait until the answer is finished, then delete it."},
         )
     except HTTPException:
         raise
+    except ConversationDeleteIncomplete as e:
+        # The deletion is recorded and the conversation is already hidden; it
+        # finishes automatically.
+        logger.warning(f"Conversation delete accepted, not finished: conversation={conversation_id} "
+                       f"deletion={e.deletion_id}: {e}")
+        await _announce_deleted()
+        return JSONResponse(
+            status_code=202,
+            content={"status": "accepted", "conversation_id": conversation_id, "deletion_id": e.deletion_id,
+                     "message": "The conversation is deleted and no longer available; "
+                                "removing its data finishes automatically."},
+        )
     except ConversationDeleteUnavailable as e:
         # Nothing was deleted; the client may retry.
         logger.warning(f"Conversation delete refused for now: conversation={conversation_id} code={e.code}: {e}")
@@ -474,24 +551,26 @@ async def delete_conversation(
             status_code=500,
             detail=f"Failed to delete conversation: {str(e)}",
         )
-    if result.get("deleted_messages", 0) == 0:
+    if not finishing and result.get("deleted_messages", 0) == 0:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    if finishing:
+        # This run covers the bundles allowed now; an earlier deletion recorded
+        # with more of them stays open until the resume job finishes it.
+        remaining = await _open_conversation_deletion(user_id=session.user_id, conversation_id=conversation_id)
+        if remaining:
+            await _announce_deleted()
+            return JSONResponse(
+                status_code=202,
+                content={"status": "accepted", "conversation_id": conversation_id,
+                         "deletion_id": str(remaining.get("deletion_id") or ""),
+                         "message": "The conversation is deleted and no longer available; "
+                                    "removing its data finishes automatically."},
+            )
 
-    # You can decide whether "0 deleted_messages" should be treated as 404.
-    # For now we just return the counts.
-    await router.state.chat_comm.emit_conversation_status(
-        request_id=request_id_or_new(),
-        tenant=tenant,
-        project=project,
-        bundle_id=inferred_bundle_id,
-        user_id=session.user_id or session.fingerprint,
-        session_id=session.session_id,
-        conversation_id=conversation_id,
-        state="deleted",
-        target_sid=None,  # session-broadcast
-    )
+    await _announce_deleted()
     return ConversationDeleteResponse(
         conversation_id=conversation_id,
+        deletion_id=str(result.get("deletion_id") or ""),
         deleted_messages=result.get("deleted_messages", 0),
         deleted_storage_messages=result.get("deleted_storage_messages", 0),
         deleted_storage_attachments=result.get("deleted_storage_attachments", 0),

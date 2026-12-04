@@ -156,6 +156,7 @@ test('capabilities slice: load, optimistic patch, save reconcile', () => {
     dirty: false,
     saving: false,
     saveError: null,
+    authorityUpdating: false,
   })
 
   let state = chatReducer(initialState, chatActions.capabilitiesLoading())

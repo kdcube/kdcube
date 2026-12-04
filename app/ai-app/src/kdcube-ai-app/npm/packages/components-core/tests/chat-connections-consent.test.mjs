@@ -105,6 +105,18 @@ test('an agent grant open omits the inner operation when the demand names none',
   assert.equal('operation' in open.params, false)
 })
 
+test('an agent grant open names the conversation its demand was raised in, and only then', () => {
+  const named = agentGrantConsentOpen({
+    agentClientId: 'kdcube-agent:app:main', resource: 'urn:named-services', claims: ['slack:post'],
+    namespace: 'slack', operation: 'object.action.post_message', conversationId: 'conv-7',
+  })
+  assert.equal(named.params.conversation_id, 'conv-7')
+  const none = agentGrantConsentOpen({
+    agentClientId: 'kdcube-agent:app:main', resource: 'urn:named-services', claims: ['slack:post'],
+  })
+  assert.equal('conversation_id' in none.params, false)
+})
+
 test('Agent Card consent preserves the account-only link across the chat scene hop', () => {
   const open = agentGrantConsentOpen({
     agentClientId: 'kdcube-agent:app:main', resource: 'urn:named-services',

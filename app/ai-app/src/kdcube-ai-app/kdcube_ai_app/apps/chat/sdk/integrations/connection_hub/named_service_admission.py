@@ -206,6 +206,8 @@ class HubNamedServiceAdmissionAuthorizer:
             payload["access_id"] = selector.access_id
         if selector.delegate_identity:
             payload["delegate_identity"] = selector.delegate_identity
+        if selector.conversation_id:
+            payload.update(conversation_id=selector.conversation_id, turn_id=selector.turn_id)
         try:
             result = await call_bundle_named_service(
                 bundle_id=DEFAULT_CONNECTION_HUB_BUNDLE_ID,
@@ -310,6 +312,8 @@ def native_agent_admission_selector(
     source_agent_id: str,
     client_id: str,
     grantor_user_id: str,
+    conversation_id: str = "",
+    turn_id: str = "",
 ) -> NamedServiceAdmissionSelector:
     return NamedServiceAdmissionSelector.from_mapping(
         native_agent_selector(
@@ -317,6 +321,8 @@ def native_agent_admission_selector(
             source_agent_id=source_agent_id,
             client_id=client_id,
             grantor_user_id=grantor_user_id,
+            conversation_id=conversation_id,
+            turn_id=turn_id,
         )
     )
 

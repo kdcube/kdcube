@@ -233,7 +233,37 @@ one named-service invocation:
 | --- | --- | --- |
 | Application | Audit source; the actor carries a trusted source bundle. | Validate the source bundle and dispatch under application authority. |
 | Delegated bearer | Exact `access_id`, delegated `client_id`, grantor/delegate binding, and expiry metadata. | Match it to `identity_authority.delegated_card_binding`, then ask Connection Hub for that exact current card and active catalog. |
-| Delegated agent | Trusted source bundle and agent ids plus delegated client and grantor ids. | Match it to the actor, then ask Connection Hub for the current agent card and active catalog. |
+| Delegated agent | Trusted source bundle and agent ids plus delegated client and grantor ids. In a conversation, also its `conversation_id` and `turn_id`. | Match it to the actor, then ask Connection Hub for the current agent card and active catalog, narrowed to that conversation. |
+
+**The conversation turn.** A turn in a conversation narrows the agent's Card
+to that conversation's choice, so an agent's call names the conversation and
+the turn wherever it runs: in the host process or in an isolated runtime, from
+the restored request context. They are identifiers, not a token. On this path
+there is no Card bearer to pair a turn token with: the caller is the
+platform-carried actor, which the Data Bus already trusts inside the platform
+perimeter (see the trust model below). So on every call Connection Hub checks
+them against KDCube's conversation registry: the conversation is the actor's,
+of the agent's application and not being deleted, and the named turn is its
+live turn (in progress for that turn id, with the processor's lock held). It
+then narrows the Card to the conversation's slice, seeding a missing slice
+exactly as the turn start does. The MCP gateway is different: there the
+runtime holds the Card bearer, and the turn token is presented with it.
+
+Stated exposure: a party that can already write the Data Bus as another user
+gets, instead of that user's Card defaults, the slice of that user's
+conversation, and only by naming the conversation and the turn that is live
+right now; always within that user's Card and its Control.
+
+| Request | What Connection Hub applies |
+| --- | --- |
+| Names a conversation and its live turn | the Card narrowed to that conversation's slice, within the Control |
+| Names a conversation but no turn | refused before dispatch (`conversation_turn_incomplete`); never the Card's defaults |
+| A conversation of another user or application, one being deleted, a turn that is not its live turn, an unreadable registry | refused (`conversation_not_owned`, `conversation_application_mismatch`, `turn_not_alive`, `conversation_registry_unavailable`, the last retryable) |
+| Names no conversation (a scheduled job, a saved automation run) | the Agent Card's defaults within its Control |
+
+A ReAct subagent runs as its own turn in its own child conversation and names
+that conversation; it is bounded by its charter's tools and by the Card and
+Control, not yet by the parent conversation's choice.
 
 The selector contains identifiers and provenance. Tokens, credentials, raw
 cards, catalog documents, and account scopes remain in their owning trusted
@@ -296,6 +326,7 @@ user-visible. The relay therefore makes the *effect* exactly-once:
 | Relay carries no typed admission selector | `named_service_relay_admission_missing` (rejected) | every invocation selects its authority positively |
 | Selector and restored actor disagree | `named_service_relay_admission_invalid` (rejected) | bearer and agent identity are validated before Hub or provider dispatch |
 | Delegated card is missing, expired, revoked, or belongs to another client | structured delegated-card denial (403) | Connection Hub resolves current authority for this exact invocation |
+| The call's conversation turn cannot be confirmed | a denial whose code names it (`turn_not_alive`, `conversation_not_owned`, ...); 403, or 503 when retryable | the conversation's narrowing is never skipped |
 | Current delegated catalog cannot be resolved | structured temporary-unavailability denial (503) | delegated admission requires known current authority before provider dispatch |
 | Actor fails bundle/handler role visibility | `bundle_not_visible` / `handler_not_visible` (rejected result) | the standard bus visibility checks, applied to the relayed actor |
 | Handler kept failing past the retry budget | error result + message in the DLQ stream | inspect `kdcube:data-bus:<t>:<p>:<bundle>:dlq` |

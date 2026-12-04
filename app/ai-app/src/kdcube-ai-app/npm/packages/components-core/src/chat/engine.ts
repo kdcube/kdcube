@@ -783,6 +783,8 @@ export function createChatEngine(config: EngineConfig): ChatEngine {
     try {
       const response = await submitAgentSelectionUpdate(runtime, runtime.agentId, patch, {
         conversationId,
+        // Shown in the save bar while the write waits and retries.
+        onAuthorityUpdating: () => dispatch(chatActions.capabilitiesAuthorityUpdating()),
       })
       if (getChat().conversationId === conversationId) {
         dispatch(chatActions.capabilitiesSelectionSaved({
