@@ -26,7 +26,7 @@ async def test_existing_async_helper_uses_factory_shared_cache(monkeypatch):
         calls.append((url, kwargs))
         return _FakeAsyncRedis(url, **kwargs)
 
-    monkeypatch.setattr(redis_factory.ObservedRedis, "from_url", _fake_from_url)
+    monkeypatch.setattr(redis_factory, "open_async_redis_client", _fake_from_url)
 
     first = redis_client.get_async_redis_client(
         "redis://localhost:6379/0",
@@ -68,7 +68,7 @@ async def test_existing_create_async_helper_uses_factory_dedicated_clients(monke
         calls.append((url, kwargs))
         return _FakeAsyncRedis(url, **kwargs)
 
-    monkeypatch.setattr(redis_factory.ObservedRedis, "from_url", _fake_from_url)
+    monkeypatch.setattr(redis_factory, "open_async_redis_client", _fake_from_url)
 
     first = redis_client.create_async_redis_client("redis://localhost:6379/0", client_name_kind="worker")
     second = redis_client.create_async_redis_client("redis://localhost:6379/0", client_name_kind="worker")
@@ -92,7 +92,7 @@ async def test_existing_close_all_closes_factory_cached_clients(monkeypatch):
         async_clients.append(client)
         return client
 
-    monkeypatch.setattr(redis_factory.ObservedRedis, "from_url", _fake_async_from_url)
+    monkeypatch.setattr(redis_factory, "open_async_redis_client", _fake_async_from_url)
 
     redis_client.get_async_redis_client("redis://localhost:6379/0")
 

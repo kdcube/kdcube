@@ -582,7 +582,9 @@ async def lifespan(app: FastAPI):
             )
 
     try:
-        redis_async = app.state.redis_async
+        from kdcube_ai_app.infra.redis.client import get_health_redis_client
+
+        app.state.redis_health = get_health_redis_client(REDIS_URL)
         from kdcube_ai_app.infra.metrics.pool_stats import build_pool_metadata
 
         def _heartbeat_metadata():
@@ -590,6 +592,7 @@ async def lifespan(app: FastAPI):
                 pg_pool=app.state.pg_pool,
                 redis_clients={
                     "async": app.state.redis_async,
+                    "health": app.state.redis_health,
                 },
             )
             processor = getattr(app.state, "processor", None)
@@ -601,7 +604,8 @@ async def lifespan(app: FastAPI):
             service_type="chat",
             service_name="proc",
             port=port,
-            redis_client=redis_async,
+            redis_client=app.state.redis_async,
+            heartbeat_redis_client=app.state.redis_health,
             metadata_provider=_heartbeat_metadata,
         )
         health_checker = service_health_checker(middleware)

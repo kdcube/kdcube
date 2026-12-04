@@ -615,16 +615,32 @@ class SocketIOChatHandler:
                 await DataBusLiveSessionRegistry(redis).unregister(
                     socket_id=sid, registration_id=registration_id,
                 )
-            except Exception:
+            except Exception as error:
+                from kdcube_ai_app.infra.metrics.pool_stats import redis_pool_stats
+
+                stats = redis_pool_stats(redis) or {}
                 logger.warning(
-                    "Failed to unregister live Data Bus socket sid=%s", sid, exc_info=True
+                    "Failed to unregister live Data Bus socket error_type=%s pool_max=%s in_use=%s available=%s",
+                    type(error).__name__, stats.get("max_connections"),
+                    stats.get("in_use"), stats.get("available"),
                 )
         session_id = self._sid_to_session_id.pop(sid, None)
         if session_id:
             tenant_project = self._sid_to_tenant_project.pop(sid, None) or {}
-            await self._comm.release_session_channel(session_id,
-                                                     tenant=tenant_project.get("tenant"),
-                                                     project=tenant_project.get("project"))
+            try:
+                await self._comm.release_session_channel(
+                    session_id, tenant=tenant_project.get("tenant"),
+                    project=tenant_project.get("project"),
+                )
+            except Exception as error:
+                from kdcube_ai_app.infra.metrics.pool_stats import redis_pool_stats
+
+                stats = redis_pool_stats(redis) or {}
+                logger.warning(
+                    "Socket disconnect relay cleanup failed error_type=%s pool_max=%s in_use=%s available=%s",
+                    type(error).__name__, stats.get("max_connections"),
+                    stats.get("in_use"), stats.get("available"),
+                )
 
 
     # ---------- CHAT MESSAGE with GATING (restored) ----------

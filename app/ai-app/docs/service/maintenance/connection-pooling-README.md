@@ -12,8 +12,10 @@ see_also:
 **Connection Pooling (Chat Services)**
 
 This doc describes how **Redis** and **Postgres** pools are created, shared, and closed **per worker (process)** in the chat services.
-Ingress starts two shared async Redis pools. Proc starts one steady-state shared
-async pool, plus dedicated clients for owners such as Data Bus blocking readers.
+Ingress starts two general shared async Redis pools and a small shared health
+pool for the heartbeat manager and Redis monitor. Proc starts one steady-state
+general shared async pool and a health pool, plus dedicated clients for owners
+such as Data Bus blocking readers.
 
 ---
 
@@ -63,7 +65,7 @@ Each proc worker now creates **one steady-state shared Redis pool**:
 1. `redis_async`
    - async client
    - `decode_responses=False`
-   - shared by queue pop, processor execution, gateway helpers, gateway-config pub/sub, and health monitoring
+   - shared by queue pop, processor execution, gateway helpers and gateway-config pub/sub
 
 Proc intentionally does **not** keep steady-state `redis_async_decode` or `redis_sync` clients in `app.state`.
 During startup, proc may touch Redis while loading gateway config from cache; those bootstrap clients are closed before the steady-state pool is created so the running worker uses the final gateway-config slice.
@@ -78,18 +80,66 @@ During startup, proc may touch Redis while loading gateway config from cache; th
 **Size control**
 - `pools.<component>.redis_max_connections` in the effective gateway config caps the pool size selected for that component.
 
+A factory request with an explicit cap uses redis-py's asynchronous
+`BlockingConnectionPool`. When every slot is borrowed, acquisition waits for a
+returned connection for the configured deadline (five seconds by default). This condition wait yields the event
+loop and applies at the actual pool boundary, including pipelines and transport
+lifecycle commands. Cancellation removes a waiter without borrowing a slot. The
+wait deadline raises `ConnectionError` (`No connection available.`), with the
+numeric pool diagnostic described below. The cap stays fixed; queueing happens
+before a command is sent, so it does not replay a possibly completed command.
+Requests without an explicit factory cap retain ordinary pool construction.
+
+Configure the policy in `assembly.yaml`, under
+`platform.services.<component>.service`:
+
+| Property | Default | Meaning |
+| --- | --- | --- |
+| `redis_pool_wait_timeout_sec` | `5.0` | General capped-pool acquisition deadline, in seconds. |
+| `redis_health_pool_wait_timeout_sec` | `0.25` | Acquisition deadline for reserved heartbeat/monitor capacity. |
+| `redis_health_pool_max_connections` | `2` | Separate process-owned heartbeat/monitor capacity. |
+
+Timeouts are positive finite numbers; health capacity is a positive integer.
+The health acquisition wait must be below the monitor's two-second probe
+deadline; descriptor validation rejects values at or above two seconds. A monitor
+constructed with a custom deadline also rejects a pool wait at or above it.
+These properties are read from the descriptor; same-named environment variables
+do not configure them. Existing pools retain the policy with which they started.
+
+Ingress and processor heartbeat writers and the Redis health monitor share a
+reserved `health` client. Session managers, durable session projections and the
+Connection Hub authentication surface use the queued general pool. Request and
+socket lifecycle traffic therefore cannot consume the health reserve. The
+factory closes this pool with its other shared clients. The heartbeat manager
+uses a separate middleware instance for heartbeat writes and status aggregation;
+discovery, request routing and health-check API reads keep the general client.
+
+Acquisition deadlines raise the typed `RedisPoolAcquisitionTimeout`, a Redis
+`ConnectionError` subclass. The pool logs numeric capacity at acquisition for
+commands, pipelines and PubSub connects. The monitor keeps its prior health state
+when this typed local capacity timeout occurs; this prevents load-triggered
+down/up notifications and relay resynchronization. Every other timeout or
+connection error, including a connect that hangs until the probe deadline,
+changes server health. Reserve capacity establishes availability of client slots; server
+and durable-authority availability need their own checks.
+
+Budget persistent Pub/Sub and blocking readers before ordinary commands. Queueing
+absorbs temporary bursts; if permanent holders occupy every slot, acquisition
+still times out. A route-specific semaphore cannot reserve room against unrelated
+owners sharing the pool.
+
 Approx steady-state Redis connections per process:
 
 - Ingress / metrics:
 
 ```
-shared_redis_capacity_per_process = 2 * redis_max_connections
+shared_redis_capacity_per_process = 2 * redis_max_connections + redis_health_pool_max_connections
 ```
 
 - Proc:
 
 ```
-shared_redis_capacity_per_process = redis_max_connections
+shared_redis_capacity_per_process = redis_max_connections + redis_health_pool_max_connections
 ```
 
 These are shared-pool capacity bounds, not current socket counts. Add dedicated
@@ -108,6 +158,7 @@ Pool kinds:
 - `async`
 - `async_decode`
 - `data_bus` (dedicated blocking readers)
+- `health` (reserved heartbeat-manager and Redis-monitor commands)
 - other explicit `client_name_kind` values supplied by dedicated-client owners
 
 In proc, the normal steady-state client name you should expect is `...:async`.
@@ -137,9 +188,28 @@ pool counts; a failure is not proof that the connection was returned.
 The shared helper is used by gateway config, processor config, application site
 catalog, platform-settings updates, the chat relay, and FAISS update watchers.
 
+**Socket transport lifecycle bursts**
+
+Data Bus socket leases have one local renewal task per transport, sleeping
+between ordinary `EVAL` calls. They hold no Redis connection during that sleep.
+Registration uses one `EVAL`; unregister reads a record with `GET` and then makes
+a value-checked release `EVAL`, sequentially. The disconnect handler joins lease
+cleanup before its defensive unregister, so this path borrows at most one
+ordinary connection at a time per socket. Session relay channels multiplex over
+a process-owned Pub/Sub transport. Socket.IO's Redis manager owns its own client.
+Simultaneous registration, renewal, disconnect and unrelated commands can still
+exceed the slots left by existing holders; pool-level waiting bounds that shared
+contention rather than treating each socket as an independent connection budget.
+
+Lease-task completion consumes unexpected failures. Disconnect cleanup failures
+log exception type and numeric pool counts, keeping session identifiers and
+exception payloads out of those failure diagnostics. Source owners are
+`apps/chat/ingress/socketio/live_lease.py` and `socketio/chat.py`.
+
 **Where implemented**
 - `kdcube_ai_app/infra/redis/client.py`
 - `kdcube_ai_app/infra/redis/factory.py`
+- `kdcube_ai_app/infra/redis/pool.py`
 - `kdcube_ai_app/infra/redis/pubsub.py`
 - `src/kdcube-ai-app/kdcube_ai_app/apps/chat/ingress/resolvers.py`
 - `src/kdcube-ai-app/kdcube_ai_app/apps/chat/ingress/web_app.py`
@@ -193,8 +263,8 @@ Pool sizing is controlled via `pools.<component>.*` in the effective gateway con
 
 - Redis and Postgres pools are **per process**. Total connections scale with worker count.
 - When you raise `service_capacity.<component>.processes_per_instance`, you also raise total Postgres and Redis connections.
-- Proc connection budgeting includes **one shared async Redis pool per worker** plus dedicated clients.
-- Ingress and metrics shared-pool budgeting includes **two async pools per worker**.
+- Proc connection budgeting includes **one general async pool plus the health reserve per worker**, plus dedicated clients.
+- Ingress shared-pool budgeting includes **two general async pools plus the health reserve per worker**; metrics retains its two general pools and adds a health client if its helpers use it.
 - If `pools.<component>.redis_max_connections` changes at runtime, existing workers keep the pool size they started with until restart.
 - For Redis max clients, ensure:
 
@@ -208,13 +278,13 @@ python -m kdcube_ai_app.infra.tools.gateway_config_dump
 For proc:
 
 ```
-shared_redis_capacity_proc = processes * redis_max_connections
+shared_redis_capacity_proc = processes * (redis_max_connections + redis_health_pool_max_connections)
 ```
 
 For ingress / metrics:
 
 ```
-shared_redis_capacity_ingress = processes * 2 * redis_max_connections
+shared_redis_capacity_ingress = processes * (2 * redis_max_connections + redis_health_pool_max_connections)
 ```
 
 Add all dedicated clients and other services, then compare the total with
@@ -246,7 +316,7 @@ database-connection count.
 
 Chat starts a lightweight Redis health monitor in-process:
 
-- Tracks `PING` health on the shared async client.
+- Tracks `PING` health on the reserved health client; local acquisition pressure preserves its prior health state.
 - Emits **up/down** events to registered listeners.
 - Useful for components that need to **resubscribe** (e.g., pubsub listeners).
 
