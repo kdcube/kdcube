@@ -206,6 +206,35 @@ async def test_handler_shutdown_fences_lazy_queue_during_lease_teardown(authorit
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure_point", ["queue", "leases"])
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_handler_can_restart_after_shutdown_cleanup_raises(failure_point, cancelled):
+    failure = asyncio.CancelledError() if cancelled else RuntimeError("cleanup failed")
+
+    async def close_queue():
+        if failure_point == "queue":
+            raise failure
+
+    async def stop_leases():
+        if failure_point == "leases":
+            raise failure
+
+    holder = SimpleNamespace(
+        sio=object(), _listener_started=True, _stopping=False,
+        _exact_delivery_stopped=False,
+        _exact_live_delivery=SimpleNamespace(close=close_queue),
+        _live_leases=SimpleNamespace(stop_all=stop_leases),
+    )
+    with pytest.raises(type(failure)) as caught:
+        await SocketIOChatHandler.stop(holder)
+    assert caught.value is failure
+    assert not holder._stopping
+    assert holder._exact_delivery_stopped and not holder._listener_started
+    await SocketIOChatHandler.start(holder)
+    assert holder._listener_started and not holder._exact_delivery_stopped
+
+
+@pytest.mark.asyncio
 async def test_gate_is_off_by_default_for_publisher_and_receiver(authority):
     wire, live, route, holder, message = await pending()
     wire.messages.clear()
