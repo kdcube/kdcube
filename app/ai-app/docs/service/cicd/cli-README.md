@@ -2491,5 +2491,5 @@ group. No exec into a container, and no secret is read. A refused AWS read exits
 | Code | Meaning |
 | --- | --- |
 | 0 | done; for `info --instance` and `provision`, the instance is ready and every attestation that can be checked is `MATCH` (an app `NOT_LOADED` is reported, not a failure) |
-| 1 | the receipt fails: not ready, any `MISMATCH`, `UNKNOWN` for the platform, a component or a loaded app, `PROBE_UNAVAILABLE` after its retry, or `NOT_PROBED` (an unchecked app is not attested) |
+| 1 | the receipt fails. For `info --instance` and `provision`: not ready, any `MISMATCH`, `UNKNOWN` for the platform, a component or a loaded app, `PROBE_UNAVAILABLE` after its retry, or `NOT_PROBED` (an unchecked app is not attested). For `info --remote`: not ready, any `MISMATCH`, or any `UNKNOWN` app unless `--allow-unattested-apps` is given |
 | 2 | refused or not done (invalid name, taken port, another runtime, changed inputs, an unfinished deprovision, `deprovision` without `--yes`, a failed step); the message says why. A refusal creates and removes nothing. A failed step names its command and output, and what it already changed stays recorded so that the same command can be run again |
