@@ -374,6 +374,10 @@ class SSEHub:
         """
         message = { event, data, target_sid?, session_id? }
         """
+        # Exact Socket.IO bindings belong to that transport's final admission.
+        # An SSE client's caller-chosen stream id is never that socket proof.
+        if "delivery_binding" in message:
+            return
         try:
             event = message.get("event")
             data = message.get("data") or {}

@@ -451,6 +451,8 @@ before emit. Other subscribed replicas ignore it. The holding replica uses
 `ignore_queue=True`, so Socket.IO's Redis manager does not redistribute the
 event. A sibling socket of the same principal or even the same runtime session
 receives no copy. The internal binding stays outside the browser envelope.
+The SSE relay excludes these guarded Socket.IO events, including when a
+caller's SSE stream id happens to match the socket id.
 
 `publish_exact()` accepts a private JSON payload of at most 64 KiB, copied before
 the first await. It uses transient Pub/Sub and keeps no payload in Data Bus

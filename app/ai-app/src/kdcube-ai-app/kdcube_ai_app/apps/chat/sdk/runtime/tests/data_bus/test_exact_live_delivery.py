@@ -316,3 +316,24 @@ async def test_ingress_message_binds_only_its_authenticated_session_and_registra
     message.actor["session_id"] = "another-session"
     with pytest.raises(DataBusExactRouteError, match="exact_ingress_binding_missing"):
         await registry.exact_route_for_message(message)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guard", [{"schema": "kdcube.data_bus.exact_route.v1"}, None])
+async def test_sse_stream_id_collision_cannot_receive_an_exact_socketio_event(guard):
+    from kdcube_ai_app.apps.chat.ingress.sse.chat import Client, SSEHub
+
+    hub = SSEHub(chat_comm=object(), instance_id="synthetic", process_id=1)
+    queue = asyncio.Queue()
+    client = Client(tenant=SCOPE["tenant"], project=SCOPE["project"], session_id="runtime-a",
+                    stream_id="socket-a", queue=queue)
+    hub._by_session[hub._client_key(client)] = [client]
+    message = {"delivery_binding": guard, "event": "chat_service", "session_id": "runtime-a",
+               "target_sid": "socket-a", "data": {"type": "example.answer", "data": {"answer": MARKER},
+                   "service": {"tenant": SCOPE["tenant"], "project": SCOPE["project"]}}}
+    await hub._on_relay(message)
+    assert queue.empty()
+    # The existing SSE addressed-event contract continues to work independently.
+    message.pop("delivery_binding")
+    await hub._on_relay(message)
+    assert MARKER in queue.get_nowait()
