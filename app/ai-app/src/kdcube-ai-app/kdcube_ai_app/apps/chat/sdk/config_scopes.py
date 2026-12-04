@@ -406,8 +406,8 @@ class ServiceConfig(BaseModel):
     DATA_BUS_TIMING: DataBusTimingConfig = Field(default_factory=DataBusTimingConfig)
     DATA_BUS_EXACT_DELIVERY_ENABLED: bool = False
     REDIS_POOL_WAIT_TIMEOUT_SEC: float = Field(default=5.0, gt=0, allow_inf_nan=False, strict=True)
-    REDIS_CONTROL_POOL_WAIT_TIMEOUT_SEC: float = Field(default=0.25, gt=0, allow_inf_nan=False, strict=True)
-    REDIS_CONTROL_POOL_MAX_CONNECTIONS: int = Field(default=2, ge=1, strict=True)
+    REDIS_HEALTH_POOL_WAIT_TIMEOUT_SEC: float = Field(default=0.25, gt=0, allow_inf_nan=False, strict=True)
+    REDIS_HEALTH_POOL_MAX_CONNECTIONS: int = Field(default=2, ge=1, strict=True)
     UVICORN_RELOAD: bool = False
     HEARTBEAT_INTERVAL: int = 5
     CB_RELAY_IDENTITY: str | None = None

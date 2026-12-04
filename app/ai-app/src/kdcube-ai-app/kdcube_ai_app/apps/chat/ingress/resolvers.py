@@ -371,6 +371,7 @@ def get_heartbeats_mgr_and_middleware(service_type: str = "chat",
                                       process_id: str = None,
                                       port: int = CHAT_APP_PORT,
                                       redis_client=None,
+                                      heartbeat_redis_client=None,
                                       metadata_provider=None):
     """Your existing middleware setup - can be kept for compatibility"""
     from kdcube_ai_app.infra.availability.health_and_heartbeat import (
@@ -386,8 +387,17 @@ def get_heartbeats_mgr_and_middleware(service_type: str = "chat",
         project=DEFAULT_PROJECT,
         redis=redis_client,
     )
+    heartbeat_middleware = middleware
+    if heartbeat_redis_client is not None:
+        heartbeat_middleware = MultiprocessDistributedMiddleware(
+            REDIS_URL,
+            instance_id=instance_id,
+            tenant=TENANT_ID,
+            project=DEFAULT_PROJECT,
+            redis=heartbeat_redis_client,
+        )
     heartbeat_manager = ProcessHeartbeatManager(
-        middleware=middleware,
+        middleware=heartbeat_middleware,
         service_type=service_type,
         service_name=service_name,
         process_id=process_id,

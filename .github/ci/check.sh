@@ -23,7 +23,7 @@ BACKEND_SUITES=(
   kdcube_ai_app/storage/tests
   kdcube_ai_app/infra/redis/tests/test_factory.py
   kdcube_ai_app/infra/redis/tests/test_pool.py
-  kdcube_ai_app/infra/redis/tests/test_control_pool.py
+  kdcube_ai_app/infra/redis/tests/test_health_pool.py
   kdcube_ai_app/infra/redis/tests/test_client_factory_integration.py
   kdcube_ai_app/infra/redis/tests/test_pubsub_close.py
   kdcube_ai_app/infra/redis/tests/test_observed_client.py

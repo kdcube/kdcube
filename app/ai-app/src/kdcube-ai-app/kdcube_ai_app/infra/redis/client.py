@@ -15,6 +15,7 @@ import time
 import contextlib
 from typing import Dict, Optional, Callable, Any, List
 from redis.asyncio import Redis as AsyncRedis
+from kdcube_ai_app.infra.redis.errors import RedisPoolAcquisitionTimeout
 
 from kdcube_ai_app.infra.redis.factory import (
     RedisClientFactory,
@@ -133,14 +134,14 @@ def get_async_redis_client(
     return factory.client(request)
 
 
-def get_control_redis_client(redis_url: str) -> AsyncRedis:
-    """Reserve a small process-owned pool for session and health operations."""
+def get_health_redis_client(redis_url: str) -> AsyncRedis:
+    """Reserve process-owned capacity for heartbeat and Redis monitoring."""
     factory = _get_client_factory()
     request = factory.request(
         redis_url, runtime=RedisClientRuntime.ASYNC, shared=True,
-        client_name_kind="control",
-        max_connections=int(_service_pool_setting("REDIS_CONTROL_POOL_MAX_CONNECTIONS", 2)),
-        pool_wait_timeout_sec=float(_service_pool_setting("REDIS_CONTROL_POOL_WAIT_TIMEOUT_SEC", 0.25)),
+        client_name_kind="health",
+        max_connections=int(_service_pool_setting("REDIS_HEALTH_POOL_MAX_CONNECTIONS", 2)),
+        pool_wait_timeout_sec=float(_service_pool_setting("REDIS_HEALTH_POOL_WAIT_TIMEOUT_SEC", 0.25)),
     )
     return factory.client(request)
 
@@ -171,7 +172,7 @@ class RedisConnectionMonitor:
         self.redis_url = redis_url
         self.interval_sec = float(interval_sec)
         self.timeout_sec = float(timeout_sec)
-        self._client = get_control_redis_client(redis_url)
+        self._client = get_health_redis_client(redis_url)
         self._listeners: List[Callable[[str, Optional[Exception]], Any]] = []
         self._task: Optional[asyncio.Task] = None
         self._stop_event = asyncio.Event()
@@ -207,35 +208,52 @@ class RedisConnectionMonitor:
 
     async def _loop(self) -> None:
         while not self._stop_event.is_set():
-            err: Optional[Exception] = None
-            ok = False
-            try:
-                await asyncio.wait_for(self._client.ping(), timeout=self.timeout_sec)
-                ok = True
-            except Exception as e:
-                err = e
-                ok = False
-
-            if self._healthy is None:
-                self._healthy = ok
-                self._last_change_ts = time.time()
-            elif self._healthy != ok:
-                self._healthy = ok
-                self._last_change_ts = time.time()
-                state = "up" if ok else "down"
-                if ok:
-                    logger.info("[RedisMonitor] Redis connection recovered")
-                else:
-                    logger.warning("[RedisMonitor] Redis connection lost: %s", err)
-                for cb in list(self._listeners):
-                    try:
-                        res = cb(state, err)
-                        if asyncio.iscoroutine(res):
-                            await res
-                    except Exception:
-                        logger.exception("[RedisMonitor] listener error")
-
+            await self._check_connection()
             await asyncio.sleep(self.interval_sec)
+
+    async def _check_connection(self) -> None:
+        acquired = False
+        err: Optional[Exception] = None
+
+        async def ping_owned_connection():
+            nonlocal acquired
+            async with self._client.client() as client:
+                acquired = True
+                await client.ping()
+
+        try:
+            await asyncio.wait_for(ping_owned_connection(), timeout=self.timeout_sec)
+            ok = True
+        except RedisPoolAcquisitionTimeout:
+            return  # Local pressure provides no new server-health evidence.
+        except asyncio.TimeoutError as error:
+            if not acquired:
+                return
+            err = error
+            ok = False
+        except Exception as error:
+            # A real network/connect failure remains reachability evidence.
+            err = error
+            ok = False
+
+        if self._healthy is None:
+            self._healthy = ok
+            self._last_change_ts = time.time()
+        elif self._healthy != ok:
+            self._healthy = ok
+            self._last_change_ts = time.time()
+            state = "up" if ok else "down"
+            if ok:
+                logger.info("[RedisMonitor] Redis connection recovered")
+            else:
+                logger.warning("[RedisMonitor] Redis probe failed error_type=%s", type(err).__name__)
+            for cb in list(self._listeners):
+                try:
+                    res = cb(state, err)
+                    if asyncio.iscoroutine(res):
+                        await res
+                except Exception:
+                    logger.exception("[RedisMonitor] listener error")
 
 
 def get_redis_monitor(redis_url: str) -> RedisConnectionMonitor:

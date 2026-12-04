@@ -1297,8 +1297,8 @@ class Settings(PLATFORM_CONFIG):
         redis_pool_policy = {
             name.upper(): value
             for name in (
-                "redis_pool_wait_timeout_sec", "redis_control_pool_wait_timeout_sec",
-                "redis_control_pool_max_connections",
+                "redis_pool_wait_timeout_sec", "redis_health_pool_wait_timeout_sec",
+                "redis_health_pool_max_connections",
             )
             if (value := _load_assembly_plain(f"{svc_p}.{name}")) is not None
         }

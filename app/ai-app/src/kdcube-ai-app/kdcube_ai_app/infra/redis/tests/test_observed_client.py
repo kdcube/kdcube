@@ -24,7 +24,7 @@ async def test_pool_exhaustion_logs_capacity_and_in_use_without_command_data(mon
     monkeypatch.setattr(pool, "ensure_connection", connected)
     held = await pool.get_connection()
     try:
-        with caplog.at_level(logging.ERROR, logger="kdcube_ai_app.infra.redis.observed_client"):
+        with caplog.at_level(logging.ERROR, logger="kdcube_ai_app.infra.redis.pool"):
             with pytest.raises(ConnectionError, match="No connection available"):
                 await client.set("private-key-sentinel", "private-value-sentinel")
         assert "pool_max=1 in_use=1 available=0 total=1" in caplog.text

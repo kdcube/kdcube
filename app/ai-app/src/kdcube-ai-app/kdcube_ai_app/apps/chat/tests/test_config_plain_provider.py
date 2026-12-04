@@ -764,29 +764,29 @@ def test_export_managed_env_includes_fargate_settings_from_assembly(monkeypatch,
 
 
 @pytest.mark.parametrize('configured', [True, False])
-def test_redis_pool_waits_and_control_reserve_are_descriptor_owned(monkeypatch, tmp_path, configured):
+def test_redis_pool_waits_and_health_reserve_are_descriptor_owned(monkeypatch, tmp_path, configured):
     assembly = tmp_path / 'assembly.yaml'
     policy = {
         'redis_pool_wait_timeout_sec': 1.5,
-        'redis_control_pool_wait_timeout_sec': 0.1,
-        'redis_control_pool_max_connections': 3,
+        'redis_health_pool_wait_timeout_sec': 0.1,
+        'redis_health_pool_max_connections': 3,
     } if configured else {}
     assembly.write_text(yaml.safe_dump({'platform': {'services': {'ingress': {'service': policy}}}}))
     monkeypatch.setenv('ASSEMBLY_YAML_DESCRIPTOR_PATH', str(assembly))
     monkeypatch.setenv('GATEWAY_COMPONENT', 'ingress')
     monkeypatch.setenv('REDIS_POOL_WAIT_TIMEOUT_SEC', '99')
-    monkeypatch.setenv('REDIS_CONTROL_POOL_WAIT_TIMEOUT_SEC', '99')
-    monkeypatch.setenv('REDIS_CONTROL_POOL_MAX_CONNECTIONS', '99')
+    monkeypatch.setenv('REDIS_HEALTH_POOL_WAIT_TIMEOUT_SEC', '99')
+    monkeypatch.setenv('REDIS_HEALTH_POOL_MAX_CONNECTIONS', '99')
     service = sdk_config.Settings().PLATFORM.SERVICE
     assert service.REDIS_POOL_WAIT_TIMEOUT_SEC == (1.5 if configured else 5.0)
-    assert service.REDIS_CONTROL_POOL_WAIT_TIMEOUT_SEC == (0.1 if configured else 0.25)
-    assert service.REDIS_CONTROL_POOL_MAX_CONNECTIONS == (3 if configured else 2)
+    assert service.REDIS_HEALTH_POOL_WAIT_TIMEOUT_SEC == (0.1 if configured else 0.25)
+    assert service.REDIS_HEALTH_POOL_MAX_CONNECTIONS == (3 if configured else 2)
 
 
 @pytest.mark.parametrize('field,value', [
     ('REDIS_POOL_WAIT_TIMEOUT_SEC', 0), ('REDIS_POOL_WAIT_TIMEOUT_SEC', float('inf')),
-    ('REDIS_CONTROL_POOL_WAIT_TIMEOUT_SEC', -1), ('REDIS_CONTROL_POOL_WAIT_TIMEOUT_SEC', float('nan')),
-    ('REDIS_CONTROL_POOL_MAX_CONNECTIONS', 0),
+    ('REDIS_HEALTH_POOL_WAIT_TIMEOUT_SEC', -1), ('REDIS_HEALTH_POOL_WAIT_TIMEOUT_SEC', float('nan')),
+    ('REDIS_HEALTH_POOL_MAX_CONNECTIONS', 0),
 ])
 def test_invalid_redis_pool_policy_is_rejected(field, value):
     from kdcube_ai_app.apps.chat.sdk.config_scopes import ServiceConfig
