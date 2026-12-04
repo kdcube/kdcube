@@ -5562,8 +5562,9 @@ def gather_configuration(
         id_token_cookie_name=id_token_cookie_name_val,
         assembly=assembly_data,
     )
-    # Existing containers or restored configuration can still name another
-    # mode's file as a bind source. Retain it; the env selects the active file.
+    # Keep other bind sources in place while removing their inactive credential.
+    from kdcube_cli.frontend_config import scrub_inactive_frontend_tokens
+    scrub_inactive_frontend_tokens(ctx.config_dir, compose_ui_config)
     routes_prefix = proxy_route_prefix or normalize_routes_prefix(_load_json_file(compose_ui_config).get("routesPrefix"))
     runtime_proxy_path = env_main.entries.get("NGINX_PROXY_RUNTIME_CONFIG_PATH", (None, None))[1]
     desired_runtime_path = str((ctx.config_dir / Path(defaults["nginx_proxy_config"]).name).resolve())

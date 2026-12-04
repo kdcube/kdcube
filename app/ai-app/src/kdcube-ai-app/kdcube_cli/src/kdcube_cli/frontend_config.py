@@ -24,6 +24,7 @@ __all__ = [
     "build_frontend_config",
     "build_frontend_config_from_assembly",
     "write_frontend_config_file",
+    "scrub_inactive_frontend_tokens",
 ]
 
 
@@ -414,3 +415,22 @@ def write_frontend_config_file(path: Union[Path, str], **kwargs: Any) -> dict[st
     )
     target.write_text(json.dumps(config, indent=2) + "\n")
     return config
+
+
+def scrub_inactive_frontend_tokens(config_dir: Path, active_path: Path) -> None:
+    """Remove only auth.token from retained mode files, preserving file identity."""
+    active = active_path.resolve()
+    for name in ("hardcoded", "cognito", "delegated"):
+        target = config_dir / f"frontend.config.{name}.json"
+        if not target.is_file() or target.resolve() == active:
+            continue
+        try:
+            config = json.loads(target.read_text())
+        except (ValueError, UnicodeError) as exc:
+            raise ValueError(f"Inactive frontend configuration is not valid JSON: {target}") from exc
+        if not isinstance(config, dict):
+            raise ValueError(f"Inactive frontend configuration must be a JSON object: {target}")
+        auth = config.get("auth")
+        if isinstance(auth, dict) and "token" in auth:
+            auth.pop("token")
+            target.write_text(json.dumps(config, indent=2) + "\n")

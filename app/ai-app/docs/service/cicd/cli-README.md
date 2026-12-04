@@ -924,12 +924,15 @@ fields not passed as flags. Without `--restart`, descriptors are updated and
 `kdcube refresh` (or a later `--restart`) applies them to the running stack.
 
 Each apply regenerates the selected `config/frontend.config.<mode>.json` in
-place and retains the other generated mode files. `simple` and `bundle` share
+place and retains the other generated mode files, removing `auth.token` from
+inactive files in place. All other inactive JSON properties remain intact;
+files already without a token are left unchanged. `simple` and `bundle` share
 `frontend.config.hardcoded.json`; Cognito and delegated auth have their own files.
 `PATH_TO_FRONTEND_CONFIG_JSON` selects the active bind source. Retaining the other
 files preserves paths that an existing container or restored configuration may
 still name. Returning to a method regenerates its file from the current
-descriptors; no config-directory restore is needed:
+descriptors, including the current `frontend.config.auth.token` for simple auth;
+no config-directory restore is needed:
 
 ```bash
 kdcube config apply --tenant <t> --project <p> \
