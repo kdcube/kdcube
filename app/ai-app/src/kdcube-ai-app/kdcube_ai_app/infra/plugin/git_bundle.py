@@ -861,7 +861,7 @@ async def ensure_git_bundle(
     """
     log = logger or AgentLogger("git.bundle")
     sparse = bool(sparse and git_subdir)
-    if depth is None and git_subdir:
+    if depth is None and sparse and git_subdir:
         depth = 1
     bundle_id = (bundle_id or "").strip() or _repo_name_from_url(git_url)
     normalized_git_url = await normalize_git_remote_url(git_url)
@@ -965,14 +965,21 @@ async def ensure_git_bundle(
                     )
 
                 if git_ref:
+                    # Keep a branch checkout attached for Git-store callers;
+                    # tags and bare commits use the explicitly fetched commit.
+                    checkout_target = "FETCH_HEAD" if fetched_requested_ref else git_ref
+                    if fetched_requested_ref:
+                        active_branch = await _current_branch_name_async(repo_root, env=env)
+                        if active_branch == git_ref:
+                            checkout_target = git_ref
                     log.log(f"[git.bundle] checkout {git_ref}", level="INFO")
                     try:
-                        await _run_git_async(["git", "-C", str(repo_root), "checkout", "--force", "FETCH_HEAD" if fetched_requested_ref else git_ref], logger=log, env=env)
+                        await _run_git_async(["git", "-C", str(repo_root), "checkout", "--force", checkout_target], logger=log, env=env)
                     except Exception:
                         if depth:
                             try:
                                 await _run_git_async(["git", "-C", str(repo_root), "fetch", "--unshallow"], logger=log, env=env)
-                                await _run_git_async(["git", "-C", str(repo_root), "checkout", "--force", "FETCH_HEAD" if fetched_requested_ref else git_ref], logger=log, env=env)
+                                await _run_git_async(["git", "-C", str(repo_root), "checkout", "--force", checkout_target], logger=log, env=env)
                             except Exception:
                                 raise
                         else:

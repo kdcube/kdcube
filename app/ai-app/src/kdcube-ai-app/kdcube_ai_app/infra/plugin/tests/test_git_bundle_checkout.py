@@ -90,6 +90,7 @@ class CheckoutTests(unittest.TestCase):
         self.clone(sparse=source_sparse("apps/wanted", False))
         self.assertTrue((self.dest / "apps/other/large.bin").is_file())
         self.assertTrue((self.dest / "README.md").is_file())
+        self.assertEqual(self.git("rev-list", "--count", "HEAD", cwd=self.dest), "2")
 
     def test_no_subdir_keeps_full_checkout_and_history(self):
         self.clone(subdir=None, sparse=source_sparse(None))

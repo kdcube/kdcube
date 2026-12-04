@@ -799,7 +799,8 @@ source policy. Each app keeps its existing lock identity; sparse checkouts use a
 cache directory that includes a digest of the selected subdirectory.
 
 An app that imports sibling paths can select a parent `subdir`, as below, or
-set `sparse: false` on its entry to materialize the complete repository checkout:
+set `sparse: false` on its entry to keep the complete repository checkout and
+ordinary history fetching:
 
 ```yaml
       subdir: "src/marketing_bundle"

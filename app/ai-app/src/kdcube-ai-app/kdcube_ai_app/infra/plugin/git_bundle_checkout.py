@@ -61,7 +61,7 @@ async def clone_checkout(*, git_url: str, dest: Path, git_subdir: str | None,
     """
     sparse = bool(sparse and git_subdir)
     bare_commit = bool(re.fullmatch(r"[0-9a-fA-F]{7,64}", git_ref or ""))
-    wanted_depth = depth if depth is not None else (1 if git_subdir and git_ref else None)
+    wanted_depth = depth if depth is not None else (1 if sparse and git_subdir and git_ref else None)
     base = ["git", "clone"]
     if wanted_depth and not bare_commit:
         base += ["--depth", str(wanted_depth)]
