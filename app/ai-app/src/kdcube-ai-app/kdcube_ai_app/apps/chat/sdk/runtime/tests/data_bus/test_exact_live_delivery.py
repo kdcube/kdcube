@@ -20,6 +20,7 @@ from kdcube_ai_app.apps.chat.sdk.runtime.data_bus import (
     DataBusLiveSessionRegistry,
 )
 from kdcube_ai_app.apps.chat.sdk.runtime.tests.data_bus.test_live_sessions import _Redis
+from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.exact_route_store import READ_EXACT_ROUTE
 from kdcube_ai_app.auth.bundle.session_store import BundleSessionValidationState
 from kdcube_ai_app.infra.orchestration.app.communicator import ServiceCommunicator
 
@@ -42,6 +43,23 @@ class Wire(_Redis):
 
     async def zscore(self, key, member):
         return self.sorted.get(key, {}).get(member)
+
+    async def eval(self, script, key_count, *args):
+        if script != READ_EXACT_ROUTE:
+            return await super().eval(script, key_count, *args)
+        socket_key, index, registration, member, now = args
+        raw = self.values.get(socket_key)
+        if not raw:
+            return ["exact_registration_mismatch"]
+        record = json.loads(raw)
+        if (record.get("registration_id") != registration
+                or record.get("lease_index_key") != index or record.get("lease_member") != member):
+            return ["exact_registration_mismatch"]
+        score = self.sorted.get(index, {}).get(member)
+        expiry = record.get("lease_expires_at", 0)
+        if score != expiry or not now < expiry <= record.get("expires_at", 0):
+            return ["exact_transport_lease_expired"]
+        return ["ok", raw]
 
     async def publish(self, channel, value):
         self.messages.append((channel, json.loads(value)))

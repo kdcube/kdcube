@@ -17,6 +17,7 @@ from typing import Any, Callable, Mapping
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.exact_route import (
     DataBusExactRoute, DataBusExactRouteError, require_current_credential_session,
 )
+from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.exact_route_store import read_exact_record
 
 from connection_hub.delegated_credentials.live_grant import (
     LiveGrantCardError,
@@ -523,7 +524,16 @@ class DataBusLiveSessionRegistry:
         session_id: str, socket_id: str, registration_id: str,
     ) -> DataBusExactRoute:
         try:
-            raw = await self.redis.get(self._socket_key(socket_id))
+            if not all(type(v) is str and v for v in (
+                    tenant, project, bundle_id, principal, session_id, socket_id, registration_id)):
+                raise DataBusExactRouteError("exact_registration_mismatch")
+            index = self._index_key(tenant=tenant, project=project,
+                                    bundle_id=bundle_id, principal=principal)
+            member = routing_member(session_id=session_id, socket_id=socket_id)
+            raw = await read_exact_record(
+                self.redis, socket_key=self._socket_key(socket_id), index_key=index,
+                registration_id=registration_id, member=member, now=int(time.time()),
+            )
             record = json.loads(raw) if raw else {}
             expected = dict(tenant=tenant, project=project, bundle_id=bundle_id,
                             principal=principal, session_id=session_id,
@@ -544,15 +554,10 @@ class DataBusLiveSessionRegistry:
                 expires_at=record.get("expires_at"),
                 lease_expires_at=record.get("lease_expires_at"),
             )
-            index = self._index_key(tenant=tenant, project=project,
-                                    bundle_id=bundle_id, principal=principal)
-            member = routing_member(session_id=session_id, socket_id=socket_id)
             if record.get("lease_index_key") != index or record.get("lease_member") != member:
                 raise DataBusExactRouteError("exact_registration_mismatch")
-            score = await self.redis.zscore(index, member)
             now = int(time.time())
-            if (score is None or float(score) != route.lease_expires_at
-                    or not now < route.lease_expires_at <= route.expires_at):
+            if not now < route.lease_expires_at <= route.expires_at:
                 raise DataBusExactRouteError("exact_transport_lease_expired")
             return route
         except DataBusExactRouteError:
