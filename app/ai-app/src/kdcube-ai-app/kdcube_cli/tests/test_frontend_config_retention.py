@@ -104,7 +104,12 @@ def runtime_factory(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("compose_mode", ["all-in-one", "custom-ui-managed-infra"])
-@pytest.mark.parametrize("modes", [("bundle", "cognito", "bundle"), ("simple", "delegated", "simple")])
+@pytest.mark.parametrize("modes", [
+    pytest.param(("bundle", "cognito", "bundle"), id="bundle-cognito-bundle"),
+    pytest.param(("simple", "delegated", "simple"), id="simple-delegated-simple"),
+    pytest.param(("delegated", "cognito", "delegated"), id="delegated-cognito-delegated"),
+    pytest.param(("bundle", "delegated", "bundle"), id="bundle-delegated-bundle"),
+])
 def test_config_apply_auth_round_trip_keeps_frontend_bind_sources(monkeypatch, runtime_factory, compose_mode, modes):
     workdir, config = runtime_factory(compose_mode)
     seen = {}
