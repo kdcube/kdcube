@@ -388,3 +388,36 @@ def test_resolve_bundle_warns_once_for_missing_local_path_bundle(monkeypatch, ca
     matches = [r for r in caplog.records if "local-path bundle" in r.message]
     assert len(matches) == 1
     assert "demo.local" in matches[0].message
+
+
+@pytest.mark.asyncio
+async def test_apply_git_resolution_logs_the_reuse_line_for_a_current_cache(monkeypatch, tmp_path, caplog):
+    """W51: a restart or scale-out that reuses the shared cache skips ensure_git_bundle, so the registry itself logs
+    the allow-listed reuse line (no path, nothing else from the marker)."""
+    monkeypatch.setenv("GATEWAY_COMPONENT", "proc")
+    monkeypatch.setattr(bundle_registry, "get_settings", lambda: SimpleNamespace(PLATFORM=SimpleNamespace(
+        APPLICATIONS=SimpleNamespace(GIT=SimpleNamespace(BUNDLE_GIT_RESOLUTION_ENABLED=True,
+                                                         BUNDLE_GIT_ATOMIC=True, BUNDLE_GIT_ALWAYS_PULL=False)))))
+    bundle_root = tmp_path / "repo" / "apps" / "board"
+    bundle_root.mkdir(parents=True)
+
+    async def _current(**kwargs):
+        return SimpleNamespace(current=True, reason="current", paths=SimpleNamespace(bundle_root=bundle_root),
+                               marker={"commit": "b88847b028da0e69a742f9009a7879bf96d9de0f", "token": "x"})
+
+    async def _ensure(**kwargs):
+        raise AssertionError("a current cache must not be materialized again")
+
+    monkeypatch.setattr(git_bundle, "git_bundle_cache_status", _current)
+    monkeypatch.setattr(git_bundle, "ensure_git_bundle", _ensure)
+    monkeypatch.setattr(git_bundle, "resolve_managed_bundles_root", lambda: tmp_path)
+    caplog.set_level("INFO")
+
+    await bundle_registry._apply_git_resolution(
+        {"board@1-0": {"id": "board@1-0", "repo": "https://example.invalid/apps.git", "ref": "2026.12.04.0302",
+                       "subdir": "apps/board", "path": str(bundle_root), "module": "entrypoint"}},
+        source="test")
+
+    reused = [r.getMessage() for r in caplog.records if "cache marker reused" in r.getMessage()]
+    assert reused == ["[git.bundle] cache marker reused bundle=board@1-0 ref=2026.12.04.0302 subdir=apps/board "
+                      "commit=b88847b028da0e69a742f9009a7879bf96d9de0f cache=reused"]

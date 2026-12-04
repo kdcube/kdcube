@@ -51,6 +51,7 @@ from kdcube_ai_app.infra.plugin.git_bundle import (
     GitBundleCooldown,
     compute_git_bundle_paths,
     git_bundle_cache_status,
+    cache_reused_line,
     resolve_managed_bundles_root,
 )
 from kdcube_ai_app.storage.storage import create_storage_backend
@@ -332,6 +333,8 @@ async def prefetch_git_bundles(registry: Optional[Any] = None) -> dict[str, str]
                         entry.get("subdir") or "",
                         path_val,
                     )
+                    logger.info("%s", cache_reused_line(bundle_id=bid, git_ref=entry.get("ref"),
+                                                        git_subdir=entry.get("subdir"), marker=getattr(cache_status, "marker", None)))
                     continue
             except Exception:
                 logger.exception("[Bundles] Git prefetch cache validation failed: id=%s path=%s", bid, path_val)

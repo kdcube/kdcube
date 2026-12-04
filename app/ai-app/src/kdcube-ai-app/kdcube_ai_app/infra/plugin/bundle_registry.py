@@ -187,6 +187,7 @@ async def _apply_git_resolution(reg: Dict[str, Dict[str, Any]], source: str = "u
             resolve_managed_bundles_root,
             cleanup_git_bundle_versions_async,
             git_bundle_cache_status,
+            cache_reused_line,
         )
         from kdcube_ai_app.infra.plugin.bundle_refs import get_local_active_paths
     except Exception:
@@ -244,6 +245,8 @@ async def _apply_git_resolution(reg: Dict[str, Dict[str, Any]], source: str = "u
                         entry.get("path"),
                         source,
                     )
+                    logger.info("%s", cache_reused_line(bundle_id=bid, git_ref=entry.get("ref"),
+                                                        git_subdir=entry.get("subdir"), marker=getattr(cache_status, "marker", None)))
                     skipped += 1
                     continue
                 logger.warning(
