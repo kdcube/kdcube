@@ -151,6 +151,8 @@ class SocketIOChatHandler:
             orchestrator_identity=get_settings().PLATFORM.SERVICE.CB_RELAY_IDENTITY,
         )
         self._listener_started = False
+        self._exact_delivery_stopped = False
+        self._stopping = False
 
         self.sio = self._create_socketio_server()
         self._setup_event_handlers()
@@ -224,6 +226,9 @@ class SocketIOChatHandler:
         { event, data, target_sid?, session_id? }
         """
         if "delivery_binding" in message:
+            if getattr(self, "_exact_delivery_stopped", False):
+                logger.debug("[socketio.relay] exact_delivery_stopped")
+                return
             from kdcube_ai_app.apps.chat.ingress.socketio.exact_delivery import ExactLiveDeliveryQueue
 
             queue = getattr(self, "_exact_live_delivery", None)
@@ -268,10 +273,11 @@ class SocketIOChatHandler:
         Initialize WS relay. We no longer subscribe to a global channel here.
         Subscriptions are done lazily per-session in _ensure_session_subscription.
         """
-        if self._listener_started or not self.sio:
+        if self._listener_started or getattr(self, "_stopping", False) or not self.sio:
             return
 
         # Nothing to subscribe yet; just mark initialized.
+        self._exact_delivery_stopped = False
         self._listener_started = True
         logger.info("Socket.IO chat handler initialized (dynamic session subscriptions enabled).")
 
@@ -280,6 +286,10 @@ class SocketIOChatHandler:
         WS shutdown hook. We don't stop the shared Redis listener here, because
         SSE may still be using it. Global stop is handled by SSEHub.stop() / app shutdown.
         """
+        # Fence lazy queue creation before the first await and throughout lease
+        # teardown. A concurrent start must not reopen admission during stop.
+        self._stopping = True
+        self._exact_delivery_stopped = True
         self._listener_started = False
         exact = getattr(self, "_exact_live_delivery", None)
         if exact is not None:
@@ -287,6 +297,7 @@ class SocketIOChatHandler:
             self._exact_live_delivery = None
         if getattr(self, "_live_leases", None) is not None:
             await self._live_leases.stop_all()
+        self._stopping = False
         logger.info("Socket.IO chat handler stopped")
 
     # ---------- CONNECT with GATING (restored) ----------

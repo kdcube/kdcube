@@ -9,7 +9,6 @@ coordinates, then validate it again on the socket-holding ingress replica.
 
 from __future__ import annotations
 
-import os
 import time
 from dataclasses import asdict, dataclass
 from typing import Any, Mapping
@@ -18,8 +17,11 @@ EXACT_ROUTE_SCHEMA = "kdcube.data_bus.exact_route.v1"
 
 
 def exact_delivery_enabled() -> bool:
-    """Explicit rollout gate, enabled only after every ingress is upgraded."""
-    return os.getenv("KDCUBE_DATA_BUS_EXACT_DELIVERY_ENABLED", "").strip().lower() == "true"
+    """Resolved service rollout gate; enable only after every ingress is upgraded."""
+    # Keep config imports lazy: settings construction also loads SDK modules.
+    from kdcube_ai_app.apps.chat.sdk.config import get_settings
+
+    return get_settings().PLATFORM.SERVICE.DATA_BUS_EXACT_DELIVERY_ENABLED is True
 
 
 class DataBusExactRouteError(RuntimeError):

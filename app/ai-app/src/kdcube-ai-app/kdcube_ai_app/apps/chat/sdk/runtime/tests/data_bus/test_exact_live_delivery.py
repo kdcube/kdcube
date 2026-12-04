@@ -25,6 +25,7 @@ from kdcube_ai_app.auth.bundle.session_store import BundleSessionValidationState
 from kdcube_ai_app.infra.orchestration.app.communicator import ServiceCommunicator
 
 import kdcube_ai_app.auth.session_authority_runtime as session_runtime
+import kdcube_ai_app.apps.chat.sdk.config as sdk_config
 import kdcube_ai_app.apps.chat.sdk.runtime.data_bus.live_sessions as live_sessions
 
 SCOPE = dict(tenant="tenant-a", project="project-a", bundle_id="example@1-0",
@@ -68,7 +69,9 @@ class Wire(_Redis):
 
 @pytest.fixture
 def authority(monkeypatch):
-    monkeypatch.setenv("KDCUBE_DATA_BUS_EXACT_DELIVERY_ENABLED", "true")
+    settings = sdk_config.get_settings().model_copy(deep=True)
+    settings.PLATFORM.SERVICE.DATA_BUS_EXACT_DELIVERY_ENABLED = True
+    monkeypatch.setattr(sdk_config, "get_settings", lambda: settings)
     clock = [1000]
     monkeypatch.setattr(live_sessions.time, "time", lambda: clock[0])
     state = BundleSessionValidationState(
@@ -79,7 +82,7 @@ def authority(monkeypatch):
         user_state="active", user_disabled=False, version=1,
     )
     control = SimpleNamespace(state=state, card=True, before_read=None, clock=clock,
-                              monkeypatch=monkeypatch)
+                              monkeypatch=monkeypatch, settings=settings)
 
     async def read(session_id):
         assert session_id == "bsn-original"

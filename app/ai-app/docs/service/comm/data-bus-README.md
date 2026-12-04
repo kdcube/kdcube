@@ -413,8 +413,14 @@ live response to one enrolled resident. The application still authorizes the
 request, enrollment and payload separately.
 
 Exact sending and final delivery are off by default. After every ingress and
-processor replica carries this implementation, set
-`KDCUBE_DATA_BUS_EXACT_DELIVERY_ENABLED=true` on those replicas to enable it.
+processor replica carries this implementation, enable the service descriptor
+keys `platform.services.ingress.service.data_bus_exact_delivery_enabled` and
+`platform.services.proc.service.data_bus_exact_delivery_enabled` on those replicas.
+The SDK reads `Settings.PLATFORM.SERVICE.DATA_BUS_EXACT_DELIVERY_ENABLED`, using
+the normal descriptor > environment > default resolver. The default is `false`;
+`KDCUBE_DATA_BUS_EXACT_DELIVERY_ENABLED` is the environment fallback when the
+descriptor key is absent. Apply changes through the normal settings reload or
+service restart; changing the raw environment does not invalidate cached settings.
 Keep it off throughout a mixed-version rollout; older relay implementations
 cannot enforce the guard. Disabling it refuses new exact sends and pending
 final checks. Guarded envelopes never fall back to ordinary transport fanout.

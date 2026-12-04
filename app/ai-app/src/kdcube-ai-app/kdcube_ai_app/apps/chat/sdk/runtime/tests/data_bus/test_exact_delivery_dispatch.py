@@ -10,6 +10,7 @@ import pytest
 from kdcube_ai_app.apps.chat.ingress.socketio.chat import SocketIOChatHandler
 from kdcube_ai_app.apps.chat.ingress.socketio.exact_delivery import ExactLiveDeliveryQueue
 from kdcube_ai_app.apps.chat.sdk.integrations.telegram.stream import TelegramActivityStreamer
+from kdcube_ai_app.apps.chat.sdk.config_scopes import ServiceConfig
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus import DataBusExactRouteError, DataBusLiveSessionRegistry
 from kdcube_ai_app.apps.chat.sdk.runtime.tests.data_bus.test_exact_live_delivery import (
     MARKER, SCOPE, Wire, authority, publisher, register, replica,
@@ -160,10 +161,56 @@ async def test_shutdown_discards_queued_payloads_and_releases_all_capacity(autho
 
 
 @pytest.mark.asyncio
-async def test_gate_is_off_by_default_for_publisher_and_receiver(authority, monkeypatch):
+@pytest.mark.parametrize("had_queue", [False, True])
+async def test_handler_shutdown_fences_lazy_queue_during_lease_teardown(authority, had_queue):
+    wire, live, route, holder, message = await pending()
+    entered, release = asyncio.Event(), asyncio.Event()
+    holder._listener_started = True
+    holder._exact_delivery_stopped = False
+    holder._stopping = False
+    if had_queue:
+        holder._exact_live_delivery = ExactLiveDeliveryQueue(holder)
+
+    async def stop_leases():
+        # stop_all removes registrations one at a time; the last registration
+        # remains authoritative while this await is suspended.
+        entered.set()
+        await release.wait()
+        await DataBusLiveSessionRegistry(wire).unregister(
+            socket_id=live.socket_id, registration_id=live.registration_id)
+        holder._sid_to_session_id.clear()
+        holder._sid_to_tenant_project.clear()
+
+    holder._live_leases.stop_all = stop_leases
+    task = asyncio.create_task(SocketIOChatHandler.stop(holder))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        await SocketIOChatHandler.start(holder)
+        assert not holder._listener_started, "start must not reopen an active shutdown"
+        await SocketIOChatHandler._on_pubsub_message(holder, message)
+        assert getattr(holder, "_exact_live_delivery", None) is None
+        assert not holder.sent
+        release.set()
+        await asyncio.wait_for(task, 1)
+        await SocketIOChatHandler._on_pubsub_message(holder, message)
+        assert getattr(holder, "_exact_live_delivery", None) is None
+        assert holder._exact_delivery_stopped and not holder.sent
+        await SocketIOChatHandler.start(holder)
+        assert holder._listener_started and not holder._exact_delivery_stopped
+    finally:
+        release.set()
+        await task
+        queue = getattr(holder, "_exact_live_delivery", None)
+        if queue is not None:
+            await queue.close()
+
+
+@pytest.mark.asyncio
+async def test_gate_is_off_by_default_for_publisher_and_receiver(authority):
     wire, live, route, holder, message = await pending()
     wire.messages.clear()
-    monkeypatch.delenv("KDCUBE_DATA_BUS_EXACT_DELIVERY_ENABLED")
+    authority.settings.PLATFORM.SERVICE = ServiceConfig()
+    assert authority.settings.PLATFORM.SERVICE.DATA_BUS_EXACT_DELIVERY_ENABLED is False
     with pytest.raises(DataBusExactRouteError, match="^exact_delivery_disabled$"):
         await publisher(wire).publish_exact(route=route, event_type="example.answer", data={"answer": MARKER})
     queue = ExactLiveDeliveryQueue(holder)
@@ -173,12 +220,12 @@ async def test_gate_is_off_by_default_for_publisher_and_receiver(authority, monk
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("side", ["publisher", "receiver"])
-async def test_disabling_at_authority_await_fences_delivery(authority, monkeypatch, side):
+async def test_disabling_at_authority_await_fences_delivery(authority, side):
     wire, live, route, holder, message = await pending()
     wire.messages.clear()
 
     async def disable():
-        monkeypatch.setenv("KDCUBE_DATA_BUS_EXACT_DELIVERY_ENABLED", "false")
+        authority.settings.PLATFORM.SERVICE.DATA_BUS_EXACT_DELIVERY_ENABLED = False
 
     authority.before_read = disable
     if side == "publisher":
