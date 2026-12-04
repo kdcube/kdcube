@@ -85,6 +85,15 @@ def _is_expired(tokens: dict[str, Any], *, skew: int = _REFRESH_SKEW_SECONDS) ->
     return expires_at <= int(time.time()) + int(skew)
 
 
+def _epoch(payload: Mapping[str, Any]) -> int | None:
+    """The conversation's deletion epoch the runtime names, or None when it names none."""
+    value = payload.get("conversation_epoch")
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
 @named_service_provider(
     provider_id="connections",
     bundle_id=BUNDLE_ID,
@@ -102,6 +111,8 @@ def _is_expired(tokens: dict[str, Any], *, skew: int = _REFRESH_SKEW_SECONDS) ->
         },
     },
 )
+
+
 class ConnectionHubProvider(ConnectionsProviderBase):
     def __init__(
         self,
@@ -281,8 +292,14 @@ class ConnectionHubProvider(ConnectionsProviderBase):
         operation: str,
         access_id: str = "",
         delegate_identity: str = "",
+        conversation_id: str = "",
+        turn_id: str = "",
     ) -> dict[str, Any]:
         """Resolve one named-service invocation against current card/catalog state.
+
+        A call in a conversation passes its ``conversation_id`` and
+        ``turn_id`` through; the Hub verifies them in KDCube's conversation
+        registry and narrows the Card to that conversation.
 
         The namespace maps to its configured named-services resource. An exact
         ``access_id`` selects bearer authority; otherwise ``client_id`` selects
@@ -309,11 +326,99 @@ class ConnectionHubProvider(ConnectionsProviderBase):
                 operation=operation,
                 access_id=access_id,
                 delegate_identity=delegate_identity,
+                conversation_id=conversation_id,
+                turn_id=turn_id,
             )
         except CatalogUnavailable as exc:
             # Unknown current authority is unavailability, and the caller must
             # be able to tell it from "nothing to gate".
             return {"unavailable": exc.reason or "catalog_unavailable"}
+
+    async def conversation_slice_call(
+        self,
+        ctx: NamedServiceContext,
+        *,
+        kind: str,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """A conversation-slice request of the calling application, for its signed-in user.
+
+        The application named in the request must be the platform-bound
+        calling app; the user is the host's binding, never an application
+        holder. The runtime supplies no selection of authority except the
+        picker's own conversation choice.
+        """
+        source_bundle_id = str(dict(ctx.metadata or {}).get(SOURCE_BUNDLE_ID_METADATA) or "").strip()
+        application = str(payload.get("application") or "").strip()
+        if not source_bundle_id or source_bundle_id != application:
+            return {"ok": False, "error": "agent_capability_source_mismatch", "status": 403}
+        user_id = self._user_id(ctx)
+        if not user_id or user_id.startswith("application-authority:"):
+            return {"ok": False, "error": "delegated_access_requires_authenticated_user", "status": 401}
+        service = await self._automation_access() if self._automation_access_factory is not None else None
+        if service is None:
+            return {"ok": False, "error": "agent_capability_service_unavailable", "status": 503}
+        user = {"user_id": user_id}
+        if kind == "turn":
+            return await service.begin_agent_turn(
+                user, application=application, agent_id=str(payload["agent_id"]),
+                conversation_id=str(payload["conversation_id"]), turn_id=str(payload["turn_id"]),
+                turn_token=str(payload.get("turn_token") or ""),
+                mode=str(payload.get("mode") or "renew"),
+                conversation_epoch=_epoch(payload))
+        if kind == "conversation":
+            selection = payload.get("selection")
+            capabilities = payload.get("selected_capabilities")
+            if not isinstance(selection, Mapping) and not isinstance(capabilities, Mapping):
+                return {"ok": False, "error": "connections_agent_capability_args_required", "status": 400}
+            expected = payload.get("expected_slice_revision")
+            return await service.update_conversation_selection(
+                user, application=application, agent_id=str(payload["agent_id"]),
+                conversation_id=str(payload["conversation_id"]),
+                selection=dict(selection) if isinstance(selection, Mapping) else None,
+                # KDCube's capability selection; the Hub converts it within the shared Control.
+                selected_capabilities=dict(capabilities) if isinstance(capabilities, Mapping) else None,
+                expected_slice_revision=int(expected) if expected is not None else None,
+                conversation_epoch=_epoch(payload))
+        return {"ok": False, "error": "conversation_slice_kind_invalid", "status": 400}
+
+    async def publish_agent_capabilities(
+        self,
+        ctx: NamedServiceContext,
+        *,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """The calling application's deployment publishes one agent's shared Control.
+
+        The platform binds the calling app (``source_bundle_id``); it must be
+        the descriptor's own application. No user is involved: the Control is
+        the application's, for every user of the agent.
+        """
+        application = str(payload.get("application") or "").strip()
+        source_bundle_id = str(
+            dict(ctx.metadata or {}).get(SOURCE_BUNDLE_ID_METADATA) or ""
+        ).strip()
+        if not source_bundle_id or source_bundle_id != application:
+            return {
+                "ok": False,
+                "error": "agent_capability_source_mismatch",
+                "message": "The descriptor application must match the platform-bound source bundle.",
+                "status": 403,
+            }
+        if self._automation_access_factory is None:
+            return {"ok": False, "error": "agent_capability_service_unavailable", "status": 503}
+        service = await self._automation_access()
+        if service is None:
+            return {"ok": False, "error": "agent_capability_service_unavailable", "status": 503}
+        accepted_keys = (
+            "application", "agent_id", "descriptor_revision", "descriptor_payload", "capability_authority",
+            "capability_metadata", "capability_catalog", "selected_capabilities", "conversation_target_resources",
+            "resource_grants", "resource_operations", "named_service_operations", "properties", "issuer_label",
+            "manage_url",
+        )
+        descriptor = {key: payload[key] for key in accepted_keys if key in payload}
+        result = await service.publish_agent_descriptor_control({"bundle_id": source_bundle_id}, **descriptor)
+        return dict(result or {})
 
     async def sync_agent_capabilities(
         self,
@@ -336,7 +441,8 @@ class ConnectionHubProvider(ConnectionsProviderBase):
                 "status": 403,
             }
         user_id = self._user_id(ctx)
-        if not user_id:
+        if not user_id or user_id.startswith("application-authority:"):
+            # An application's synthetic holder is never a person.
             return {
                 "ok": False,
                 "error": "delegated_access_requires_authenticated_user",

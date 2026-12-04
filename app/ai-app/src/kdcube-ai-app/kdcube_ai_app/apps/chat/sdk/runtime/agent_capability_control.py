@@ -23,8 +23,6 @@ from connection_hub.delegated_credentials.application_resources import (
 
 
 DESCRIPTOR_PAYLOAD_SCHEMA = "kdcube.agent_capability_descriptor.v1"
-CONTROL_OVERRIDE_SCHEMA = "kdcube.agent_capability_control_override.v1"
-CONTROL_OVERRIDES_PROPERTY = "agent_capability_control_overrides"
 
 TOOL_GROUPS = "tool_groups"
 TOOLS = "tools"
@@ -104,101 +102,6 @@ def _strings(value: Any) -> list[str]:
     if not isinstance(value, (list, tuple, set, frozenset)):
         return []
     return [str(item).strip() for item in value if str(item or "").strip()]
-
-
-def _authority_map(value: Any, *, field: str) -> dict[str, list[str]]:
-    if value is None:
-        return {}
-    if not isinstance(value, Mapping):
-        raise ValueError(f"agent_control_override_{field}_invalid")
-    result: dict[str, list[str]] = {}
-    for resource, raw_values in value.items():
-        key = _text(resource)
-        values = _strings(raw_values)
-        if not key or (raw_values is not None and not isinstance(
-            raw_values, (str, list, tuple, set, frozenset)
-        )):
-            raise ValueError(f"agent_control_override_{field}_invalid")
-        result[key] = sorted(set(values))
-    return result
-
-
-def _named_authority(value: Any) -> dict[str, dict[str, list[str]]] | str:
-    if value == "*":
-        return "*"
-    if value is None:
-        return {}
-    if not isinstance(value, Mapping):
-        raise ValueError("agent_control_override_named_services_invalid")
-    result: dict[str, dict[str, list[str]]] = {}
-    for resource, raw_namespaces in value.items():
-        if not _text(resource) or not isinstance(raw_namespaces, Mapping):
-            raise ValueError("agent_control_override_named_services_invalid")
-        result[_text(resource)] = {}
-        for namespace, raw_operations in raw_namespaces.items():
-            if not _text(namespace) or not isinstance(
-                raw_operations, (str, list, tuple, set, frozenset)
-            ):
-                raise ValueError("agent_control_override_named_services_invalid")
-            result[_text(resource)][_text(namespace)] = sorted(
-                set(_strings(raw_operations))
-            )
-    return result
-
-
-def _agent_control_override(
-    bundle_props: Mapping[str, Any] | None,
-    *,
-    agent_id: str,
-    resource: str,
-    authority: AgentCapabilityPolicy,
-) -> dict[str, Any] | None:
-    overrides = (bundle_props or {}).get(CONTROL_OVERRIDES_PROPERTY)
-    if not isinstance(overrides, Mapping) or agent_id not in overrides:
-        return None
-    rows = overrides.get(agent_id)
-    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], Mapping):
-        raise ValueError("agent_control_override_invalid")
-    raw = rows[0]
-    if raw.get("schema") != CONTROL_OVERRIDE_SCHEMA:
-        raise ValueError("agent_control_override_schema_mismatch")
-
-    raw_defaults = raw.get("capability_defaults")
-    defaults = (
-        AgentCapabilityPolicy.from_property(raw_defaults).intersection(authority)
-        if raw_defaults is not None
-        else AgentCapabilityPolicy.empty(resource)
-    )
-    if defaults.resource != resource:
-        raise ValueError("agent_control_override_resource_mismatch")
-
-    properties = raw.get("properties")
-    if properties is not None and not isinstance(properties, Mapping):
-        raise ValueError("agent_control_override_properties_invalid")
-    safe_properties = {
-        name: copy.deepcopy(value)
-        for name, value in dict(properties or {}).items()
-        if name in {"kdcube.application_operations", "kdcube.conversation_targets"}
-    }
-    allowed_targets = set(authority.capabilities.get(CONVERSATION_TARGETS, ()))
-    if "kdcube.conversation_targets" in safe_properties:
-        safe_properties["kdcube.conversation_targets"] = sorted(
-            set(_strings(safe_properties["kdcube.conversation_targets"]))
-            & allowed_targets
-        )
-    return {
-        "capability_defaults": defaults.to_property(),
-        "resource_grants": _authority_map(
-            raw.get("resource_grants"), field="resource_grants"
-        ),
-        "resource_operations": _authority_map(
-            raw.get("resource_operations"), field="resource_operations"
-        ),
-        "named_service_operations": _named_authority(
-            raw.get("named_service_operations")
-        ),
-        "properties": safe_properties,
-    }
 
 
 def _member(parent: str, child: str) -> str:
@@ -916,25 +819,14 @@ def descriptor_capability_payload(
     )
     resource_operations: dict[str, list[str]] = {}
     standard_authority = _descriptor_standard_authority(catalog)
-    authority_policy = AgentCapabilityPolicy.from_property(authority)
-    override = _agent_control_override(
-        bundle_props,
-        agent_id=agent_id,
-        resource=resource,
-        authority=authority_policy,
-    )
+    # The descriptor is the ceiling and the first-Card seed, nothing more. An
+    # administrator's narrowing lives only in the Control Card Connection Hub
+    # stores; bundle props carry no Control override.
     capability_defaults = selected_capabilities_from_disabled(
         authority=authority,
         catalog=catalog,
         disabled={},
     )
-    control_properties: dict[str, Any] = {}
-    if override is not None:
-        resource_grants = override["resource_grants"]
-        resource_operations = override["resource_operations"]
-        named_service_operations = override["named_service_operations"]
-        capability_defaults = override["capability_defaults"]
-        control_properties = override["properties"]
     descriptor = {
         "schema": DESCRIPTOR_PAYLOAD_SCHEMA,
         "resource": resource,
@@ -946,9 +838,7 @@ def descriptor_capability_payload(
         "resource_operations": resource_operations,
         "named_service_operations": named_service_operations,
         "standard_authority": standard_authority,
-        "standard_authority_overridden": override is not None,
         "capability_defaults": capability_defaults,
-        "properties": control_properties,
     }
     encoded = json.dumps(
         descriptor,
@@ -978,11 +868,6 @@ def descriptor_capability_payload(
         "issuer_label": f"{application} / {agent_id}",
     }
     result["capability_defaults"] = capability_defaults
-    if control_properties:
-        result["properties"] = control_properties
-        targets = control_properties.get("kdcube.conversation_targets")
-        if isinstance(targets, list):
-            result["conversation_target_resources"] = list(targets)
     return result
 
 
@@ -1069,6 +954,16 @@ def selected_capabilities_from_disabled(
         and ApplicationResource.parse(target).application not in denied_targets
     }
 
+    # A conversation may turn a delegated resource family
+    # (the user's own MCP connectors) off; the deny map names it by id.
+    denied_families = set(_strings(disabled.get("delegated_resource_families")))
+    if denied_families:
+        selected[RESOURCE_FAMILIES] = {
+            family
+            for family in selected.get(RESOURCE_FAMILIES, set())
+            if family not in denied_families
+        }
+
     subagents = catalog.get("subagents")
     default_on = not isinstance(subagents, Mapping) or subagents.get("default_on") is not False
     explicitly_disabled = disabled.get("subagents") if "subagents" in disabled else None
@@ -1142,11 +1037,20 @@ def disabled_from_projection(
             for entry in _realm_operation_entries(raw)
             if _text(entry.get("name"))
         )
+        selected_operations = selected.get(NAMED_SERVICE_OPERATIONS, set())
+        # The bare `object.action` is the action call itself. A Card that
+        # selects exact actions never holds it, so it stays callable while the
+        # namespace selects any `object.action.<name>`; the actions it does not
+        # select stay denied by name.
+        action_selected = any(
+            str(key).startswith(_member(namespace, "object.action."))
+            for key in selected_operations
+        )
         denied = sorted(
             operation
             for operation in operations
-            if _member(namespace, operation)
-            not in selected.get(NAMED_SERVICE_OPERATIONS, set())
+            if _member(namespace, operation) not in selected_operations
+            and not (operation == "object.action" and action_selected)
         )
         if denied:
             denied_namespaces[namespace] = denied
@@ -1429,92 +1333,366 @@ async def _sync_agent_capability_projection(
         application=application,
         agent_id=agent_id,
     )
-    descriptor_default = selected_capabilities is None
-    override_active = bool(
-        payload.get("descriptor_payload", {}).get(
-            "standard_authority_overridden"
-        )
-    )
     if selected_capabilities is None:
-        selected_capabilities = (
-            copy.deepcopy(payload["capability_defaults"])
-            if override_active
-            else
-            selected_capabilities_from_disabled(
-                authority=payload["capability_authority"],
-                catalog=catalog,
-                disabled=initial_disabled or {},
-            )
+        selected_capabilities = selected_capabilities_from_disabled(
+            authority=payload["capability_authority"],
+            catalog=catalog,
+            disabled=initial_disabled or {},
         )
-    if selected_capabilities is not None:
-        payload["selected_capabilities"] = copy.deepcopy(dict(selected_capabilities))
-        if override_active and descriptor_default:
-            payload["selected_resource_grants"] = copy.deepcopy(
-                payload.get("resource_grants") or {}
-            )
-            payload["selected_resource_operations"] = copy.deepcopy(
-                payload.get("resource_operations") or {}
-            )
-            payload["selected_named_service_operations"] = copy.deepcopy(
-                payload.get("named_service_operations") or {}
-            )
-        elif not override_active:
-            (
-                selected_resource_grants,
-                selected_named_service_operations,
-            ) = _selected_named_service_authority(
-                getattr(entrypoint, "bundle_props", None),
-                catalog,
-                selected_capabilities,
-            )
-            payload["selected_resource_grants"] = selected_resource_grants
-            payload["selected_named_service_operations"] = (
-                selected_named_service_operations
-            )
+    payload["selected_capabilities"] = copy.deepcopy(dict(selected_capabilities))
+    (
+        selected_resource_grants,
+        selected_named_service_operations,
+    ) = _selected_named_service_authority(
+        getattr(entrypoint, "bundle_props", None),
+        catalog,
+        selected_capabilities,
+    )
+    payload["selected_resource_grants"] = selected_resource_grants
+    payload["selected_named_service_operations"] = selected_named_service_operations
     if replace_selection:
         payload["replace_selection"] = True
 
-    from connection_hub.contract import AGENT_CAPABILITY_SYNC, NAMESPACE
-    from kdcube_ai_app.apps.chat.sdk.infra.bundle_operations import (
-        call_bundle_named_service,
-    )
-    from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.connection_edges import (
-        connection_hub_bundle_id_from_entrypoint,
-    )
-    from kdcube_ai_app.apps.chat.sdk.solutions.named_services_providers.types import (
-        NamedServiceResponse,
-    )
-
-    try:
-        result = await call_bundle_named_service(
-            bundle_id=connection_hub_bundle_id_from_entrypoint(entrypoint),
-            request={
-                "namespace": NAMESPACE,
-                "operation": AGENT_CAPABILITY_SYNC,
-                "payload": payload,
-            },
-            tenant=tenant,
-            project=project,
-        )
-        response = NamedServiceResponse.coerce(result.value)
-    except Exception:
-        raise AgentCapabilityControlUnavailable("agent_capability_transport_unavailable") from None
+    response = await _call_connection_hub(entrypoint, "sync", payload, tenant=tenant, project=project)
+    if not response.ok and _error_code(response) in PUBLICATION_REFUSALS:
+        # The deployment publishes the shared Control; this runtime may
+        # publish too, but only a descriptor that equals the props authority's,
+        # so an instance holding older props never overwrites a newer one.
+        if await _descriptor_matches_authority(entrypoint, payload, catalog=catalog, identity=identity):
+            # The descriptor's own default seeds the Control, never this user's picks.
+            published = await publish_agent_capability_control(entrypoint, catalog=catalog, agent_id=agent_id)
+            # This publication ran outside the deployment's lock. If the
+            # authority moved meanwhile, this runtime is now the older one: stop
+            # here; the next sync of a current runtime (or the deployment)
+            # publishes the newer descriptor again.
+            if published.get("ok") is True and await _descriptor_matches_authority(
+                    entrypoint, payload, catalog=catalog, identity=identity):
+                response = await _call_connection_hub(entrypoint, "sync", payload, tenant=tenant, project=project)
     if not response.ok:
-        from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.capability_errors import capability_sync_failure
-
-        failure = capability_sync_failure({**dict(getattr(response.error, "details", {}) or {}),
-            "error": getattr(response.error, "code", "agent_capability_sync_failed"), "status": response.status})
-        raise AgentCapabilityControlUnavailable(failure["error"], reason=failure["reason"],
-            retryable=failure["retryable"], status=failure["status"],
-            control_committed=failure.get("control_committed"), card_committed=failure.get("card_committed"))
+        _raise_sync_failure(response)
     projection = response.object
     if not isinstance(projection.get("projection"), Mapping):
         raise AgentCapabilityControlUnavailable("agent_capability_projection_missing")
     return projection
 
 
+# A user's sync never writes the shared descriptor Control; these say the
+# deployment has not published this descriptor revision yet.
+PUBLICATION_REFUSALS = frozenset({
+    "agent_descriptor_control_not_published",
+    "agent_descriptor_control_not_current",
+})
+_PUBLICATION_KEYS = (
+    "application", "agent_id", "descriptor_revision", "descriptor_payload", "capability_authority",
+    "capability_metadata", "capability_catalog", "selected_capabilities", "conversation_target_resources",
+    "resource_grants", "resource_operations", "named_service_operations", "properties", "issuer_label",
+    "manage_url",
+)
+
+
+def _publication_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """The descriptor part of a sync payload: never a user's selection replacement."""
+    return {key: copy.deepcopy(payload[key]) for key in _PUBLICATION_KEYS if key in payload}
+
+
+def _error_code(response: Any) -> str:
+    return str(getattr(getattr(response, "error", None), "code", "") or "")
+
+
+def _raise_sync_failure(response: Any) -> None:
+    from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.capability_errors import capability_sync_failure
+
+    failure = capability_sync_failure({**dict(getattr(response.error, "details", {}) or {}),
+        "error": getattr(response.error, "code", "agent_capability_sync_failed"), "status": response.status})
+    raise AgentCapabilityControlUnavailable(failure["error"], reason=failure["reason"],
+        retryable=failure["retryable"], status=failure["status"],
+        control_committed=failure.get("control_committed"), card_committed=failure.get("card_committed"))
+
+
+def connection_hub_operation(kind: str) -> str:
+    """The Connection Hub operation one call kind uses, named by the Hub's own contract."""
+    from connection_hub.contract import (
+        AGENT_CAPABILITY_CONVERSATION, AGENT_CAPABILITY_PUBLISH, AGENT_CAPABILITY_SYNC, AGENT_CAPABILITY_TURN,
+    )
+
+    return {"publish": AGENT_CAPABILITY_PUBLISH, "turn": AGENT_CAPABILITY_TURN,
+            # The conversation picker's write.
+            "conversation": AGENT_CAPABILITY_CONVERSATION}.get(kind, AGENT_CAPABILITY_SYNC)
+
+
+async def _call_connection_hub(
+    entrypoint: Any, kind: str, payload: Mapping[str, Any], *, tenant: str, project: str,
+) -> Any:
+    from connection_hub.contract import NAMESPACE
+    from kdcube_ai_app.apps.chat.sdk.infra.bundle_operations import call_bundle_named_service
+    from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.connection_edges import (
+        connection_hub_bundle_id_from_entrypoint,
+    )
+    from kdcube_ai_app.apps.chat.sdk.solutions.named_services_providers.types import NamedServiceResponse
+
+    operation = connection_hub_operation(kind)
+    try:
+        result = await call_bundle_named_service(
+            bundle_id=connection_hub_bundle_id_from_entrypoint(entrypoint),
+            request={"namespace": NAMESPACE, "operation": operation, "payload": dict(payload)},
+            tenant=tenant,
+            project=project,
+        )
+        return NamedServiceResponse.coerce(result.value)
+    except Exception:
+        raise AgentCapabilityControlUnavailable("agent_capability_transport_unavailable") from None
+
+
+async def _conversation_index(owner: Any) -> Any:
+    """The conversation index an entrypoint or a workflow reads conversations through, or None."""
+    getter = getattr(owner, "get_ctx_client", None)
+    client = await getter() if callable(getter) else getattr(owner, "ctx_client", None)
+    index = getattr(client, "idx", None)
+    return index if index is not None else getattr(owner, "conv_idx", None)
+
+
+async def conversation_deletion_gate(entrypoint: Any, *, user_id: str,
+                                     conversation_id: str) -> tuple[dict[str, Any] | None, int]:
+    """(a refusal when the conversation is being deleted or cannot be checked, its deletion epoch).
+
+    ``entrypoint`` is whatever the caller holds: an app entrypoint (its
+    ``get_ctx_client()``) or a running workflow, which keeps its conversation
+    client and index as attributes.
+    """
+    try:
+        index = await _conversation_index(entrypoint)
+        if index is None or not user_id:
+            return {"ok": False, "error": "conversation_registry_unavailable", "retryable": True}, 0
+        status = await index.conversation_deletion_status(user_id=user_id, conversation_id=conversation_id)
+    except Exception:
+        return {"ok": False, "error": "conversation_registry_unavailable", "retryable": True}, 0
+    if status.get("open_deletion_id"):
+        return {"ok": False, "error": "conversation_deleting", "retryable": False}, 0
+    return None, int(status.get("epoch") or 0)
+
+
+async def request_agent_turn_token(
+    entrypoint: Any,
+    *,
+    agent_id: str,
+    conversation_id: str,
+    turn_id: str,
+    mode: str = "renew",
+    turn_token: str = "",
+) -> dict[str, Any]:
+    """The token naming this turn's conversation, from Connection Hub.
+
+    The Hub finds the signed-in user's Agent Card and seeds the slice itself;
+    this names only the turn. Never raises: ``{"ok": False, "error": ...}``
+    when the Hub refuses or cannot be reached.
+    """
+    identity = agent_capability_identity(entrypoint)
+    tenant, project = _text(identity.get("tenant")), _text(identity.get("project"))
+    application = _text(identity.get("bundle_id"))
+    if not tenant or not project or not application or not agent_id or not conversation_id or not turn_id:
+        return {"ok": False, "error": "agent_capability_identity_missing"}
+    # No token while the conversation is being deleted. Every token path (turn start, per-call MCP tokens, renewal)
+    # comes here, so a turn already running when the delete starts stops
+    # getting tokens too. Fails closed when the index cannot be read.
+    frozen, epoch = await conversation_deletion_gate(entrypoint, user_id=_text(identity.get("user_id")),
+                                                      conversation_id=conversation_id)
+    if frozen is not None:
+        return frozen
+    # The deletion epoch tells the Hub which conversation with this id is
+    # meant, so a conversation created again never inherits a deleted one's
+    # selection.
+    payload = {"application": application, "agent_id": agent_id, "conversation_id": conversation_id,
+               "turn_id": turn_id, "mode": mode, "conversation_epoch": epoch}
+    if turn_token:
+        payload["turn_token"] = turn_token
+    try:
+        response = await _call_connection_hub(entrypoint, "turn", payload, tenant=tenant, project=project)
+    except AgentCapabilityControlUnavailable as exc:
+        return {"ok": False, "error": exc.code, "retryable": True}
+    if not response.ok:
+        return {"ok": False, "error": _error_code(response) or "agent_turn_token_unavailable",
+                "retryable": bool(dict(getattr(response.error, "details", {}) or {}).get("retryable"))}
+    answer = dict(getattr(response, "object", None) or {})
+    token = _text(answer.get("turn_token"))
+    return {"ok": True, "turn_token": token} if token else {"ok": False, "error": "agent_turn_token_unavailable"}
+
+
+async def write_conversation_capabilities(
+    entrypoint: Any,
+    *,
+    agent_id: str,
+    conversation_id: str,
+    selected_capabilities: Mapping[str, Any],
+) -> dict[str, Any]:
+    """The conversation picker's capability selection, written to the conversation's slice.
+
+    The Hub converts KDCube's capability selection within the live shared
+    Control and applies it from the next call. Raises
+    ``AgentCapabilityControlUnavailable`` with the Hub's code on a refusal
+    (``agent_authority_updating`` while the agent's permissions are being
+    updated), so the picker reports it and nothing else is written.
+    """
+    identity = agent_capability_identity(entrypoint)
+    tenant, project = _text(identity.get("tenant")), _text(identity.get("project"))
+    application = _text(identity.get("bundle_id"))
+    if not tenant or not project or not application or not agent_id or not conversation_id:
+        raise AgentCapabilityControlUnavailable("agent_capability_identity_missing", retryable=False, status=400)
+    frozen, epoch = await conversation_deletion_gate(entrypoint, user_id=_text(identity.get("user_id")),
+                                                      conversation_id=conversation_id)
+    if frozen is not None:
+        raise AgentCapabilityControlUnavailable(frozen["error"], retryable=bool(frozen.get("retryable")),
+                                                status=503 if frozen.get("retryable") else 409)
+    payload = {"application": application, "agent_id": agent_id, "conversation_id": conversation_id,
+               "selected_capabilities": copy.deepcopy(dict(selected_capabilities or {})),
+               "conversation_epoch": epoch}
+    response = await _call_connection_hub(entrypoint, "conversation", payload, tenant=tenant, project=project)
+    if not response.ok:
+        details = dict(getattr(response.error, "details", {}) or {})
+        raise AgentCapabilityControlUnavailable(
+            _error_code(response) or "conversation_selection_unavailable",
+            retryable=bool(details.get("retryable", True)), status=int(response.status or 503))
+    return dict(getattr(response, "object", None) or {})
+
+
+AUTOMATION_EXECUTION_KIND = "automation_execution"
+
+
+def turn_is_automation_execution() -> bool:
+    """This turn runs a saved automation (its own fresh job conversation, no picker).
+
+    The design (2026-11-20, section 1) gives such runs ``agent_card AND
+    control``: they request no turn token, so their gateway calls carry none
+    and Connection Hub narrows them to the Agent Card defaults.
+    ``run_automation_execution`` binds the call context for the whole run,
+    whatever the executor, and accepts only a fresh job conversation.
+    """
+    try:
+        from kdcube_ai_app.apps.chat.sdk.runtime.comm_ctx import get_current_bundle_call_context
+
+        context = get_current_bundle_call_context() or {}
+    except Exception:
+        return False
+    return str(context.get("kind") or "") == AUTOMATION_EXECUTION_KIND
+
+
+class TurnTokenProvider:
+    """One turn's token, kept in the host and renewed before it lapses (mode ``renew``).
+
+    Never serialized: it lives in the closure the gateway headers provider
+    calls per request, like the Card bearer.
+    """
+
+    RENEW_BEFORE_SECONDS = 120
+    TOKEN_SECONDS = 600
+
+    def __init__(self, entrypoint: Any, *, agent_id: str, conversation_id: str, turn_id: str, token: str,
+                 clock: Any = None) -> None:
+        import time
+
+        self._entrypoint, self._agent_id = entrypoint, agent_id
+        self._conversation_id, self._turn_id, self._token = conversation_id, turn_id, token
+        self._clock = clock or time.monotonic
+        self._issued_at = self._clock()
+
+    @property
+    def conversation_id(self) -> str:
+        """The conversation this turn's token names (an identifier, not a secret)."""
+        return self._conversation_id
+
+    async def __call__(self) -> str:
+        if self._clock() - self._issued_at >= self.TOKEN_SECONDS - self.RENEW_BEFORE_SECONDS:
+            renewed = await request_agent_turn_token(
+                self._entrypoint, agent_id=self._agent_id, conversation_id=self._conversation_id,
+                turn_id=self._turn_id, turn_token=self._token)
+            if renewed.get("ok"):
+                self._token, self._issued_at = renewed["turn_token"], self._clock()
+        # A refused renewal keeps the current token: the guard refuses it once it lapses.
+        return self._token
+
+
+def _merge_props(entrypoint: Any, base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:
+    merger = getattr(entrypoint, "_deep_merge_props", None)
+    if callable(merger):
+        return dict(merger(copy.deepcopy(dict(base or {})), dict(override or {})))
+    out = copy.deepcopy(dict(base or {}))
+    for key, value in dict(override or {}).items():
+        out[key] = (_merge_props(entrypoint, out[key], value)
+                    if isinstance(value, Mapping) and isinstance(out.get(key), Mapping) else copy.deepcopy(value))
+    return out
+
+
+async def _descriptor_matches_authority(
+    entrypoint: Any, payload: Mapping[str, Any], *, catalog: Mapping[str, Any], identity: Mapping[str, str],
+) -> bool:
+    """Whether this runtime's descriptor for the agent is the props authority's right now."""
+    from kdcube_ai_app.infra.plugin.bundle_store import get_bundle_props_from_authority
+
+    tenant, project = _text(identity.get("tenant")), _text(identity.get("project"))
+    application = _text(identity.get("bundle_id"))
+    try:
+        authority = await get_bundle_props_from_authority(tenant=tenant, project=project, bundle_id=application) or {}
+        defaults = getattr(entrypoint, "bundle_props_defaults", None) or {}
+        current = descriptor_capability_payload(
+            bundle_props=_merge_props(entrypoint, defaults, authority), catalog=catalog, tenant=tenant,
+            project=project, application=application, agent_id=_text(payload.get("agent_id")))
+    except Exception:
+        return False
+    return current.get("descriptor_revision") == payload.get("descriptor_revision")
+
+
+async def publish_agent_capability_control(
+    entrypoint: Any,
+    *,
+    catalog: Mapping[str, Any],
+    agent_id: str,
+    bundle_props: Mapping[str, Any] | None = None,
+    identity: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Publish one agent's shared descriptor Control as the application's deployment.
+
+    ``bundle_props`` are the props read from the authority under the
+    deployment's shared lock; the publication that commits last therefore
+    carries the newest descriptor. Returns the Hub's answer; a refusal comes
+    back as ``{"ok": False, "error", "reason", "retryable", "status"}`` and is
+    never raised.
+    """
+
+    # The deployment names its own scope; a request derives it from its context.
+    identity = identity or agent_capability_identity(entrypoint)
+    tenant, project = _text(identity.get("tenant")), _text(identity.get("project"))
+    application = _text(identity.get("bundle_id"))
+    if not tenant or not project or not application or not agent_id:
+        return {"ok": False, "error": "agent_capability_identity_missing"}
+    props = bundle_props if bundle_props is not None else getattr(entrypoint, "bundle_props", None)
+    payload = descriptor_capability_payload(bundle_props=props, catalog=catalog, tenant=tenant, project=project,
+                                            application=application, agent_id=agent_id)
+    if payload.get("descriptor_payload", {}).get("standard_authority_overridden"):
+        payload["selected_capabilities"] = copy.deepcopy(payload["capability_defaults"])
+    else:
+        payload["selected_capabilities"] = selected_capabilities_from_disabled(
+            authority=payload["capability_authority"], catalog=catalog, disabled={})
+    response = await _call_connection_hub(entrypoint, "publish", _publication_payload(payload),
+                                          tenant=tenant, project=project)
+    if not response.ok:
+        from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.capability_errors import (
+            capability_sync_failure,
+        )
+
+        # Codes, status and retryability only; the Hub's message never crosses back.
+        return capability_sync_failure({**dict(getattr(response.error, "details", {}) or {}),
+            "error": _error_code(response) or "agent_capability_publish_failed", "status": response.status},
+            code="agent_capability_publish_failed")
+    return dict(response.object or {})
+
+
 __all__ = [
     "AgentCapabilityControlUnavailable",
+    "AUTOMATION_EXECUTION_KIND",
+    "TurnTokenProvider",
+    "conversation_deletion_gate",
+    "request_agent_turn_token",
+    "turn_is_automation_execution",
+    "write_conversation_capabilities",
     "agent_card_revision",
     "capability_preferences_from_projection",
     "agent_capability_identity",
@@ -1525,6 +1703,7 @@ __all__ = [
     "disabled_from_projection",
     "intersect_capability_projections",
     "missing_control_capabilities",
+    "publish_agent_capability_control",
     "replace_capability_preferences",
     "selected_capabilities_from_disabled",
     "sync_agent_capability_projection",
