@@ -1363,6 +1363,31 @@ Local bundle root contract:
 - compose mounts `HOST_MANAGED_BUNDLES_PATH` into proc as `MANAGED_BUNDLES_ROOT` (normally `/managed-bundles`)
 - runtime code now reads these promoted values via `get_settings()` when it needs host/container path translation
 
+Applying configuration to an initialized runtime preserves its configured
+`paths.host_*` mounts. `config apply --dry-run` renders in disposable files using
+the original runtime's topology. Its output names a mount-root change explicitly,
+including the current and proposed `HOST_*` value; JSON output carries
+`mount_root_changes` and `path_warnings` alongside descriptor diffs.
+
+Local app paths follow these rules during staging and apply:
+
+- Container-visible paths under the declared unmanaged or managed mount
+  (`/bundles/...` and `/managed-bundles/...` by default) stay unchanged.
+- `/app/...` identifies code inside the platform image and stays unchanged;
+  use a bundle mount for a supported local app source.
+- An absolute host path or relative local path inside the configured
+  `paths.host_bundles_path` is translated to its matching container mount path.
+- A path outside that host root, including a relative or symlink escape, stays
+  unchanged with a diagnostic naming the app and path. It never widens the host
+  mount or rewrites another app. Move the app under the intended root or set the
+  intended host root explicitly.
+- Initial staging without a configured root may infer a shared directory from
+  existing host app directories. It never infers the filesystem root. Applying
+  an initialized runtime uses the configured root or its runtime-local default.
+
+The seed descriptor stays separate from the staged runtime copy, as described in
+[the bundles descriptor guide](../../configuration/bundles-descriptor-README.md).
+
 Managed bundle materialization uses the dedicated managed root:
 
 - non-managed local path bundles continue to use `HOST_BUNDLES_PATH` and `/bundles/...`

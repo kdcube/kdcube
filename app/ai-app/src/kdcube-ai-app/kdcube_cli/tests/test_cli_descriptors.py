@@ -3852,13 +3852,14 @@ def test_gather_configuration_rewrites_local_bundle_paths_into_staged_descriptor
     assert bundle_item_2["path"] == "/bundles/ops/admin.bundle"
 
 
+@pytest.mark.parametrize("runtime_mode", ["init", "apply", "preview"])
 @pytest.mark.parametrize("secondary_path", [
     "/managed-bundles/managed.bundle__latest__abc",
     "/app/kdcube_ai_app/examples/image.bundle",
     "/unmapped-host-root/other.bundle",
 ])
 def test_gather_configuration_reuses_existing_container_bundle_paths_from_runtime_descriptor(
-    monkeypatch, tmp_path: Path, capsys, secondary_path: str,
+    monkeypatch, tmp_path: Path, capsys, secondary_path: str, runtime_mode: str,
 ):
     config_dir = tmp_path / "config"
     config_dir.mkdir()
@@ -3881,6 +3882,19 @@ def test_gather_configuration_reuses_existing_container_bundle_paths_from_runtim
 
     host_bundle_root = tmp_path / "src"
     (host_bundle_root / "marketing" / "demo.bundle").mkdir(parents=True)
+
+    runtime_workdir = None if runtime_mode == "init" else (
+        workdir if runtime_mode == "apply" else tmp_path / "original-runtime"
+    )
+    runtime_bundle_root = "/bundles" if runtime_mode == "init" else "/existing-bundles"
+    runtime_managed_root = "/managed-bundles" if runtime_mode == "init" else "/existing-managed"
+    if secondary_path.startswith("/managed-bundles/"):
+        secondary_path = secondary_path.replace("/managed-bundles/", runtime_managed_root + "/", 1)
+    preserved_paths = {} if runtime_mode == "init" else {
+        key: str(tmp_path / "configured-mounts" / key)
+        for key in ("host_kdcube_storage_path", "host_managed_bundles_path", "host_bundle_storage_path",
+                    "host_exec_workspace_path", "host_react_debug_path")
+    }
 
     assembly_path = config_dir / "assembly.yaml"
     assembly_path.write_text("x: 1\n")
@@ -3952,7 +3966,8 @@ def test_gather_configuration_reuses_existing_container_bundle_paths_from_runtim
                 "services": {
                     "proc": {
                         "bundles": {
-                            "bundles_root": "/bundles",
+                            "bundles_root": runtime_bundle_root,
+                            "managed_bundles_root": runtime_managed_root,
                         }
                     }
                 },
@@ -3960,6 +3975,7 @@ def test_gather_configuration_reuses_existing_container_bundle_paths_from_runtim
             "secrets": {"provider": "secrets-file"},
             "paths": {
                 "host_bundles_path": str(host_bundle_root),
+                **preserved_paths,
             },
             "auth": {"type": "simple"},
             "proxy": {"ssl": False},
@@ -3972,7 +3988,7 @@ def test_gather_configuration_reuses_existing_container_bundle_paths_from_runtim
                 "items": [
                     {
                         "id": "demo.bundle@1.0.0",
-                        "path": "/bundles/marketing/demo.bundle",
+                        "path": f"{runtime_bundle_root}/marketing/demo.bundle",
                         "module": "entrypoint",
                     },
                     {
@@ -3988,23 +4004,32 @@ def test_gather_configuration_reuses_existing_container_bundle_paths_from_runtim
         gateway_descriptor={"gateway": {"tenant": "demo-tenant", "project": "demo-project"}},
         use_bundles_descriptor=True,
         use_bundles_secrets=True,
+        runtime_workdir=runtime_workdir,
     )
 
     env_main = (config_dir / ".env").read_text()
     assert f"HOST_BUNDLES_PATH={host_bundle_root.resolve()}" in env_main
-    assert "BUNDLES_ROOT=/bundles" in env_main
+    assert f"BUNDLES_ROOT={runtime_bundle_root}" in env_main
+    assert f"MANAGED_BUNDLES_ROOT={runtime_managed_root}" in env_main
 
     assembly_data = yaml.safe_load(assembly_path.read_text())
     assert assembly_data["paths"]["host_bundles_path"] == str(host_bundle_root.resolve())
+    for key, value in preserved_paths.items():
+        assert assembly_data["paths"][key] == value
+        assert f"{key.upper()}={value}" in env_main
+        if runtime_mode == "preview":
+            assert not Path(value).exists()
+
 
     bundles_data = yaml.safe_load(bundles_path.read_text())
     bundle_items = bundles_data["bundles"]["items"]
-    assert bundle_items[0]["path"] == "/bundles/marketing/demo.bundle"
+    assert bundle_items[0]["path"] == f"{runtime_bundle_root}/marketing/demo.bundle"
     assert bundle_items[1]["path"] == secondary_path
     if secondary_path.startswith("/unmapped-host-root/"):
-        output = capsys.readouterr().out
+        output = " ".join(capsys.readouterr().out.split())
         assert "managed.bundle@1.0.0" in output
         assert "outside the configured host bundles root" in output
+
 
 
 def test_apply_runtime_secrets_to_file_descriptors_updates_secrets_files(tmp_path: Path):
