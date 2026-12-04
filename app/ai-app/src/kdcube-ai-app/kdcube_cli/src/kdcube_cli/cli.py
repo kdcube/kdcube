@@ -6221,6 +6221,16 @@ def main() -> None:
     _sp.add_argument("--show-defaults", action="store_true", help="Show stored CLI defaults")
     _sp.add_argument("--instance", default="", help="Print an instance's receipt; exits nonzero on MISMATCH or not ready")
     _sp.add_argument("--instances-base", dest="instances_base", default="", help="Where instances live")
+    _sp.add_argument("--remote", default="", help="Print the receipt of a deployment running on AWS ECS, read-only")
+    _sp.add_argument("--region", default="", help="With --remote: the AWS region")
+    _sp.add_argument("--cluster", default="", help="With --remote: the ECS cluster")
+    _sp.add_argument("--descriptors", default="", help="With --remote: the deployment's descriptor folder")
+    _sp.add_argument("--endpoint", action="append", default=[], help="With --remote: a health URL to check (repeatable)")
+    _sp.add_argument("--aws-profile", dest="aws_profile", default="", help="With --remote: the AWS profile to read with")
+    _sp.add_argument("--log-window-minutes", dest="log_window_minutes", type=int, default=180,
+                     help="With --remote: how far back the chat-proc log scan may go")
+    _sp.add_argument("--log-max-events", dest="log_max_events", type=int, default=1000,
+                     help="With --remote: the most log events the scan reads")
     _sp.add_argument(
         "--show-current-running-runtime",
         action="store_true",
@@ -6474,6 +6484,11 @@ def main() -> None:
 
     def _arg_provided(name: str) -> bool:
         return any(arg == name or arg.startswith(f"{name}=") for arg in sys.argv[1:])
+
+    if args.command == "info" and str(getattr(args, "remote", "") or "").strip():
+        from kdcube_cli.remote_receipt import run_remote_receipt
+
+        raise SystemExit(run_remote_receipt(args, console))
 
     if args.command in ("provision", "deprovision", "instances") or (
         args.command == "info" and str(getattr(args, "instance", "") or "").strip()
