@@ -88,6 +88,11 @@ list (recorded under `merged` with the id they were folded into), and their
 files stay where they are, since the carried pins' objects live there, until a
 delete of the board removes them with it.
 
+A board the Pin Board widget has made but the server has not listed yet carries
+the placeholder id `canvas:<name>`, which the widget never sends: its first
+patch carries only the name, so the store derives `cnv:<user>:<name>`.
+`cnv:<name>` is the board's ref, never its id.
+
 A save never continues a board that is not in the board list. If it finds
 documents left from such a board (one deleted by an earlier version, or a live
 board an earlier version dropped from the list), it first moves them aside to
