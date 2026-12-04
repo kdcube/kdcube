@@ -3,9 +3,11 @@
 lg-react reaches KDCube named services through the delegated MCP door served by
 `kdcube-services@1-0` (`/public/mcp/named_services`). The door exposes generic
 operation tools (`named_services_list`, `_capabilities`, `_schema`, `_search`,
-`_get`, write/action/host-file); the delegated grant's scopes decide which
-namespaces those tools may touch, and `named_services_list` is the runtime
-source of truth for what a connection actually serves.
+`_get`, write/action/host-file); the grants on the agent's Card decide which
+namespaces those tools may touch. Connection Hub derives each namespace's
+grants from the operations the roster declares, so the connection's `scopes`
+hold only the door's own `named_services:use`. `named_services_list` is the
+runtime source of truth for what a connection actually serves.
 
 Two configuration shapes exist for the same door. Both are valid; they differ
 in governance granularity, consent UX, and what the system prompt teaches.
@@ -97,10 +99,15 @@ Properties:
 
 ## Keeping the three declarations honest
 
-Three lists describe the same intent and must stay consistent:
+Three declarations describe the same intent and must stay consistent:
 
-1. `scopes` on the MCP connection — what the guard enforces per call.
-2. `namespaces` on the inventory entry — what the prompt tells the agent it has.
+1. `scopes` on the MCP connection: only `named_services:use`, the door's own
+   grant. A scope the door's catalog row does not offer (`conv:read` is no
+   grant) is refused when the agent's descriptor is published.
+2. `namespaces` on the inventory entry, with their `allowed` operations: what
+   the agent asks for (Connection Hub derives each namespace's grants from
+   them, and the guard enforces those per call) and what the prompt tells the
+   agent it has.
 3. What the door actually serves — deployment fact; read it with
    `named_services_list` after connecting.
 
