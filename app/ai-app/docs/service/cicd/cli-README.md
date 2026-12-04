@@ -2420,8 +2420,14 @@ prints the same receipt with `kind: remote` and no `local` section:
   every component matches and every service runs one deployment at its desired
   count; otherwise `running.unsettled_services` names the others.
 - `running.apps[]`: per git app in the descriptor's `bundles.yaml`, the newest
-  `[git.bundle] cache marker written` (or, on newer platforms, `cache marker
-  reused`) line of each running chat-proc task, read from its awslogs stream. Only `bundle`, `ref` and `commit` are taken from the
+  evidence line of each running chat-proc task, read from its awslogs stream:
+  `[git.bundle] cache marker written` when the app was materialized,
+  `cache marker reused` (newer platforms) or the `Git bundle skip current` /
+  `[Bundles] Git prefetch skip current` lines (every platform since
+  `2026.08.19.120`) when a current cache was served. A skip-current line gives
+  only `id` and `ref` (its `path` is a host path and is not read), so its
+  `commit` is `null`. Each task's row names how it was proven in `via`
+  (`written`, `reused` or `skip_current`). Only `bundle`, `ref` and `commit` are taken from the
   line, each checked against its expected shape (`commit=unknown` is kept as a
   `null` commit). An app is `MATCH` only when **every** running chat-proc task
   has a marker on the descriptor's ref, and `MISMATCH` when any task names
