@@ -1351,6 +1351,8 @@ Local bundle root contract:
 - if `assembly.storage.bundles` is `null` or omitted, init uses the CLI-managed tenant/project local bundle storage root and rewrites the staged runtime descriptor to `file:///bundle-storage`
 - if `assembly.storage.kdcube` is a local host `file://...` URI, init uses that host path as `HOST_KDCUBE_STORAGE_PATH` and rewrites the staged runtime descriptor to `file:///kdcube-storage`
 - if `assembly.storage.bundles` is a local host `file://...` URI, init uses that host path as `HOST_BUNDLE_STORAGE_PATH` and rewrites the staged runtime descriptor to `file:///bundle-storage`
+- on `config apply`, an explicit local host `file://...` storage URI also selects the corresponding host mount, taking precedence over its `paths.host_*` value; the preview reports that mount change before the URI is rewritten to its container form
+- canonical container storage URIs (`file:///kdcube-storage` and `file:///bundle-storage`) reuse the initialized runtime's configured host mounts
 - if `assembly.storage.kdcube` or `assembly.storage.bundles` is an explicit `s3://...` URI, init preserves that URI in the staged runtime descriptor instead of rewriting it to a local mount
 - compose mounts `HOST_KDCUBE_STORAGE_PATH` into proc/ingress/metrics as `/kdcube-storage`
 - `assembly.paths.host_bundles_path` is installer-facing config for non-managed local path bundles and is written to `HOST_BUNDLES_PATH`
@@ -1362,6 +1364,34 @@ Local bundle root contract:
 - `assembly.paths.host_managed_bundles_path` becomes `HOST_MANAGED_BUNDLES_PATH`
 - compose mounts `HOST_MANAGED_BUNDLES_PATH` into proc as `MANAGED_BUNDLES_ROOT` (normally `/managed-bundles`)
 - runtime code now reads these promoted values via `get_settings()` when it needs host/container path translation
+
+Applying configuration to an initialized runtime preserves its configured
+`paths.host_*` mounts, with an explicit local host storage URI selecting its
+replacement as described above. `config apply --dry-run` renders in disposable files using
+the original runtime's topology. Its output names a mount-root change explicitly,
+including the current and proposed `HOST_*` value; JSON output carries
+`mount_root_changes` and `path_warnings` alongside descriptor diffs.
+
+Local app paths follow these rules during staging and apply:
+
+- Container-visible paths under the declared unmanaged or managed mount
+  (`/bundles/...` and `/managed-bundles/...` by default) stay unchanged.
+- Paths under an unconfigured default mount stay unchanged with a named
+  diagnostic when custom mount roots are selected.
+- `/app/...` identifies code inside the platform image and stays unchanged;
+  use a bundle mount for a supported local app source.
+- An absolute host path or relative local path inside the configured
+  `paths.host_bundles_path` is translated to its matching container mount path.
+- A path outside that host root, including a relative or symlink escape, stays
+  unchanged with a diagnostic naming the app and path. It never widens the host
+  mount or rewrites another app. Move the app under the intended root or set the
+  intended host root explicitly.
+- Initial staging without a configured root may infer a shared directory from
+  existing host app directories. It never infers the filesystem root. Applying
+  an initialized runtime uses the configured root or its runtime-local default.
+
+The seed descriptor stays separate from the staged runtime copy, as described in
+[the bundles descriptor guide](../../configuration/bundles-descriptor-README.md).
 
 Managed bundle materialization uses the dedicated managed root:
 

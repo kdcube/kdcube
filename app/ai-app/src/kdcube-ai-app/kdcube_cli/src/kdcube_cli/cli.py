@@ -2105,6 +2105,8 @@ def _config_apply_dry_run(
     saved_env = dict(os.environ)
     temp_root = Path(tempfile.mkdtemp(prefix="kdcube-config-apply-"))
     changes: list[dict] = []
+    mount_root_changes: list[dict] = []
+    path_warnings: list[str] = []
     try:
         temp_workdir = temp_root / "workdir"
         temp_config = temp_workdir / "config"
@@ -2116,7 +2118,25 @@ def _config_apply_dry_run(
         os.environ.pop("KDCUBE_ENABLE_TELEGRAM", None)
 
         quiet_console = Console(file=io.StringIO(), force_terminal=False)
-        run_installer(quiet_console, repo, temp_workdir, "skip", None, None, True)
+        run_installer(
+            quiet_console, repo, temp_workdir, "skip", None, None, True,
+            runtime_workdir=workdir, path_warnings=path_warnings,
+        )
+
+        before_env = installer_mod.load_env_file(config_dir / ".env")
+        after_env = installer_mod.load_env_file(temp_config / ".env")
+        for field in (
+            "host_bundles_path", "host_managed_bundles_path", "host_kdcube_storage_path",
+            "host_bundle_storage_path", "host_exec_workspace_path", "host_react_debug_path",
+        ):
+            key = field.upper()
+            before = before_env.entries.get(key, (None, None))[1]
+            after = after_env.entries.get(key, (None, None))[1]
+            if before != after:
+                mount_root_changes.append({
+                    "field": f"paths.{field}", "env_key": key,
+                    "current": before, "proposed": after,
+                })
 
         for name in installer_mod.CANONICAL_DESCRIPTOR_FILENAMES:
             live_obj = installer_mod.load_release_descriptor_soft(config_dir / name)
@@ -2147,13 +2167,22 @@ def _config_apply_dry_run(
                 "workdir": str(workdir),
                 "changed_descriptors": [c["descriptor"] for c in changes],
                 "changes": changes,
+                "mount_root_changes": mount_root_changes,
+                "path_warnings": path_warnings,
             }
         )
         return
 
     op_console.print("[bold]config apply (dry-run)[/bold] — no files written")
     op_console.print(f"[dim]workdir:[/dim] {workdir}")
-    if not changes:
+    for warning in path_warnings:
+        op_console.print(warning, markup=False)
+    for change in mount_root_changes:
+        op_console.print(
+            f"{change['field']} ({change['env_key']}): {change['current']} -> {change['proposed']}",
+            markup=False,
+        )
+    if not changes and not mount_root_changes:
         op_console.print("[dim]No descriptor changes.[/dim]")
         return
     for change in changes:
@@ -3021,6 +3050,7 @@ def _regenerate_runtime_config_from_descriptors(
             release_ref=None,
             docker_namespace=None,
             dry_run=True,
+            runtime_workdir=workdir,
         )
 
 
@@ -5154,7 +5184,15 @@ def run_installer(
     release_ref: str | None,
     docker_namespace: str | None,
     dry_run: bool,
+    *,
+    runtime_workdir: Path | None = None,
+    path_warnings: list[str] | None = None,
 ) -> None:
+    existing_runtime_options = {}
+    if runtime_workdir is not None:
+        existing_runtime_options["runtime_workdir"] = runtime_workdir
+    if path_warnings is not None:
+        existing_runtime_options["path_warnings"] = path_warnings
     installer_mod.run_setup(
         console,
         repo_root=repo_root,
@@ -5163,6 +5201,7 @@ def run_installer(
         release_ref=release_ref,
         docker_namespace=docker_namespace,
         dry_run=dry_run,
+        **existing_runtime_options,
     )
 
 
@@ -7729,7 +7768,10 @@ def main() -> None:
                 if not args.interactive:
                     os.environ["KDCUBE_CLI_NONINTERACTIVE"] = "1"
                 # Re-render env/bundles/frontend/nginx from the updated descriptors without Docker actions.
-                run_installer(_op_console, _repo, _resolved, "skip", None, None, True)
+                run_installer(
+                    _op_console, _repo, _resolved, "skip", None, None, True,
+                    runtime_workdir=_resolved,
+                )
                 _t, _p = _parse_workdir_namespace(_resolved)
                 if args.restart:
                     try:
