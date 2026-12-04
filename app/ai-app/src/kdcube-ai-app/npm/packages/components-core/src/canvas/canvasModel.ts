@@ -102,6 +102,14 @@ function canvasNameValue(value: unknown): string {
   return stringValue(value) ?? 'main'
 }
 
+// A board the server has not listed yet has no storage id. Its placeholder id is `canvas:<name>`: the canvas host
+// drops it before a patch, so the server derives the board's id (`cnv:<user>:<name>`). `cnv:<name>` is the board's
+// ref, not its id; sent as an id, it stored the board under a key no other path derives, so a later name-only write
+// made a second board with the same name.
+function placeholderCanvasId(name: string): string {
+  return `canvas:${name}`
+}
+
 function isPlaceholderCanvasId(value: unknown): boolean {
   const id = stringValue(value)
   return !id || id.startsWith('canvas:')
@@ -247,7 +255,7 @@ function isFullCanvasProjection(projection: unknown, projectedCardCount: number)
 
 export function emptyCanvasDefinition(name = 'main', canvasId = ''): CanvasDefinition {
   const canvasName = canvasNameValue(name)
-  const id = stringValue(canvasId) ?? `cnv:${canvasName}`
+  const id = stringValue(canvasId) ?? placeholderCanvasId(canvasName)
   return {
     id,
     name: canvasName,
@@ -260,7 +268,7 @@ export function emptyCanvasDefinition(name = 'main', canvasId = ''): CanvasDefin
 
 export function canvasFromListItem(item: CanvasListItemLike): CanvasDefinition {
   const name = canvasNameValue(item.canvas_name ?? item.name)
-  const id = stringValue(item.canvas_id) ?? `cnv:${name}`
+  const id = stringValue(item.canvas_id) ?? placeholderCanvasId(name)
   const revision = numberValue(item.latest_revision ?? item.revision, 0)
   return {
     id,
@@ -368,7 +376,7 @@ export function upsertCanvasDefinition(
       ...fallback,
       ...preferred,
       name: itemName,
-      id: stringValue(preferred.id) ?? stringValue(fallback.id) ?? `cnv:${itemName}`,
+      id: stringValue(preferred.id) ?? stringValue(fallback.id) ?? placeholderCanvasId(itemName),
       ref: stringValue(preferred.ref) ?? stringValue(fallback.ref) ?? `cnv:${itemName}`,
       cards: preferred.cards.length || !fallback.cards.length ? preferred.cards : fallback.cards,
     }

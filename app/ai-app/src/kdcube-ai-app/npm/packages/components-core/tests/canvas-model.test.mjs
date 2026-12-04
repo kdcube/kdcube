@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
+  canvasFromListItem,
   canvasFromPatchEvent,
   canvasFromReadResponse,
   emptyCanvasDefinition,
@@ -16,6 +17,24 @@ test('upsertCanvasDefinition dedupes boards by name and prefers canonical ids', 
 
   assert.deepEqual(boards.map((board) => board.name), ['main', 'demo-board'])
   assert.equal(boards.find((board) => board.name === 'main')?.id, 'cnv:user:main')
+})
+
+test('a board the server has not listed has a placeholder id, never the cnv:<name> ref as its id', () => {
+  // `cnv:<name>` sent as canvas_id stored a new board under a key no other path derives, so a later
+  // name-only write made a second board with the same name. The canvas host drops `canvas:` ids before a patch.
+  for (const board of [emptyCanvasDefinition('Trip ideas'), canvasFromListItem({ canvas_name: 'Trip ideas' })]) {
+    assert.equal(board.id, 'canvas:Trip ideas')
+    assert.equal(board.ref, 'cnv:Trip ideas')
+  }
+  assert.equal(emptyCanvasDefinition('main', 'cnv:user:main').id, 'cnv:user:main')
+  assert.equal(canvasFromListItem({ canvas_name: 'main', canvas_id: 'cnv:user:main' }).id, 'cnv:user:main')
+})
+
+test('a placeholder merged after the server id never replaces it', () => {
+  const listed = upsertCanvasDefinition([], { ...emptyCanvasDefinition('main'), id: 'cnv:user:main', revision: 2 })
+  const boards = upsertCanvasDefinition(listed, emptyCanvasDefinition('main'))
+  assert.equal(boards.length, 1)
+  assert.equal(boards[0].id, 'cnv:user:main')
 })
 
 test('canvasFromPatchEvent preserves comment bodies and counts', () => {
