@@ -46,9 +46,15 @@ from kdcube_cli.instances_lifecycle import (
 
 PLATFORM_IMAGES = ("kdcube-", "py-code-exec", "proxylogin")
 CHAT_PROC_IMAGE = "kdcube-chat-proc"
-MARKER_FILTER = '"cache marker"'  # "written" on materialization, "reused" on a current cache (newer platforms)
-MARKER = re.compile(r"\[git\.bundle\] cache marker (?:written|reused) bundle=(?P<bundle>\S+) ref=(?P<ref>\S+) "
+# CloudWatch OR filter: the marker lines ("written" on materialization, "reused" on a current cache, newer
+# platforms) and the "skip current" lines every platform since 2026.08.19.120 logs when it serves a current cache.
+MARKER_FILTER = '?"cache marker" ?"skip current"'
+MARKER = re.compile(r"\[git\.bundle\] cache marker (?P<via>written|reused) bundle=(?P<bundle>\S+) ref=(?P<ref>\S+) "
                     r"subdir=\S* commit=(?P<commit>\S+)")
+# The registry's and the prefetch's "skip current" lines: only id and ref are taken (no commit; the path is a host
+# path and stays out).
+SKIP_CURRENT = re.compile(r"(?:Git bundle|\[Bundles\] Git prefetch) skip current: id=(?P<bundle>\S+) "
+                          r"ref=(?P<ref>\S+) ")
 # The only values a marker line may contribute, each checked against its own shape.
 SAFE_ID = re.compile(r"^[A-Za-z0-9@._\-]{1,120}$")
 SAFE_REF = re.compile(r"^[A-Za-z0-9._/\-]{1,120}$")
@@ -219,16 +225,22 @@ def read_markers(runner: Runner, target: RemoteTarget, pairs: Sequence[tuple[Map
                 truncated=bool(answer.get("NextToken") or answer.get("nextToken")))
     markers = scan.markers
     for event in sorted(events, key=lambda e: int(e.get("timestamp") or 0)):
-        match = MARKER.search(str(event.get("message") or ""))
-        if not match:
-            continue
-        bundle, ref, commit = match["bundle"], match["ref"], match["commit"]
+        message = str(event.get("message") or "")
+        match = MARKER.search(message)
+        if match:
+            bundle, ref, commit, via = match["bundle"], match["ref"], match["commit"], match["via"]
+        else:
+            match = SKIP_CURRENT.search(message)
+            if not match:
+                continue
+            bundle, ref, commit, via = match["bundle"], match["ref"], UNKNOWN_COMMIT, "skip_current"
         if not (SAFE_ID.match(bundle) and SAFE_REF.match(ref)
                 and (SAFE_COMMIT.match(commit) or commit == UNKNOWN_COMMIT)):
             continue
         task_id = str(event.get("logStreamName") or "").rsplit("/", 1)[-1]
         markers.setdefault(task_id, {})[bundle] = {"ref": ref,
-                                                   "commit": None if commit == UNKNOWN_COMMIT else commit}
+                                                   "commit": None if commit == UNKNOWN_COMMIT else commit,
+                                                   "via": via}
     return scan
 
 

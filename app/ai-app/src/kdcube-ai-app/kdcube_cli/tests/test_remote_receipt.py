@@ -134,7 +134,7 @@ def test_a_matching_deployment_gives_the_v1_receipt_with_kind_remote_and_exit_0(
     assert {a["id"]: a["attestation"] for a in running["apps"]} == {"board@1-0": "MATCH", "hub@1-0": "MATCH"}
     board = next(a for a in running["apps"] if a["id"] == "board@1-0")
     assert board["running"] == [{"task": "chat-proc-task1", "ref": "2026.12.04.0302",
-                                 "commit": "b88847b028da0e69a742f9009a7879bf96d9de0f"}]
+                                 "commit": "b88847b028da0e69a742f9009a7879bf96d9de0f", "via": "written"}]
     assert receipt["requested"] == {"platform_ref": REF, "refs": {"board@1-0": "2026.12.04.0302",
                                                                   "hub@1-0": "2026.12.03.1136"}}
     assert receipt["config_digest"] == inst.config_digest(folder)
@@ -262,7 +262,7 @@ def test_the_log_scan_is_bounded_by_time_and_count(tmp_path):
     start = int(scan[scan.index("--start-time") + 1])
     assert start == int(NOW.timestamp() * 1000) - 10 * 60_000  # the window, later than the task's start
     assert scan[scan.index("--max-items") + 1] == "50"
-    assert scan[scan.index("--filter-pattern") + 1] == '"cache marker"'
+    assert scan[scan.index("--filter-pattern") + 1] == '?"cache marker" ?"skip current"'
     assert scan[scan.index("--log-stream-names") + 1] == "ecs/chat-proc/chat-proc-task1"
 
 
@@ -342,3 +342,44 @@ def test_an_invalidated_marker_line_is_not_evidence(tmp_path):
                    "message": "[git.bundle] cache marker invalidated for board@1-0 ref=2026.12.04.0302"}
     receipt, _ = _receipt(_descriptors(tmp_path), FakeAws(events=[invalidated]))
     assert {a["attestation"] for a in receipt["running"]["apps"]} == {"UNKNOWN"}
+
+
+def _line(message, second, task="chat-proc-task1"):
+    return {"logStreamName": f"ecs/chat-proc/{task}", "timestamp": T0 + second * 1000, "message": message}
+
+
+def test_the_skip_current_lines_attest_a_reused_cache_with_id_and_ref_only(tmp_path):
+    # The platform since 2026.08.19.120 logs these when a restarted task serves a current cache.
+    events = [
+        _line("INFO kdcube_ai_app.infra.plugin.bundle_registry Git bundle skip current: id=board@1-0 "
+              "ref=2026.12.04.0302 subdir=a/b path=/data/bundles/host/board source=descriptor", 1),
+        _line("INFO kdcube_ai_app.apps.chat.processor [Bundles] Git prefetch skip current: id=hub@1-0 "
+              "ref=2026.12.03.1136 subdir= path=/data/bundles/host/hub", 2),
+    ]
+    receipt, code = _receipt(_descriptors(tmp_path), FakeAws(events=events))
+    rows = {a["id"]: a for a in receipt["running"]["apps"]}
+    assert code == 0 and {a["attestation"] for a in rows.values()} == {"MATCH"}
+    assert rows["board@1-0"]["running"] == [{"task": "chat-proc-task1", "ref": "2026.12.04.0302", "commit": None,
+                                             "via": "skip_current"}]
+    assert "/data/bundles" not in json.dumps(receipt) and "descriptor" not in json.dumps(rows)
+
+
+def test_a_skip_current_line_on_another_ref_is_a_mismatch(tmp_path):
+    events = [_line("Git bundle skip current: id=board@1-0 ref=2026.01.01.0000 subdir= path=/x source=y", 1),
+              _line("Git bundle skip current: id=hub@1-0 ref=2026.12.03.1136 subdir= path=/x source=y", 2)]
+    receipt, code = _receipt(_descriptors(tmp_path), FakeAws(events=events))
+    assert {a["id"]: a["attestation"] for a in receipt["running"]["apps"]}["board@1-0"] == "MISMATCH" and code == 1
+
+
+def test_a_skip_current_line_with_unsafe_values_is_not_evidence(tmp_path):
+    events = [_line("Git bundle skip current: id=board@1-0 ref=x;$(id) subdir= path=/x source=y", 1)]
+    receipt, _ = _receipt(_descriptors(tmp_path), FakeAws(events=events))
+    board = next(a for a in receipt["running"]["apps"] if a["id"] == "board@1-0")
+    assert board["attestation"] == "UNKNOWN" and "$(id)" not in json.dumps(receipt)
+
+
+def test_a_cache_not_current_line_is_not_evidence(tmp_path):
+    events = [_line("WARNING Git bundle cache not current: id=board@1-0 reason=commit_mismatch ref=2026.12.04.0302 "
+                    "subdir= path=/x source=y", 1)]
+    receipt, _ = _receipt(_descriptors(tmp_path), FakeAws(events=events))
+    assert next(a for a in receipt["running"]["apps"] if a["id"] == "board@1-0")["attestation"] == "UNKNOWN"
