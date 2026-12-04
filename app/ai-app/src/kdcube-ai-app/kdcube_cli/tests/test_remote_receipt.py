@@ -8,7 +8,7 @@ import yaml
 
 from kdcube_cli import instances as inst
 from kdcube_cli import remote_receipt as rr
-from kdcube_cli.instances_lifecycle import NOT_LOADED, RECEIPT_SCHEMA, CommandResult
+from kdcube_cli.instances_lifecycle import RECEIPT_SCHEMA, CommandResult
 
 REF = "2026.12.04.0234"
 NOW = datetime(2026, 12, 4, 9, 0, tzinfo=timezone.utc)
@@ -38,7 +38,8 @@ def _container(name, image, digest="sha256:" + "a" * 64):
 class FakeAws:
     """Answers the aws CLI calls the receipt makes; records every command."""
 
-    def __init__(self, *, proc_tag=REF, ingress_tag=REF, deployments=1, running=1, events=None, fail=None):
+    def __init__(self, *, proc_tag=REF, ingress_tag=REF, deployments=1, running=1, events=None, fail=None,
+                 started=STARTED):
         self.calls = []
         self.proc_tag, self.ingress_tag = proc_tag, ingress_tag
         self.deployments, self.running = deployments, running
@@ -47,6 +48,7 @@ class FakeAws:
             _event("hub@1-0", "2026.12.03.1136", "f391252c592052929bbe15e8451df89b4661ac52", 2),
         ]
         self.fail = fail
+        self.started = started
 
     def __call__(self, command):
         self.calls.append(list(command))
@@ -67,7 +69,7 @@ class FakeAws:
         if verb == "ecs describe-tasks":
             task = command[command.index("--tasks") + 1]
             if "chat-proc" in task:
-                return _ok({"tasks": [{"taskArn": task, "startedAt": STARTED, "taskDefinitionArn": "td/chat-proc:8",
+                return _ok({"tasks": [{"taskArn": task, "startedAt": self.started, "taskDefinitionArn": "td/chat-proc:8",
                                        "containers": [_container("chat-proc", f"kdcube-chat-proc:{self.proc_tag}"),
                                                       _container("sidecar", "datadog/agent:7")]}]})
             return _ok({"tasks": [{"taskArn": task, "startedAt": STARTED, "taskDefinitionArn": "td/chat-ingress:8",
@@ -80,7 +82,14 @@ class FakeAws:
                     "awslogs-region": "eu-west-1"}},
                  "environment": [{"name": "TOKEN", "value": SECRET}]}]}})
         if verb == "logs filter-log-events":
-            return _ok({"events": self.events})
+            # As CloudWatch does: oldest first from --start-time, --max-items keeps the first N and adds NextToken.
+            start = int(command[command.index("--start-time") + 1])
+            limit = int(command[command.index("--max-items") + 1])
+            events = sorted((e for e in self.events if int(e["timestamp"]) >= start), key=lambda e: e["timestamp"])
+            answer = {"events": events[:limit]}
+            if len(events) > limit:
+                answer["NextToken"] = "eyJuZXh0IjoidG9rZW4ifQ=="
+            return _ok(answer)
         raise AssertionError(f"unexpected aws call {command}")
 
     def verbs(self):
@@ -91,8 +100,11 @@ def _ok(data):
     return CommandResult(0, json.dumps(data), "")
 
 
+T0 = int(datetime(2026, 12, 4, 8, 46, tzinfo=timezone.utc).timestamp() * 1000)
+
+
 def _event(bundle, ref, commit, second, task="chat-proc-task1", extra=""):
-    return {"logStreamName": f"ecs/chat-proc/{task}", "timestamp": 1796374800000 + second * 1000,
+    return {"logStreamName": f"ecs/chat-proc/{task}", "timestamp": T0 + second * 1000,
             "message": f"2026-12-04 08:46:0{second} INFO [git.bundle] cache marker written bundle={bundle} ref={ref} "
                        f"subdir=x commit={commit} repo=/data/bundles/{bundle}{extra}"}
 
@@ -125,7 +137,10 @@ def test_a_matching_deployment_gives_the_v1_receipt_with_kind_remote_and_exit_0(
     assert receipt["config_digest"] == inst.config_digest(folder)
     assert receipt["ownership"] == {"environment": "demo", "descriptor_digest": receipt["config_digest"]}
     assert receipt["teardown"] == "none" and receipt["observed_at"] == "2026-12-04T09:00:00Z"
-    assert receipt["logs"] == {"chat_proc_log_group": "/kdcube/apps/env/chat-proc"}
+    assert receipt["logs"] == {"chat_proc_log_group": "/kdcube/apps/env/chat-proc",
+                               "scan": {"from": "2026-12-04T08:30:00Z", "task_started": "2026-12-04T08:30:00Z",
+                                        "events_read": 2, "max_events": 1000, "truncated": False}}
+    assert receipt["policy"] == {"allow_unattested_apps": False}
     assert receipt["health"]["ready"] is True
 
 
@@ -153,11 +168,59 @@ def test_the_newest_marker_wins_for_an_app(tmp_path):
     assert code == 0
 
 
-def test_an_app_without_a_marker_is_not_loaded_and_not_a_failure(tmp_path):
+def test_an_app_without_a_marker_since_the_task_start_is_unknown_and_fails(tmp_path):
+    # R3: a cache hit (shared app cache) writes no marker, so "not loaded" would be a false claim.
     events = [_event("board@1-0", "2026.12.04.0302", "b88847b028da0e69a742f9009a7879bf96d9de0f", 1)]
     receipt, code = _receipt(_descriptors(tmp_path), FakeAws(events=events))
     hub = next(a for a in receipt["running"]["apps"] if a["id"] == "hub@1-0")
-    assert hub["attestation"] == NOT_LOADED and "lazily" in hub["reason"]
+    assert hub["attestation"] == "UNKNOWN" and hub["reason"].startswith("no_marker_since_task_start")
+    assert "shared app cache" in hub["reason"]
+    assert code == 1
+
+
+def test_allow_unattested_apps_lets_unknown_apps_pass_but_never_a_mismatch(tmp_path):
+    events = [_event("board@1-0", "2026.12.04.0302", "b88847b028da0e69a742f9009a7879bf96d9de0f", 1)]
+    receipt, code = _receipt(_descriptors(tmp_path), FakeAws(events=events), allow_unattested_apps=True)
+    assert code == 0 and receipt["policy"] == {"allow_unattested_apps": True}
+    wrong = [_event("board@1-0", "2026.01.01.0000", "b88847b028da0e69a742f9009a7879bf96d9de0f", 1)]
+    _, code = _receipt(_descriptors(tmp_path / "w"), FakeAws(events=wrong), allow_unattested_apps=True)
+    assert code == 1
+
+
+def test_a_task_older_than_the_window_gives_unknown_with_the_window_reason(tmp_path):
+    # R2: the board loaded at startup, ten hours ago, on a wrong ref, before the scanned window.
+    old_start = "2026-12-03T23:00:00+00:00"
+    events = [{"logStreamName": "ecs/chat-proc/chat-proc-task1",
+               "timestamp": int(datetime.fromisoformat(old_start).timestamp() * 1000) + 60_000,
+               "message": "[git.bundle] cache marker written bundle=board@1-0 ref=2026.01.01.0000 subdir= "
+                          "commit=b88847b028da0e69a742f9009a7879bf96d9de0f repo=/x"}]
+    receipt, code = _receipt(_descriptors(tmp_path), FakeAws(events=events, started=old_start))
+    board = next(a for a in receipt["running"]["apps"] if a["id"] == "board@1-0")
+    assert board["attestation"] == "UNKNOWN" and board["reason"].startswith("no_marker_in_scanned_window")
+    assert "2026-12-03T23:00:00Z" in board["reason"]
+    assert code == 1
+
+
+def test_a_truncated_scan_attests_no_app(tmp_path):
+    # R1: the newest board marker sits behind more lines than the cap; the cut scan must not yield MATCH.
+    filler = [_event("other@1-0", "2026.12.04.0302", "b88847b028da0e69a742f9009a7879bf96d9de0f", i % 50)
+              for i in range(60)]
+    events = [_event("board@1-0", "2026.12.04.0302", "b88847b028da0e69a742f9009a7879bf96d9de0f", 0),
+              *filler, _event("board@1-0", "2026.12.05.0000", "c" * 40, 55)]
+    receipt, code = _receipt(_descriptors(tmp_path), FakeAws(events=events), log_max_events=50)
+    assert code == 1
+    assert {a["attestation"] for a in receipt["running"]["apps"]} == {"UNKNOWN"}
+    assert all(a["reason"].startswith("log_scan_truncated") for a in receipt["running"]["apps"])
+    assert receipt["logs"]["scan"]["truncated"] is True and receipt["logs"]["scan"]["events_read"] == 50
+
+
+def test_a_marker_with_an_unknown_commit_keeps_the_ref(tmp_path):
+    # N1: the platform logs commit=unknown when it cannot read the commit.
+    events = [_event("board@1-0", "2026.12.04.0302", "unknown", 1),
+              _event("hub@1-0", "2026.12.03.1136", "f391252c592052929bbe15e8451df89b4661ac52", 2)]
+    receipt, code = _receipt(_descriptors(tmp_path), FakeAws(events=events))
+    board = next(a for a in receipt["running"]["apps"] if a["id"] == "board@1-0")
+    assert board["attestation"] == "MATCH" and board["running"][0]["commit"] is None
     assert code == 0
 
 
@@ -186,7 +249,7 @@ def test_only_the_allow_listed_marker_fields_and_no_secret_reach_the_receipt(tmp
     assert SECRET not in text and "jane@" not in text and "$(id)" not in text and "notahex" not in text
     assert "/data/bundles" not in text
     hub = next(a for a in receipt["running"]["apps"] if a["id"] == "hub@1-0")
-    assert hub["attestation"] == NOT_LOADED  # the malformed line is dropped, not trusted
+    assert hub["attestation"] == "UNKNOWN"  # the line with unsafe values is dropped, not trusted
 
 
 def test_the_log_scan_is_bounded_by_time_and_count(tmp_path):

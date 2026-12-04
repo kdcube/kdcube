@@ -9,8 +9,11 @@ A deployed system on AWS ECS is read the same way, read-only, without changing i
   platform is ``MATCH`` when every component matches and every service runs one deployment at its desired count;
 - **apps:** each git app writes ``[git.bundle] cache marker written bundle=<id> ref=<ref> ... commit=<sha>`` to the
   chat-proc log when it materializes. Only ``bundle``, ``ref`` and ``commit`` are taken from that line. An app is
-  ``MATCH`` when every running chat-proc task's newest marker names the descriptor's ref, ``MISMATCH`` when one
-  names another ref, and ``NOT_LOADED`` when no marker was written yet (apps load lazily);
+  ``MATCH`` when every running chat-proc task's newest marker names the descriptor's ref and ``MISMATCH`` when one
+  names another ref. Without a marker there is no evidence, and that is ``UNKNOWN`` with the reason, never
+  "not loaded": the task may be older than the scanned window, or the app was reused from the shared cache, which
+  writes no marker. A scan cut by the event cap attests nothing (``log_scan_truncated``): the newest marker may be
+  the one left out. ``UNKNOWN`` apps fail the receipt unless the caller passes ``--allow-unattested-apps``;
 - **configuration:** ``config_digest`` is the same host-independent digest as a local receipt
   (``instances.config_digest``), over the deployment's descriptor folder.
 
@@ -33,7 +36,6 @@ from typing import Callable, Mapping, Optional, Sequence
 
 from kdcube_cli import instances as inst
 from kdcube_cli.instances_lifecycle import (
-    NOT_LOADED,
     RECEIPT_SCHEMA,
     CommandResult,
     Fetch,
@@ -51,6 +53,7 @@ MARKER = re.compile(r"\[git\.bundle\] cache marker written bundle=(?P<bundle>\S+
 SAFE_ID = re.compile(r"^[A-Za-z0-9@._\-]{1,120}$")
 SAFE_REF = re.compile(r"^[A-Za-z0-9._/\-]{1,120}$")
 SAFE_COMMIT = re.compile(r"^[0-9a-f]{7,40}$")
+UNKNOWN_COMMIT = "unknown"  # what the platform logs when it could not read the commit
 DEFAULT_LOG_WINDOW_MINUTES = 180
 DEFAULT_LOG_MAX_EVENTS = 1000
 
@@ -71,6 +74,21 @@ class RemoteTarget:
     profile: str = ""
     log_window_minutes: int = DEFAULT_LOG_WINDOW_MINUTES
     log_max_events: int = DEFAULT_LOG_MAX_EVENTS
+    allow_unattested_apps: bool = False
+
+
+@dataclass
+class Scan:
+    """One bounded chat-proc log scan and what it found."""
+    group: str = ""
+    start_ms: int = 0
+    task_start_ms: int = 0
+    events_read: int = 0
+    truncated: bool = False
+    markers: dict = None  # {task_id: {app_id: {ref, commit}}}
+
+    def __post_init__(self):
+        self.markers = self.markers or {}
 
 
 def _aws(runner: Runner, target: RemoteTarget, *args: str) -> dict:
@@ -183,28 +201,35 @@ def _epoch_ms(value: object) -> int:
 
 
 def read_markers(runner: Runner, target: RemoteTarget, pairs: Sequence[tuple[Mapping, Mapping]], *,
-                 now_ms: int) -> tuple[str, dict[str, dict[str, dict[str, str]]]]:
-    """The chat-proc log group, and ``{task_id: {app_id: {ref, commit}}}``: the newest allow-listed marker per app
-    and chat-proc task."""
+                 now_ms: int) -> Scan:
+    """The newest allow-listed marker per app and chat-proc task, from one bounded scan.
+
+    CloudWatch returns events oldest first and ``--max-items`` keeps the first N, adding ``NextToken`` when it cuts;
+    a cut scan is recorded as truncated so that no app is attested from it."""
     group, streams = _log_streams(runner, target, pairs)
     if not group or not streams:
         raise RemoteReadError("chat_proc_logs_unknown", "the chat-proc task definition names no awslogs group")
     started = min((_epoch_ms(task.get("startedAt")) for task, _ in pairs), default=0)
     start = max(started, now_ms - target.log_window_minutes * 60_000)
-    events = _aws(runner, target, "logs", "filter-log-events", "--log-group-name", group,
+    answer = _aws(runner, target, "logs", "filter-log-events", "--log-group-name", group,
                   "--log-stream-names", *streams, "--start-time", str(start), "--filter-pattern", MARKER_FILTER,
-                  "--max-items", str(target.log_max_events)).get("events") or []
-    markers: dict[str, dict[str, dict[str, str]]] = {}
+                  "--max-items", str(target.log_max_events))
+    events = list(answer.get("events") or [])
+    scan = Scan(group=group, start_ms=start, task_start_ms=started, events_read=len(events),
+                truncated=bool(answer.get("NextToken") or answer.get("nextToken")))
+    markers = scan.markers
     for event in sorted(events, key=lambda e: int(e.get("timestamp") or 0)):
         match = MARKER.search(str(event.get("message") or ""))
         if not match:
             continue
         bundle, ref, commit = match["bundle"], match["ref"], match["commit"]
-        if not (SAFE_ID.match(bundle) and SAFE_REF.match(ref) and SAFE_COMMIT.match(commit)):
+        if not (SAFE_ID.match(bundle) and SAFE_REF.match(ref)
+                and (SAFE_COMMIT.match(commit) or commit == UNKNOWN_COMMIT)):
             continue
         task_id = str(event.get("logStreamName") or "").rsplit("/", 1)[-1]
-        markers.setdefault(task_id, {})[bundle] = {"ref": ref, "commit": commit}
-    return group, markers
+        markers.setdefault(task_id, {})[bundle] = {"ref": ref,
+                                                   "commit": None if commit == UNKNOWN_COMMIT else commit}
+    return scan
 
 
 def git_apps(descriptors: Path) -> list[dict[str, str]]:
@@ -213,17 +238,31 @@ def git_apps(descriptors: Path) -> list[dict[str, str]]:
             for item in items if isinstance(item, dict) and item.get("id") and item.get("repo")]
 
 
-def apps(requested: Sequence[Mapping[str, str]], markers: Mapping[str, Mapping[str, Mapping[str, str]]],
-         task_ids: Sequence[str]) -> list[dict[str, object]]:
+def _iso(ms: int) -> Optional[str]:
+    return datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if ms else None
+
+
+def apps(requested: Sequence[Mapping[str, str]], scan: Scan, task_ids: Sequence[str],
+         max_events: int = DEFAULT_LOG_MAX_EVENTS) -> list[dict[str, object]]:
+    """Per git app: MATCH or MISMATCH from its markers, or UNKNOWN with the reason there is no evidence."""
     rows = []
     for app in requested:
-        seen = {task: dict(markers.get(task, {}).get(app["id"]) or {}) for task in task_ids}
+        seen = {task: dict(scan.markers.get(task, {}).get(app["id"]) or {}) for task in task_ids}
         loaded = {task: m for task, m in seen.items() if m}
         entry: dict[str, object] = {"id": app["id"], "requested_ref": app["ref"],
                                     "running": [{"task": t, **m} for t, m in sorted(loaded.items())]}
-        if not loaded:
-            entry["attestation"] = NOT_LOADED
-            entry["reason"] = "no cache marker since the chat-proc task started; apps load lazily"
+        if scan.truncated:
+            entry["attestation"] = "UNKNOWN"
+            entry["reason"] = (f"log_scan_truncated: more than {max_events} marker lines since {_iso(scan.start_ms)}; "
+                               "the newest marker may be among those not read")
+        elif not loaded and scan.start_ms > scan.task_start_ms:
+            entry["attestation"] = "UNKNOWN"
+            entry["reason"] = (f"no_marker_in_scanned_window: the scan began at {_iso(scan.start_ms)}, after the "
+                               f"chat-proc task started at {_iso(scan.task_start_ms)}")
+        elif not loaded:
+            entry["attestation"] = "UNKNOWN"
+            entry["reason"] = ("no_marker_since_task_start: not loaded yet, or reused from the shared app cache, "
+                               "which writes no marker")
         elif all(m.get("ref") == app["ref"] for m in loaded.values()):
             entry["attestation"] = "MATCH"
         else:
@@ -239,7 +278,7 @@ def platform_ref(descriptors: Path) -> str:
 
 def build_remote_receipt(target: RemoteTarget, *, services: Sequence[Mapping], app_rows: Sequence[Mapping],
                          readiness: Mapping[str, object], config_digest: str, observed_at: str,
-                         log_group: str = "") -> dict[str, object]:
+                         scan: Optional[Scan] = None) -> dict[str, object]:
     """The local receipt's v1 shape with ``kind: remote`` and no ``local`` section."""
     ref = platform_ref(target.descriptors)
     rows = components(services, ref)
@@ -257,7 +296,11 @@ def build_remote_receipt(target: RemoteTarget, *, services: Sequence[Mapping], a
         "requested": {"platform_ref": ref, "refs": {str(a["id"]): str(a["requested_ref"]) for a in app_rows}},
         "config_digest": config_digest,
         "health": dict(readiness),
-        "logs": {"chat_proc_log_group": log_group or None},
+        "logs": {"chat_proc_log_group": (scan.group if scan else None) or None,
+                 "scan": ({"from": _iso(scan.start_ms), "task_started": _iso(scan.task_start_ms),
+                           "events_read": scan.events_read, "max_events": target.log_max_events,
+                           "truncated": scan.truncated} if scan else None)},
+        "policy": {"allow_unattested_apps": target.allow_unattested_apps},
         "created_at": None,
         "observed_at": observed_at,
         "teardown": "none",
@@ -278,11 +321,14 @@ def read_readiness(services: Sequence[Mapping], endpoints: Sequence[str], fetch:
 
 
 def remote_exit_code(receipt: Mapping[str, object]) -> int:
-    """0 when ready and every component and loaded app is MATCH; an app NOT_LOADED is reported, not a failure."""
+    """0 when ready and every component and app is MATCH. An app without evidence (UNKNOWN) fails, unless the
+    receipt's policy allows unattested apps; a MISMATCH always fails."""
     running = dict(receipt.get("running") or {})
+    allow = bool(dict(receipt.get("policy") or {}).get("allow_unattested_apps"))
     statuses = [running.get("attestation")]
     statuses += [row.get("attestation") for row in running.get("components") or []]
-    statuses += [row.get("attestation") for row in running.get("apps") or [] if row.get("attestation") != NOT_LOADED]
+    statuses += [row.get("attestation") for row in running.get("apps") or []
+                 if not (allow and row.get("attestation") == "UNKNOWN")]
     return 0 if dict(receipt.get("health") or {}).get("ready") and all(s == "MATCH" for s in statuses) else 1
 
 
@@ -294,14 +340,13 @@ def remote_receipt(target: RemoteTarget, *, runner: Runner = subprocess_runner, 
     services = read_services(runner, target)
     pairs = _chat_proc_tasks(services)
     requested = git_apps(target.descriptors)
-    group, markers = (read_markers(runner, target, pairs, now_ms=int(moment.timestamp() * 1000))
-                      if pairs and requested else ("", {}))
+    scan = read_markers(runner, target, pairs, now_ms=int(moment.timestamp() * 1000)) if pairs and requested else Scan()
     task_ids = [str(task.get("taskArn") or "").rsplit("/", 1)[-1] for task, _ in pairs]
     receipt = build_remote_receipt(
-        target, services=services, app_rows=apps(requested, markers, task_ids),
+        target, services=services, app_rows=apps(requested, scan, task_ids, target.log_max_events),
         readiness=read_readiness(services, target.endpoints, fetch),
         config_digest=inst.config_digest(target.descriptors),
-        observed_at=moment.strftime("%Y-%m-%dT%H:%M:%SZ"), log_group=group)
+        observed_at=moment.strftime("%Y-%m-%dT%H:%M:%SZ"), scan=scan if scan.group else None)
     return receipt, remote_exit_code(receipt)
 
 
@@ -312,7 +357,8 @@ def run_remote_receipt(args: object, console: object) -> int:
         descriptors=Path(str(getattr(args, "descriptors", "") or "")).expanduser(),
         endpoints=tuple(getattr(args, "endpoint", None) or ()), profile=str(getattr(args, "aws_profile", "") or ""),
         log_window_minutes=int(getattr(args, "log_window_minutes", DEFAULT_LOG_WINDOW_MINUTES)),
-        log_max_events=int(getattr(args, "log_max_events", DEFAULT_LOG_MAX_EVENTS)))
+        log_max_events=int(getattr(args, "log_max_events", DEFAULT_LOG_MAX_EVENTS)),
+        allow_unattested_apps=bool(getattr(args, "allow_unattested_apps", False)))
     try:
         if not (target.region and target.cluster and str(target.descriptors) not in ("", ".")):
             raise RemoteReadError("arguments_missing", "--remote needs --region, --cluster and --descriptors.")

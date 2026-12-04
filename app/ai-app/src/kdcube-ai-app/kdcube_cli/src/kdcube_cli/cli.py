@@ -6231,6 +6231,8 @@ def main() -> None:
                      help="With --remote: how far back the chat-proc log scan may go")
     _sp.add_argument("--log-max-events", dest="log_max_events", type=int, default=1000,
                      help="With --remote: the most log events the scan reads")
+    _sp.add_argument("--allow-unattested-apps", dest="allow_unattested_apps", action="store_true",
+                     help="With --remote: an app with no marker in the scan (UNKNOWN) does not fail the receipt")
     _sp.add_argument(
         "--show-current-running-runtime",
         action="store_true",

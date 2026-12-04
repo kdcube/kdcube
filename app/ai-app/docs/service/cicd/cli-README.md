@@ -2422,17 +2422,28 @@ prints the same receipt with `kind: remote` and no `local` section:
 - `running.apps[]`: per git app in the descriptor's `bundles.yaml`, the newest
   `[git.bundle] cache marker written` line of each running chat-proc task, read
   from its awslogs stream. Only `bundle`, `ref` and `commit` are taken from the
-  line, each checked against its expected shape. An app is `MATCH` when every task
-  names the descriptor's ref, `MISMATCH` when one names another, and
-  `NOT_LOADED` when no marker was written since the task started (apps load
-  lazily, so that is reported, not a failure).
+  line, each checked against its expected shape (`commit=unknown` is kept as a
+  `null` commit). An app is `MATCH` when every task names the descriptor's ref
+  and `MISMATCH` when one names another. With no marker there is no evidence,
+  so the app is `UNKNOWN` with its `reason`, never "not loaded". On a deployment,
+  a missing marker usually means something else:
+  - `no_marker_in_scanned_window`: the task started before the scanned window;
+  - `no_marker_since_task_start`: the app may have been reused from the shared
+    app cache, which writes no marker.
+
+  A scan cut by the event cap attests no app (`log_scan_truncated`): CloudWatch
+  returns the oldest events first, so the newest marker may be the one left out.
 - `requested.platform_ref` and `requested.refs` come from the descriptors;
   `config_digest` is computed over the descriptor folder exactly as above.
 - `health`: each ECS service's running/desired count and each `--endpoint`'s
   HTTP status. `ready` requires every service settled and every endpoint `200`.
-- `logs.chat_proc_log_group`, `observed_at`, `teardown: none`, `ownership`
-  (`environment`, `descriptor_digest`) and `remote` (`aws-ecs`, region,
-  cluster).
+- `logs.chat_proc_log_group` and `logs.scan` (`from`, `task_started`,
+  `events_read`, `max_events`, `truncated`), `observed_at`, `teardown: none`,
+  `ownership` (`environment`, `descriptor_digest`), `policy`
+  (`allow_unattested_apps`) and `remote` (`aws-ecs`, region, cluster).
+- **Exit code:** 0 when ready and every component and app is `MATCH`. An
+  `UNKNOWN` app fails unless `--allow-unattested-apps` is given; a `MISMATCH`
+  always fails.
 
 **The log scan is bounded:** it reads from the chat-proc task's start, at most
 `--log-window-minutes` back (default 180) and at most `--log-max-events` events
