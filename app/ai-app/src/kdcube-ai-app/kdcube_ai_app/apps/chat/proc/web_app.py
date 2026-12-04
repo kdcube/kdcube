@@ -582,6 +582,9 @@ async def lifespan(app: FastAPI):
             )
 
     try:
+        # The lifespan below uses this name for the shared async client (the
+        # application lifecycle, the request processor, the bundle registry).
+        redis_async = app.state.redis_async
         from kdcube_ai_app.infra.redis.client import get_health_redis_client
 
         app.state.redis_health = get_health_redis_client(REDIS_URL)
