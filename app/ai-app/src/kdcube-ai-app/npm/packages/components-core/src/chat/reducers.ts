@@ -199,7 +199,10 @@ function findConnectedAccountConsentPayload(value: unknown, depth = 0): Record<s
   if (code === 'needs_connected_account_consent' || code === 'needs_connected_account') {
     return record
   }
-  for (const key of ['consent', 'connected_account', 'result', 'items', 'data', 'details', 'payload']) {
+  // A v3 tool result wraps its value as {artifact_id, output, summary, error},
+  // and an SDK tool envelope carries its value under `ret`, so the payload can
+  // sit under either.
+  for (const key of ['consent', 'connected_account', 'result', 'output', 'ret', 'items', 'data', 'details', 'payload']) {
     const found = findConnectedAccountConsentPayload(record[key], depth + 1)
     if (found) return found
   }
@@ -367,7 +370,10 @@ function findCapabilityFixPayload(value: unknown, depth = 0): Record<string, unk
   // nothing for the user to act on, so no banner rises from it.
   if (fix && stringValue(fix.actor) === 'agent') return null
   if (fix && stringValue(fix.summary) && code) return record
-  for (const key of ['error', 'result', 'items', 'data', 'payload']) {
+  // A v3 tool result wraps its value as {artifact_id, output, summary, error},
+  // and an SDK tool envelope carries its value under `ret`, so the fix can
+  // sit under either.
+  for (const key of ['error', 'result', 'output', 'ret', 'items', 'data', 'payload']) {
     const found = findCapabilityFixPayload(record[key], depth + 1)
     if (found) return found
   }
