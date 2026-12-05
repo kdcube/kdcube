@@ -106,7 +106,7 @@ def test_build_storage_maintenance_reports_concise_results(monkeypatch):
 
 
 def test_the_image_prune_is_always_scoped_to_kdcube_compose_projects():
-    """W48 trial 1: an unscoped `docker image prune -f` removed 62 dangling images of another project on a shared
+    """An unscoped `docker image prune -f` removed 62 dangling images of another project on a shared
     host. Every image prune now carries a KDCube compose-project label filter."""
     for include_build_cache in (True, False):
         commands = build_storage_maintenance_commands("--keep-storage", include_build_cache=include_build_cache)

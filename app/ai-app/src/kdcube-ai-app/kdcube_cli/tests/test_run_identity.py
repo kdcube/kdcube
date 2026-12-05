@@ -1,4 +1,4 @@
-"""W53: a Linux all-in-one install runs its containers as the host user when that user is not uid 1000."""
+"""A Linux all-in-one install runs its containers as the host user when that user is not uid 1000."""
 from __future__ import annotations
 
 import os

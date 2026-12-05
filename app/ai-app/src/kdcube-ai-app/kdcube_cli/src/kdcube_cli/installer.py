@@ -101,7 +101,7 @@ class PathsContext:
     data_dir: Path
 
 
-# W48: compose's host ports for the three app services. ports.<name> in assembly.yaml is the service's
+# Compose's host ports for the three app services. ports.<name> in assembly.yaml is the service's
 # IN-CONTAINER listen port (sdk config reads it; compose maps a fixed container side that the web proxy also
 # uses). ports.<name>_host, when set, is the host side only, so a runtime can bind other host ports while every
 # service still listens where compose maps (an instance from a port base sets it).
@@ -2746,7 +2746,7 @@ def _default_runtime_scope_overrides(assembly: dict, overrides: Dict[str, str]) 
     return result
 
 
-# W53: the uid KDCube's service images create ``appuser`` with.
+# The uid KDCube's service images create ``appuser`` with.
 CONTAINER_APP_UID = 1000
 RUN_IDENTITY_KEYS = ("KDCUBE_RUN_UID", "KDCUBE_RUN_GID", "KDCUBE_RUN_HOME")
 
@@ -2757,7 +2757,7 @@ def run_identity_environment(
     uid: Optional[int] = None,
     gid: Optional[int] = None,
 ) -> Dict[str, str]:
-    """The Compose variables that run the containers as the host user (W53).
+    """The Compose variables that run the containers as the host user.
 
     On a Linux host whose user is neither root nor the images' ``appuser`` (uid 1000), the files the CLI creates
     (``config/``, the secret descriptors at 0600, ``config/secrets`` at 0700, the storage paths) are that user's,
@@ -2802,7 +2802,7 @@ def prepare_runtime_secrets(config_dir: Path) -> dict:
                 remove_env_key(env, key)
             for key, value in runtime.items():
                 update_env_value(env, key, value)
-            # Every start re-derives the run identity from the user running it (W53).
+            # Every start re-derives the run identity from the user running it.
             for key in RUN_IDENTITY_KEYS:
                 remove_env_key(env, key)
             for key, value in run_identity_environment().items():
@@ -4968,7 +4968,7 @@ def gather_configuration(
 
     update_env_value(env_main, "HOST_KDCUBE_STORAGE_PATH", host_storage)
     update_env_value(env_main, "HOST_BUNDLES_PATH", host_bundles)
-    # W670 K2: the runtime-secrets folder, on every provider: /config/secrets in the containers (or the
+    # The runtime-secrets folder, on every provider: /config/secrets in the containers (or the
     # declared secrets.runtime.root inside /config), <host config folder>/secrets on the host.
     from . import host_vault as _host_vault
 

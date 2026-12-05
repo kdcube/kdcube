@@ -364,7 +364,7 @@ async def export_bootstrap_values(
     timeout_seconds: float = 300.0,
     no_open: bool = False,
 ) -> SecretExportResult:
-    """W885: one browser-approved configuration-bootstrap export; the server filters before any value read.
+    """One browser-approved configuration-bootstrap export; the server filters before any value read.
     The caller writes the result with the same writer a secrets-file export uses."""
     service = BrowserSecretExportService(
         client=SecretExportClient(transport=HttpxSecretExportTransport())
@@ -622,7 +622,7 @@ async def apply_user_props_import(
     no_open: bool,
     no_wait: bool,
 ) -> UserPropsImportResult:
-    """W890: insert exported user props into the running runtime through delegated management, in bounded
+    """Insert exported user props into the running runtime through delegated management, in bounded
     batches. KDCube never overwrites; the result is counts only."""
     client = ManagementClient(transport=HttpxManagementTransport())
     totals = {"inserted": 0, "equal": 0, "different": 0}

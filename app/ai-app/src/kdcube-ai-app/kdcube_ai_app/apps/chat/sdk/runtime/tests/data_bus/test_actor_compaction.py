@@ -1,4 +1,4 @@
-"""W827 S2c: storing the compact Card-bound actor changes nothing any consumer sees after the live re-check."""
+"""Storing the compact Card-bound actor changes nothing any consumer sees after the live re-check."""
 from __future__ import annotations
 
 import copy

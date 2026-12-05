@@ -550,16 +550,16 @@ The sidecar reads these values directly from a read-only mount of the single
 persistent `.env` files. Descriptor values take precedence over stale runtime
 environment projections.
 
-Defaults when `secrets.runtime` or its `namespaces` is absent (W673, operator 2026-10-09: "it
-simply must work regardless of the backend"). The platform's own runtime-record
+Defaults when `secrets.runtime` or its `namespaces` is absent (they must
+work regardless of the backend). The platform's own runtime-record
 purposes are enrolled: `login-attempts`, `card-credentials` and
 `oauth-refresh-tokens` (`runtime_contract.DEFAULT_RUNTIME_NAMESPACES`, selected by `runtime_section_namespaces` from the whole section; the SDK
 settings and the CLI projection use the same list, and `users` is reserved for
 per-user secret folders). OAuth original issuance no longer stores issued
 bearers (2026-10-09), so nothing writes `oauth-refresh-tokens` any more; it stays
 enrolled only so records written before that remain reachable for an
-operator-requested cleanup. The platform login lane keeps its attempts in Redis
-(W80), so it no longer writes `login-attempts`; that purpose stays enrolled for
+operator-requested cleanup. The platform login lane keeps its attempts in Redis,
+so it no longer writes `login-attempts`; that purpose stays enrolled for
 records written before, and for Connection Hub's account connect until it moves
 to the same Redis store. The CLI reads default mode from the descriptor.
 Every fresh token set created at init, start or refresh (`write_env_overlay`)

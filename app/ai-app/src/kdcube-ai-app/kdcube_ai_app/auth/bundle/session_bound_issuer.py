@@ -3,7 +3,7 @@
 
 """Recover one fixed session through its durable reservation, re-signing the stored claims.
 
-Operator, 2026-10-09: "i need the stronger version now" (no issued bearer is kept in secret custody).
+The stronger version: no issued bearer is kept in secret custody.
 PostgreSQL keeps the bearer's SHA-256 and the signed claims; the bearer is deterministic over those claims
 with the bundle session key, so preparation, recovery and replay re-sign exactly the stored claims and must
 match the stored fingerprint, else they refuse (a changed or unavailable key never yields another bearer).

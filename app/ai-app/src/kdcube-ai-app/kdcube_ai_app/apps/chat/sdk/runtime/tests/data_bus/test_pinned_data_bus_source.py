@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""W333: a commit-pinned app runs, in each process, the snapshot that process prepared, or refuses.
+"""A commit-pinned app runs, in each process, the snapshot that process prepared, or refuses.
 
 Never the mounted folder. The mounted folder holds an uncommitted edit after the pin. Each
 proc process's lifecycle prepares the app and records what it imported on its own readiness

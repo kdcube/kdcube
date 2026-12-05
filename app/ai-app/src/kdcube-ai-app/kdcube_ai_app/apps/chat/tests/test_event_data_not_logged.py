@@ -1,4 +1,4 @@
-"""A published event's data never reaches a log record, at any level (W83).
+"""A published event's data never reaches a log record, at any level.
 
 Callers pass data through pub/sub that they deliberately never store (for
 example page content and search text from a console). The communicator's
@@ -17,7 +17,7 @@ from kdcube_ai_app.apps.chat.ingress.sse import chat as sse_chat
 from kdcube_ai_app.infra.orchestration.app import communicator as communicator_module
 from kdcube_ai_app.infra.orchestration.app.communicator import ServiceCommunicator
 
-MARKER = "W83-never-logged-7f3c"
+MARKER = "event-data-never-logged-7f3c"
 
 
 class _Capture(logging.Handler):
@@ -76,7 +76,7 @@ class _FakePubSub:
 def comm(monkeypatch):
     redis = _FakeRedis()
     monkeypatch.setattr(communicator_module, "get_async_redis_client", lambda _url: redis)
-    service = ServiceCommunicator(redis_url="redis://unused", orchestrator_identity="test.w83")
+    service = ServiceCommunicator(redis_url="redis://unused", orchestrator_identity="test.event_data")
     return service, redis
 
 

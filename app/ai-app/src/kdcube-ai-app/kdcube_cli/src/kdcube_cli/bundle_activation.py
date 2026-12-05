@@ -2,7 +2,7 @@
 """`kdcube bundle reload <id> --commit <ref>`: the host side of an activation that names what it loads.
 
 The proc pins the ref in the mounted repository and loads a snapshot of that
-commit (W209). This side pins the same ref in the host checkout first and
+commit. This side pins the same ref in the host checkout first and
 sends the sha as ``expected_commit``, so a branch that moves between this
 look and the proc's is refused there, and reads the receipt back against the
 pin. Nothing here writes the descriptor: an activation is a reload, and

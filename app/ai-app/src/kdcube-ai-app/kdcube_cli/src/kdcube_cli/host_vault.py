@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 _RUNTIME_NAMESPACE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 _CREDENTIAL_DIGEST = re.compile(r"[0-9a-f]{64}")
-# W673: the platform's own runtime-record purposes, enrolled when secrets.runtime is absent. kdcube-cli is a
+# The platform's own runtime-record purposes, enrolled when secrets.runtime is absent. kdcube-cli is a
 # standalone distribution, so this mirrors kdcube_ai_app.infra.secrets.runtime_contract.DEFAULT_RUNTIME_NAMESPACES;
 # a consumer-contract test keeps the two equal.
 DEFAULT_RUNTIME_NAMESPACES = ("login-attempts", "card-credentials", "oauth-refresh-tokens")
@@ -46,7 +46,7 @@ class HostVaultRuntimeConfig:
     runtime_root: str = ""
     runtime_namespaces: tuple[str, ...] = ()
     runtime_scope_policy: str = ""
-    # W673: True when secrets.runtime is absent; the per-run token overlay then grants the default
+    # True when secrets.runtime is absent; the per-run token overlay then grants the default
     # namespaces to this deployment's own proc reader/writer credentials only (default_runtime_scope_policy).
     runtime_defaulted: bool = False
 
@@ -123,7 +123,7 @@ def _runtime_configuration(secrets: Mapping[str, object]) -> dict[str, object]:
     # credentials. Consumer-contract tests keep the two boundaries aligned.
     runtime = secrets.get("runtime")
     if runtime is None:
-        # W673: no runtime configuration enrolls the platform's own purposes, granted per run.
+        # No runtime configuration enrolls the platform's own purposes, granted per run.
         return {"runtime_namespaces": DEFAULT_RUNTIME_NAMESPACES, "runtime_defaulted": True}
     if not isinstance(runtime, Mapping) or set(runtime) - {"root", "namespaces", "scope_policy"}:
         raise HostVaultConfigurationError("secrets.runtime must contain only root, namespaces and scope_policy")
@@ -137,7 +137,7 @@ def _runtime_configuration(secrets: Mapping[str, object]) -> dict[str, object]:
             or root != root.strip() or any(value in root for value in ("\n", "\r", "\0", "$"))
             or ".." in Path(root).parts))):
         raise HostVaultConfigurationError("secrets.runtime.root must be a dedicated absolute path")
-    # W673 (Main, 2026-10-09): omitted (or null) namespaces enroll the platform's own purposes, as the SDK
+    # Omitted (or null) namespaces enroll the platform's own purposes, as the SDK
     # does (runtime_contract.runtime_section_namespaces); an explicit list, [] included, is exact.
     namespaces_defaulted = runtime.get("namespaces") is None
     namespaces = list(DEFAULT_RUNTIME_NAMESPACES) if namespaces_defaulted else runtime.get("namespaces")
@@ -403,7 +403,7 @@ __all__ = [
 
 
 def default_runtime_scope_policy(*, read_token: str, write_token: str, namespaces: tuple[str, ...]) -> str:
-    """W673: the scope policy for a deployment without secrets.runtime (Infra contract, 2026-10-09).
+    """The scope policy for a deployment without secrets.runtime.
 
     Exactly the given namespaces, read for this deployment's own proc read credential and write for its own
     writer credential, each identified by SHA-256 only. No wildcard, no other credential (ingress gets

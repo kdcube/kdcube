@@ -443,7 +443,7 @@ def _secret_records_payload(
     bundle_id: str | None,
     descriptor_payload_scope: str | None,
 ) -> str | None:
-    """W670: the secrets-file provider keeps per-user and app secrets in folders, not in the yaml copies an
+    """The secrets-file provider keeps per-user and app secrets in folders, not in the yaml copies an
     isolated runtime receives. Carry those records with exactly the yaml copies' scope: users.* when the
     secrets.yaml copy is exported, app secrets when the bundles.secrets.yaml copy is (only the active
     bundle's when that copy is scoped). Never logged."""
@@ -456,7 +456,7 @@ def _secret_records_payload(
         from kdcube_ai_app.infra.secrets.manager import SecretsFileSecretsManager, get_secrets_manager
 
         # With the process settings: a bare get_secrets_manager() is an empty in-memory manager in the
-        # running proc (W502, 2026-10-09), which would silently send the sandbox no secrets at all.
+        # running proc, which would silently send the sandbox no secrets at all.
         manager = get_secrets_manager(get_settings())
         if not isinstance(manager, SecretsFileSecretsManager):
             return None

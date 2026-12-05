@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
-"""W885: `kdcube config export --include-platform-descriptors` carries the runtime secrets folder.
+"""`kdcube config export --include-platform-descriptors` carries the runtime secrets folder.
 
-Operator, 2026-10-16: the export is "something that can be used to bootstrap the configuration part. and no.
-not the tokens that conn hub acuqires", with user data behind "include-user-data". The fixture is written
+The export is what can bootstrap the configuration part, never the tokens Connection Hub acquires, with
+user data behind include-user-data. The fixture is written
 with the stores the services use, exported through the CLI, then read back through the same stores.
 """
 from __future__ import annotations
@@ -191,7 +191,7 @@ def test_with_the_flag_the_legacy_yaml_users_go_out_without_acquired_tokens(monk
     output = tmp_path / "export"
     _export(monkeypatch, workdir, config_dir, output, "--include-user-data")
     platform = yaml.safe_load((output / "secrets.yaml").read_text())
-    # W890: the legacy entry is kept and the folder's per-user values join it (the same values as secrets/).
+    # The legacy entry is kept and the folder's per-user values join it (the same values as secrets/).
     assert platform["users"]["person-1"]["bundles"]["demo.bundle"]["secrets"] == {
         "api": {"key": "legacy-user-canary"}, "github": {"token": "user-canary-1"}}
     assert platform["users"]["person-1"]["secrets"] == {}
@@ -199,7 +199,7 @@ def test_with_the_flag_the_legacy_yaml_users_go_out_without_acquired_tokens(monk
 
 
 def test_a_key_with_a_key_below_it_refuses_rather_than_drop_one():
-    """W890: the descriptors are nested, as aws-sm reads them; token and token.child cannot both be nested,
+    """The descriptors are nested, as aws-sm reads them; token and token.child cannot both be nested,
     so the export refuses (never drops one). dev-main had 0 such pairs among 54 keys on 2026-10-16."""
     from kdcube_cli.runtime_secrets_export import RuntimeSecretsExportError, merge_app_secrets
 
@@ -413,7 +413,7 @@ def test_a_linked_pair_or_existing_output_refuses_before_the_exchange(monkeypatc
 
 @pytest.mark.parametrize("flag", [(), ("--include-user-data",)])
 def test_a_bundle_less_legacy_user_secret_follows_the_flag_and_an_acquired_one_never_goes(monkeypatch, tmp_path, flag):
-    """EMain, W885: a user secret with no app in a legacy secrets.yaml goes out only with --include-user-data,
+    """A user secret with no app in a legacy secrets.yaml goes out only with --include-user-data,
     and a Connection Hub acquired token never does, bundle-less or not."""
     workdir, config_dir, _root = _runtime(tmp_path)
     (config_dir / "secrets.yaml").write_text(yaml.safe_dump({"platform": {"services": {"marker": "kept"}}, "users": {
@@ -430,7 +430,7 @@ def test_a_bundle_less_legacy_user_secret_follows_the_flag_and_an_acquired_one_n
         assert "users" not in platform and b"bundle-less-ordinary-canary" not in everything
 
 
-# --- W890: the exported pair is the cloud secrets bootstrap (SECRETS_YAML and BUNDLES_SECRETS_YAML) ---------
+# --- the exported pair is the cloud secrets bootstrap (SECRETS_YAML and BUNDLES_SECRETS_YAML) ---------------
 
 import re as _re
 
@@ -508,7 +508,7 @@ def test_the_file_export_pair_passes_the_cloud_intake_rules_and_every_value_reso
 
 @pytest.mark.parametrize("flag", [(), ("--include-user-data",)])
 def test_the_provider_export_pair_passes_the_intake_and_keeps_bundle_less_user_secrets(monkeypatch, tmp_path, flag):
-    """W890: a provider user secret with no app has no folder home; it goes to users.<user>.secrets."""
+    """A provider user secret with no app has no folder home; it goes to users.<user>.secrets."""
     from types import SimpleNamespace
 
     from kdcube_cli.management.models import ManagementSecretTarget
@@ -616,8 +616,8 @@ def test_the_props_script_filters_in_the_database_and_gets_the_prefixes(monkeypa
     assert json.loads(argument) == ["delegated_to_kdcube."]
 
 
-# --- W890: config import --include-user-data inserts the exported props into the running runtime ---------
-# Operator, option A ("5. A agree"): insert, never overwrite, report equal and different rows.
+# --- config import --include-user-data inserts the exported props into the running runtime ---------------
+# Insert, never overwrite, report equal and different rows.
 
 def _props_source(tmp_path: Path, rows) -> Path:
     source = tmp_path / "incoming"

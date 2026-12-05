@@ -189,7 +189,7 @@ class SecretExportRequest:
     state: str
     code_challenge: str
     targets: tuple[SecretTarget, ...]
-    # W885: a configuration-bootstrap export also returns the user props; bound into the digest.
+    # A configuration-bootstrap export also returns the user props; bound into the digest.
     user_props: bool = False
 
     @classmethod

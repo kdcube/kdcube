@@ -80,7 +80,7 @@ def _refresh(monkeypatch, config):
     return calls
 
 
-def test_refresh_repairs_pre_w673_runtime_without_runtime_env(monkeypatch, tmp_path):
+def test_refresh_repairs_legacy_runtime_without_runtime_env(monkeypatch, tmp_path):
     config = _runtime(tmp_path)
     calls = _refresh(monkeypatch, config)
     cli.main()

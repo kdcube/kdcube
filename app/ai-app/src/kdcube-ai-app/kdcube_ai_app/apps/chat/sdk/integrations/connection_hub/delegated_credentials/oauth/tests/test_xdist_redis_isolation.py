@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 
-"""W931: each pytest-xdist worker selects its own Redis database (see conftest.py)."""
+"""Each pytest-xdist worker selects its own Redis database (see conftest.py)."""
 
 from __future__ import annotations
 

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Elena Viter
 
-"""User props import through delegated KDCube management (W890).
+"""User props import through delegated KDCube management.
 
 Operator, 2026-10-16 (option A, "5. A agree"): after a deploy, ``kdcube config import --include-user-data``
 writes the exported user props into the running runtime: insert, never overwrite, and report equal and

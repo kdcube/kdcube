@@ -72,7 +72,7 @@ def source_generation_for_spec(spec: Any) -> str:
     """The app's source generation from its declared coordinates.
 
     Every process computes the same value from the registry entry alone, on
-    the deploy side and on any serving process (W202, 2026-09-24: a pinned
+    the deploy side and on any serving process (once a pinned
     app's widget was refused as ``deployment_manifest_mismatch`` because the
     deploy side hashed the snapshot path the activation loaded and the serving
     side the declared path). The location is the declared one (``mounted_path``

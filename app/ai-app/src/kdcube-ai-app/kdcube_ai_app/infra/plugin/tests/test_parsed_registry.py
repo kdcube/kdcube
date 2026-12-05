@@ -1,7 +1,6 @@
-"""W389 / W883: the parsed descriptor registry is kept between reads and dropped on every config change.
+"""The parsed descriptor registry is kept between reads and dropped on every config change.
 
-Operator, W883, verbatim: "the first cache which you said exist is invalidated when soemthing changes.
-when config changes. if we have something additional it also should be invalidated".
+Every cache is invalidated when the configuration changes, this one included.
 """
 from __future__ import annotations
 
@@ -62,7 +61,7 @@ def test_a_changed_descriptor_file_is_parsed_again_on_the_next_read(store):
 
 
 def test_a_same_size_rewrite_within_the_same_timestamp_is_still_seen(store):
-    """The content hash is the signal (operator, W883), so (mtime, size) cannot hide a rewrite."""
+    """The content hash is the signal, so (mtime, size) cannot hide a rewrite."""
     assert store.store.load_bundle_props("app-1@1-0")["feature"]["name"] == "one"
     before = store.path.stat()
     _write(store.path, name="two")  # same length as "one"
@@ -134,7 +133,7 @@ def test_a_bundle_reload_or_removal_drops_the_parse(monkeypatch, handler):
 
 
 def test_a_reload_pin_set_on_a_returned_registry_never_reaches_later_reads(store):
-    """claude-ops, W883 review: integrations' reload does reg.bundles[requested_bundle_id] = target_entry."""
+    """Found in review: integrations' reload does reg.bundles[requested_bundle_id] = target_entry."""
     reg, _ = store.store.load_registry_readonly()
     pinned = reg.bundles["app-1@1-0"].model_copy(update={"path": "/snapshots/pinned"})
     reg.bundles["app-1@1-0"] = pinned  # the reload's in-memory pin

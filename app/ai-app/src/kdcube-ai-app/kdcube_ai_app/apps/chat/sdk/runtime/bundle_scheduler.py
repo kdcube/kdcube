@@ -36,7 +36,7 @@ _LOCK_KEY_INSTANCE = "bundle:cron:lock:{tenant}:{project}:{bundle_id}:{job_alias
 
 # The claim on one tick (one scheduled fire time) of a job, taken before the
 # job lock and never released: a peer process that reaches the same tick later,
-# after a fast run has already released the job lock, finds it and skips (W549).
+# after a fast run has already released the job lock, finds it and skips.
 _TICK_KEY_SYSTEM = "bundle:cron:tick:{tenant}:{project}:{bundle_id}:{job_alias}:{fire_at}"
 _TICK_KEY_INSTANCE = "bundle:cron:tick:{tenant}:{project}:{bundle_id}:{job_alias}:{instance_id}:{fire_at}"
 # How long a tick claim lives: longer than any lateness of a peer's tick.
@@ -347,7 +347,7 @@ async def _run_with_redis_lock(
        scheduled fire time, left to expire, never deleted. Every process that
        schedules the job wakes for the same fire time; the first to claim it
        goes on, and a later one skips, even when the run has already finished.
-       Without it a fast job ran once per process (W549).
+       Without it a fast job ran once per process.
     2. The **job lock**: ``SET NX`` on the job's key, renewed while the job runs
        and released when it ends. It keeps a run that outlasts its tick from
        overlapping the next tick's run; that next tick is skipped, as before.

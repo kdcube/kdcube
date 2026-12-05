@@ -76,7 +76,7 @@ class MockIssuer:
         self.email = "Person@Example.com"
         self.groups = ["staff"]
         self.wrong_nonce = False
-        # The id token's email_verified claim; ABSENT leaves it out (W260).
+        # The id token's email_verified claim; ABSENT leaves it out.
         self.email_verified: object = True
         self.app = self._build()
         self.issuer = ""
@@ -337,7 +337,7 @@ def test_id_token_for_another_attempt_is_refused(issuer):
     ids=["true", "false", "false-string", "absent"],
 )
 def test_the_providers_email_verdict_reaches_the_apps_request_session_unchanged(issuer, claim, expected):
-    """W260: sign-in, then the gateway's user, then the app's UserSession.
+    """Sign-in, then the gateway's user, then the app's UserSession.
 
     On 2026-09-26 an invited LinkedIn user's board session read None where the
     provider had an answer. A true stays true, a false stays false, and an
@@ -397,7 +397,7 @@ def test_the_providers_email_verdict_reaches_the_apps_request_session_unchanged(
 
 
 def test_a_second_sign_in_in_the_same_browser_rebuilds_the_app_session(issuer):
-    """W260 (operator, 2026-09-26: "after relogin the session carries something old").
+    """After a second sign-in the session must not carry anything old from the first.
 
     Two sign-ins through the real path, into one app session record: the
     second does not state the email verdict, so the verdict is unknown after

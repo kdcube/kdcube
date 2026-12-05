@@ -19,7 +19,7 @@ from kdcube_ai_app.infra.redis.client import get_async_redis_client
 logger = logging.getLogger(__name__)
 
 
-# Counts and records one request atomically (W435). Returns
+# Counts and records one request atomically. Returns
 # {admitted, burst_count, hour_count}, where the counts include this request
 # when admitted and are the counts that refused it otherwise. A limit of -1 is
 # unlimited. Nothing is written for a refused request.
@@ -128,7 +128,7 @@ class RateLimiter:
         rate_key = f"{self.RATE_LIMIT_PREFIX}:{rate_limit_subject(session)}"
         current_time = time.time()
 
-        # One atomic step (W435): prune the burst window, count it and the
+        # One atomic step: prune the burst window, count it and the
         # hourly bucket, and record this request only when both limits admit
         # it. A refused request is never written, so a client retrying on 429
         # does not keep its own window full; members are unique, so two
@@ -151,7 +151,7 @@ class RateLimiter:
         burst_count = int(burst_count)
         hour_count = int(hour_count)
         if not int(admitted):
-            # W435: one line per refusal, so a burst can be traced to its
+            # One line per refusal, so a burst can be traced to its
             # session and path without reading tokens, cookies or bodies.
             logger.warning(
                 "rate limit refused subject=%s user_type=%s endpoint=%s burst=%s/%s hour=%s/%s",

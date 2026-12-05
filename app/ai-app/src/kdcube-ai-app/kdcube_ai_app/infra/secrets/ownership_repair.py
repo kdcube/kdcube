@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Elena Viter
 
-"""W677: at container start, hand root-owned private entries of the secrets folder to the one owner uid.
+"""At container start, hand root-owned private entries of the secrets folder to the one owner uid.
 
 Run as root before a service drops privileges (chat-proc's entrypoint) or serves (kdcube-secrets):
 
@@ -20,7 +20,7 @@ Entries are adopted only when ALL of these hold, otherwise they are left untouch
   fchown on that descriptor. Every change is read back by name; where a sharing layer kept the old owner
   without an error (Docker Desktop for macOS does, for fchown on the creating descriptor), it is set by name with
   fchownat and no-follow on the same inode, and an entry still not owned by the owner is deferred, never
-  counted as adopted (W885).
+  counted as adopted.
 
 Modes are never changed and nothing is removed, with one exception. A file-sharing layer may refuse to re-own
 a read-only file: Docker Desktop on macOS keeps container ownership as an extended attribute of the host file.
@@ -82,7 +82,7 @@ def _same(left: os.stat_result, right: os.stat_result) -> bool:
 def _settled(fd: int, name: str, opened: os.stat_result, owner: int) -> bool:
     """True once ``name`` in ``fd`` is still the entry that was opened and is owned by ``owner``.
 
-    W885: a Docker Desktop for macOS bind mount ignores fchown on the descriptor that created the file (no
+    A Docker Desktop for macOS bind mount ignores fchown on the descriptor that created the file (no
     error; the owner stays 0), as in the tombstone copy below, while a change by name takes effect. So the owner is read back by name (no-follow, same inode) and,
     when the descriptor change did not stick, set by name the same way. Only a verified change counts."""
     current = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -292,7 +292,7 @@ def _one_pass(root: str, owner_uid: int) -> _Tally:
             os.fchown(fd, owner_uid, -1)
             current = os.stat(root, follow_symlinks=False)
             if _same(current, top) and current.st_uid != owner_uid:
-                os.chown(root, owner_uid, -1, follow_symlinks=False)  # W885: see _settled
+                os.chown(root, owner_uid, -1, follow_symlinks=False)  # see _settled
                 current = os.stat(root, follow_symlinks=False)
             if _same(current, top) and current.st_uid == owner_uid:
                 tally.adopted += 1

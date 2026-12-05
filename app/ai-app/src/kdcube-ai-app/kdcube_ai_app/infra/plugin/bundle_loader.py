@@ -107,10 +107,10 @@ class APIEndpointSpec:
     roles: tuple[str, ...] = ()
     roles_config: str | None = None
     csrf: bool = False
-    # W372: bundle ids allowed to call this operation as a platform peer call; empty means any caller
+    # Bundle ids allowed to call this operation as a platform peer call; empty means any caller
     # as before. A literal list is set by the decorator; props cannot widen it on their own.
     peer_callers: tuple[str, ...] = ()
-    # W1053: a dot path in the application's props naming more allowed callers. Declaring it makes the operation
+    # A dot path in the application's props naming more allowed callers. Declaring it makes the operation
     # peer-only even when the configured list is missing, empty or invalid (fail closed); the effective list is the
     # literal list plus the configured one.
     peer_callers_config: str | None = None
@@ -600,7 +600,7 @@ def apply_api_overrides(spec: APIEndpointSpec, props: dict[str, Any]) -> APIEndp
 
 
 def _configured_peer_callers(spec: APIEndpointSpec, props: dict[str, Any]) -> tuple[str, ...] | None:
-    """W1053: the literal peer_callers plus the ones the application's props name at peer_callers_config.
+    """The literal peer_callers plus the ones the application's props name at peer_callers_config.
 
     None when the operation declares no configured source (nothing changes). A missing or invalid value adds no
     caller; the operation stays peer-only (spec.peer_only), so with no literal callers nobody may call it.
@@ -915,11 +915,11 @@ def api(
         peer_callers_config: str | None = None,
 ):
     """
-    ``peer_callers`` (W372) names the bundles that may call this operation through a platform
+    ``peer_callers`` names the bundles that may call this operation through a platform
     peer call. When set, any other caller, and every direct HTTP or MCP request, is refused 403
     ``bundle_operation_caller_not_allowed``.
 
-    ``peer_callers_config`` (W1053) is a dot path in the application's props that names more allowed
+    ``peer_callers_config`` is a dot path in the application's props that names more allowed
     callers, so the deployment, not the code, says which applications may call the operation. Declaring
     it makes the operation peer-only even when the configured value is missing, empty or invalid: nobody
     may call it then. Without it, props cannot add callers to a literal ``peer_callers`` list.

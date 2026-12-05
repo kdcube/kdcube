@@ -384,7 +384,7 @@ def test_discovery_and_dynamic_registration_enable_device_requests(device_client
     )
     assert DEVICE_GRANT_TYPE in metadata["grant_types_supported"]
 
-    # W414: a public native client asking only for the browser grants is
+    # A public native client asking only for the browser grants is
     # registered with the device grant too, and the response reports what was
     # stored, so its device login needs no second registration.
     browser_first = client.post(
@@ -469,7 +469,7 @@ def test_discovery_and_dynamic_registration_enable_device_requests(device_client
 
 
 def _browser_first_dcr_client(client: TestClient, *, application_type: str = "native") -> str:
-    """A dynamic client stored before W414: browser grants only (the Infra shape)."""
+    """A dynamic client stored before device login was built in: browser grants only (the Infra shape)."""
 
     registered = client.post(
         "/oauth/register",
@@ -490,18 +490,18 @@ def _browser_first_dcr_client(client: TestClient, *, application_type: str = "na
     store = client.app.state.oauth_grant_store
     stored_read = store.get_client_record
 
-    async def pre_w414_record(requested: str):
+    async def pre_device_login_record(requested: str):
         record = await stored_read(requested)
         if record is not None and requested == client_id:
             record = {**record, "grant_types": ["authorization_code", "refresh_token"]}
         return record
 
-    store.get_client_record = pre_w414_record
+    store.get_client_record = pre_device_login_record
     return client_id
 
 
 def test_the_infra_shape_re_authorizes_its_card_before_any_stored_migration(device_client):
-    """W414: an existing browser-first public native client (stored grants
+    """An existing browser-first public native client (stored grants
     unchanged) re-authorizes its Card by device login with its continuity
     proof, with the same client_id; the checked handler derives the grant."""
 
@@ -665,7 +665,7 @@ def test_a_web_dynamic_client_gets_no_built_in_device_grant(device_client):
     assert device_store.request is None
 
 
-# W414, operator ruling 2026-09-30: device login re-authorizes an existing Card
+# Device login re-authorizes an existing Card
 # only with continuity proof from the requesting machine, the Card's last
 # refresh token, checked against that Card's credential families for the same
 # client. A link and code alone never re-authorize a Card, so an approval an

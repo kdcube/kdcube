@@ -37,7 +37,7 @@ async def grant_store(request):
 
     pool = await asyncpg.create_pool(dsn, min_size=1, max_size=2)
     authority = PostgresOAuthAuthorityStore(
-        pg_pool=pool, tenant="w585-disposable-cleanup", project=uuid.uuid4().hex,
+        pg_pool=pool, tenant="disposable-issuance-cleanup", project=uuid.uuid4().hex,
     )
     try:
         await authority.ensure_schema()
@@ -123,7 +123,7 @@ async def test_one_cleanup_failure_does_not_prevent_the_other_or_expose_credenti
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reason", sorted(routes._PERMANENT_CARD_IDENTITY_REFUSALS))
 async def test_a_permanent_card_identity_refusal_is_not_reported_as_temporary(grant_store, monkeypatch, reason):
-    """W35: a connector Card whose entry door was emptied is refused for good; no retry clears it.
+    """A connector Card whose entry door was emptied is refused for good; no retry clears it.
 
     It used to be 503 temporarily_unavailable with "retry the request", and on a refresh the SDK added
     "the presented refresh token remains valid", so the client retried a refresh that could never pass.

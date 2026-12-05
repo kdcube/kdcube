@@ -52,7 +52,7 @@ async def test_actual_file_provider_write_read_and_removal_use_uri_path(tmp_path
     ))
     key = "bundles.fixture@1-0.secrets.value" if store == "bundle" else "platform.fixture.value"
     if store == "bundle":
-        # W670: app secrets live beside the descriptor, in <descriptor folder>/secrets/<bundle>/<key>.json,
+        # App secrets live beside the descriptor, in <descriptor folder>/secrets/<bundle>/<key>.json,
         # so the decoded folder of the yaml URI is where the record must land.
         target.parent.mkdir()
         await manager.set_many({key: "synthetic value"})

@@ -171,7 +171,7 @@ async def test_the_redis_session_merge_keeps_a_verified_email_across_logins_with
 
 
 def test_a_new_sign_in_rebuilds_the_postgres_session_facts_instead_of_merging():
-    """W260 (operator, 2026-09-26: "after relogin the session carries something old, this is a bug").
+    """After a new sign-in the session must not carry anything old from an earlier one.
 
     One app session survived four sign-ins and was only merged onto, so a
     field the newest sign-in did not state kept an earlier sign-in's value.

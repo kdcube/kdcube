@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Elena Viter
 
-"""W827 S2a: how many bytes each part of a Data Bus stream entry takes, without reading out any value.
+"""How many bytes each part of a Data Bus stream entry takes, without reading out any value.
 
 Read-only. It samples the newest entries of one bundle's message, result and DLQ streams and reports only
 aggregates: entry counts, UTF-8 byte percentiles of the stored envelope and of its top-level components, per
@@ -9,7 +9,7 @@ subject when the subject is on the caller's allowlist ("other" otherwise), plus 
 of the sampled entries and how many lacked each component.
 
 Newest-N percentiles describe the sample, not every protected byte, and are not by themselves a safe admission
-bound (codex-infra, W827): a cap derived from them is a policy proposal for the coordinator.
+bound: a cap derived from them is a policy proposal for the coordinator.
 
 It never returns a value, a field name below the top-level components, a principal, Card, grant, key or user
 text. The byte counts are of the JSON exactly as the stream stores it (``sort_keys``, ``ensure_ascii=False``).

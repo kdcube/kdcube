@@ -392,7 +392,7 @@ def test_resolve_bundle_warns_once_for_missing_local_path_bundle(monkeypatch, ca
 
 @pytest.mark.asyncio
 async def test_apply_git_resolution_logs_the_reuse_line_for_a_current_cache(monkeypatch, tmp_path, caplog):
-    """W51: a restart or scale-out that reuses the shared cache skips ensure_git_bundle, so the registry itself logs
+    """A restart or scale-out that reuses the shared cache skips ensure_git_bundle, so the registry itself logs
     the allow-listed reuse line (no path, nothing else from the marker)."""
     monkeypatch.setenv("GATEWAY_COMPONENT", "proc")
     monkeypatch.setattr(bundle_registry, "get_settings", lambda: SimpleNamespace(PLATFORM=SimpleNamespace(

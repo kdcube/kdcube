@@ -1,4 +1,4 @@
-"""The reload receipt names what loaded, and a fenced activation is refused before eviction (W209)."""
+"""The reload receipt names what loaded, and a fenced activation is refused before eviction."""
 
 from __future__ import annotations
 

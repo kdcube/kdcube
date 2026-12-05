@@ -241,7 +241,7 @@ request, is refused before the method runs: HTTP 403 with detail
 `BundleOperationCallerNotAllowed` on the local bridge. An operation that does
 not declare `peer_callers` behaves as before.
 
-The deployment can name the callers instead of the code (W1053):
+The deployment can name the callers instead of the code:
 
 ```python
 @api(alias="transcription_done", peer_callers_config="hooks.transcription_done.peer_callers")

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Elena Viter
-"""W677 startup ownership repair: only root-owned private entries on a trusted, same-filesystem folder chain
+"""Startup ownership repair: only root-owned private entries on a trusted, same-filesystem folder chain
 are handed to the owner, through no-follow descriptors. SYNTHETIC: real files are presented as root-owned
 with chosen modes, link counts and devices by intercepting stat/fstat (matched by inode); fchown is recorded,
 never performed; geteuid is patched to 0. No real ownership change happens.
@@ -147,7 +147,7 @@ def test_the_module_command_prints_only_a_count(tmp_path, capsys):
 
 
 def test_a_transient_failure_is_deferred_and_retried_in_the_same_start(tmp_path, monkeypatch, capsys):
-    """Live W677 follow-up: an entry the first pass could not finish is adopted by a repeat pass, and the
+    """Found live: an entry the first pass could not finish is adopted by a repeat pass, and the
     command reports what stayed deferred instead of a silent partial count."""
     root = _tree(tmp_path)
     p = "config/secrets"
@@ -207,7 +207,7 @@ def _tombstone_chain(tmp_path, content=TOMBSTONE, folder="hub/ns"):
 
 
 def _read_only_share(values):
-    """Live W677 (Docker Desktop on macOS): re-owning a read-only file is refused; a writable one is not."""
+    """Found live (Docker Desktop on macOS): re-owning a read-only file is refused; a writable one is not."""
     import errno
     return errno.EACCES if values.get("mode") == 0o400 else None
 
@@ -222,7 +222,7 @@ def _names(changed):
 
 def test_a_read_only_tombstone_the_share_will_not_re_own_is_replaced_by_an_owned_0400_copy(
         tmp_path, monkeypatch, capsys):
-    """Live W677 follow-up (deferred=2, both root-owned 0400 tombstones). The original is never re-moded: a
+    """Found live (deferred=2, both root-owned 0400 tombstones). The original is never re-moded: a
     complete owner-owned 0400 copy with the same bytes replaces it."""
     root, attrs, tomb = _tombstone_chain(tmp_path)
     original = os.lstat(tomb).st_ino

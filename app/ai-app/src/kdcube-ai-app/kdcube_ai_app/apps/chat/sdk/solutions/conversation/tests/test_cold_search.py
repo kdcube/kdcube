@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Elena Viter
 
-"""W536: a dated conversation search reaches the cold tier, and every hit names its storage.
+"""A dated conversation search reaches the cold tier, and every hit names its storage.
 
 * `ConvIndex.search_cold_turns` reads archived turns only through a lower
   date bound, under the hot index's scope rules, one row per turn, each

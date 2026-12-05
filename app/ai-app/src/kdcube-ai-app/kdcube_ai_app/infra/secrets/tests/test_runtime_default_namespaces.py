@@ -1,4 +1,4 @@
-"""W673: the SDK and the CLI enroll the same runtime purposes for every secrets.runtime shape.
+"""The SDK and the CLI enroll the same runtime purposes for every secrets.runtime shape.
 
 Main (2026-10-09): omitted namespaces enroll the 3 defaults in BOTH; an explicit [] enrolls none in both.
 Infra's review found the two disagreeing for a declared section; these tests pin them equal at the real

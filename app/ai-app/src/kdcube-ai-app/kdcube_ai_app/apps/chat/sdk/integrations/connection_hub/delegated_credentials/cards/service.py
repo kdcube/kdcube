@@ -45,7 +45,7 @@ class DelegatedCardService(_PortableDelegatedCardService):
         mutation_lock: CardMutationLock | None = None,
         **kwargs: Any,
     ) -> None:
-        # W303: keywords this wrapper does not handle go to the portable class unchanged.
+        # Keywords this wrapper does not handle go to the portable class unchanged.
         super().__init__(
             store=store,
             cache=cache,

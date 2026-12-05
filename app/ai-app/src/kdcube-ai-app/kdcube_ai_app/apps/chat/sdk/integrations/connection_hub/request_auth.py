@@ -47,7 +47,7 @@ def _roles_user_type(roles: list[str] | None) -> UserType:
 
 class PlatformTokenAuthenticator(_core.PlatformTokenAuthenticator):
     def __init__(self, *, auth_manager: Any, **kwargs: Any) -> None:
-        # W303: keywords this wrapper does not handle go to the portable class unchanged.
+        # Keywords this wrapper does not handle go to the portable class unchanged.
         kwargs.setdefault("role_normalizer", ensure_platform_registered_role)
         kwargs.setdefault("user_type_resolver", _roles_user_type)
         kwargs.setdefault("authentication_errors", (AuthenticationError,))
@@ -63,7 +63,7 @@ class RequestAuthResolver(_core.RequestAuthResolver):
         session_factory: Any,
         **kwargs: Any,
     ) -> None:
-        # W303: keywords this wrapper does not handle go to the portable class unchanged.
+        # Keywords this wrapper does not handle go to the portable class unchanged.
         if "platform_authenticator" not in kwargs:
             kwargs["platform_authenticator"] = (
                 PlatformTokenAuthenticator(auth_manager=auth_manager)

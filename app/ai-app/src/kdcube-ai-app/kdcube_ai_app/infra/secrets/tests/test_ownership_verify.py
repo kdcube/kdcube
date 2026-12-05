@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Elena Viter
-"""W885: on a Docker Desktop for macOS bind mount, fchown on the descriptor that created a file is ignored without
+"""On a Docker Desktop for macOS bind mount, fchown on the descriptor that created a file is ignored without
 an error, while fchown on a reopened descriptor and a change by name (fchownat, no-follow) take effect.
-Measured on dev-main 2026-10-16 with throwaway containers: the store's write path (mkstemp, fchown on that
+Measured with throwaway containers: the store's write path (mkstemp, fchown on that
 descriptor, replace) left uid 0; os.chown(name, dir_fd=..., follow_symlinks=False) gave uid 1000. So every
 record a root process wrote stayed root-owned, and the repair's tombstone copy did too ("adopted=43" in
 chat-proc's log while 42 copied tombstones stayed uid 0).

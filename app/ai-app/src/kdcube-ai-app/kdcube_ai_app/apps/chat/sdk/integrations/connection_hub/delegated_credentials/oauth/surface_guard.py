@@ -686,10 +686,10 @@ async def _live_grant_record(request: Any, grant_record: Optional[Dict[str, Any]
     }
     # Whose identities' data the session reaches is Card authority too: it
     # follows the card, and a card that names none gets the narrowest scope,
-    # never the (possibly wider) value stored at issuance (W653).
+    # never the (possibly wider) value stored at issuance.
     attrs["identity_scope"] = str(card.identity_scope or "").strip() or IDENTITY_SCOPE_GRANTOR
     # The single issuance-time resource only synthesizes a grant map when none
-    # is carried; the card's map is always carried here, so drop it (W653).
+    # is carried; the card's map is always carried here, so drop it.
     attrs.pop("resource", None)
     credential["subject"] = card.delegate_subject
     credential["attrs"] = attrs
@@ -725,7 +725,7 @@ async def _live_grant_record(request: Any, grant_record: Optional[Dict[str, Any]
     # the catalog generation its selection was saved against.
     resolved["card_revision"] = int(card.card_revision or 0)
     resolved["catalog_version"] = str(card.catalog_version or "")
-    # The entry binding (W937) reads both; never writable from a request.
+    # The entry binding reads both; never writable from a request.
     resolved["card_kind"] = str(getattr(card, "card_kind", "") or "")
     resolved["entry_resource"] = str(getattr(card, "entry_resource", "") or "")
     resolved["properties"] = dict(getattr(card, "properties", None) or {})
@@ -957,7 +957,7 @@ def _delegated_runtime_projection(
     }
     if delegated_resource:
         runtime["delegated_resource"] = delegated_resource
-    # W937: the concrete URL the Card's grant named, read-only, for an app's defence-in-depth
+    # The concrete URL the Card's grant named, read-only, for an app's defence-in-depth
     # check. The binding itself is the boundary's (entry_bound rows).
     entry_resource = str(grant_record.get("entry_resource") or "").strip()
     if entry_resource:
@@ -1260,7 +1260,7 @@ async def _authorize_delegated_managed_request(
     except Exception:
         pass
 
-    # The boundary reads each matched row's entry binding from the active catalog (W937), so
+    # The boundary reads each matched row's entry binding from the active catalog, so
     # it is loaded first; without it the request is refused as the MCP and REST guards do.
     catalog, catalog_unavailable = await _active_catalog(request)
     if catalog is None:

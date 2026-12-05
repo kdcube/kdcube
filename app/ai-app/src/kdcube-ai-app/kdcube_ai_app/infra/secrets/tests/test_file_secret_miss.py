@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: MIT
-"""W883: a not-set platform secret in the secrets files is remembered until either file's bytes change.
+"""A not-set platform secret in the secrets files is remembered until either file's bytes change.
 
-Operator, W883, verbatim: "yes, content hash" and "yes but this is only when the secrets are in file. and if
-they are not in file? we have other secrets providerbackends". Other backends already cache a miss (120 s,
+The signal is a content hash, and only when the secrets are in files. Other backends already cache a miss (120 s,
 cleared by bundles.secrets.update); a per-secret record file still decides its miss by existence each lookup.
 """
 from __future__ import annotations

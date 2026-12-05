@@ -282,13 +282,13 @@ async def start_secret_export(request: Request) -> JSONResponse:
             runtime = _runtime(request, tenant=tenant, project=project)
             if selection == "bootstrap":
                 # Keys the bootstrap never exports are dropped before parsing, so an acquired token under a
-                # user id the key contract refuses can neither block the export nor leave (W885).
+                # user id the key contract refuses can neither block the export nor leave.
                 targets = await runtime.inventory(
                     skip_provider_key=lambda key: bootstrap_skips_provider_key(key, user_data=user_data))
             else:
                 targets = await runtime.inventory()
             if selection == "bootstrap":
-                # W885: filtered before the manifest is frozen, so nothing left out is ever read.
+                # Filtered before the manifest is frozen, so nothing left out is ever read.
                 targets = bootstrap_targets(targets, user_data=user_data)
                 if user_data:
                     normalized_payload["user_props"] = True
@@ -421,7 +421,7 @@ async def authorize_secret_export(
             "</li>"
         )
     action = html.escape(request.url.path, quote=True)
-    # W885: the person sees the user-props scope they approve, not only the secret list.
+    # The person sees the user-props scope they approve, not only the secret list.
     user_props_scope = (
         "<strong>included</strong>: every user's stored props for every application in "
         f"<code>{html.escape(tenant)} / {html.escape(project)}</code>, read at the moment of export"
@@ -610,7 +610,7 @@ async def exchange_secret_export(request: Request) -> JSONResponse:
     )
 
 
-# W885: tokens Connection Hub and its integrations acquire at runtime are never part of a configuration
+# Tokens Connection Hub and its integrations acquire at runtime are never part of a configuration
 # bootstrap (docs/sdk/solutions/connections/connection-hub-token-storage-README.md). The CLI keeps the same list.
 BOOTSTRAP_EXCLUDED_USER_PREFIXES = (
     "connections.accounts.", "delegated_to_kdcube.", "remote_mcp.", "linkedin.accounts.",

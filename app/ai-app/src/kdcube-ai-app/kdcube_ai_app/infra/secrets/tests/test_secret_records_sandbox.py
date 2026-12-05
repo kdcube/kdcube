@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Elena Viter
-"""W670: isolated execution receives the folder-stored per-user and app secrets with the yaml copies' scope."""
+"""Isolated execution receives the folder-stored per-user and app secrets with the yaml copies' scope."""
 from __future__ import annotations
 
 import json

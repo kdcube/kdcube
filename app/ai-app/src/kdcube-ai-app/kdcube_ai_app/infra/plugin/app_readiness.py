@@ -59,7 +59,7 @@ class ApplicationReadinessSnapshot:
     started_at: str | None
     finished_at: str | None
     updated_at: str
-    # W333: the pinned snapshot this process prepared and imported for the app, if any.
+    # The pinned snapshot this process prepared and imported for the app, if any.
     prepared_source_path: str | None = None
     prepared_source_commit: str | None = None
 
@@ -264,7 +264,7 @@ class ApplicationReadinessRegistry:
             current.retry_at = retry_at
             current.updated_at = now
             if state in (ApplicationLifecycleState.PREPARING, ApplicationLifecycleState.DEPROVISIONING):
-                # W333: a new preparation replaces what this process had imported.
+                # A new preparation replaces what this process had imported.
                 current.prepared_source_path = None
                 current.prepared_source_commit = None
             if state is ApplicationLifecycleState.PREPARING:
@@ -318,7 +318,7 @@ class ApplicationReadinessRegistry:
         path: str | None,
         commit: str | None,
     ) -> bool:
-        """W333: what this process's preparation imported: a pinned snapshot's path and commit, or None."""
+        """What this process's preparation imported: a pinned snapshot's path and commit, or None."""
         with self._lock:
             current = self._records.get(self._key(tenant, project, application_id))
             if current is None or current.desired_generation != generation:

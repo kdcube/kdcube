@@ -29,7 +29,7 @@ from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.actor_compaction import BINDIN
 
 
 async def _worker_view(monkeypatch, card, stored_actor):
-    """W827 S2c: what a handler sees: the worker's live Card re-check applied to the stored (compact) actor."""
+    """What a handler sees: the worker's live Card re-check applied to the stored (compact) actor."""
     from kdcube_ai_app.apps.chat.sdk.runtime.data_bus import worker as worker_module
 
     authority = stored_actor["identity_authority"]
@@ -55,7 +55,7 @@ class FakeRedis:
         return stream_id
 
     async def xgroup_create(self, key, group, id="0-0", mkstream=True):
-        # W827: publish creates the handler group before the first entry.
+        # Publish creates the handler group before the first entry.
         self.streams.setdefault(key, [])
         self.groups = getattr(self, "groups", set()) | {(key, group)}
 
@@ -72,7 +72,7 @@ class FakeRedis:
     async def eval(self, _script, key_count, *args):
         if _script in LEASE_SCRIPTS:
             return await eval_transport_lease(self, _script, key_count, *args)
-        # W435: the Data Bus admission script, emulated: count each key with
+        # The Data Bus admission script, emulated: count each key with
         # its increment; write only when every limit admits the package.
         keys = list(args[:key_count])
         rest = list(args[key_count:])
@@ -374,7 +374,7 @@ async def test_repeated_publish_and_readonly_registry_do_not_recompile_image_exa
     monkeypatch.setattr(bundle_store, "_redis_writeback_due", lambda key, state: False)
     state = {"registered": True, "disabled": False}
 
-    def registry(include_props=True):  # W883: load_registry asks for props only on a write-back
+    def registry(include_props=True):  # load_registry asks for props only on a write-back
         entries = {"task-tracker@1-0": bundle_store.BundleEntry(
             id="task-tracker@1-0", path=str(tmp_path / "task"), module="entrypoint",
         )} if state["registered"] else {}
@@ -1568,7 +1568,7 @@ async def test_publish_card_lookup_reads_through_the_durable_store(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_rejected_data_bus_publishes_do_not_spend_the_window(monkeypatch):
-    """W435: a rejected package is not counted, so retries cannot keep the window full."""
+    """A rejected package is not counted, so retries cannot keep the window full."""
 
     redis = FakeRedis()
     app = _app(
@@ -1608,7 +1608,7 @@ def _ingress_records(caplog):
 
 @pytest.mark.asyncio
 async def test_an_accepted_message_writes_one_debug_line_and_no_info(monkeypatch, caplog):
-    """W875: idle clients publish several commands a second; three INFO lines each flooded the ingress log."""
+    """Idle clients publish several commands a second; three INFO lines each flooded the ingress log."""
 
     caplog.set_level(logging.DEBUG)
     redis = FakeRedis()
@@ -1656,7 +1656,7 @@ async def test_the_relay_logs_data_bus_replies_at_debug_and_hub_events_at_info(c
 
 @pytest.mark.asyncio
 async def test_a_failed_stream_write_logs_one_warning_without_payload_or_error_text(monkeypatch, caplog):
-    """With the INFO receipt line gone, a storage failure still leaves one server-side line (W875 review)."""
+    """With the INFO receipt line gone, a storage failure still leaves one server-side line (found in review)."""
 
     caplog.set_level(logging.DEBUG)
     _patch_registered_bundle(monkeypatch)

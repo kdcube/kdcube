@@ -362,7 +362,7 @@ class CanvasStore:
 
     def canvas_id(self, *, canvas_name: str, canvas_id: Any = None) -> str:
         """The board's key: the listed key for this name when the board list has one (an explicit id and the derived
-        id must never become two entries for one name, W100 B3), else the explicit id, else the derived one."""
+        id must never become two entries for one name), else the explicit id, else the derived one."""
         key = str(canvas_id or "").strip() or f"cnv:{self.user_id}:{self.canvas_name(canvas_name)}"
         return self.resolve_canvas_id(canvas_name=canvas_name, canvas_id=key)
 
@@ -457,7 +457,7 @@ class CanvasStore:
         return False, fresh
 
     def _duplicate_cards(self, manifest: Mapping[str, Any], *, canvas_id: str, canvas_name: str) -> list[Dict[str, Any]]:
-        """The cards of the name's other list entries (an earlier version's duplicates, W100 B3), which the save that
+        """The cards of the name's other list entries (an earlier version's duplicates), which the save that
         folds them carries onto the board, so a repair never hides a pin the user saw."""
         canvases = manifest.get("canvases") if isinstance(manifest.get("canvases"), Mapping) else {}
         name = str((canvases.get(canvas_id) or {}).get("canvas_name") or self.canvas_name(canvas_name))
@@ -621,7 +621,7 @@ class CanvasStore:
         doc["owner_user_id"] = str(doc.get("owner_user_id") or self.user_id)
         doc["canvas_name"] = normalized_canvas_name
         # The key the document is stored under wins over an id the input carries: a caller that echoes a document's
-        # canvas_id back must name the same board, never a second key for the same name (W100 B3).
+        # canvas_id back must name the same board, never a second key for the same name.
         doc["canvas_id"] = str(canvas_id or doc.get("canvas_id") or f"cnv:{self.user_id}:{normalized_canvas_name}")
         try:
             doc["revision"] = max(0, int(doc.get("revision") or 0))
@@ -1008,7 +1008,7 @@ class CanvasStore:
 
         def mutate(manifest: Dict[str, Any]) -> None:
             canvases = manifest["canvases"]
-            # One entry per name: an earlier version could list the same name under a second key (W100 B3). The saved
+            # One entry per name: an earlier version could list the same name under a second key. The saved
             # key becomes the name's only entry. The save already carries the others' cards (_read_current); their
             # files stay where they are, because the carried cards' objects live there, and a delete of the board
             # purges them with it (recorded under "merged").
@@ -1193,7 +1193,7 @@ class CanvasStore:
     @staticmethod
     def _keys_named(canvases: Mapping[str, Any], name: str) -> list[str]:
         """Every manifest key whose entry carries this board name. One name is one board; more than one key is a
-        duplicate an earlier version could create (an explicit canvas_id beside the derived one, W100 B3)."""
+        duplicate an earlier version could create (an explicit canvas_id beside the derived one)."""
         return [key for key, item in canvases.items()
                 if isinstance(item, Mapping) and str(item.get("canvas_name") or "") == name]
 
@@ -1219,7 +1219,7 @@ class CanvasStore:
 
     def resolve_canvas_id(self, *, canvas_name: str, canvas_id: str) -> str:
         """The key a read, save or patch of this board must use: the listed key for its name when there is one, so an
-        explicit id and the derived id never become two entries for one name (W100 B3); else the id given."""
+        explicit id and the derived id never become two entries for one name; else the id given."""
         _, manifest = self._read_json(self.manifest_relpath())
         if not (isinstance(manifest, dict) and isinstance(manifest.get("canvases"), dict)):
             return canvas_id
@@ -1293,8 +1293,8 @@ class CanvasStore:
                 return
             merged_before.update(manifest.get("merged") or {} if isinstance(manifest.get("merged"), dict) else {})
             removed_name = str((manifest["canvases"].get(key) or {}).get("canvas_name") or "")
-            # Every entry of the name: a duplicate left behind kept the board listed after a delete that answered ok
-            # (W100 B3). Each gets a delete mark, so a leftover of it is never continued.
+            # Every entry of the name: a duplicate left behind kept the board listed after a delete that answered ok.
+            # Each gets a delete mark, so a leftover of it is never continued.
             now = int(time.time())
             deleted = manifest.get("deleted") if isinstance(manifest.get("deleted"), dict) else {}
             for same in self._keys_named(manifest["canvases"], removed_name) or [key]:

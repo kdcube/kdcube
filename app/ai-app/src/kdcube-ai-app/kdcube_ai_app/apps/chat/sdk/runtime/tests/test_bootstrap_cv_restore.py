@@ -62,8 +62,8 @@ def test_an_in_process_snapshot_and_restore_keeps_the_request_trace():
 
 
 def test_a_dict_valued_contextvar_from_any_module_is_restored_as_a_dict():
-    module = types.ModuleType("w160_probe_dicts")
-    module.PROBE_CV = ContextVar("w160_probe_dict_cv", default={})
+    module = types.ModuleType("cv_restore_probe_dicts")
+    module.PROBE_CV = ContextVar("cv_restore_probe_dict_cv", default={})
     sys.modules[module.__name__] = module
     try:
         def run():

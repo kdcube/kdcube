@@ -183,7 +183,7 @@ export default function App() {
     [activeCanvasName, canvases],
   )
   const activeCanvasRef = useRef(activeCanvas)
-  // Boards deleted in this session: a late live patch event for one must not put it back in the list (W100).
+  // Boards deleted in this session: a late live patch event for one must not put it back in the list.
   const deletedCanvasNamesRef = useRef<Set<string>>(new Set())
   activeCanvasRef.current = activeCanvas
 

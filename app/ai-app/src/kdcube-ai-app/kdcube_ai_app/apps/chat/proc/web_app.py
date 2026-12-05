@@ -118,7 +118,7 @@ logger = logging.getLogger("ChatProc.WebApp")
 
 
 async def _resolve_chat_bundle_spec(redis, *, tenant, project, bundle_id):
-    """The chat request path's bundle spec; a pinned app this proc has not prepared refuses by name (W333)."""
+    """The chat request path's bundle spec; a pinned app this proc has not prepared refuses by name."""
     from kdcube_ai_app.infra.plugin.bundle_snapshot import BundleSnapshotError
 
     try:

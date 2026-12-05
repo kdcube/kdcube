@@ -299,7 +299,7 @@ async def test_request_bound_denial_preserves_exact_browser_recovery() -> None:
 
 @pytest.mark.asyncio
 async def test_a_card_grant_consent_becomes_a_recovery_bound_to_this_request() -> None:
-    """W929 (operator: "i want this work normally. via CLI."): a Card grant consent (Once/Always, for a resource
+    """A Card grant consent (Once/Always, for a resource
     or operation the Card does not hold, as for a secret) reaches the CLI as a recovery, like a request permit.
     The Hub does not bind a grant to one request, so this management request does: the CLI's retry is the
     identical request, and the consent stays open for a bounded time. This replaces the earlier rule that a

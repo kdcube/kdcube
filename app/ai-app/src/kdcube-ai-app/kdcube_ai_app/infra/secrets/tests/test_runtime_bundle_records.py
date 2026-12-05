@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Elena Viter
-"""W670: runtime records belong to their owner bundle, one file per secret, no lock.
+"""Runtime records belong to their owner bundle, one file per secret, no lock.
 
-Operator, 2026-10-09: "but this is wrong because these secrets belong to bunlde" / "it musy be subfolder";
-"NO!" to one file per purpose; "nolock". File layout:
+These secrets belong to the bundle, in a subfolder per purpose; not one file per purpose; no lock. File layout:
 ``<root>/<owner bundle or platform>/<purpose>/<ref>.json``. Other backends carry the owner as one key
 segment; a bundle-less (platform) record keeps its existing key there.
 """

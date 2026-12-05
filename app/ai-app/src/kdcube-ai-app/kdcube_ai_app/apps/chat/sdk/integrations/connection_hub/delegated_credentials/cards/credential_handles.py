@@ -24,7 +24,7 @@ from kdcube_ai_app.infra.secrets.ephemeral import (
     ephemeral_secret_store,
 )
 
-# W670 (operator layout): config/secrets/connection-hub@1-0/card-credentials/ on the file backend.
+# Layout: config/secrets/connection-hub@1-0/card-credentials/ on the file backend.
 RESIDENT_CARD_SECRET_NAMESPACE = "card-credentials"
 RESIDENT_CARD_SECRET_OWNER = "connection-hub@1-0"
 

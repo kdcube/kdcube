@@ -186,7 +186,7 @@ class DataBusPublisher:
             idempotency_key=idempotency_key,
             actor=actor,
             reply=reply,
-            # W827 S2d: the worker keeps a large result's body at least as long as this caller waits for it.
+            # The worker keeps a large result's body at least as long as this caller waits for it.
             trace={**dict(trace or {}),
                    "result_wait_ms": max(0, int(timeout_ms))},
             message_id=message_id,

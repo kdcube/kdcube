@@ -1,4 +1,4 @@
-"""W54: the all-in-one compose stacks run on amd64 and arm64 hosts without emulation.
+"""The all-in-one compose stacks run on amd64 and arm64 hosts without emulation.
 
 Every image Compose pulls (a service without ``build:``) must be listed in MULTI_ARCH_IMAGES, which records
 the architectures its manifest listed when it was added. Check a new image with

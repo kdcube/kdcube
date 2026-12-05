@@ -65,7 +65,7 @@ def _ephemeral_secret_parts(namespace: str, secret_ref: str) -> tuple[str, str]:
 
 
 def _runtime_owner(bundle_id: str | None) -> str:
-    """The owner bundle of runtime records, or ``platform`` for a bundle-less caller (W670)."""
+    """The owner bundle of runtime records, or ``platform`` for a bundle-less caller."""
     from kdcube_ai_app.infra.secrets.runtime_file import RuntimeFileError, runtime_owner
 
     try:
@@ -1012,7 +1012,7 @@ def resolve_runtime_secrets_root(
     global_secrets_yaml: str | None = None,
     bundle_secrets_yaml: str | None = None,
 ) -> str | None:
-    """The secrets-file root for runtime records and per-user secrets (W670).
+    """The secrets-file root for runtime records and per-user secrets.
 
     An explicit ``secrets.runtime.root`` wins. Otherwise the root is ``<folder of the secrets yaml>/secrets``
     (the global yaml first, then the bundle yaml), when that yaml is a local file. A remote or absent yaml
@@ -1034,7 +1034,7 @@ def resolve_runtime_secrets_root(
 
 
 def _is_user_secret_key(key: str) -> bool:
-    """Per-user and app (bundle) secret keys: the secrets-file provider keeps them in the folder (W670)."""
+    """Per-user and app (bundle) secret keys: the secrets-file provider keeps them in the folder."""
     return (key in (USER_SECRET_INVENTORY_KEY, BUNDLE_SECRET_INVENTORY_KEY) or key.startswith("users.")
             or _split_bundle_secret_key(key) is not None)
 
@@ -1158,8 +1158,8 @@ class SecretsFileSecretsManager(ISecretsManager):
 
     def _user_store(self):
         """Per-user and app secrets: <root>/<bundle>/users/<user>/<key>.json and <root>/<bundle>/<key>.json,
-        never the descriptor yaml (W670; operator: "the persons secrets and the stuff stored in
-        bundles.secrets.yaml is now read from folders")."""
+        never the descriptor yaml: a person's secrets and what bundles.secrets.yaml held are read from
+        folders."""
         from kdcube_ai_app.infra.secrets.user_secret_files import UserSecretFileStore
 
         if not self._runtime_secrets_root:
@@ -1214,7 +1214,7 @@ class SecretsFileSecretsManager(ISecretsManager):
         return await _run_blocking_critical_section(create)
 
     def secret_source(self, key: str) -> Path | None:
-        """The exact file a key's value is read from, for a file-validated cache (W670); None when the value
+        """The exact file a key's value is read from, for a file-validated cache; None when the value
         is not file-backed here (inventories, a remote yaml): such callers keep their time-bounded cache."""
         from kdcube_ai_app.infra.secrets.user_secret_files import UserSecretFileError
 
@@ -1239,9 +1239,9 @@ class SecretsFileSecretsManager(ISecretsManager):
             return None
 
     def secret_miss_signal(self, key: str) -> tuple | None:
-        """W883: the content signal under which a not-set platform secret may be remembered.
+        """The content signal under which a not-set platform secret may be remembered.
 
-        Operator, W883: "yes, content hash" ... "only when the secrets are in file". Only a platform key read
+        A content hash, and only when the secrets are in files. Only a platform key read
         from the local secrets yaml files has one: the sha256 of the bytes of GLOBAL_SECRETS_YAML and of
         BUNDLE_SECRETS_YAML (both feed _load_current_data), "absent" for a file that does not exist. A key
         kept in a per-secret record file has none (its miss is decided by the file's existence on each
@@ -1301,7 +1301,7 @@ class SecretsFileSecretsManager(ISecretsManager):
             parsed = urlparse(uri or "")
             if parsed.scheme == "file" and runtime_root == Path(parsed.path).resolve().parent:
                 raise SecretsManagerWriteError("runtime_secret_storage_must_be_separate")
-        # <root>/<owner bundle or platform>/<namespace>/<ref>.json (W670).
+        # <root>/<owner bundle or platform>/<namespace>/<ref>.json.
         return RuntimeFileStore(
             root=self._runtime_secrets_root,
             namespace=namespace,
@@ -1523,7 +1523,7 @@ class SecretsFileSecretsManager(ISecretsManager):
 
     async def migrate_user_secrets(self, *, dry_run: bool = False) -> dict[str, int]:
         """Move per-user secrets (secrets.yaml users.*) and app secrets (bundles.secrets.yaml, every item's
-        secrets block) into the folder (W670), once.
+        secrets block) into the folder, once.
 
         Idempotent and value-free: it returns counts only. Before any change it refuses a bundle-less user
         leaf, an invalid bundle id, and a destination that already holds a different value. It then
@@ -1656,7 +1656,7 @@ class SecretsServiceSecretsManager(ISecretsManager):
     async def _runtime_request(self, *, namespace: str, operation: str, bundle_id: str | None = None,
                                secret_ref: str | None = None, payload: dict | None = None):
         # The owner bundle is validated here but not sent: the service authorizes and stores by the exact
-        # enrolled namespace, so its records keep their current service-side location (W670).
+        # enrolled namespace, so its records keep their current service-side location.
         _runtime_owner(bundle_id)
         if operation in {"get", "delete", "create"} and (type(secret_ref) is not str
                 or _EPHEMERAL_SECRET_REF.fullmatch(secret_ref) is None):
@@ -2041,7 +2041,7 @@ class AwsSecretsManagerSecretsManager(ISecretsManager):
     def _ephemeral_secret_id(self, namespace: str, secret_ref: str, bundle_id: str | None = None) -> str:
         clean_namespace, clean_ref = _ephemeral_secret_parts(namespace, secret_ref)
         self._require_runtime_scope(clean_namespace)
-        # <prefix>/runtime/[<owner bundle>/]<namespace>/<ref> (W670).
+        # <prefix>/runtime/[<owner bundle>/]<namespace>/<ref>.
         return f"{self._prefix}/runtime/{_runtime_owner_segment(bundle_id, '/')}{clean_namespace}/{clean_ref}"
 
     def _doc_lock_key(self, secret_id: str) -> str:

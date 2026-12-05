@@ -554,7 +554,7 @@ class ProcApplicationLifecycle:
             "application_generation": preparation.generation,
             "path": resolved_entry.path,
         }
-        # W333: this process's request path, peer calls and Data Bus run what it imported here.
+        # This process's request path, peer calls and Data Bus run what it imported here.
         pinned = bool(source_identity.get("mounted_path") and source_identity.get("commit"))
         self.registry.record_prepared_source(
             tenant=self.tenant,

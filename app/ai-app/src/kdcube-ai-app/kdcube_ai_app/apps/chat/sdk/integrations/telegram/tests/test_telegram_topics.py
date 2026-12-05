@@ -453,7 +453,7 @@ def test_ingress_config_retains_message_thread_id() -> None:
 
 
 def test_summary_reports_a_reply_but_not_a_topic_root_as_a_reply():
-    """W318: a reply to a bot post routes to its sender; the topic's own root does not count.
+    """A reply to a bot post routes to its sender; the topic's own root does not count.
 
     Inside a topic Telegram sets reply_to_message on every message to the
     topic's creation message, so only a reply to another message is a reply.

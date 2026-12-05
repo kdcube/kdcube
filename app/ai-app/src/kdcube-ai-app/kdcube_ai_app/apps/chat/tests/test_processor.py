@@ -2232,7 +2232,7 @@ async def test_quiesce_application_runtime_drains_only_target_bundle() -> None:
 
 @pytest.mark.asyncio
 async def test_prefetch_git_bundles_logs_the_reuse_line_for_a_current_cache(monkeypatch, tmp_path, caplog):
-    """W51: the prefetch skip-current path logs the allow-listed reuse line too."""
+    """The prefetch skip-current path logs the allow-listed reuse line too."""
     bundle_root = tmp_path / "bundle-ready"
     bundle_root.mkdir()
 

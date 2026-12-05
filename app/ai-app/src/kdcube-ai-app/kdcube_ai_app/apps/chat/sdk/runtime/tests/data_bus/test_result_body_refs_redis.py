@@ -1,4 +1,4 @@
-"""W827 S2d: a large result's data is stored by reference and every polling caller gets it back whole.
+"""A large result's data is stored by reference and every polling caller gets it back whole.
 
 Set DATA_BUS_TEST_REDIS_URL to a disposable Redis (each test flushes its database).
 """

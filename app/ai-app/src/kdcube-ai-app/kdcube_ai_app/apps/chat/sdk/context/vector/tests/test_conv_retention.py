@@ -30,7 +30,7 @@ from kdcube_ai_app.apps.chat.sdk.context.vector.conv_retention import (
 from kdcube_ai_app.storage.storage import InMemoryStorageBackend
 
 NOW = datetime(2026, 10, 4, 12, 0, tzinfo=timezone.utc)
-SCHEMA = "kdcube_test_w536"
+SCHEMA = "kdcube_test_conv_retention"
 
 
 class _Con:
@@ -48,7 +48,7 @@ class _Con:
 
     async def fetch(self, query: str, *args):
         q = " ".join(query.split())
-        if q.startswith(f"SELECT id, user_id, bundle_id") and "FROM kdcube_test_w536.conv_messages WHERE ts < $1" in q:
+        if q.startswith(f"SELECT id, user_id, bundle_id") and "FROM kdcube_test_conv_retention.conv_messages WHERE ts < $1" in q:
             cutoff, limit = args
             rows = sorted((r for r in self.db.messages if r["ts"] < cutoff), key=lambda r: (r["ts"], r["id"]))
             if rows:  # one batch: the oldest row's user, conversation and UTC day
@@ -114,7 +114,7 @@ class _Con:
                     "conv_start_text": max(live)[1] if live else None,
                 })
             return out
-        if q.startswith("SELECT DISTINCT b.batch_id, b.day") and "FROM kdcube_test_w536.conv_archive_conversations c" in q:
+        if q.startswith("SELECT DISTINCT b.batch_id, b.day") and "FROM kdcube_test_conv_retention.conv_archive_conversations c" in q:
             if "c.max_ts >= $3" in q:
                 user_id, conversation_id, from_ts, *rest = args
             else:  # a deletion: every batch of the conversation, whatever its age
@@ -128,9 +128,9 @@ class _Con:
                 and (bundle is None or c["bundle_id"] == bundle)
             }
             return [b for b in self.db.sorted_batches() if b["batch_id"] in hits]
-        if q.startswith("SELECT hosted_uri FROM kdcube_test_w536.conv_messages WHERE user_id = $1"):
+        if q.startswith("SELECT hosted_uri FROM kdcube_test_conv_retention.conv_messages WHERE user_id = $1"):
             return [{"hosted_uri": r["hosted_uri"]} for r in self._scope(q, args)]
-        if q.startswith("DELETE FROM kdcube_test_w536.conv_messages WHERE user_id = $1"):
+        if q.startswith("DELETE FROM kdcube_test_conv_retention.conv_messages WHERE user_id = $1"):
             hit = self._scope(q, args)
             self.db.delete_ids({r["id"] for r in hit})
             return [{"id": r["id"], "hosted_uri": r["hosted_uri"]} for r in hit]
@@ -156,13 +156,13 @@ class _Con:
         if q == "SELECT set_config('lock_timeout', $1, false)":
             self.db.locks.append(("lock_timeout", args[0]))
             return args[0]
-        if q.startswith("UPDATE kdcube_test_w536.conv_archive_batches SET state = 'retired', error = $2"):
+        if q.startswith("UPDATE kdcube_test_conv_retention.conv_archive_batches SET state = 'retired', error = $2"):
             batch = self.db.batches.get(args[0])
             if not batch or batch["state"] not in ("written", "verified"):
                 return None
             batch.update(state="retired", error=args[1])
             return args[0]
-        if q.startswith("UPDATE kdcube_test_w536.conv_archive_batches SET state = 'retired'"):
+        if q.startswith("UPDATE kdcube_test_conv_retention.conv_archive_batches SET state = 'retired'"):
             batch = self.db.batches.get(args[0])
             if not batch or batch["state"] != "pruned":
                 return None
@@ -175,14 +175,14 @@ class _Con:
 
     async def fetchrow(self, query: str, *args):
         q = " ".join(query.split())
-        if q.startswith("SELECT state, part_key FROM kdcube_test_w536.conv_archive_batches WHERE batch_id = $1"):
+        if q.startswith("SELECT state, part_key FROM kdcube_test_conv_retention.conv_archive_batches WHERE batch_id = $1"):
             batch = self.db.batches.get(args[0])
             return {"state": batch["state"], "part_key": batch["part_key"]} if batch else None
         raise AssertionError(f"unexpected fetchrow: {q}")
 
     async def executemany(self, query: str, rows):
         q = " ".join(query.split())
-        if q.startswith("INSERT INTO kdcube_test_w536.conv_archive_conversations"):
+        if q.startswith("INSERT INTO kdcube_test_conv_retention.conv_archive_conversations"):
             keys = ("batch_id", "user_id", "conversation_id", "bundle_id", "agent_id", "row_count", "min_ts",
                     "max_ts", "expires_at", "start_min_ts", "start_last_ts", "start_last_text",
                     "start_ts_list", "start_expires_list", "start_text_list")
@@ -195,10 +195,10 @@ class _Con:
         if q == "RESET lock_timeout":
             self.db.locks.append(("reset", None))
             return "RESET"
-        if q.startswith("DELETE FROM kdcube_test_w536.conv_archive_conversations WHERE batch_id = $1"):
+        if q.startswith("DELETE FROM kdcube_test_conv_retention.conv_archive_conversations WHERE batch_id = $1"):
             self.db.conversations = [c for c in self.db.conversations if c["batch_id"] != args[0]]
             return "DELETE"
-        if q.startswith("INSERT INTO kdcube_test_w536.conv_archive_batches"):
+        if q.startswith("INSERT INTO kdcube_test_conv_retention.conv_archive_batches"):
             batch_id, day, count, min_id, max_id, min_ts, max_ts, part_key, manifest_key, sha = args
             state = "pruned" if "'pruned')" in q else "written"
             existing = self.db.batches.get(batch_id)
@@ -210,33 +210,33 @@ class _Con:
                 "part_key": part_key, "manifest_key": manifest_key,
             }
             return "INSERT 0 1"
-        if q.startswith("UPDATE kdcube_test_w536.conv_archive_batches SET error"):
+        if q.startswith("UPDATE kdcube_test_conv_retention.conv_archive_batches SET error"):
             self.db.batches[args[0]]["error"] = args[1]
             return "UPDATE 1"
-        if q.startswith("UPDATE kdcube_test_w536.conv_archive_batches SET state = 'verified'"):
+        if q.startswith("UPDATE kdcube_test_conv_retention.conv_archive_batches SET state = 'verified'"):
             if self.db.fail_prune_after_verify:
                 self.db.fail_prune_after_verify = False
                 self.db.batches[args[0]]["state"] = "verified"
                 raise RuntimeError("connection lost after verify")
             self.db.batches[args[0]]["state"] = "verified"
             return "UPDATE 1"
-        if q.startswith("DELETE FROM kdcube_test_w536.conv_messages WHERE id = ANY"):
+        if q.startswith("DELETE FROM kdcube_test_conv_retention.conv_messages WHERE id = ANY"):
             self.db.delete_ids(set(args[0]))
             return "DELETE"
-        if q.startswith("UPDATE kdcube_test_w536.conv_archive_batches SET state = 'pruned'"):
+        if q.startswith("UPDATE kdcube_test_conv_retention.conv_archive_batches SET state = 'pruned'"):
             self.db.batches[args[0]]["state"] = "pruned"
             return "UPDATE 1"
-        if q.startswith("UPDATE kdcube_test_w536.conv_archive_batches SET state = 'retired'"):
+        if q.startswith("UPDATE kdcube_test_conv_retention.conv_archive_batches SET state = 'retired'"):
             self.db.batches[args[0]]["state"] = "retired"
             return "UPDATE 1"
-        if q.startswith("INSERT INTO kdcube_test_w536.conv_archive_deletions"):
+        if q.startswith("INSERT INTO kdcube_test_conv_retention.conv_archive_deletions"):
             deletion_id, actor, reason, scope = args
             self.db.deletions.append(
                 {"deletion_id": deletion_id, "actor": actor, "reason": reason, "scope": scope, "state": "started",
                  "sql": q}
             )
             return "INSERT 0 1"
-        if q.startswith("UPDATE kdcube_test_w536.conv_archive_deletions"):
+        if q.startswith("UPDATE kdcube_test_conv_retention.conv_archive_deletions"):
             deletion_id, state, hot, bodies, cold, error = args
             for row in self.db.deletions:
                 if row["deletion_id"] == deletion_id:
@@ -808,9 +808,8 @@ async def test_a_start_outside_the_read_window_is_not_listed_even_when_its_batch
     assert wider["conv_start_text"] == "OUTSIDE_WINDOW_MARKER"
 
 
-# W536 layout (operator, 2026-10-05: "in kdcube, amount of logged in users has
-# no bound. they can participate many projects. liekwise the agents. on one
-# day the amount of conversations can be HUGE"): a part never mixes users or
+# Layout (logged-in users have no bound, each can take part in many projects,
+# and so can agents, so one day's conversations can be huge): a part never mixes users or
 # conversations, and lives under the user's and the conversation's folder.
 
 

@@ -29,7 +29,7 @@ def _runtime_secret_manager(settings: Any | None) -> ISecretsManager:
 class KDCubeEphemeralSecretStore:
     """Bind portable expiring-secret contracts to one owner bundle and one deployment namespace.
 
-    ``bundle_id`` names the bundle that owns the records (W670, operator: "these secrets belong to bunlde");
+    ``bundle_id`` names the bundle that owns the records (these secrets belong to the bundle);
     ``None`` is a bundle-less, platform-owned caller.
     """
 

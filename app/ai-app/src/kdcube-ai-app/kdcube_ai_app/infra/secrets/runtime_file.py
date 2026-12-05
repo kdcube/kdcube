@@ -3,8 +3,7 @@
 
 """Private runtime records of an owner bundle, one file per secret, separate from descriptor YAML.
 
-Layout (operator, 2026-10-09: a folder per owner bundle with a subfolder per purpose; "NO!" to one file
-per purpose; "nolock"):
+Layout (a folder per owner bundle with a subfolder per purpose; not one file per purpose; no lock):
 
     <root>/<owner bundle id or "platform">/<namespace>/<ref>.json
 
@@ -46,7 +45,7 @@ class RuntimeFileError(RuntimeError):
     """Finite failure without secret material or filesystem paths."""
 
 
-# One canonical owner for every entry under the secrets root (W677). Containers of one deployment run as
+# One canonical owner for every entry under the secrets root. Containers of one deployment run as
 # different uids (the apps as appuser 1000; docker exec sessions, the migration and kdcube-secrets as root),
 # so every process checks entries against this uid instead of its own. Unset: the process euid, as before.
 OWNER_UID_ENV = "KDCUBE_SECRETS_OWNER_UID"
@@ -70,8 +69,8 @@ def require_writer(owner: int) -> None:
 def adopt(target, owner: int, *, path=None) -> None:
     """Root hands what it just created to the owner before publishing it (path or open descriptor).
 
-    W885: a Docker Desktop for macOS bind mount ignores fchown on the descriptor that created the file, without
-    an error (measured on dev-main 2026-10-16; a reopened descriptor or a change by name works). So with ``path`` (the descriptor's file) or a path target, the owner is read back by name and, when
+    A Docker Desktop for macOS bind mount ignores fchown on the descriptor that created the file, without
+    an error (measured; a reopened descriptor or a change by name works). So with ``path`` (the descriptor's file) or a path target, the owner is read back by name and, when
     it did not stick, set by name (no-follow); an entry still not owned by ``owner`` raises PermissionError,
     so no root-owned record is ever published."""
     if os.geteuid() != 0 or owner == 0:

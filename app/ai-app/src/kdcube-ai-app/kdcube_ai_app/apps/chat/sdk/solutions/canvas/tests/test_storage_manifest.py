@@ -1,7 +1,7 @@
 """A canvas save must keep the rest of the manifest: the active board, and each board's own flags.
 
 Before the fix, _manifest_update rebuilt the manifest from its "canvases" alone and rebuilt the saved board's entry,
-so every save cleared the user's active board and un-archived an archived board (W100)."""
+so every save cleared the user's active board and un-archived an archived board."""
 from __future__ import annotations
 
 import tempfile
@@ -65,19 +65,19 @@ class ManifestKeptOnSave(unittest.TestCase):
         # Two writers: a save in progress (it holds the board's lock, as the store's write path does) and a delete.
         # The delete must wait for the save to finish, then remove the board; it must not run first and be undone by
         # the save's manifest update.
-        self.save("w68")
-        canvas_id = self.store.canvas_id(canvas_name="w68")
+        self.save("save-then-delete")
+        canvas_id = self.store.canvas_id(canvas_name="save-then-delete")
         outcome = {}
         with observed_file_lock(lock_path=self.store.lock_path(canvas_id=canvas_id), resource_id="test",
                                 operation="test.save", wait_seconds=5):
-            deleter = threading.Thread(target=lambda: outcome.update(self.store.delete_canvas(canvas_name="w68")))
+            deleter = threading.Thread(target=lambda: outcome.update(self.store.delete_canvas(canvas_name="save-then-delete")))
             deleter.start()
             time.sleep(0.5)
             self.assertTrue(deleter.is_alive())  # waiting for the save
-            self.store.write_document(canvas={"cards": []}, canvas_id=canvas_id, canvas_name="w68")  # the save lands
+            self.store.write_document(canvas={"cards": []}, canvas_id=canvas_id, canvas_name="save-then-delete")  # the save lands
         deleter.join(5)
         self.assertTrue(outcome.get("ok"))
-        self.assertFalse(any(e.get("canvas_name") == "w68" for e in self.manifest()["canvases"].values()))
+        self.assertFalse(any(e.get("canvas_name") == "save-then-delete" for e in self.manifest()["canvases"].values()))
 
 
     def pin(self, name: str, text: str) -> dict:

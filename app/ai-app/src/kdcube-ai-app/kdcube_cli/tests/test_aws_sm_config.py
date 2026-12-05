@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""W890: `kdcube config import` and `kdcube config export` straight to and from AWS Secrets Manager.
+"""`kdcube config import` and `kdcube config export` straight to and from AWS Secrets Manager.
 
 The aws CLI is replaced by an in-memory store that answers exactly as `aws secretsmanager` does. The parity
 tests put the runtime's own aws-sm provider (AwsSecretsManagerSecretsManager, with the provider tests' fake

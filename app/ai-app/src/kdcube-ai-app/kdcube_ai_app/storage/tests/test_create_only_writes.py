@@ -1,4 +1,4 @@
-"""W210: a create-only write refuses an existing key instead of replacing it.
+"""A create-only write refuses an existing key instead of replacing it.
 
 Every built-in backend makes the refusal atomic: the local file system opens with
 O_EXCL, S3 sends If-None-Match: *, the in-memory store checks and writes under

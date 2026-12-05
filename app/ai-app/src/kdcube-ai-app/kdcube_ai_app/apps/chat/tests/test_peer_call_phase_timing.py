@@ -1,4 +1,4 @@
-"""A nested peer operation call logs where its time goes (W389).
+"""A nested peer operation call logs where its time goes.
 
 The calling app waits on the whole nested call: config secrets, bundle spec, the
 target entrypoint instance, request preparation and the handler itself. One

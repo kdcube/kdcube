@@ -421,7 +421,7 @@ class DataBusSocketIOIngress:
                     registration_id=(socket_session or {}).get("data_bus_registration_id"),
                 )
                 result = await stream.publish(message)
-                # W875: one DEBUG line per accepted message; idle clients publish
+                # One DEBUG line per accepted message; idle clients publish
                 # several a second. Rejections are reported in the ack.
                 logger.debug(
                     "[data_bus.publish] accepted tenant=%s project=%s bundle=%s subject=%s object_ref=%s "

@@ -118,7 +118,7 @@ class IssuanceRefused(ValueError):
 
 @pytest.mark.asyncio
 async def test_a_selection_over_the_effect_bound_is_a_named_refusal_not_an_outage(caplog):
-    """W1018: the Hub refuses a consent whose policies exceed one decision's effect bound. That is
+    """The Hub refuses a consent whose policies exceed one decision's effect bound. That is
     deterministic, so it answers 400 invalid_scope with a fixed sentence, never a retryable 503."""
     async def too_many(**kwargs):
         raise IssuanceRefused("issuance_too_many_policies")
@@ -151,7 +151,7 @@ async def test_only_the_allowlisted_non_retryable_refusal_leaves_the_generic_503
 
 @pytest.mark.asyncio
 async def test_a_host_reason_code_is_logged_but_never_free_text(caplog):
-    """W929: a host refusal raised as a bare reason code was answered 503 with nothing logged, so a
+    """A host refusal raised as a bare reason code was answered 503 with nothing logged, so a
     deterministic failure looked transient. The log names the class and the code, never other text."""
     class HostUnavailable(RuntimeError):
         pass

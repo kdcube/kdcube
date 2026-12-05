@@ -1,6 +1,6 @@
-"""W48: `kdcube bundle status --apps a,b --live` asks chat-proc once for every app.
+"""`kdcube bundle status --apps a,b --live` asks chat-proc once for every app.
 
-Trial 6 on spark1: the in-container probe is an anonymous caller, and one request per app tripped the gateway's
+The in-container probe is an anonymous caller, and one request per app tripped the gateway's
 anonymous burst limit (10 per 60 s), so a healthy instance's receipt read UNKNOWN."""
 from __future__ import annotations
 

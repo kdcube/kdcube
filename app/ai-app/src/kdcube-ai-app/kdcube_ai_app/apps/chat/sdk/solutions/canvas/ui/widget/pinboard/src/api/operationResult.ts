@@ -1,6 +1,6 @@
 // Board mutations answer HTTP 200 with {ok: false, error} when they change nothing: the canvas store returns
 // "canvas not found" for a delete or archive of a board it does not have (canvas/storage.py, canvas/api.py). Their
-// callers must see that as a failure, never as success (W100: a failed delete looked done, and the board "came back").
+// callers must see that as a failure, never as success (a failed delete once looked done, and the board "came back").
 // The operations endpoint keys each result by its alias: {"canvas_delete": {...}}.
 export function unwrapOperationResponse<T>(alias: string, payload: unknown): T {
   if (payload && typeof payload === 'object' && alias in payload) {

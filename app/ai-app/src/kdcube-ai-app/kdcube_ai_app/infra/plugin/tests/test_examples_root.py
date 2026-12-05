@@ -1,4 +1,4 @@
-"""W389: the examples folder is located once, not resolved again on every registry read."""
+"""The examples folder is located once, not resolved again on every registry read."""
 from __future__ import annotations
 
 from pathlib import Path

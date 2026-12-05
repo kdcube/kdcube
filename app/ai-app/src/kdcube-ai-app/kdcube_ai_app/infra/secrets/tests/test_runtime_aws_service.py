@@ -77,7 +77,7 @@ async def system():
         pytest.skip("KDCUBE_TEST_POSTGRES_DSN is not set")
     import asyncpg
     admin = await asyncpg.create_pool(dsn, min_size=1, max_size=2)
-    schema, role = "w585_service_" + uuid.uuid4().hex, "w585_login_" + uuid.uuid4().hex
+    schema, role = "aws_service_schema_" + uuid.uuid4().hex, "aws_service_login_" + uuid.uuid4().hex
     config = configuration(schema=schema, service_role=role)
     await create_runtime_metadata_schema(admin, schema=schema)
     async with admin.acquire() as connection:
@@ -274,7 +274,7 @@ async def test_trusted_collector_status_is_namespace_bound_value_free_and_not_qu
 @pytest.mark.asyncio
 async def test_service_principal_with_outside_table_access_cannot_be_substituted_for_dedicated_role(system):
     service, config, admin, cloud, session, pools, arguments = system
-    outside = "w585_outside_" + uuid.uuid4().hex
+    outside = "aws_service_outside_" + uuid.uuid4().hex
     try:
         async with admin.acquire() as connection:
             await connection.execute(f'CREATE SCHEMA "{outside}"')
@@ -292,7 +292,7 @@ async def test_service_principal_with_outside_table_access_cannot_be_substituted
 @pytest.mark.asyncio
 async def test_public_outside_privilege_logs_only_escaped_relation_names_and_refuses_startup(system, caplog):
     service, config, admin, cloud, session, pools, arguments = system
-    outside = "w585_outside_" + uuid.uuid4().hex + '"\n'
+    outside = "aws_service_outside_" + uuid.uuid4().hex + '"\n'
     table = 'unrelated"\nauthority'
     quoted_schema = '"' + outside.replace('"', '""') + '"'
     quoted_table = '"' + table.replace('"', '""') + '"'
@@ -389,7 +389,7 @@ async def test_relation_diagnostic_bounds_unexpected_identifier_lengths(caplog):
 @pytest.mark.asyncio
 async def test_acquisition_guard_large_disposable_catalog_stays_within_service_command_timeout(system, record_property):
     service, config, admin, cloud, session, pools, arguments = system
-    outside = "w585_catalog_" + uuid.uuid4().hex
+    outside = "aws_service_catalog_" + uuid.uuid4().hex
     catalog_tables = 1000
     try:
         async with admin.acquire() as connection:

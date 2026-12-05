@@ -53,7 +53,7 @@ class _Redis:
         return self.last_pipeline
 
     async def eval(self, _script, key_count, *args):
-        # W435: the limiter admits and records in one script; record its keys.
+        # The limiter admits and records in one script; record its keys.
         self.last_pipeline = _Pipeline()
         for key in args[:key_count]:
             self.last_pipeline._record(key)

@@ -472,7 +472,7 @@ async def test_refresh_refused_for_a_card_without_its_entry_door_is_not_a_retrya
     ctx,
     monkeypatch,
 ):
-    """W35 live (yaroslav-linux, 2026-11-10 16:54Z): an editor Save emptied a connector Card's
+    """Seen live: an editor Save emptied a connector Card's
     entry_resource, the Hub refused the next refresh with card_identity_entry_resource_missing, and
     the client was told 503 "the presented refresh token remains valid, retry with it" for good."""
 
@@ -628,7 +628,7 @@ async def test_refresh_issuance_names_unrestorable_rotation(ctx, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_refresh_issuance_5xx_keeps_its_own_reason_and_retry_after(ctx, monkeypatch, caplog):
-    """W291 follow-up: the named 503 used to replace a returned 5xx's own
+    """The named 503 used to replace a returned 5xx's own
     description, so a client read "issuance failed" and never why."""
 
     client, store = ctx
@@ -1019,7 +1019,7 @@ async def test_a_reconciling_card_is_a_retryable_503_that_keeps_the_token(ctx, m
 
 @pytest.mark.asyncio
 async def test_refresh_passes_a_retry_fingerprint_only_when_the_client_sends_an_attempt(ctx, caplog):
-    """W408: the attempt id reaches the store as a fingerprint of this client, resource and scope."""
+    """The attempt id reaches the store as a fingerprint of this client, resource and scope."""
 
     from connection_hub.delegated_credentials.oauth.authority_store import (
         refresh_request_fingerprint,

@@ -84,7 +84,7 @@ def _http_exception_message(exc: HTTPException) -> str:
 
 
 def _live_service_event_log_level(event: Any, data: Any) -> Optional[int]:
-    """Data Bus replies, one per command, log at DEBUG (W875); Connection Hub events at INFO."""
+    """Data Bus replies, one per command, log at DEBUG; Connection Hub events at INFO."""
     if event != "chat_service" or not isinstance(data, dict):
         return None
     event_type = str(data.get("type") or "")

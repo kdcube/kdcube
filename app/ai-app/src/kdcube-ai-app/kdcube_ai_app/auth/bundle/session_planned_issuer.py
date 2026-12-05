@@ -3,7 +3,7 @@
 
 """Prepare an inactive original session, then activate its applied result.
 
-No bearer is kept in custody (operator, 2026-10-09): activation and the bearer read re-sign the stored claims
+No bearer is kept in custody: activation and the bearer read re-sign the stored claims
 and must match the stored and applied fingerprint; retirement is a PostgreSQL tombstone only.
 """
 from __future__ import annotations

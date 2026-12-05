@@ -1,4 +1,4 @@
-"""W549: a span=system/instance cron runs once per tick, however many processes schedule it.
+"""A span=system/instance cron runs once per tick, however many processes schedule it.
 
 Seen live on 2026-10-05 at 02:40Z: chat-proc runs two worker processes, each
 with its own scheduler. The board's `event-archive` job finished in about
@@ -100,7 +100,7 @@ async def _two_processes(*, span: str, job_seconds: float, ticks: list, late: fl
     """Run two job loops over the given fire times; return the invocations and the redis."""
 
     shared, real = await _redis()
-    prefix = f"w549test{uuid.uuid4().hex[:8]}"
+    prefix = f"tickclaimtest{uuid.uuid4().hex[:8]}"
     invocations: list[tuple[str, float]] = []
     fire_times = list(ticks)
 

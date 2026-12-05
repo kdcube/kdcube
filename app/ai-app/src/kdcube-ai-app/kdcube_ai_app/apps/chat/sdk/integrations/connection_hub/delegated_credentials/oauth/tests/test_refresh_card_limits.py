@@ -420,7 +420,7 @@ async def test_an_original_exchange_family_refreshes_on_its_own_resources(ctx, m
 
     assert response.status_code == 200, response.json()
     assert issued[0]["scopes"] == ["kdcube.management.deployment.inspect"]
-    # The reissue names the session's own resource: a connector Card refuses an empty entry resource (W929).
+    # The reissue names the session's own resource: a connector Card refuses an empty entry resource.
     assert issued[0]["resource"] == entry
 
 
@@ -446,7 +446,7 @@ async def test_an_original_exchange_family_is_refused_when_the_card_dropped_its_
 
 @pytest.mark.asyncio
 async def test_an_original_exchange_session_refreshes_twice_across_a_consent_that_adds_a_secret(ctx, monkeypatch):
-    """W929: the first refresh rotated the family to resource "" and dropped its resources; the second was refused."""
+    """Before the fix, the first refresh rotated the family to resource "" and dropped its resources; the second was refused."""
     client, store, issued = ctx
     selector = "urn:kdcube:management:deployment:*:*"
     entry = "urn:kdcube:management:deployment:demo-tenant:demo-project"
@@ -501,7 +501,7 @@ async def test_a_family_rotated_before_the_fix_refreshes_on_the_cards_entry_reso
 
 @pytest.mark.asyncio
 async def test_a_two_selector_family_keeps_both_selectors_through_two_refreshes(ctx, monkeypatch):
-    """W929 G1: after a rotation records the entry resource (#420) and keeps the selectors (app-ecosystem #886),
+    """After a rotation records the entry resource (#420) and keeps the selectors (app-ecosystem #886),
     the refresh reads the selectors first, so no selector's grants are dropped."""
     client, store, issued = ctx
     deployment = "urn:kdcube:management:deployment:*:*"

@@ -156,7 +156,7 @@ async def relay_named_service_call(
             timeout_ms=max(1000, int(timeout_ms or NAMED_SERVICE_RELAY_TIMEOUT_MS)),
         )
     except DataBusResultBodyUnavailable:
-        # W827 S2d: the provider answered but its large result body is gone or altered: outcome unknown, retryable.
+        # The provider answered but its large result body is gone or altered: outcome unknown, retryable.
         return _error_response(
             DataBusResultBodyUnavailable.code,
             "The relayed call's result body is no longer available; its outcome is unknown. Retry the read.",

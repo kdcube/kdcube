@@ -1,4 +1,4 @@
-"""W677: every container that touches the secrets folder agrees on one owner uid; chat-proc's entrypoint
+"""Every container that touches the secrets folder agrees on one owner uid; chat-proc's entrypoint
 (root, before gosu) hands root-owned entries to that owner at every start and leaves other owners alone."""
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ def test_the_proc_entrypoint_runs_the_shared_repair_before_dropping_privileges(a
     assert call in script and script.index(call) < script.index('exec gosu "$APPUSER"')
     assert 'SECRETS_ROOT="${KDCUBE_SECRETS_RUNTIME_ROOT:-/config/secrets}"' in script
     assert 'SECRETS_OWNER_UID="${KDCUBE_SECRETS_OWNER_UID:-$APPUSER_UID}"' in script
-    assert "find " not in script[script.index("# W677"):script.index(call)]  # no path-based shell walk
+    assert "find " not in script[script.index("# The secrets folder has ONE owner uid"):script.index(call)]  # no path-based shell walk
 
 
 def test_the_secrets_image_carries_and_runs_the_shared_repair():

@@ -1,4 +1,4 @@
-"""A management denial's consent recovery: a request permit or a Card grant opens the same consent page (W929)."""
+"""A management denial's consent recovery: a request permit or a Card grant opens the same consent page."""
 from __future__ import annotations
 
 import time

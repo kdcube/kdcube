@@ -50,7 +50,7 @@ async def metadata():
     import asyncpg
 
     pool = await asyncpg.create_pool(dsn, min_size=1, max_size=8)
-    schema = "w585_metadata_" + uuid.uuid4().hex
+    schema = "pg_metadata_schema_" + uuid.uuid4().hex
     try:
         await create_runtime_metadata_schema(pool, schema=schema)
         await create_runtime_metadata_schema(pool, schema=schema)
@@ -539,7 +539,7 @@ async def test_service_role_needs_dml_only_not_ddl_or_delete(metadata, terminal_
     """Disposable role fixture; does not attest a deployed pool or DB role."""
     import asyncpg
 
-    role = "w585_role_" + uuid.uuid4().hex
+    role = "pg_metadata_role_" + uuid.uuid4().hex
     schema = metadata._records.split('"')[1]
     service_pool = None
     try:

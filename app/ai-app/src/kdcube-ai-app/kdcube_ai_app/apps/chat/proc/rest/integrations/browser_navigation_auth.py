@@ -32,7 +32,7 @@ _FRAME_DESTINATIONS = frozenset({"iframe", "frame"})
 
 
 def is_framed_html_navigation(request: Request) -> bool:
-    """A document navigation inside a frame, such as a widget pane the platform app embeds (W847).
+    """A document navigation inside a frame, such as a widget pane the platform app embeds.
 
     Browsers send ``Sec-Fetch-Dest: iframe`` (or ``frame``) with ``Sec-Fetch-Mode: navigate`` for it.
     It is a person looking at a page, not a script, so it must not get a JSON body.
@@ -88,7 +88,7 @@ def platform_sign_in_redirect(request: Request, *, return_path: str | None = Non
 
     # The person has just signed out (the signed-out route adds the marker):
     # sending them to sign-in now would let an identity provider that is
-    # still signed in upstream sign them straight back in (W260). Show that
+    # still signed in upstream sign them straight back in. Show that
     # they are signed out, with a Sign in link that carries no marker.
     signed_out = request.query_params.get("signed_out") == "1"
     return_to = return_path or request.url.path
@@ -104,7 +104,7 @@ def platform_sign_in_redirect(request: Request, *, return_path: str | None = Non
             return_to = f"{return_to}?{query}"
     sign_in = f"{sign_in_bounce_path()}?next={quote(return_to, safe='')}"
     if is_framed_html_navigation(request):
-        # W847: never send a frame to the identity provider (its frame policy can blank it, and a sign-in
+        # Never send a frame to the identity provider (its frame policy can blank it, and a sign-in
         # trapped in a pane signs in only the pane). Show the prompt; Sign in opens at the top level.
         return _signed_out_page(sign_in, heading="You are signed out." if signed_out else "Sign in to continue.",
                                 framed=True)

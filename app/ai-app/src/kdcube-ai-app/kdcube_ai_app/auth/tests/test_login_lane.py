@@ -257,7 +257,7 @@ def _payload_keys(redis: FakeRedis) -> list[str]:
 
 @pytest.mark.asyncio
 async def test_an_abandoned_attempt_leaves_only_redis_keys_that_expire_with_it():
-    """W80 regression: an attempt nobody completes must not outlive itself.
+    """Regression: an attempt nobody completes must not outlive itself.
 
     Before the fix each attempt's payload became a record in the deployment's
     secret manager (one AWS Secrets Manager secret per attempt on AWS), which

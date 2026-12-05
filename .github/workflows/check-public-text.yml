@@ -1,0 +1,21 @@
+name: Check Public Text
+
+# Runs on every change, docs and deployment files included: the label rule
+# applies to all of the repository's tracked text.
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  item-labels:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: No internal work-item labels
+        run: bash .github/ci/check-item-labels.sh

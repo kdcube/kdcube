@@ -26,7 +26,7 @@ class DataBusPublishLimitResult:
     stats: dict[str, int] = field(default_factory=dict)
 
 
-# Admits one publish package atomically (W435): KEYS are the counters, ARGV
+# Admits one publish package atomically: KEYS are the counters, ARGV
 # the TTL, then one increment and one limit per key (-1 is unlimited). Returns
 # {admitted, observed...}, the counts including this package. Nothing is
 # written when any counter would exceed its limit.
@@ -161,7 +161,7 @@ async def check_data_bus_publish_limits(
     }
     ttl_seconds = max(window_seconds * 2, window_seconds + 10)
 
-    # One atomic step (W435): a package is counted only when every counter
+    # One atomic step: a package is counted only when every counter
     # admits it, so rejected publishes never spend the window.
     fields = list(keys)
     limits = [int(getattr(limit, field_name)) for field_name in fields]

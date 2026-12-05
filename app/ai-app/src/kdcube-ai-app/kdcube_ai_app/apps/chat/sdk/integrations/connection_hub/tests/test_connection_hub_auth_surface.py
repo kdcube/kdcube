@@ -652,7 +652,7 @@ async def test_data_bus_admission_reads_postgresql_selected_grant_store(
         session_factory=session_factory,
     )
     resolver._connection_hub_surface = surface
-    # The ingress app carries the serving resolvers; the guard reads the active catalog (W937).
+    # The ingress app carries the serving resolvers; the guard reads the active catalog.
     app = SimpleNamespace(state=SimpleNamespace())
     from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.oauth.tests.helpers import (
         bind_delegated_catalog,

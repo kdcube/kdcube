@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Elena Viter
 
-"""W890: the delegated user props import (operator, option A: "5. A agree").
+"""The delegated user props import.
 
 Insert, never overwrite, report equal and different rows; Connection Hub's own props are never imported; the
 request digest is keyed because the body holds values; the result and the ledger hold counts only.

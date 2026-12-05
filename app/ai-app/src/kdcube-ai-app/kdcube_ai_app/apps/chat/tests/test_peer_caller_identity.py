@@ -1,4 +1,4 @@
-"""W372: the platform names the calling bundle on every peer call, and an operation can admit only some.
+"""The platform names the calling bundle on every peer call, and an operation can admit only some.
 
 The caller is bound per invocation, around the target handler, from the calling bundle's own
 platform-built context: the REST and MCP peer closures pass their own bundle, the local invoke
@@ -132,7 +132,7 @@ def _patch_bundle_runtime(monkeypatch):
 HUB = "connection-hub@1-0"
 BOARD = "problem-board@1-0"
 SEEN: list[tuple[str, str]] = []
-# W1053: the target application's props, as each call reads them (a test changes them between calls).
+# The target application's props, as each call reads them (a test changes them between calls).
 PROPS: dict = {}
 HOOK_PATH = "hooks.transcription_done.peer_callers"
 
@@ -318,7 +318,7 @@ def test_peer_callers_is_a_decorator_declaration_of_bundle_ids():
 
 
 
-# ---- W1053: peer callers named by the application's configuration ----
+# ---- Peer callers named by the application's configuration ----
 # The operator: "yes. we will need this anyway." First user: a completion hook only the configured provider apps call.
 
 

@@ -134,7 +134,7 @@ async def test_relay_call_times_out_loudly(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_relay_call_reports_a_lost_result_body_as_outcome_unknown(monkeypatch):
-    """W827 S2d: a large result whose body expired or changed is outcome-unknown (504), never an empty success."""
+    """A large result whose body expired or changed is outcome-unknown (504), never an empty success."""
     from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.stream import DataBusResultBodyUnavailable
 
     async def _publish_and_wait(self, **kwargs):
