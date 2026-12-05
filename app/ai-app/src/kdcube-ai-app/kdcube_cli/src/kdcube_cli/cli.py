@@ -1306,6 +1306,28 @@ def _repo_path_from_install_meta(workdir: Path) -> Path | None:
     return path if (_is_git_repo(path) or _is_platform_source_tree(path)) else None
 
 
+def _record_install_meta_repo_root(console: Console, workdir: Path, source: Path) -> bool:
+    """Record the platform source a refresh was given as ``install-meta.json`` ``repo_root``.
+
+    ``kdcube info`` attests the running images against ``repo_root``. A refresh from another
+    source (a clean export or a deploy worktree) left it naming whatever an earlier init or
+    refresh used, so the attestation compared the running images with a stale tree. Only an
+    existing install-meta is updated, its other keys kept; returns whether it changed.
+    """
+    meta_path = workdir / "config" / "install-meta.json"
+    meta = _read_install_meta_raw(workdir)
+    if not isinstance(meta, dict):
+        return False
+    recorded = str(Path(source).expanduser().resolve())
+    if str(meta.get("repo_root") or "") == recorded:
+        return False
+    previous = meta.get("repo_root")
+    meta["repo_root"] = recorded
+    meta_path.write_text(json.dumps(meta, indent=2))
+    console.print(f"[dim]Refresh: install-meta repo_root {previous or '<unset>'} -> {recorded}[/dim]")
+    return True
+
+
 def _canonical_descriptor_dir_from_initialized_workdir(workdir: Path) -> Path | None:
     try:
         concrete_workdir = _resolve_cli_workdir(workdir)
@@ -8001,6 +8023,7 @@ def main() -> None:
                 )
 
             _repo = _resolve_subcommand_repo(args.path, workdir=_resolved, path_provided=_refresh_path_provided)
+            _refresh_selected_source = _repo.resolve() if _refresh_path_provided else None
             if _refresh_version_selector:
                 if not _is_git_repo(_repo):
                     if _refresh_path_provided:
@@ -8084,6 +8107,10 @@ def main() -> None:
                     f"[yellow]Refresh: stop_compose_stack reported {_stop_exc}; "
                     "continuing anyway.[/yellow]"
                 )
+            def _record_refresh_source() -> None:
+                if _refresh_selected_source is not None:
+                    _record_install_meta_repo_root(console, _resolved, _refresh_selected_source)
+
             def _refresh_build() -> None:
                 try:
                     if _refresh_local_python_packages:
@@ -8096,7 +8123,16 @@ def main() -> None:
                                 "[dim]Maintainer local Python package:[/dim] "
                                 f"{_local_package.distribution} <- {_local_package.source}"
                             )
-                    build_compose_images(console, repo_root=_repo, workdir=_resolved)
+                    try:
+                        build_compose_images(console, repo_root=_repo, workdir=_resolved)
+                    except ImageReceiptError:
+                        # The images were built; only their receipt failed, and the stack
+                        # still starts on them (_build_and_restart).
+                        _record_refresh_source()
+                        raise
+                    # Record on the build, not after the start: a start that fails
+                    # still leaves these images to run on the next `kdcube start`.
+                    _record_refresh_source()
                 finally:
                     if _refresh_local_python_packages:
                         clear_local_python_package_sources(_repo)
