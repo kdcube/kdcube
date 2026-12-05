@@ -286,6 +286,30 @@ The policy is in `kdcube_ai_app/infra/rendering/request_policy.py`; use
 `new_render_context` for any new rendering browser context, and see
 `vendor/README.md` for how a bundled library is updated.
 
+### Which user the browser runs as
+
+Chromium's own sandbox cannot run in KDCube's containers: Docker's default
+seccomp profile blocks the namespaces it needs, and Fargate allows neither a
+custom seccomp profile nor the capability it would need instead. So the browser
+runs with `--no-sandbox`. To keep a compromised renderer away from the process
+that started it, the browser is started as an unprivileged user:
+
+- when the process runs as root and `setpriv` is installed (the platform images),
+  every browser process runs as `nobody` (uid 65534), with no capabilities and an
+  environment that holds only `HOME`, `PATH` and the locale and font variables,
+  so no secret and no cloud credential address;
+- the browser reads no local file itself: the request policy serves the files a
+  page may load;
+- where the process does not run as root (a Linux host whose user is not uid
+  1000 runs the containers as that user), the browser starts as that user, which
+  is logged once as a warning;
+- if the unprivileged start fails, the browser starts as the process user and an
+  error is logged (`rendering browser could not start as an unprivileged user`),
+  so rendering keeps working and a deployment check sees the error.
+
+The wrapper is in `kdcube_ai_app/infra/rendering/unprivileged_browser.py`, and
+`SharedBrowserService.unprivileged` says how the running browser was started.
+
 ### Citations and rendering
 
 Rendering tools participate in provenance:

@@ -12,6 +12,8 @@ from pathlib import Path
 
 import logging
 
+from kdcube_ai_app.infra.rendering.unprivileged_browser import unprivileged_executable
+
 logger = logging.getLogger(__name__)
 
 try:
@@ -100,6 +102,8 @@ class SharedBrowserService:
     _playwright = None
     _browser = None
     _ref_count: int = 0  # Track how many services are using this
+    # Whether the running browser was started as the unprivileged user (unprivileged_browser).
+    unprivileged = False
 
     async def __aenter__(self):
         await self.start()
@@ -136,10 +140,7 @@ class SharedBrowserService:
                     "--no-zygote",
                 ]
             try:
-                self._browser = await self._playwright.chromium.launch(
-                    headless=self.headless,
-                    args=launch_args,
-                )
+                self._browser = await self._launch(launch_args)
             except Exception as e:
                 if self.auto_install_browser and not _looks_like_missing_browser_error(e):
                     raise RuntimeError(
@@ -173,14 +174,37 @@ class SharedBrowserService:
                             "Failed to install Chromium for Playwright. "
                             f"stdout_tail={out!r} stderr_tail={err!r}"
                         )
-                    self._browser = await self._playwright.chromium.launch(
-                        headless=self.headless
-                    )
+                    self._browser = await self._launch(launch_args)
                 else:
                     raise RuntimeError(
                         "Chromium not available for Playwright. "
                         "Run: python -m playwright install chromium"
                     ) from e
+
+    async def _launch(self, launch_args: list):
+        """Launch Chromium, as the unprivileged user where the process can switch to it.
+
+        A wrapper that fails to start (for example a runtime that does not grant
+        ``CAP_SETUID``) is logged as an error and the browser starts as the process
+        user, so rendering keeps working; the error is what a deployment smoke reads.
+        """
+        executable = unprivileged_executable(self._playwright.chromium.executable_path)
+        if executable is not None:
+            try:
+                browser = await self._playwright.chromium.launch(
+                    headless=self.headless,
+                    args=launch_args,
+                    executable_path=executable,
+                )
+                self.unprivileged = True
+                return browser
+            except Exception as exc:
+                logger.error(
+                    "rendering browser could not start as an unprivileged user, so it runs as the process user: %s",
+                    str(exc).splitlines()[0] if str(exc) else type(exc).__name__,
+                )
+        self.unprivileged = False
+        return await self._playwright.chromium.launch(headless=self.headless, args=launch_args)
 
     async def get_browser(self):
         """Get the browser instance, starting if needed."""

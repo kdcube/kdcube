@@ -14,7 +14,9 @@ makes, its frames included, is handled in this order:
   the host, and a path outside the bundle is refused;
 - anything else is checked by ``is_render_request_allowed`` and aborted unless
   it is a ``data:``, ``blob:`` or ``about:`` URL, or a ``file://`` path inside
-  one of the context's allowed directories after symlinks are resolved.
+  one of the context's allowed directories after symlinks are resolved. The
+  policy serves such a file itself, so the browser never reads a local file (it
+  may run as a user without access to the render directory, ``unprivileged_browser``).
 
 No network request is allowed. When a caller passes its own ``is_allowed`` that
 admits ``http``/``https`` (tests do), the policy fetches those requests itself,
@@ -56,6 +58,15 @@ def _resolved(path: Path) -> Optional[Path]:
     try:
         return Path(os.path.realpath(path))
     except (OSError, ValueError):
+        return None
+
+
+def _file_target(url: str) -> Optional[Path]:
+    """The resolved local path a ``file://`` URL names."""
+
+    try:
+        return _resolved(Path(unquote(urlsplit(url).path)))
+    except ValueError:
         return None
 
 
@@ -159,7 +170,18 @@ async def apply_render_request_policy(
             logger.info("render request policy: blocked a %s request", urlsplit(url).scheme or "unknown")
             await route.abort("blockedbyclient")
             return
-        if (urlsplit(url).scheme or "").lower() not in _NETWORK_SCHEMES:
+        scheme = (urlsplit(url).scheme or "").lower()
+        if scheme == "file":
+            # Served from here, by the Playwright driver: the browser itself may run as a
+            # user that cannot read the render directory (unprivileged_browser), and it
+            # never needs to read a local file.
+            path = _file_target(url)
+            if path is None or not path.is_file():
+                await route.abort("filenotfound")
+                return
+            await route.fulfill(path=str(path))
+            return
+        if scheme not in _NETWORK_SCHEMES:
             await route.continue_()
             return
         # Follow redirects here, one hop at a time, so every target is checked before it
