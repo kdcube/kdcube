@@ -56,14 +56,19 @@ def test_a_runtime_without_install_meta_is_left_alone(tmp_path: Path):
     assert not (workdir / "config" / "install-meta.json").exists()
 
 
-def test_refresh_records_the_given_source_only_after_a_successful_build_and_restart():
-    """The record step follows _build_and_restart (which raises on any failure), uses the
-    source resolved from --path, and runs only with --build."""
+def test_refresh_records_the_given_source_on_the_build_not_after_the_start():
+    """A build that succeeded makes the running images come from the --path source even when
+    the start then fails or the image receipt fails (the stack still starts on the new images),
+    so the record follows the build: on success and on a receipt failure, never after the start."""
     source = Path(cli_mod.__file__).read_text(encoding="utf-8")
     start = source.index('if args.command == "refresh":')
     refresh = source[start:source.index('if args.command == "init":', start)]
     assert "_refresh_selected_source = _repo.resolve() if _refresh_path_provided else None" in refresh
-    restart = refresh.index("_build_and_restart(")
-    record = refresh.index("_record_install_meta_repo_root(console, _resolved, _refresh_selected_source)")
-    assert restart < record
-    assert re.search(r"if _refresh_selected_source is not None and args\.build:\s*\n\s*_record_install_meta_repo_root", refresh)
+    build = refresh[refresh.index("def _refresh_build() -> None:"):refresh.index("def _refresh_start() -> None:")]
+    images = build.index("build_compose_images(console, repo_root=_repo, workdir=_resolved)")
+    receipt = build.index("except ImageReceiptError:")
+    assert images < receipt < build.index("_record_refresh_source()", receipt) < build.index("raise", receipt)
+    assert build.count("_record_refresh_source()") == 2
+    after_restart = refresh[refresh.index("_build_and_restart("):]
+    assert "_record_install_meta_repo_root" not in after_restart
+    assert "_record_refresh_source" not in after_restart

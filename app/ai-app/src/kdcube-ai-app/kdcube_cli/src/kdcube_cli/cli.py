@@ -8107,6 +8107,10 @@ def main() -> None:
                     f"[yellow]Refresh: stop_compose_stack reported {_stop_exc}; "
                     "continuing anyway.[/yellow]"
                 )
+            def _record_refresh_source() -> None:
+                if _refresh_selected_source is not None:
+                    _record_install_meta_repo_root(console, _resolved, _refresh_selected_source)
+
             def _refresh_build() -> None:
                 try:
                     if _refresh_local_python_packages:
@@ -8119,7 +8123,16 @@ def main() -> None:
                                 "[dim]Maintainer local Python package:[/dim] "
                                 f"{_local_package.distribution} <- {_local_package.source}"
                             )
-                    build_compose_images(console, repo_root=_repo, workdir=_resolved)
+                    try:
+                        build_compose_images(console, repo_root=_repo, workdir=_resolved)
+                    except ImageReceiptError:
+                        # The images were built; only their receipt failed, and the stack
+                        # still starts on them (_build_and_restart).
+                        _record_refresh_source()
+                        raise
+                    # Record on the build, not after the start: a start that fails
+                    # still leaves these images to run on the next `kdcube start`.
+                    _record_refresh_source()
                 finally:
                     if _refresh_local_python_packages:
                         clear_local_python_package_sources(_repo)
@@ -8134,9 +8147,6 @@ def main() -> None:
                 start=None if args.no_restart else _refresh_start,
                 workdir=_resolved,
             )
-            # Only a build makes the running images come from the selected source.
-            if _refresh_selected_source is not None and args.build:
-                _record_install_meta_repo_root(console, _resolved, _refresh_selected_source)
             return
         if args.command == "init":
             _init_path_provided = bool(_arg_provided("--path"))
