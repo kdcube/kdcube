@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT
 
 """
-Every SDK tool module must load from its file path without copying its siblings.
+Every SDK tool or event-source module must load from its file path without copying its siblings.
 
-The tool subsystem resolves a tool spec's dotted ``module`` to its file and loads
+The tool subsystem (and the event subsystem, for event sources) resolves a spec's dotted ``module`` to its file and loads
 that file as a dynamic module (``load_dynamic_module_for_path``) inside a
 synthetic package. A relative import in such a module then loads a second copy
 of the sibling module, with its own module state: ContextVars, caches,
@@ -34,7 +34,11 @@ NAMED_TOOL_MODULES = (
 
 
 def _tool_modules():
+    from kdcube_ai_app.apps.chat.sdk.solutions.canvas.events.defaults import DEFAULT_CANVAS_EVENT_SOURCE_SPECS
+
     found = set(NAMED_TOOL_MODULES)
+    # The SDK's default event sources, which the event subsystem loads by path.
+    found.update(str(spec["module"]) for spec in DEFAULT_CANVAS_EVENT_SOURCE_SPECS)
     for path in sorted((SDK_ROOT / "tools").glob("*_tools.py")):
         found.add(f"kdcube_ai_app.apps.chat.sdk.tools.{path.stem}")
     return sorted(found)
