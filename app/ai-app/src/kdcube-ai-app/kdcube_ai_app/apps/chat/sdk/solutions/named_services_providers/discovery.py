@@ -239,6 +239,78 @@ class RedisNamedServiceDiscovery:
     def _namespace_key(self, namespace: str) -> str:
         return f"{self._base}:namespace:{_key_part(namespace)}"
 
+    async def _installed_bundle_ids(self) -> set[str] | None:
+        """The app ids this tenant/project can invoke now, or ``None`` when that is unknown.
+
+        A record whose app is not among them can never be served: the local call
+        resolves the provider's app from the same registry and fails with
+        "Bundle ... not found". ``None`` (the registry could not be read, or is
+        empty) disables every check below, so a registry hiccup never removes a
+        live provider.
+        """
+        try:
+            from kdcube_ai_app.infra.plugin.bundle_store import load_registry
+
+            registry = await load_registry(self.redis, self.tenant or None, self.project or None)
+        except Exception:
+            LOGGER.warning(
+                "Named-service discovery could not read the app registry: tenant=%s project=%s",
+                self.tenant,
+                self.project,
+                exc_info=True,
+            )
+            return None
+        installed = {str(bundle_id).strip() for bundle_id in (registry.bundles or {}) if str(bundle_id).strip()}
+        return installed or None
+
+    @staticmethod
+    def _entry_local_bundle_id(entry: NamedServiceDiscoveryEntry) -> str:
+        """The app a record calls locally, or "" when it is served some other way."""
+        endpoint = entry.endpoint or {}
+        if str(endpoint.get("transport") or "bundle_registry").strip() != "bundle_registry":
+            return ""
+        return str(endpoint.get("bundle_id") or entry.spec.bundle_id or "").strip()
+
+    async def _remove_withdrawn_app(self, entry: NamedServiceDiscoveryEntry, bundle_id: str) -> None:
+        provider_key = self._provider_key(
+            self._provider_uid(bundle_id=bundle_id, provider_id=entry.spec.provider_id)
+        )
+        LOGGER.warning(
+            "Named-service discovery removes a record of an app that is no longer installed: "
+            "tenant=%s project=%s bundle=%s provider=%s provider_key=%s",
+            self.tenant,
+            self.project,
+            bundle_id,
+            entry.spec.provider_id,
+            provider_key,
+        )
+        await self._remove_provider_key(provider_key)
+
+    async def prune_withdrawn_apps(
+        self,
+        installed: set[str] | None = None,
+        *,
+        keep_bundle_id: str = "",
+    ) -> list[str]:
+        """Remove every record whose app is no longer installed; return the removed app/provider pairs.
+
+        Records never expire (the TTL defaults to 0), and an app prunes only its own
+        withdrawn providers when it registers again. An app that is renamed or removed
+        never registers again under its old id, so its records stayed forever and,
+        tying with the live provider of the same spec, could win the tie (W160).
+        """
+        installed = installed if installed is not None else await self._installed_bundle_ids()
+        if not installed:
+            return []
+        keep = str(keep_bundle_id or "").strip()
+        removed: list[str] = []
+        for entry in await self.providers():
+            bundle_id = self._entry_local_bundle_id(entry)
+            if bundle_id and bundle_id != keep and bundle_id not in installed:
+                await self._remove_withdrawn_app(entry, bundle_id)
+                removed.append(f"{bundle_id}::{entry.spec.provider_id}")
+        return removed
+
     async def register_registry(
         self,
         registry: NamedServiceRegistry,
@@ -275,6 +347,9 @@ class RedisNamedServiceDiscovery:
             bundle_id=resolved_bundle_id,
             expected_provider_keys=expected_provider_keys,
         )
+        # The registering app has just proved it is alive, even when it was loaded by
+        # a path the registry does not list, so only other apps' records are pruned.
+        await self.prune_withdrawn_apps(keep_bundle_id=resolved_bundle_id)
         return entries
 
     async def _remove_provider_key(self, provider_key: str) -> None:
@@ -523,6 +598,29 @@ class RedisNamedServiceDiscovery:
             if object_kind and spec.object_kinds and object_kind not in set(spec.object_kinds or ()):
                 continue
             filtered.append(entry)
+        if filtered:
+            installed = await self._installed_bundle_ids()
+            if installed:
+                live: list[NamedServiceDiscoveryEntry] = []
+                for entry in filtered:
+                    bundle_id = self._entry_local_bundle_id(entry)
+                    if bundle_id and bundle_id not in installed:
+                        # Skipped, never removed here: removal waits for a registration
+                        # pass (prune_withdrawn_apps), which runs when an app loads and
+                        # the registry is whole, so a registry read during startup can
+                        # never delete a live provider's record.
+                        LOGGER.info(
+                            "Named-service discovery skips a record of an app that is not installed: "
+                            "tenant=%s project=%s namespace=%s bundle=%s provider=%s",
+                            self.tenant,
+                            self.project,
+                            ns,
+                            bundle_id,
+                            entry.spec.provider_id,
+                        )
+                        continue
+                    live.append(entry)
+                filtered = live
         filtered.sort(key=lambda entry: self._rank(entry, request=request, namespace=ns), reverse=True)
         return filtered[0] if filtered else None
 
