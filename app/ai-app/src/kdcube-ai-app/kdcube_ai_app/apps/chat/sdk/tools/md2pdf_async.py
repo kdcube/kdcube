@@ -53,7 +53,7 @@ from pygments.lexers import get_lexer_by_name, guess_lexer
 from pygments.util import ClassNotFound
 
 from kdcube_ai_app.infra.rendering.shared_browser import SharedBrowserService
-from kdcube_ai_app.infra.rendering.request_policy import new_render_context, render_roots
+from kdcube_ai_app.infra.rendering.request_policy import MATHJAX_URL, new_render_context, render_roots
 try:
     from playwright.async_api import async_playwright, TimeoutError as PWTimeout
 except Exception:
@@ -170,7 +170,7 @@ _HTML_TEMPLATE = """<!doctype html>
     window.__MD2PDF_MATHJAX_READY__ = false;
   </script>
   <script id="MathJax-script" async
-    src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-chtml.js"
+    src="{{ mathjax_url }}"
     onload="window.__MD2PDF_MATHJAX_READY__ = true;">
   </script>
   <script>
@@ -362,6 +362,7 @@ class AsyncMarkdownPDF:
         md = _build_markdown_parser(renderer)
         body = md.render(markdown_source)
         return Template(_HTML_TEMPLATE).render(
+            mathjax_url=MATHJAX_URL,
             title=title or "Document",
             css=self._compose_css(),
             body=body,

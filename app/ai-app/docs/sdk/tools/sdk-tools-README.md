@@ -262,26 +262,29 @@ This is especially useful in ReAct flows, where the model can:
 ### What a rendered page may load
 
 The renderers load the content into a headless browser from a local page. That
-page, its frames included, may load only:
+page, its frames included, makes **no network request**. It may load only:
 
 - files inside the render's own output directory (a `base_dir` outside it is
   ignored);
 - `data:` and `blob:` URLs;
-- `https` from the public CDNs the SDK's own templates use: `cdn.jsdelivr.net`,
-  `unpkg.com`, `cdn.tailwindcss.com`, `fonts.googleapis.com` and
-  `fonts.gstatic.com`.
+- the libraries the SDK bundles for rendering, Mermaid 11.3.0 and MathJax
+  3.2.2 with its fonts, which the renderer serves from the SDK package itself
+  (`kdcube_ai_app/infra/rendering/vendor/`, with their licenses).
 
-Every other request is blocked: other local files, other hosts, plain `http`,
-and private or loopback addresses. The policy fetches network requests itself
-and follows redirects one hop at a time, checking each target like a new
-request; a chain of more than 10 redirects is refused. Service workers are
-blocked and WebSocket connections closed. So a remote image or stylesheet referenced by URL does not
-appear in the artifact: pull it into the turn's files first (`react.pull`) and
-reference the local copy. Mermaid diagrams render with `securityLevel: "strict"`,
+Every other request is blocked: other local files, any host, any CDN, and
+private or loopback addresses. Service workers are blocked and WebSocket
+connections closed.
+
+So content that references something on the web does not get it in the
+artifact: a remote image, a stylesheet, a web font, or a script from a CDN
+(Tailwind, Chart.js, React and the like). Pull a remote file into the turn's
+files first (`react.pull`) and reference the local copy; inline a script or
+style the page needs. Mermaid diagrams render with `securityLevel: "strict"`,
 which a caller's `mermaid_config` cannot change.
 
 The policy is in `kdcube_ai_app/infra/rendering/request_policy.py`; use
-`new_render_context` for any new rendering browser context.
+`new_render_context` for any new rendering browser context, and see
+`vendor/README.md` for how a bundled library is updated.
 
 ### Citations and rendering
 

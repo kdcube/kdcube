@@ -28,7 +28,7 @@ from kdcube_ai_app.apps.chat.sdk.runtime.workdir_discovery import resolve_output
 from kdcube_ai_app.apps.chat.sdk.tools.citations import extract_citation_sids_any, extract_local_paths_any
 from kdcube_ai_app.apps.chat.sdk.tools.ctx_tools import SourcesUsedStore
 from kdcube_ai_app.apps.chat.sdk.tools.pptx_renderer import render_pptx
-from kdcube_ai_app.infra.rendering.request_policy import new_render_context, render_roots
+from kdcube_ai_app.infra.rendering.request_policy import MERMAID_URL, new_render_context, render_roots
 from kdcube_ai_app.apps.chat.sdk.tools.md2pdf_async import AsyncMarkdownPDF, PDFOptions, get_shared_md2pdf
 from kdcube_ai_app.apps.chat.sdk.util import _defence
 from kdcube_ai_app.apps.chat.sdk.config import get_plain, _resolve_current_bundle_id
@@ -658,7 +658,7 @@ class RenderingTools:
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <title>{html_lib.escape(title or "Mermaid Diagram")}</title>
         <pre id="debug" style="display:none;"></pre>
-        <script src="https://cdn.jsdelivr.net/npm/mermaid@11.3.0/dist/mermaid.min.js"></script>
+        <script src="{MERMAID_URL}"></script>
             
         <style>
             body {{
@@ -1095,7 +1095,7 @@ class RenderingTools:
             <meta charset="utf-8">
             <meta name="viewport" content="width=device-width, initial-scale=1">
             <title>{html_lib.escape(title or "Mermaid Diagram")}</title>
-            <script src="https://cdn.jsdelivr.net/npm/mermaid@11.3.0/dist/mermaid.min.js"></script>
+            <script src="{MERMAID_URL}"></script>
             <style>
                 body {{
                     margin: 0;

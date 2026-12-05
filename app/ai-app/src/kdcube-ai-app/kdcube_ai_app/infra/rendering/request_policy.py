@@ -3,22 +3,23 @@
 Rendering tools (PNG, PDF, PPTX and the like) load agent- or user-written HTML,
 Markdown and Mermaid into Chromium from a file:// page and capture the result.
 That content may contain arbitrary markup, so the page must not be able to load
-local files outside its own render directory or reach hosts other than the few
-public CDNs the SDK's own templates use.
+local files outside its own render directory or reach the network at all.
 
 Every rendering browser context goes through ``new_render_context`` (or
-``apply_render_request_policy`` on a context it created): each request the page
-makes, its frames included, is checked by ``is_render_request_allowed`` and
-aborted unless it is
+``apply_render_request_policy`` on a context it created). Each request the page
+makes, its frames included, is handled in this order:
 
-- a ``data:``, ``blob:`` or ``about:`` URL;
-- a ``file://`` path inside one of the context's allowed directories, after
-  symlinks are resolved;
-- an ``https`` request to a host in ``RENDER_CDN_HOSTS`` on the default port.
+- a request under ``VENDOR_ORIGIN`` is answered from the libraries bundled in
+  ``vendor/`` (Mermaid, MathJax); the origin never resolves, so nothing leaves
+  the host, and a path outside the bundle is refused;
+- anything else is checked by ``is_render_request_allowed`` and aborted unless
+  it is a ``data:``, ``blob:`` or ``about:`` URL, or a ``file://`` path inside
+  one of the context's allowed directories after symlinks are resolved.
 
-Network requests are fetched by the policy itself, one hop at a time: every
-redirect target is checked like a new request before it is followed, and a
-chain longer than ``MAX_REDIRECT_HOPS`` is refused. Service workers are blocked
+No network request is allowed. When a caller passes its own ``is_allowed`` that
+admits ``http``/``https`` (tests do), the policy fetches those requests itself,
+one redirect hop at a time, checking every target before it is requested and
+refusing a chain longer than ``MAX_REDIRECT_HOPS``. Service workers are blocked
 and WebSocket connections are closed.
 """
 
@@ -32,15 +33,19 @@ from urllib.parse import unquote, urljoin, urlsplit
 
 logger = logging.getLogger(__name__)
 
-# Public CDNs that the SDK's own rendering templates and visualization output load
-# scripts, styles and fonts from. Nothing else on the network is reachable.
-RENDER_CDN_HOSTS = frozenset({
-    "cdn.jsdelivr.net",
-    "unpkg.com",
-    "cdn.tailwindcss.com",
-    "fonts.googleapis.com",
-    "fonts.gstatic.com",
-})
+# Libraries bundled for rendering pages (see vendor/README.md), served under a reserved
+# origin that never resolves: the policy answers these requests from VENDOR_DIR.
+VENDOR_DIR = Path(__file__).resolve().parent / "vendor"
+VENDOR_ORIGIN = "https://kdcube-render-assets.invalid"
+MERMAID_URL = f"{VENDOR_ORIGIN}/mermaid/11.3.0/mermaid.min.js"
+MATHJAX_URL = f"{VENDOR_ORIGIN}/mathjax/3.2.2/es5/tex-chtml.js"
+
+_VENDOR_CONTENT_TYPES = {
+    ".js": "application/javascript",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+    ".css": "text/css",
+}
 
 _ALWAYS_ALLOWED_SCHEMES = frozenset({"data", "blob", "about"})
 _NETWORK_SCHEMES = frozenset({"http", "https"})
@@ -78,6 +83,26 @@ def render_roots(*candidates: Any, within: Any = None) -> Tuple[Path, ...]:
     return tuple(roots)
 
 
+def vendor_asset_path(url: str) -> Optional[Path]:
+    """The bundled file a ``VENDOR_ORIGIN`` URL names, or ``None`` when it names none.
+
+    The path is resolved and must stay inside ``VENDOR_DIR``; query strings and
+    fragments are ignored.
+    """
+
+    if not url.startswith(VENDOR_ORIGIN + "/"):
+        return None
+    try:
+        path = unquote(urlsplit(url).path).lstrip("/")
+    except ValueError:
+        return None
+    target = _resolved(VENDOR_DIR / path)
+    vendor = _resolved(VENDOR_DIR)
+    if target is None or vendor is None or vendor not in target.parents or not target.is_file():
+        return None
+    return target
+
+
 def is_render_request_allowed(url: str, allowed_roots: Iterable[Path]) -> bool:
     """Whether a rendering page may load ``url``."""
 
@@ -99,13 +124,6 @@ def is_render_request_allowed(url: str, allowed_roots: Iterable[Path]) -> bool:
             if root_path is not None and (target == root_path or root_path in target.parents):
                 return True
         return False
-    if scheme == "https":
-        try:
-            port = parts.port
-        except ValueError:
-            return False
-        host = (parts.hostname or "").lower().rstrip(".")
-        return host in RENDER_CDN_HOSTS and port in (None, 443)
     return False
 
 
@@ -126,6 +144,18 @@ async def apply_render_request_policy(
 
     async def _route(route: Any) -> None:
         url = route.request.url
+        if url.startswith(VENDOR_ORIGIN + "/"):
+            asset = vendor_asset_path(url)
+            if asset is None:
+                logger.info("render request policy: refused an unknown bundled asset")
+                await route.abort("blockedbyclient")
+                return
+            await route.fulfill(
+                path=str(asset),
+                content_type=_VENDOR_CONTENT_TYPES.get(asset.suffix, "application/octet-stream"),
+                headers={"Access-Control-Allow-Origin": "*"},
+            )
+            return
         if not allowed(url):
             logger.info("render request policy: blocked a %s request", urlsplit(url).scheme or "unknown")
             await route.abort("blockedbyclient")
