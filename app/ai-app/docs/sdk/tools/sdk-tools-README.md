@@ -272,8 +272,10 @@ page, its frames included, may load only:
   `fonts.gstatic.com`.
 
 Every other request is blocked: other local files, other hosts, plain `http`,
-and private or loopback addresses. Service workers are blocked and WebSocket
-connections closed. So a remote image or stylesheet referenced by URL does not
+and private or loopback addresses. The policy fetches network requests itself
+and follows redirects one hop at a time, checking each target like a new
+request; a chain of more than 10 redirects is refused. Service workers are
+blocked and WebSocket connections closed. So a remote image or stylesheet referenced by URL does not
 appear in the artifact: pull it into the turn's files first (`react.pull`) and
 reference the local copy. Mermaid diagrams render with `securityLevel: "strict"`,
 which a caller's `mermaid_config` cannot change.

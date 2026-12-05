@@ -16,7 +16,10 @@ aborted unless it is
   symlinks are resolved;
 - an ``https`` request to a host in ``RENDER_CDN_HOSTS`` on the default port.
 
-Service workers are blocked and WebSocket connections are closed.
+Network requests are fetched by the policy itself, one hop at a time: every
+redirect target is checked like a new request before it is followed, and a
+chain longer than ``MAX_REDIRECT_HOPS`` is refused. Service workers are blocked
+and WebSocket connections are closed.
 """
 
 from __future__ import annotations
@@ -24,8 +27,8 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
-from typing import Any, Iterable, Optional, Tuple
-from urllib.parse import unquote, urlsplit
+from typing import Any, Callable, Iterable, Optional, Tuple
+from urllib.parse import unquote, urljoin, urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +43,8 @@ RENDER_CDN_HOSTS = frozenset({
 })
 
 _ALWAYS_ALLOWED_SCHEMES = frozenset({"data", "blob", "about"})
+_NETWORK_SCHEMES = frozenset({"http", "https"})
+MAX_REDIRECT_HOPS = 10
 
 
 def _resolved(path: Path) -> Optional[Path]:
@@ -104,17 +109,49 @@ def is_render_request_allowed(url: str, allowed_roots: Iterable[Path]) -> bool:
     return False
 
 
-async def apply_render_request_policy(context: Any, allowed_roots: Iterable[Path]) -> None:
-    """Abort every request of ``context`` that the render policy does not allow."""
+async def apply_render_request_policy(
+    context: Any,
+    allowed_roots: Iterable[Path],
+    *,
+    is_allowed: Optional[Callable[[str], bool]] = None,
+) -> None:
+    """Abort every request of ``context`` that the render policy does not allow.
+
+    ``is_allowed`` replaces the default decision (``is_render_request_allowed``
+    with ``allowed_roots``); tests use it to allow a local server.
+    """
 
     roots = tuple(allowed_roots)
+    allowed = is_allowed or (lambda url: is_render_request_allowed(url, roots))
 
     async def _route(route: Any) -> None:
         url = route.request.url
-        if is_render_request_allowed(url, roots):
+        if not allowed(url):
+            logger.info("render request policy: blocked a %s request", urlsplit(url).scheme or "unknown")
+            await route.abort("blockedbyclient")
+            return
+        if (urlsplit(url).scheme or "").lower() not in _NETWORK_SCHEMES:
             await route.continue_()
             return
-        logger.info("render request policy: blocked a %s request", urlsplit(url).scheme or "unknown")
+        # Follow redirects here, one hop at a time, so every target is checked before it
+        # is requested; the browser itself would follow them without routing the hops.
+        target = url
+        for _ in range(MAX_REDIRECT_HOPS + 1):
+            try:
+                response = await route.fetch(url=target, max_redirects=0)
+            except Exception:
+                await route.abort("failed")
+                return
+            if not 300 <= response.status < 400:
+                await route.fulfill(response=response)
+                return
+            location = response.headers.get("location")
+            target = urljoin(target, location) if location else ""
+            if not target or not allowed(target):
+                logger.info("render request policy: blocked a redirect")
+                await route.abort("blockedbyclient")
+                return
+        logger.info("render request policy: blocked a redirect chain longer than %d hops", MAX_REDIRECT_HOPS)
         await route.abort("blockedbyclient")
 
     await context.route("**/*", _route)
@@ -127,13 +164,19 @@ async def apply_render_request_policy(context: Any, allowed_roots: Iterable[Path
         await route_web_socket("**/*", _close_web_socket)
 
 
-async def new_render_context(browser: Any, allowed_roots: Iterable[Path], **context_options: Any) -> Any:
+async def new_render_context(
+    browser: Any,
+    allowed_roots: Iterable[Path],
+    *,
+    is_allowed: Optional[Callable[[str], bool]] = None,
+    **context_options: Any,
+) -> Any:
     """A new browser context for rendering, with the request policy applied."""
 
     context_options.setdefault("service_workers", "block")
     context = await browser.new_context(**context_options)
     try:
-        await apply_render_request_policy(context, allowed_roots)
+        await apply_render_request_policy(context, allowed_roots, is_allowed=is_allowed)
     except Exception:
         await context.close()
         raise

@@ -12,12 +12,16 @@ from __future__ import annotations
 
 import http.server
 import os
+import re
+import socket
 import threading
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
 from kdcube_ai_app.infra.rendering.request_policy import (
+    MAX_REDIRECT_HOPS,
     RENDER_CDN_HOSTS,
     is_render_request_allowed,
     new_render_context,
@@ -65,7 +69,11 @@ def test_a_symlink_out_of_the_render_directory_is_refused(tmp_path):
 
 
 def test_a_file_url_with_a_remote_host_is_refused(tmp_path):
-    assert not is_render_request_allowed("file://fileserver/share/x.png", [tmp_path])
+    # The path is inside the root, so only the host check refuses it.
+    (tmp_path / "x.png").write_bytes(b"x")
+    assert is_render_request_allowed(f"file://{tmp_path}/x.png", [tmp_path])
+    assert is_render_request_allowed(f"file://localhost{tmp_path}/x.png", [tmp_path])
+    assert not is_render_request_allowed(f"file://fileserver{tmp_path}/x.png", [tmp_path])
 
 
 def test_no_directory_means_no_files(tmp_path):
@@ -137,6 +145,76 @@ def _red_png(size: int = 8) -> bytes:
 _RED_PNG = _red_png()
 
 
+def _blue_png(size: int = 12) -> bytes:
+    import struct
+    import zlib
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        body = kind + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+    rows = b"".join(b"\x00" + b"\x00\x00\xff" * size for _ in range(size))
+    header = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+
+_BLUE_PNG = _blue_png()
+
+
+class _Site(http.server.BaseHTTPRequestHandler):
+    """A local site with redirect chains, a page and a service worker script."""
+
+    hits: list[str] = []
+
+    def do_GET(self):  # noqa: N802 - http.server API
+        type(self).hits.append(self.path)
+        redirects = {"/good": "/ok", "/hop1": "/hop2", "/hop2": "/secret"}
+        if self.path in redirects:
+            self.send_response(302)
+            self.send_header("Location", redirects[self.path])
+            self.end_headers()
+            return
+        if self.path.startswith("/loop/"):
+            self.send_response(302)
+            self.send_header("Location", f"/loop/{int(self.path.rsplit('/', 1)[1]) + 1}")
+            self.end_headers()
+            return
+        kinds = {"/page": "text/html", "/sw.js": "application/javascript"}
+        self.send_response(200)
+        self.send_header("Content-Type", kinds.get(self.path, "text/plain"))
+        self.end_headers()
+        body = {"/page": b"<!doctype html><html><body>page</body></html>",
+                "/sw.js": b"self.addEventListener('fetch', () => {});"}.get(self.path, b"ok")
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def local_site():
+    _Site.hits = []
+    server = http.server.HTTPServer(("127.0.0.1", 0), _Site)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server.server_port, _Site.hits
+    finally:
+        server.shutdown()
+
+
+def _allow_paths(port: int, *prefixes: str):
+    """A test decision that allows only the given paths on the local site."""
+
+    def allowed(url: str) -> bool:
+        parts = urlsplit(url)
+        if parts.scheme in ("data", "blob", "about"):
+            return True
+        return parts.hostname == "127.0.0.1" and parts.port == port and parts.path.startswith(prefixes)
+
+    return allowed
+
+
 @pytest.fixture
 def local_server():
     _Hits.hits = []
@@ -201,6 +279,123 @@ async def test_a_policy_context_loads_its_own_files_and_nothing_outside(browser,
     assert loaded == [True, False, False]
     assert hits == []
     assert outside.as_uri() not in frame_urls
+
+
+@pytest.mark.asyncio
+async def test_every_redirect_hop_is_checked_before_it_is_requested(browser, local_site):
+    port, hits = local_site
+    base = f"http://127.0.0.1:{port}"
+    # /good -> /ok is allowed; /hop1 -> /hop2 -> /secret is refused at its last hop.
+    context = await new_render_context(
+        browser, (), is_allowed=_allow_paths(port, "/page", "/good", "/ok", "/hop1", "/hop2"),
+    )
+    try:
+        page = await context.new_page()
+        await page.goto(f"{base}/page")
+        results = await page.evaluate("""async (base) => {
+            const out = {};
+            for (const p of ['/good', '/hop1']) {
+                try { const r = await fetch(base + p); out[p] = r.status + ' ' + (await r.text()); }
+                catch (e) { out[p] = 'blocked'; }
+            }
+            return out;
+        }""", base)
+    finally:
+        await context.close()
+
+    assert results == {"/good": "200 ok", "/hop1": "blocked"}
+    assert "/ok" in hits
+    assert "/hop2" in hits          # the second hop was fetched by the policy and checked
+    assert "/secret" not in hits    # the refused hop was never requested
+
+
+@pytest.mark.asyncio
+async def test_a_redirect_chain_longer_than_the_limit_is_refused(browser, local_site):
+    port, hits = local_site
+    base = f"http://127.0.0.1:{port}"
+    context = await new_render_context(browser, (), is_allowed=_allow_paths(port, "/page", "/loop/"))
+    try:
+        page = await context.new_page()
+        await page.goto(f"{base}/page")
+        result = await page.evaluate(
+            "async (url) => { try { await fetch(url); return 'loaded'; } catch (e) { return 'blocked'; } }",
+            f"{base}/loop/0",
+        )
+    finally:
+        await context.close()
+
+    assert result == "blocked"
+    assert len([h for h in hits if h.startswith("/loop/")]) == MAX_REDIRECT_HOPS + 1
+
+
+@pytest.mark.asyncio
+async def test_a_rendered_page_cannot_register_a_service_worker(browser, local_site):
+    port, hits = local_site
+    base = f"http://127.0.0.1:{port}"
+    # The page and the worker script are both allowed: only the context's block stops it.
+    context = await new_render_context(browser, (), is_allowed=_allow_paths(port, "/page", "/sw.js"))
+    try:
+        page = await context.new_page()
+        await page.goto(f"{base}/page")
+        result = await page.evaluate("""async () => {
+            try {
+                const reg = await navigator.serviceWorker.register('/sw.js');
+                await new Promise(r => setTimeout(r, 800));
+                return (reg.active || reg.installing || reg.waiting) ? 'registered' : 'none';
+            } catch (e) { return 'refused'; }
+        }""")
+        workers = len(context.service_workers)
+    finally:
+        await context.close()
+
+    assert result == "refused"
+    assert workers == 0
+    assert "/sw.js" not in hits
+
+
+@pytest.mark.asyncio
+async def test_a_rendered_page_cannot_open_a_websocket(browser, tmp_path):
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(4)
+    listener.settimeout(0.2)
+    port = listener.getsockname()[1]
+    accepted = []
+
+    def accept_loop():
+        while True:
+            try:
+                conn, _ = listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            accepted.append(conn)
+
+    thread = threading.Thread(target=accept_loop, daemon=True)
+    thread.start()
+    root = tmp_path / "out"
+    root.mkdir()
+    page_path = root / "ws.html"
+    page_path.write_text(
+        f'<script>window.__ws = new WebSocket("ws://127.0.0.1:{port}/");'
+        f'window.__ws.onerror = () => {{ window.__wsState = "error"; }};'
+        f'window.__ws.onclose = () => {{ window.__wsState = window.__wsState || "closed"; }};</script>'
+    )
+    context = await new_render_context(browser, render_roots(root))
+    try:
+        page = await context.new_page()
+        await page.goto(page_path.as_uri())
+        await page.wait_for_timeout(800)
+        state = await page.evaluate("window.__ws.readyState")
+    finally:
+        await context.close()
+        listener.close()
+        for conn in accepted:
+            conn.close()
+
+    assert accepted == []
+    assert state != 1  # never OPEN
 
 
 def _red_pixels(png_path: Path) -> int:
@@ -275,24 +470,77 @@ async def test_write_png_html_cannot_read_outside_files_or_reach_local_http(brow
     assert _red_pixels(outdir / "probe.png") == 0
 
 
+def _recording(module, monkeypatch):
+    """Wrap ``module.new_render_context`` and record the directories each context is given."""
+
+    calls: list[tuple] = []
+    original = module.new_render_context
+
+    async def wrapper(browser, allowed_roots, **kwargs):
+        calls.append(tuple(allowed_roots))
+        return await original(browser, allowed_roots, **kwargs)
+
+    monkeypatch.setattr(module, "new_render_context", wrapper)
+    return calls
+
+
 @pytest.mark.asyncio
-async def test_write_pdf_html_cannot_reach_local_http(browser, local_server, render_dirs, shared_browser_closed_after):
+async def test_write_pdf_html_cannot_read_outside_files_or_reach_local_http(
+    browser, local_server, render_dirs, shared_browser_closed_after, monkeypatch,
+):
+    from kdcube_ai_app.apps.chat.sdk.tools import md2pdf_async
     from kdcube_ai_app.apps.chat.sdk.tools.rendering_tools import RenderingTools
 
     server, hits = local_server
     tmp_path, outdir = render_dirs
     outside = tmp_path / "secret.png"
-    outside.write_bytes(_RED_PNG)
+    outside.write_bytes(_BLUE_PNG)
+    (outdir / "own.png").write_bytes(_RED_PNG)
+    calls = _recording(md2pdf_async, monkeypatch)
 
     result = await RenderingTools().write_pdf(
         path="probe.pdf",
-        content=_hostile_html(outside, server),
+        content='<img src="own.png" width="120" height="120">' + _hostile_html(outside, server),
         format="html",
     )
 
     assert result.get("ok") is True, result
-    assert (outdir / "probe.pdf").exists()
+    pdf = (outdir / "probe.pdf").read_bytes()
     assert hits == []
+    # The page's own 8x8 image is embedded; the outside 12x12 file is not (a blocked <img>
+    # shows Chromium's broken-image icon, which is why images are told apart by size).
+    images = re.findall(rb"/Subtype /Image\s*/Width (\d+)\s*/Height (\d+)", pdf)
+    assert (b"8", b"8") in images
+    assert (b"12", b"12") not in images
+    # The PDF context may read only inside the output directory.
+    assert calls and all(
+        root == outdir.resolve() or outdir.resolve() in root.parents for roots in calls for root in roots
+    )
+
+
+@pytest.mark.asyncio
+async def test_write_png_mermaid_svg_context_reads_no_files(browser, render_dirs, shared_browser_closed_after, monkeypatch):
+    from kdcube_ai_app.apps.chat.sdk.tools import rendering_tools
+    from kdcube_ai_app.apps.chat.sdk.tools.rendering_tools import RenderingTools
+
+    calls = _recording(rendering_tools, monkeypatch)
+    result = await RenderingTools().write_png(
+        path="m.png", content="flowchart LR\n  A --> B", format="mermaid", width=800, height=600,
+        fit="viewport", full_page=False,   # the path that screenshots the serialized SVG
+    )
+    if not result.get("ok") or len(calls) < 2:
+        pytest.skip("mermaid could not load from its CDN on this host, so the SVG step did not run")
+    # The page context reads the output directory; the serialized-SVG context reads no files at all.
+    _, outdir = render_dirs
+    assert calls[0] == (outdir.resolve(),)
+    assert calls[1] == ()
+
+
+def test_the_svg_context_is_given_no_directories():
+    # Always-on counterpart of the test above, for hosts without CDN access.
+    source = (Path(__file__).resolve().parents[3] / "apps/chat/sdk/tools/rendering_tools.py").read_text()
+    call = source.index("png_context = await new_render_context(")
+    assert source[call:call + 200].split("\n")[1:3] == ["                        conv._browser,", "                        (),"]
 
 
 def test_rendering_mermaid_is_strict_and_a_caller_config_cannot_relax_it():
