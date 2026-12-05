@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 
+import subprocess
 from dataclasses import dataclass
+from typing import Callable
 
 
 @dataclass(frozen=True)
@@ -15,6 +17,52 @@ DEFAULT_DOCKER_BUILD_STORAGE_POLICY = DockerBuildStoragePolicy()
 
 # The compose project names KDCube's compose directories give its stacks (the directory names).
 KDCUBE_COMPOSE_PROJECTS = ("all_in_one_kdcube", "custom-ui-managed-infra")
+
+# The label on images KDCube builds with plain `docker build`, outside Compose (the code-execution image
+# `py-code-exec`). Without it, the old copy a rebuild leaves dangling matched no scoped prune and stayed on the
+# host, about 3 GB per platform build.
+KDCUBE_BUILT_IMAGE_LABEL = "tech.kdcube.built-by=kdcube-cli"
+
+DockerOutput = Callable[[list[str]], "str | None"]
+
+
+def _docker_output_soft(command: list[str], timeout: float = 120) -> str | None:
+    try:
+        return subprocess.run(command, check=True, capture_output=True, text=True, timeout=timeout).stdout
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return None
+
+
+def image_id(image_ref: str, *, docker_output: DockerOutput = _docker_output_soft) -> str | None:
+    """The full ID of the image ``image_ref`` names now, or None when there is none."""
+    output = docker_output(["docker", "image", "inspect", "--format", "{{.Id}}", image_ref])
+    value = (output or "").strip()
+    return value or None
+
+
+def remove_superseded_image(
+    image_ref: str,
+    previous_id: str | None,
+    *,
+    docker_output: DockerOutput = _docker_output_soft,
+) -> str | None:
+    """After a build moved ``image_ref`` to a new image, remove the image it named before.
+
+    Only that one image, by the ID recorded before the build, and only when nothing names it any more: an image
+    that still carries any tag is kept, and `docker image rm` without `--force` refuses while any container,
+    running or stopped, uses it. Returns the removed ID, or None when nothing was removed.
+    """
+    if not previous_id:
+        return None
+    current_id = image_id(image_ref, docker_output=docker_output)
+    if current_id is None or current_id == previous_id:
+        return None
+    tags = docker_output(["docker", "image", "inspect", "--format", "{{len .RepoTags}}", previous_id])
+    if tags is None or tags.strip() != "0":
+        return None
+    if docker_output(["docker", "image", "rm", previous_id]) is None:
+        return None
+    return previous_id
 
 
 def builder_cache_prune_command(
@@ -46,9 +94,9 @@ def build_storage_maintenance_commands(
 ) -> tuple[tuple[str, ...], ...]:
     """Return the cleanup commands; named images and volumes remain untouched.
 
-    The image prune is scoped to the dangling images KDCube's own compose projects built (Compose labels every
-    image it builds with ``com.docker.compose.project``), so a dangling image another project left on a shared
-    host is never removed. BuildKit's cache carries no labels and cannot be scoped: its bounded prune runs only
+    The image prune is scoped to the dangling images KDCube's own builds left: Compose labels every image it builds
+    with ``com.docker.compose.project``, and KDCube labels the images it builds outside Compose with
+    ``KDCUBE_BUILT_IMAGE_LABEL``. A dangling image another project left on a shared host is never removed. BuildKit's cache carries no labels and cannot be scoped: its bounded prune runs only
     when ``include_build_cache`` is true, and ``kdcube start --no-docker-maintenance`` (which ``kdcube provision``
     always passes) skips this maintenance entirely.
     """
@@ -56,6 +104,7 @@ def build_storage_maintenance_commands(
         ("docker", "image", "prune", "-f", "--filter", f"label=com.docker.compose.project={project}")
         for project in KDCUBE_COMPOSE_PROJECTS
     ]
+    commands.append(("docker", "image", "prune", "-f", "--filter", f"label={KDCUBE_BUILT_IMAGE_LABEL}"))
     if include_build_cache:
         commands.append(builder_cache_prune_command(builder_help_text, policy=policy))
     return tuple(commands)

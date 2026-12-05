@@ -559,7 +559,8 @@ re-init.
 
 Source builds maintain the Docker host's disposable storage before and after
 the build. The CLI removes dangling images, including the old generations left
-when a KDCube `latest` tag moves, and bounds BuildKit's retained cache while
+when a KDCube `latest` tag moves (the code-execution image `py-code-exec`
+included: a rebuild removes the image it replaced), and bounds BuildKit's retained cache while
 preserving recent layers for the next build. Every maintained local Compose
 stack rotates Docker-managed container logs at 20 MB with three files per
 container. The policy uses Docker CLI and Compose contracts and applies to
