@@ -63,7 +63,12 @@ from kdcube_cli.deployment_provenance import (
     record_compose_image_receipts,
     write_platform_source_marker,
 )
-from kdcube_cli.docker_storage import build_storage_maintenance_commands
+from kdcube_cli.docker_storage import (
+    KDCUBE_BUILT_IMAGE_LABEL,
+    build_storage_maintenance_commands,
+    image_id,
+    remove_superseded_image,
+)
 from kdcube_cli import aws_sm_secrets as aws_sm
 from kdcube_cli.export_live_bundles import export_live_bundle_descriptors, resolve_aws_sm_prefix
 from kdcube_cli.runtime_secrets_export import (
@@ -811,6 +816,17 @@ def _control_event_renderer(console: Console):
     return _render
 
 
+def _docker_status_output(command: list[str]) -> str | None:
+    return _docker_output_soft(command, timeout=DOCKER_CLEAN_TIMEOUT_SECONDS)
+
+
+def _remove_superseded_exec_image(console: Console, exec_image: str, previous_id: str | None) -> None:
+    """Remove the code-execution image the build just replaced (``remove_superseded_image``)."""
+    removed = remove_superseded_image(exec_image, previous_id, docker_output=_docker_status_output)
+    if removed:
+        console.print(f"[dim]Removed the superseded {exec_image.split(':', 1)[0]} image {removed.split(':')[-1][:12]}.[/dim]")
+
+
 def _maintain_docker_build_storage(console: Console, *, phase: str) -> None:
     builder_help = _docker_output_soft(
         ["docker", "builder", "prune", "--help"],
@@ -927,6 +943,8 @@ def build_compose_images(
         build_services.append("web-ui")
 
     _maintain_docker_build_storage(console, phase="before")
+    exec_image = f"py-code-exec:{image_tag(env_file)}"
+    previous_exec_image_id = image_id(exec_image, docker_output=_docker_status_output)
     try:
         _run_compose(
             console,
@@ -935,10 +953,11 @@ def build_compose_images(
         )
         _run_compose(
             console,
-            ["docker", "build", "--progress=plain", "-t", f"py-code-exec:{image_tag(env_file)}",
+            ["docker", "build", "--progress=plain", "--label", KDCUBE_BUILT_IMAGE_LABEL, "-t", exec_image,
              "-f", "Dockerfile_Exec", "../../.."],
             cwd=ctx.docker_dir,
         )
+        _remove_superseded_exec_image(console, exec_image, previous_exec_image_id)
         try:
             record_compose_image_receipts(
                 workdir=workdir,

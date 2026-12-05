@@ -8,6 +8,8 @@ from kdcube_cli.docker_storage import (
 SCOPED_IMAGE_PRUNES = (
     ("docker", "image", "prune", "-f", "--filter", "label=com.docker.compose.project=all_in_one_kdcube"),
     ("docker", "image", "prune", "-f", "--filter", "label=com.docker.compose.project=custom-ui-managed-infra"),
+    # the images KDCube builds outside Compose (py-code-exec)
+    ("docker", "image", "prune", "-f", "--filter", "label=tech.kdcube.built-by=kdcube-cli"),
 )
 
 
@@ -62,7 +64,7 @@ def test_build_cleanup_never_prunes_named_images_or_volumes():
         "--max-used-space bytes\n--min-free-space bytes",
     )
 
-    assert commands[:2] == SCOPED_IMAGE_PRUNES
+    assert commands[:3] == SCOPED_IMAGE_PRUNES
     flattened = " ".join(part for command in commands for part in command)
     assert " volume " not in f" {flattened} "
     assert "--all" not in flattened
@@ -102,7 +104,7 @@ def test_build_storage_maintenance_reports_concise_results(monkeypatch):
     ]
     output = console.file.getvalue()
     assert "deleted: sha256:old" not in output
-    assert output.count("Total reclaimed space: 4.2GB") == 3
+    assert output.count("Total reclaimed space: 4.2GB") == 4
 
 
 def test_the_image_prune_is_always_scoped_to_kdcube_compose_projects():

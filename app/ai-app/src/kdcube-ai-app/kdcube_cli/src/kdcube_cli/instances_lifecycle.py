@@ -40,6 +40,7 @@ from typing import Callable, Iterable, Mapping, Optional, Sequence
 from kdcube_cli import instances as inst
 from kdcube_cli.compose_project import compose_project, instance_image_tag, instance_project_name, record_instance
 from kdcube_cli.deployment_provenance import platform_source_identity, release_source_identity
+from kdcube_cli.docker_storage import KDCUBE_BUILT_IMAGE_LABEL
 
 IMAGE_RECEIPT = Path(".kdcube") / "deployment-images.v1.json"
 NOT_LOADED = "NOT_LOADED"
@@ -404,7 +405,8 @@ def _build_exec_image(paths: inst.InstancePaths, record: inst.InstanceRecord, ru
     if _image_present(runner, image):
         return
     docker_dir = compose_dir(Path(record.workdir))
-    command = ["docker", "build", "-t", image, "-f", str(docker_dir / "Dockerfile_Exec"), str(docker_dir.parents[2])]
+    command = ["docker", "build", "--label", KDCUBE_BUILT_IMAGE_LABEL, "-t", image,
+               "-f", str(docker_dir / "Dockerfile_Exec"), str(docker_dir.parents[2])]
     _run(runner, command, code="build_failed", what=f"Building {image}", log=provision_log(paths))
 
 

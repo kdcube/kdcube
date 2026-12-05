@@ -6366,14 +6366,23 @@ def run_setup(
                     console.print("[red]Docker not found. Please install Docker and rerun the build step.[/red]")
                 except subprocess.CalledProcessError:
                     console.print("[red]Docker compose build failed. Check the output and retry.[/red]")
+                from kdcube_cli.docker_storage import (
+                    KDCUBE_BUILT_IMAGE_LABEL,
+                    image_id,
+                    remove_superseded_image,
+                )
+
+                exec_image = f"py-code-exec:{image_tag(config_dir / '.env')}"
+                previous_exec_image_id = image_id(exec_image)
                 try:
                     subprocess.run(
-                        ["docker", "build", "-t", f"py-code-exec:{image_tag(config_dir / '.env')}",
+                        ["docker", "build", "--label", KDCUBE_BUILT_IMAGE_LABEL, "-t", exec_image,
                          "-f", "Dockerfile_Exec", "../../.."],
                         cwd=ctx.docker_dir,
                         check=True,
                     )
                     exec_build_succeeded = True
+                    remove_superseded_image(exec_image, previous_exec_image_id)
                 except FileNotFoundError:
                     console.print("[red]Docker not found. Please install Docker and rerun the build step.[/red]")
                 except subprocess.CalledProcessError:
