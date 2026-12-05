@@ -38,7 +38,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Header, HTTPException
-from kdcube_ai_app.infra.secrets.host_vault.broker import SecretsBroker
+from kdcube_ai_app.infra.secrets.host_vault.broker import SecretsBroker, health_failure_detail
 from kdcube_ai_app.infra.secrets.host_vault.protocol import (
     MAX_LIST_NAMES,
     MAX_VALUE_BYTES,
@@ -205,11 +205,11 @@ def _inventory_value(key: str) -> str:
 
 @app.get("/health")
 def health() -> dict[str, Any]:
+    # A healthy answer carries vault.server_certificate (not_after, days_left,
+    # code ok/expiring/expired); an expiring certificate stays 200.
     vault = BROKER.health()
     if not vault["ok"]:
-        raise HTTPException(
-            status_code=503, detail=str(vault.get("code") or "backend_unavailable")
-        )
+        raise HTTPException(status_code=503, detail=health_failure_detail(vault))
     return {"status": "ok", "vault": vault}
 
 

@@ -368,3 +368,27 @@ def test_a_lapsed_identity_has_nothing_to_retire(ctl, capsys, vault):
 
     assert code == 0 and summary["mode"] == "reissued" and "retired" not in summary
     assert _record(home, enrolled["fingerprint"]).not_after < time.time()
+
+
+def test_renew_identity_revokes_its_record_when_the_certificate_cannot_be_written(ctl, capsys, vault):
+    home, identity_dir, enrolled = vault
+    own_expiry = _record(home, enrolled["fingerprint"]).not_after
+    assert _run(ctl, capsys, "--home", str(home), "deployment-renew-keygen", "--dir", str(identity_dir))[0] == 0
+    unwritable = identity_dir / "no-such-folder" / "renewed.crt"  # parent missing: the write fails
+
+    with pytest.raises(OSError):
+        ctl.main([
+            "--home", str(home), "renew-identity",
+            "--cert", str(identity_dir / "host-vault-client.crt"),
+            "--csr", str(identity_dir / "renew-staging" / "host-vault-client.csr"),
+            "--out", str(unwritable),
+        ])
+    assert "PRIVATE KEY" not in "".join(capsys.readouterr())
+
+    records = identity.TrustRegistry(home / "trust.json").records()
+    [orphan] = [record for record in records if record.fingerprint != enrolled["fingerprint"]]
+    assert orphan.supersedes == enrolled["fingerprint"]
+    assert orphan.status == "revoked"  # nobody holds that certificate
+    current = _record(home, enrolled["fingerprint"])
+    assert current.status == "active" and current.not_after == own_expiry
+    assert not unwritable.exists()

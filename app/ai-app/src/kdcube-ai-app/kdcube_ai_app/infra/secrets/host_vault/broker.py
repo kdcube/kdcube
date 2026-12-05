@@ -180,12 +180,46 @@ class SecretsBroker:
             return BrokerResult(ok=True, code=ErrorCode.NOT_FOUND)
         return BrokerResult(ok=response.ok, code=response.code, generation=response.generation)
 
+    def _server_certificate(self) -> dict[str, Any] | None:
+        reader = getattr(self._transport, "server_certificate", None)
+        if not callable(reader):
+            return None
+        try:
+            status = reader()
+        except Exception:  # noqa: BLE001 - advisory
+            return None
+        return dict(status) if isinstance(status, dict) else None
+
     def health(self) -> dict[str, Any]:
+        """``ok``/``code`` (and ``deployment_id``) as before. A healthy answer
+        adds ``server_certificate`` (``not_after``, ``days_left``, ``code``
+        ok/expiring/expired) from the TLS handshake; an expiring certificate
+        never makes health fail. A handshake refused because the certificate
+        expired adds ``server_certificate: {"code": "expired"}`` to the failure."""
         try:
             response = self._call(VaultRequest.new(Operation.HEALTH))
         except VaultError as exc:
-            return {"ok": False, "code": exc.code.value}
-        return {"ok": response.ok, "code": response.code.value, **{k: v for k, v in response.extra.items() if k == "deployment_id"}}
+            result: dict[str, Any] = {"ok": False, "code": exc.code.value}
+            certificate = self._server_certificate()
+            if certificate and certificate.get("code") == "expired":
+                result["server_certificate"] = certificate
+            return result
+        result = {"ok": response.ok, "code": response.code.value,
+                  **{k: v for k, v in response.extra.items() if k == "deployment_id"}}
+        certificate = self._server_certificate()
+        if response.ok and certificate:
+            result["server_certificate"] = certificate
+        return result
+
+
+def health_failure_detail(vault: dict[str, Any]) -> str:
+    """The broker's HTTP ``/health`` 503 detail: the vault error code, or
+    ``server_certificate_expired`` when the handshake failed on an expired
+    vault certificate. The status stays 503 either way."""
+    certificate = vault.get("server_certificate")
+    if isinstance(certificate, dict) and certificate.get("code") == "expired":
+        return "server_certificate_expired"
+    return str(vault.get("code") or "backend_unavailable")
 
 
 __all__ = [
@@ -194,4 +228,5 @@ __all__ = [
     "BrokerResult",
     "SecretsBroker",
     "VaultTransport",
+    "health_failure_detail",
 ]

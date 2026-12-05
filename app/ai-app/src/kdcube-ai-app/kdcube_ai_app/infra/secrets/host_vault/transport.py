@@ -36,6 +36,27 @@ from kdcube_ai_app.infra.secrets.host_vault.protocol import (
 
 VAULT_PATH = "/v1/vault"
 MAX_BODY_BYTES = 256 * 1024
+SERVER_CERT_WARNING_DAYS = 30
+X509_V_ERR_CERT_HAS_EXPIRED = 10  # OpenSSL verify code
+
+
+def server_certificate_status(peer_cert: dict[str, Any], *, now: float | None = None,
+                              warning_days: int = SERVER_CERT_WARNING_DAYS) -> dict[str, Any]:
+    """Expiry of a verified peer certificate (``SSLSocket.getpeercert()``):
+    ``not_after`` (ISO 8601 UTC), ``days_left`` and ``code``: ``ok``,
+    ``expiring`` (within ``warning_days``) or ``expired``. Read from the TLS
+    handshake, so the vault protocol and its answers stay unchanged."""
+    import datetime as dt
+    import time
+
+    not_after = float(ssl.cert_time_to_seconds(peer_cert["notAfter"]))
+    days_left = (not_after - (time.time() if now is None else now)) / 86400.0
+    code = "expired" if days_left <= 0 else "expiring" if days_left <= warning_days else "ok"
+    return {
+        "not_after": dt.datetime.fromtimestamp(not_after, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "days_left": round(days_left, 1),
+        "code": code,
+    }
 
 
 def _reject_json_constant(_value: str) -> None:
@@ -200,17 +221,37 @@ class HostVaultClient:
         self._server_hostname = server_hostname or host
         self._timeout = timeout
         self._hostname_check = hostname_check
+        self._seen = threading.local()
+
+    def server_certificate(self) -> dict[str, Any] | None:
+        """Expiry of the vault server certificate this thread's last
+        connection saw in the TLS handshake (``server_certificate_status``),
+        or ``{"code": "expired"}`` when the handshake failed on an expired
+        certificate. None before any connection. Public certificate data only."""
+        return getattr(self._seen, "status", None)
 
     def _connect(self) -> HTTPSConnection:
         """An HTTPS connection whose TLS server-name check uses the vault's
         configured name even when the socket address is an IP or an alias."""
         context = self._tls.context(server_hostname_check=self._hostname_check)
         server_hostname = self._server_hostname
+        seen = self._seen
+        seen.status = None
 
         class _NamedHTTPSConnection(HTTPSConnection):
             def connect(self) -> None:
                 raw = socket.create_connection((self.host, self.port), self.timeout)
-                self.sock = context.wrap_socket(raw, server_hostname=server_hostname)
+                try:
+                    self.sock = context.wrap_socket(raw, server_hostname=server_hostname)
+                except ssl.SSLCertVerificationError as exc:
+                    if getattr(exc, "verify_code", None) == X509_V_ERR_CERT_HAS_EXPIRED:
+                        seen.status = {"code": "expired", "not_after": "", "days_left": None}
+                    raw.close()
+                    raise
+                try:
+                    seen.status = server_certificate_status(self.sock.getpeercert())
+                except Exception:  # noqa: BLE001 - expiry is advisory; never fail the call on it
+                    seen.status = None
 
         return _NamedHTTPSConnection(self._host, self._port, timeout=self._timeout, context=context)
 
@@ -263,9 +304,11 @@ class HostVaultClient:
 
 __all__ = [
     "MAX_BODY_BYTES",
+    "SERVER_CERT_WARNING_DAYS",
     "VAULT_PATH",
     "ClientTLS",
     "HostVaultClient",
     "HostVaultServer",
     "ServerTLS",
+    "server_certificate_status",
 ]
