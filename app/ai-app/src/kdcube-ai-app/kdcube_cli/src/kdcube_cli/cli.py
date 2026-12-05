@@ -1323,7 +1323,15 @@ def _record_install_meta_repo_root(console: Console, workdir: Path, source: Path
         return False
     previous = meta.get("repo_root")
     meta["repo_root"] = recorded
-    meta_path.write_text(json.dumps(meta, indent=2))
+    try:
+        meta_path.write_text(json.dumps(meta, indent=2))
+    except OSError as exc:
+        # Best effort: the images are built and the stack still starts; only the record is missing.
+        console.print(
+            f"[yellow]Refresh: could not record repo_root {recorded} in {meta_path}: {exc}. "
+            "Set it by hand so `kdcube info` attests against this source.[/yellow]"
+        )
+        return False
     console.print(f"[dim]Refresh: install-meta repo_root {previous or '<unset>'} -> {recorded}[/dim]")
     return True
 

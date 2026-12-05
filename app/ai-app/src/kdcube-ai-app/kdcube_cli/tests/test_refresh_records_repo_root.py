@@ -56,6 +56,28 @@ def test_a_runtime_without_install_meta_is_left_alone(tmp_path: Path):
     assert not (workdir / "config" / "install-meta.json").exists()
 
 
+def test_a_failed_write_warns_and_does_not_raise(tmp_path: Path, monkeypatch):
+    """The record runs inside the build step: a write failure must not turn a good build
+    into a failed refresh (the stack would not start)."""
+    workdir = _runtime(tmp_path, {"repo_root": "/old"})
+    export = tmp_path / "deploy" / "kdcube-abc"
+    export.mkdir(parents=True)
+    original = Path.write_text
+
+    def refuse(self, *args, **kwargs):
+        if self.name == "install-meta.json":
+            raise PermissionError("read-only config")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", refuse)
+    out = StringIO()
+
+    assert _record_install_meta_repo_root(Console(file=out, width=300), workdir, export) is False
+    assert "could not record repo_root" in out.getvalue()
+    monkeypatch.undo()
+    assert json.loads((workdir / "config" / "install-meta.json").read_text(encoding="utf-8")) == {"repo_root": "/old"}
+
+
 def test_refresh_records_the_given_source_on_the_build_not_after_the_start():
     """A build that succeeded makes the running images come from the --path source even when
     the start then fails or the image receipt fails (the stack still starts on the new images),
