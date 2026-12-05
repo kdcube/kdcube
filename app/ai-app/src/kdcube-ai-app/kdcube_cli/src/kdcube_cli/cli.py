@@ -1323,9 +1323,17 @@ def _record_install_meta_repo_root(console: Console, workdir: Path, source: Path
         return False
     previous = meta.get("repo_root")
     meta["repo_root"] = recorded
+    # Atomic: a failed write leaves the old file, with its other keys (compose_project
+    # among them), intact rather than truncated.
+    temporary = meta_path.with_name(f".{meta_path.name}.{os.getpid()}.tmp")
     try:
-        meta_path.write_text(json.dumps(meta, indent=2))
+        temporary.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        os.replace(temporary, meta_path)
     except OSError as exc:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
         # Best effort: the images are built and the stack still starts; only the record is missing.
         console.print(
             f"[yellow]Refresh: could not record repo_root {recorded} in {meta_path}: {exc}. "
