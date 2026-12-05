@@ -177,6 +177,56 @@ class HostIssuingCA:
         )
 
 
+def certificate_names(cert_pem: bytes) -> list[str]:
+    """The DNS names and IP addresses a certificate's SAN lists, in order.
+
+    Falls back to the common name when the certificate has no SAN. Renewal
+    reissues a server certificate for exactly these names."""
+    _require_crypto()
+    cert = x509.load_pem_x509_certificate(cert_pem)
+    try:
+        san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    except x509.ExtensionNotFound:
+        san = None
+    names: list[str] = []
+    if san is not None:
+        for entry in san:
+            if isinstance(entry, x509.DNSName):
+                names.append(entry.value)
+            elif isinstance(entry, x509.IPAddress):
+                names.append(str(entry.value))
+    if not names:
+        names = [str(attr.value) for attr in cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)]
+    return names
+
+
+def certificate_not_after(cert_pem: bytes) -> dt.datetime:
+    """The certificate's notAfter, timezone-aware UTC."""
+    _require_crypto()
+    cert = x509.load_pem_x509_certificate(cert_pem)
+    value = getattr(cert, "not_valid_after_utc", None)
+    if value is None:  # cryptography < 42
+        value = cert.not_valid_after.replace(tzinfo=dt.timezone.utc)
+    return value
+
+
+def verify_issued_identity(*, cert_pem: bytes, key_pem: bytes, ca_cert_pem: bytes) -> None:
+    """Refuse a certificate that does not belong to ``key_pem`` or was not
+    signed by ``ca_cert_pem``. Renewal checks this before the new identity
+    replaces the current one."""
+    _require_crypto()
+    cert = x509.load_pem_x509_certificate(cert_pem)
+    ca = x509.load_pem_x509_certificate(ca_cert_pem)
+    key = serialization.load_pem_private_key(key_pem, password=None)
+    spki = serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    if cert.public_key().public_bytes(*spki) != key.public_key().public_bytes(*spki):
+        raise VaultError(ErrorCode.INVALID_REQUEST, "the issued certificate does not match the staged key.")
+    try:
+        cert.verify_directly_issued_by(ca)
+    except Exception as exc:  # noqa: BLE001 - any failure means "not issued by this CA"
+        raise VaultError(ErrorCode.INVALID_REQUEST, "the issued certificate is not signed by the vault CA.") from exc
+
+
 def _san_entries(hostnames: list[str]) -> list:
     import ipaddress
 
@@ -426,6 +476,45 @@ class TrustRegistry:
             self._save()
             return cert_pem, record
 
+    def renew(self, *, current_fingerprint: str, csr_pem: bytes, days: int = DEFAULT_CERT_DAYS,
+              overlap_seconds: int = ROTATION_OVERLAP_SECONDS) -> tuple[bytes, TrustRecord, str]:
+        """Renew a deployment identity from the host side (the operator tool
+        holds the issuing CA, so it is the provisioning channel, as for
+        ``enroll``).
+
+        An active identity is rotated (``rotate``: the old certificate stays
+        valid for ``overlap_seconds``). An identity whose certificate already
+        lapsed is reissued for the same deployment id and namespace ACL, since
+        the deployment can no longer prove itself. A revoked or unknown
+        identity is refused: that needs a fresh enrollment.
+
+        Returns the certificate, the new record, and ``"rotated"`` or
+        ``"reissued"``."""
+        self._reload_if_changed()
+        with self._lock:
+            current = self._records.get(current_fingerprint)
+            if current is None:
+                raise VaultError(ErrorCode.UNAUTHENTICATED, "renewal requires an enrolled identity; enroll again.")
+            if current.status != "active":
+                raise VaultError(ErrorCode.UNAUTHENTICATED, "a revoked identity is not renewed; enroll again.")
+            if current.not_after >= time.time():
+                cert_pem, record = self.rotate(
+                    current_fingerprint=current_fingerprint, csr_pem=csr_pem, days=days,
+                    overlap_seconds=overlap_seconds,
+                )
+                return cert_pem, record, "rotated"
+            cert_pem = self._issuer().issue(csr_pem, deployment_id=current.deployment_id, days=days)
+            record = TrustRecord(
+                deployment_id=current.deployment_id,
+                fingerprint=fingerprint_of(cert_pem),
+                not_after=time.time() + days * 86400,
+                namespaces=current.namespaces,
+                supersedes=current.fingerprint,
+            )
+            self._records[record.fingerprint] = record
+            self._save()
+            return cert_pem, record, "reissued"
+
     def revoke(self, fingerprint: str) -> None:
         self._reload_if_changed()
         with self._lock:
@@ -467,5 +556,8 @@ __all__ = [
     "HostIssuingCA",
     "TrustRecord",
     "TrustRegistry",
+    "certificate_names",
+    "certificate_not_after",
     "fingerprint_of",
+    "verify_issued_identity",
 ]
