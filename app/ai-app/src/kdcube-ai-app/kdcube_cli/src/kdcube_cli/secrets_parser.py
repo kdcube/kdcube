@@ -115,7 +115,7 @@ def _add_host_vault_parser(
         help=(
             "Compatibility alias for `secrets backend host-vault`."
             if compatibility_alias
-            else "Prepare, migrate, or recover the local host-vault backend."
+            else "Prepare, migrate, recover, or renew the local host-vault backend."
         ),
     )
     actions = host_vault.add_subparsers(dest="secrets_action", required=True)
@@ -167,6 +167,38 @@ def _add_host_vault_parser(
     recover.add_argument("--yes", action="store_true")
     recover.add_argument("--wait-seconds", type=float, default=120.0)
     recover.add_argument("--json", action="store_true", dest="json_output")
+
+    renew = actions.add_parser(
+        "renew",
+        help=(
+            "Renew the vault's server certificate and this deployment's client "
+            "certificate, then restart the local vault service."
+        ),
+    )
+    _add_local_backend_options(renew, add_quiet=add_quiet, default_path=default_path)
+    renew.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show both certificates' expiry and what would be renewed; change nothing.",
+    )
+    renew.add_argument("--yes", action="store_true")
+    renew.add_argument(
+        "--days",
+        type=int,
+        default=90,
+        help="Validity of the new certificates in days (default 90).",
+    )
+    renew.add_argument(
+        "--vault-home",
+        default="",
+        help="Vault home when the descriptor declares no local_service.",
+    )
+    renew.add_argument(
+        "--vault-python",
+        default="",
+        help="Interpreter of the vault environment when no local_service is declared.",
+    )
+    renew.add_argument("--json", action="store_true", dest="json_output")
 
 
 def configure_secrets_parser(

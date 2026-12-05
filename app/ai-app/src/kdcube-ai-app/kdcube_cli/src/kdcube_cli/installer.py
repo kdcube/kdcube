@@ -48,7 +48,7 @@ from kdcube_cli.host_vault import (
     default_runtime_scope_policy,
     validate_assembly_for_start as validate_host_vault_assembly_for_start,
 )
-from kdcube_cli.host_vault_service import ensure_host_vault_running
+from kdcube_cli.host_vault_service import ensure_host_vault_running, startup_certificate_messages
 from kdcube_cli.management.models import ManagementSecretTarget
 from kdcube_cli.secrets_namespace import canonical_global_secret_root
 from kdcube_cli.tty_keys import (
@@ -6419,6 +6419,14 @@ def run_setup(
                 raise SystemExit(f"Host-vault startup preflight failed: {exc}") from exc
             if vault_state.describe():
                 console.print(f"[dim]{vault_state.describe()}[/dim]")
+            # Advisory only: a certificate near or past expiry never fails the start.
+            for level, message in startup_certificate_messages(vault_config, start_assembly):
+                console.print(
+                    message,
+                    style="bold red" if level == "error" else "yellow",
+                    markup=False,
+                    highlight=False,
+                )
             maybe_remove_legacy_containers(console)
             token_overrides = generate_runtime_tokens()
             runtime_env = write_env_overlay(config_dir / ".env", token_overrides)

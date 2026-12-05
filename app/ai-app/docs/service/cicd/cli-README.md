@@ -1660,6 +1660,28 @@ The valid backend name is `host-vault`; `secret-vault` is not accepted. Do not
 replace the activation sequence with a manual provider edit because that
 omits parity checks, service ordering, live-read verification, and rollback.
 
+#### Renew the host-vault certificates
+
+The vault's server certificate and the deployment's client certificate expire
+after 90 days. `kdcube start` and `kdcube refresh` warn 30 days ahead and name
+the command once one has expired. Check, then renew both and restart the local
+vault service:
+
+```bash
+kdcube secrets backend host-vault renew \
+  --tenant <tenant> --project <project> --dry-run
+kdcube secrets backend host-vault renew \
+  --tenant <tenant> --project <project> --yes
+```
+
+Then restart the runtime (`kdcube stop`, `kdcube start`) so `kdcube-secrets`
+mounts the new client certificate. The old client certificate keeps its own
+expiry until the new one is installed, then stays accepted for 24 hours (the
+command prints the time), so restart within that window. A failed renewal never
+shortens it. What the command does and the manual
+equivalent are in the
+[host-vault README](../secrets/host-vault-README.md#renew-the-certificates).
+
 ### 2.6 Gateway config descriptor (optional)
 If you provide a `gateway.yaml`, the CLI stages it into `workdir/config` and
 uses it as the runtime descriptor authority for gateway policy.

@@ -177,6 +177,56 @@ class HostIssuingCA:
         )
 
 
+def certificate_names(cert_pem: bytes) -> list[str]:
+    """The DNS names and IP addresses a certificate's SAN lists, in order.
+
+    Falls back to the common name when the certificate has no SAN. Renewal
+    reissues a server certificate for exactly these names."""
+    _require_crypto()
+    cert = x509.load_pem_x509_certificate(cert_pem)
+    try:
+        san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    except x509.ExtensionNotFound:
+        san = None
+    names: list[str] = []
+    if san is not None:
+        for entry in san:
+            if isinstance(entry, x509.DNSName):
+                names.append(entry.value)
+            elif isinstance(entry, x509.IPAddress):
+                names.append(str(entry.value))
+    if not names:
+        names = [str(attr.value) for attr in cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)]
+    return names
+
+
+def certificate_not_after(cert_pem: bytes) -> dt.datetime:
+    """The certificate's notAfter, timezone-aware UTC."""
+    _require_crypto()
+    cert = x509.load_pem_x509_certificate(cert_pem)
+    value = getattr(cert, "not_valid_after_utc", None)
+    if value is None:  # cryptography < 42
+        value = cert.not_valid_after.replace(tzinfo=dt.timezone.utc)
+    return value
+
+
+def verify_issued_identity(*, cert_pem: bytes, key_pem: bytes, ca_cert_pem: bytes) -> None:
+    """Refuse a certificate that does not belong to ``key_pem`` or was not
+    signed by ``ca_cert_pem``. Renewal checks this before the new identity
+    replaces the current one."""
+    _require_crypto()
+    cert = x509.load_pem_x509_certificate(cert_pem)
+    ca = x509.load_pem_x509_certificate(ca_cert_pem)
+    key = serialization.load_pem_private_key(key_pem, password=None)
+    spki = serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    if cert.public_key().public_bytes(*spki) != key.public_key().public_bytes(*spki):
+        raise VaultError(ErrorCode.INVALID_REQUEST, "the issued certificate does not match the staged key.")
+    try:
+        cert.verify_directly_issued_by(ca)
+    except Exception as exc:  # noqa: BLE001 - any failure means "not issued by this CA"
+        raise VaultError(ErrorCode.INVALID_REQUEST, "the issued certificate is not signed by the vault CA.") from exc
+
+
 def _san_entries(hostnames: list[str]) -> list:
     import ipaddress
 
@@ -426,6 +476,61 @@ class TrustRegistry:
             self._save()
             return cert_pem, record
 
+    def renew(self, *, current_fingerprint: str, csr_pem: bytes,
+              days: int = DEFAULT_CERT_DAYS) -> tuple[bytes, TrustRecord, str]:
+        """Renew a deployment identity from the host side (the operator tool
+        holds the issuing CA, so it is the provisioning channel, as for
+        ``enroll``). Phase one of two: the new identity is recorded and the
+        current one is left exactly as it is.
+
+        For an active identity both records are then active; the current one
+        keeps its own expiry until the deployment has installed the new files,
+        and only then does ``retire`` shorten it to a bounded overlap. A failed
+        install therefore never shortens the identity the deployment still uses
+        (the caller revokes the unused new record). An identity whose
+        certificate already lapsed is reissued for the same deployment id and
+        namespace ACL, since the deployment can no longer prove itself; there
+        is nothing to retire. A revoked or unknown identity is refused: that
+        needs a fresh enrollment.
+
+        Returns the certificate, the new record, and ``"rotated"`` (an active
+        identity) or ``"reissued"`` (a lapsed one)."""
+        self._reload_if_changed()
+        with self._lock:
+            current = self._records.get(current_fingerprint)
+            if current is None:
+                raise VaultError(ErrorCode.UNAUTHENTICATED, "renewal requires an enrolled identity; enroll again.")
+            if current.status != "active":
+                raise VaultError(ErrorCode.UNAUTHENTICATED, "a revoked identity is not renewed; enroll again.")
+            mode = "rotated" if current.not_after >= time.time() else "reissued"
+            cert_pem = self._issuer().issue(csr_pem, deployment_id=current.deployment_id, days=days)
+            record = TrustRecord(
+                deployment_id=current.deployment_id,
+                fingerprint=fingerprint_of(cert_pem),
+                not_after=time.time() + days * 86400,
+                namespaces=current.namespaces,
+                supersedes=current.fingerprint,
+            )
+            self._records[record.fingerprint] = record
+            self._save()
+            return cert_pem, record, mode
+
+    def retire(self, fingerprint: str, *, overlap_seconds: int = ROTATION_OVERLAP_SECONDS) -> TrustRecord:
+        """Phase two of a renewal, after the deployment installed the new
+        identity: the superseded certificate stays accepted for at most
+        ``overlap_seconds`` more (never longer than its own expiry). An
+        unknown identity is refused; a revoked one stays revoked."""
+        if overlap_seconds < 0:
+            raise VaultError(ErrorCode.INVALID_REQUEST, "overlap must not be negative.")
+        self._reload_if_changed()
+        with self._lock:
+            record = self._records.get(fingerprint)
+            if record is None:
+                raise VaultError(ErrorCode.NOT_FOUND, "no such identity.")
+            record.not_after = min(record.not_after, time.time() + overlap_seconds)
+            self._save()
+            return record
+
     def revoke(self, fingerprint: str) -> None:
         self._reload_if_changed()
         with self._lock:
@@ -467,5 +572,8 @@ __all__ = [
     "HostIssuingCA",
     "TrustRecord",
     "TrustRegistry",
+    "certificate_names",
+    "certificate_not_after",
     "fingerprint_of",
+    "verify_issued_identity",
 ]
