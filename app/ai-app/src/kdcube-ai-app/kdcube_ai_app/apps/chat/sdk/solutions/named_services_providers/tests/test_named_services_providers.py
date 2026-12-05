@@ -736,7 +736,7 @@ async def test_a_renamed_apps_record_never_shadows_the_live_provider(monkeypatch
     discovery = RedisNamedServiceDiscovery(redis, tenant="tenant-a", project="project-a")
     await discovery.register_provider(_canvas_spec("versatile@2026-03-31-13-36"), bundle_id="versatile@2026-03-31-13-36")
     await discovery.register_provider(_canvas_spec("workspace@2026-03-31-13-36"), bundle_id="workspace@2026-03-31-13-36")
-    _installed(monkeypatch, "workspace@2026-03-31-13-36")
+    _installed(monkeypatch, "workspace@2026-03-31-13-36", "deployed-app@1-0")
 
     entry = await discovery.resolve(NamedServiceRequest(operation="object.search", namespace="cnv"), namespace="cnv")
 
@@ -755,7 +755,7 @@ async def test_registration_prunes_records_of_apps_no_longer_installed(monkeypat
     redis = FakeDiscoveryRedis()
     discovery = RedisNamedServiceDiscovery(redis, tenant="tenant-a", project="project-a")
     await discovery.register_provider(_canvas_spec("versatile@2026-03-31-13-36"), bundle_id="versatile@2026-03-31-13-36")
-    _installed(monkeypatch, "workspace@2026-03-31-13-36")
+    _installed(monkeypatch, "workspace@2026-03-31-13-36", "deployed-app@1-0")
 
     registry = NamedServiceRegistry()
     registry.register(NamedServiceProvider(_canvas_spec("workspace@2026-03-31-13-36")))
@@ -770,7 +770,7 @@ async def test_a_registering_app_never_prunes_its_own_records(monkeypatch):
     """An app loaded by a path the registry does not list still keeps what it registers."""
     redis = FakeDiscoveryRedis()
     discovery = RedisNamedServiceDiscovery(redis, tenant="tenant-a", project="project-a")
-    _installed(monkeypatch, "workspace@2026-03-31-13-36")
+    _installed(monkeypatch, "workspace@2026-03-31-13-36", "deployed-app@1-0")
 
     registry = NamedServiceRegistry()
     registry.register(NamedServiceProvider(_canvas_spec("unlisted@1-0")))
@@ -800,13 +800,41 @@ async def test_an_unreadable_or_empty_registry_removes_nothing(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_registry_without_deployed_apps_prunes_and_skips_nothing(monkeypatch):
+    """load_registry always merges the example apps and kdcube.admin; built with the real
+    merge on an empty registry, that is still "unknown", so nothing is skipped or pruned."""
+    import kdcube_ai_app.infra.plugin.bundle_store as bundle_store
+
+    reg, _ = bundle_store._merge_example_bundles(bundle_store.BundlesRegistry())
+    reg = bundle_store._ensure_admin_bundle(reg)
+    assert reg.bundles, "the merge always adds at least kdcube.admin"
+
+    async def merged_only(_redis, _tenant=None, _project=None):
+        return reg
+
+    monkeypatch.setattr(bundle_store, "load_registry", merged_only)
+    redis = FakeDiscoveryRedis()
+    discovery = RedisNamedServiceDiscovery(redis, tenant="tenant-a", project="project-a")
+    await discovery.register_provider(_canvas_spec("problem-board@1-0"), bundle_id="problem-board@1-0")
+
+    assert await discovery._installed_bundle_ids() is None
+    registry = NamedServiceRegistry()
+    registry.register(NamedServiceProvider(_canvas_spec("workspace@2026-03-31-13-36")))
+    await discovery.register_registry(registry, bundle_id="workspace@2026-03-31-13-36")
+    bundles = sorted(entry.endpoint["bundle_id"] for entry in await discovery.providers(namespace="cnv"))
+    assert "problem-board@1-0" in bundles
+    entry = await discovery.resolve(NamedServiceRequest(operation="object.search", namespace="cnv"), namespace="cnv")
+    assert entry is not None
+
+
+@pytest.mark.asyncio
 async def test_a_record_served_by_another_transport_is_never_pruned(monkeypatch):
     redis = FakeDiscoveryRedis()
     discovery = RedisNamedServiceDiscovery(redis, tenant="tenant-a", project="project-a")
     await discovery.register_provider(
         _canvas_spec("remote@1-0"), bundle_id="remote@1-0", transport="mcp", endpoint={"url": "https://provider.example/mcp"}
     )
-    _installed(monkeypatch, "workspace@2026-03-31-13-36")
+    _installed(monkeypatch, "workspace@2026-03-31-13-36", "deployed-app@1-0")
 
     assert await discovery.prune_withdrawn_apps() == []
 

@@ -249,9 +249,10 @@ class RedisNamedServiceDiscovery:
         live provider.
         """
         try:
-            from kdcube_ai_app.infra.plugin.bundle_store import load_registry
+            from kdcube_ai_app.infra.plugin.bundle_store import _reserved_bundle_ids, load_registry
 
             registry = await load_registry(self.redis, self.tenant or None, self.project or None)
+            reserved = _reserved_bundle_ids()
         except Exception:
             LOGGER.warning(
                 "Named-service discovery could not read the app registry: tenant=%s project=%s",
@@ -261,7 +262,10 @@ class RedisNamedServiceDiscovery:
             )
             return None
         installed = {str(bundle_id).strip() for bundle_id in (registry.bundles or {}) if str(bundle_id).strip()}
-        return installed or None
+        # load_registry always merges the example apps and kdcube.admin, so a registry
+        # that read no deployed app is never empty; one with nothing beyond those
+        # reserved ids is treated as unknown, never as "no app is installed".
+        return installed if installed - set(reserved or ()) else None
 
     @staticmethod
     def _entry_local_bundle_id(entry: NamedServiceDiscoveryEntry) -> str:
