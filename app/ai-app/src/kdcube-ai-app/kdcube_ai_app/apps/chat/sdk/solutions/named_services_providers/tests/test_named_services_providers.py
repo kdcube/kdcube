@@ -83,6 +83,17 @@ def _isolate_native_admission(monkeypatch):
     )
 
 
+def _installed(monkeypatch, *bundle_ids):
+    """Make the app registry the discovery consults name exactly these apps."""
+
+    async def fake_load_registry(_redis, _tenant=None, _project=None):
+        return SimpleNamespace(bundles={bundle_id: object() for bundle_id in bundle_ids})
+
+    import kdcube_ai_app.infra.plugin.bundle_store as bundle_store
+
+    monkeypatch.setattr(bundle_store, "load_registry", fake_load_registry)
+
+
 class FakeDiscoveryRedis:
     def __init__(self) -> None:
         self.values: dict[str, str] = {}
@@ -495,7 +506,8 @@ async def test_bundle_registry_endpoint_accepts_equivalent_response_object():
 
 
 @pytest.mark.asyncio
-async def test_discovery_routes_one_namespace_to_multiple_provider_bundles_by_operation_and_ref():
+async def test_discovery_routes_one_namespace_to_multiple_provider_bundles_by_operation_and_ref(monkeypatch):
+    _installed(monkeypatch, "task-crud@1-0", "task-files@1-0")
     redis = FakeDiscoveryRedis()
     discovery = RedisNamedServiceDiscovery(redis, tenant="tenant-a", project="project-a")
     await discovery.register_provider(
@@ -562,7 +574,8 @@ async def test_discovery_routes_one_namespace_to_multiple_provider_bundles_by_op
 
 
 @pytest.mark.asyncio
-async def test_discovery_ignores_provider_payload_kind_when_routing_object_upsert():
+async def test_discovery_ignores_provider_payload_kind_when_routing_object_upsert(monkeypatch):
+    _installed(monkeypatch, "workspace@1-0")
     redis = FakeDiscoveryRedis()
     discovery = RedisNamedServiceDiscovery(redis, tenant="tenant-a", project="project-a")
     await discovery.register_provider(
@@ -705,6 +718,125 @@ async def test_discovery_registry_removes_old_namespace_membership_on_provider_u
     provider_key = f"{base}:provider:documents@1-0::documents"
     assert provider_key not in redis.sets[f"{base}:namespace:legacy"]
     assert provider_key in redis.sets[f"{base}:namespace:docs"]
+
+
+def _canvas_spec(bundle_id: str) -> NamedServiceProviderSpec:
+    return NamedServiceProviderSpec(
+        provider_id="sdk.canvas.pins",
+        bundle_id=bundle_id,
+        namespace="cnv",
+        operations={"object.search": {"transports": ["local"]}},
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_renamed_apps_record_never_shadows_the_live_provider(monkeypatch):
+    """W160: the record of an app renamed to "workspace" tied with the live record and won by key order."""
+    redis = FakeDiscoveryRedis()
+    discovery = RedisNamedServiceDiscovery(redis, tenant="tenant-a", project="project-a")
+    await discovery.register_provider(_canvas_spec("versatile@2026-03-31-13-36"), bundle_id="versatile@2026-03-31-13-36")
+    await discovery.register_provider(_canvas_spec("workspace@2026-03-31-13-36"), bundle_id="workspace@2026-03-31-13-36")
+    _installed(monkeypatch, "workspace@2026-03-31-13-36", "deployed-app@1-0")
+
+    entry = await discovery.resolve(NamedServiceRequest(operation="object.search", namespace="cnv"), namespace="cnv")
+
+    assert entry is not None and entry.endpoint["bundle_id"] == "workspace@2026-03-31-13-36"
+    # resolve only skips it; the next registration pass removes it
+    stale_key = "kdcube:named_services:tenant-a:project-a:provider:versatile@2026-03-31-13-36::sdk.canvas.pins"
+    assert stale_key in redis.values
+    assert await discovery.prune_withdrawn_apps() == ["versatile@2026-03-31-13-36::sdk.canvas.pins"]
+    assert stale_key not in redis.values
+    assert stale_key not in redis.sets["kdcube:named_services:tenant-a:project-a:namespace:cnv"]
+    assert stale_key not in redis.sets["kdcube:named_services:tenant-a:project-a:providers"]
+
+
+@pytest.mark.asyncio
+async def test_registration_prunes_records_of_apps_no_longer_installed(monkeypatch):
+    redis = FakeDiscoveryRedis()
+    discovery = RedisNamedServiceDiscovery(redis, tenant="tenant-a", project="project-a")
+    await discovery.register_provider(_canvas_spec("versatile@2026-03-31-13-36"), bundle_id="versatile@2026-03-31-13-36")
+    _installed(monkeypatch, "workspace@2026-03-31-13-36", "deployed-app@1-0")
+
+    registry = NamedServiceRegistry()
+    registry.register(NamedServiceProvider(_canvas_spec("workspace@2026-03-31-13-36")))
+    await discovery.register_registry(registry, bundle_id="workspace@2026-03-31-13-36")
+
+    keys = sorted(redis.sets["kdcube:named_services:tenant-a:project-a:providers"])
+    assert keys == ["kdcube:named_services:tenant-a:project-a:provider:workspace@2026-03-31-13-36::sdk.canvas.pins"]
+
+
+@pytest.mark.asyncio
+async def test_a_registering_app_never_prunes_its_own_records(monkeypatch):
+    """An app loaded by a path the registry does not list still keeps what it registers."""
+    redis = FakeDiscoveryRedis()
+    discovery = RedisNamedServiceDiscovery(redis, tenant="tenant-a", project="project-a")
+    _installed(monkeypatch, "workspace@2026-03-31-13-36", "deployed-app@1-0")
+
+    registry = NamedServiceRegistry()
+    registry.register(NamedServiceProvider(_canvas_spec("unlisted@1-0")))
+    await discovery.register_registry(registry, bundle_id="unlisted@1-0")
+
+    entries = await discovery.providers(namespace="cnv")
+    assert [entry.endpoint["bundle_id"] for entry in entries] == ["unlisted@1-0"]
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_or_empty_registry_removes_nothing(monkeypatch):
+    redis = FakeDiscoveryRedis()
+    discovery = RedisNamedServiceDiscovery(redis, tenant="tenant-a", project="project-a")
+    await discovery.register_provider(_canvas_spec("workspace@2026-03-31-13-36"), bundle_id="workspace@2026-03-31-13-36")
+
+    import kdcube_ai_app.infra.plugin.bundle_store as bundle_store
+
+    async def broken(*_args, **_kwargs):
+        raise RuntimeError("registry unavailable")
+
+    monkeypatch.setattr(bundle_store, "load_registry", broken)
+    assert await discovery.prune_withdrawn_apps() == []
+    _installed(monkeypatch)  # an empty registry
+    assert await discovery.prune_withdrawn_apps() == []
+    entry = await discovery.resolve(NamedServiceRequest(operation="object.search", namespace="cnv"), namespace="cnv")
+    assert entry is not None and entry.endpoint["bundle_id"] == "workspace@2026-03-31-13-36"
+
+
+@pytest.mark.asyncio
+async def test_a_registry_without_deployed_apps_prunes_and_skips_nothing(monkeypatch):
+    """load_registry always merges the example apps and kdcube.admin; built with the real
+    merge on an empty registry, that is still "unknown", so nothing is skipped or pruned."""
+    import kdcube_ai_app.infra.plugin.bundle_store as bundle_store
+
+    reg, _ = bundle_store._merge_example_bundles(bundle_store.BundlesRegistry())
+    reg = bundle_store._ensure_admin_bundle(reg)
+    assert reg.bundles, "the merge always adds at least kdcube.admin"
+
+    async def merged_only(_redis, _tenant=None, _project=None):
+        return reg
+
+    monkeypatch.setattr(bundle_store, "load_registry", merged_only)
+    redis = FakeDiscoveryRedis()
+    discovery = RedisNamedServiceDiscovery(redis, tenant="tenant-a", project="project-a")
+    await discovery.register_provider(_canvas_spec("problem-board@1-0"), bundle_id="problem-board@1-0")
+
+    assert await discovery._installed_bundle_ids() is None
+    registry = NamedServiceRegistry()
+    registry.register(NamedServiceProvider(_canvas_spec("workspace@2026-03-31-13-36")))
+    await discovery.register_registry(registry, bundle_id="workspace@2026-03-31-13-36")
+    bundles = sorted(entry.endpoint["bundle_id"] for entry in await discovery.providers(namespace="cnv"))
+    assert "problem-board@1-0" in bundles
+    entry = await discovery.resolve(NamedServiceRequest(operation="object.search", namespace="cnv"), namespace="cnv")
+    assert entry is not None
+
+
+@pytest.mark.asyncio
+async def test_a_record_served_by_another_transport_is_never_pruned(monkeypatch):
+    redis = FakeDiscoveryRedis()
+    discovery = RedisNamedServiceDiscovery(redis, tenant="tenant-a", project="project-a")
+    await discovery.register_provider(
+        _canvas_spec("remote@1-0"), bundle_id="remote@1-0", transport="mcp", endpoint={"url": "https://provider.example/mcp"}
+    )
+    _installed(monkeypatch, "workspace@2026-03-31-13-36", "deployed-app@1-0")
+
+    assert await discovery.prune_withdrawn_apps() == []
 
 
 def test_discovery_context_is_portable_through_comm_ctx(monkeypatch):

@@ -214,6 +214,22 @@ itself. Persistent discovery (`ttl == 0`) therefore remains correct when an app
 stops publishing a provider; operators should not need routine manual Redis
 cleanup.
 
+An app that is renamed or removed never registers again under its old id, so its
+own withdrawal never runs. Two rules cover that case. Both use the same app
+registry a local call uses (`load_registry`), and both act only on records that
+are called locally (`transport: bundle_registry`):
+
+- **`resolve` skips** a record whose app is not installed, so a stale record can
+  never shadow a live provider with the same spec. Before this, the stale
+  record won such a tie by key order, and every call failed with "Bundle ...
+  not found". `resolve` only skips; it never deletes, so a registry read while
+  apps are still loading can never remove a live record.
+- **Each registration pass prunes** the records of every other app that is not
+  installed (`prune_withdrawn_apps`). The registering app's own records are
+  always kept, because registering proves it is alive.
+
+An unreadable or empty registry disables both rules.
+
 ```python
 from kdcube_ai_app.apps.chat.sdk.solutions.named_services_providers import (
     publish_registry_discovery,
