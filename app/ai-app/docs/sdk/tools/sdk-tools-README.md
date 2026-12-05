@@ -291,24 +291,36 @@ The policy is in `kdcube_ai_app/infra/rendering/request_policy.py`; use
 Chromium's own sandbox cannot run in KDCube's containers: Docker's default
 seccomp profile blocks the namespaces it needs, and Fargate allows neither a
 custom seccomp profile nor the capability it would need instead. So the browser
-runs with `--no-sandbox`. To keep a compromised renderer away from the process
-that started it, the browser is started as an unprivileged user:
+runs with `--no-sandbox`, and is started as `nobody` (uid 65534) to keep a
+compromised renderer away from the service that started it:
 
-- when the process runs as root and `setpriv` is installed (the platform images),
-  every browser process runs as `nobody` (uid 65534), with no capabilities and an
-  environment that holds only `HOME`, `PATH` and the locale and font variables,
-  so no secret and no cloud credential address;
-- the browser reads no local file itself: the request policy serves the files a
-  page may load;
-- where the process does not run as root (a Linux host whose user is not uid
-  1000 runs the containers as that user), the browser starts as that user, which
-  is logged once as a warning;
-- if the unprivileged start fails, the browser starts as the process user and an
-  error is logged (`rendering browser could not start as an unprivileged user`),
-  so rendering keeps working and a deployment check sees the error.
+- chat-proc runs as `appuser` (Compose starts it as uid 1000; on ECS the image's
+  entrypoint drops to it), which cannot switch users. The chat-proc image installs
+  `/usr/local/libexec/kdcube-browser-launcher`, a small setuid-root program, mode
+  4750 root:appuser (source: `kdcube_ai_app/infra/rendering/launcher/`). It can only
+  lower privileges: it starts nothing but the image's Playwright browser, and hands
+  nothing but the caller's own new Playwright profile directory in `/tmp` to `nobody`.
+- A process that runs as root uses `setpriv` instead.
+- Either way, every browser process runs as `nobody` with no supplementary groups,
+  no capabilities (effective or bounding), `no_new_privs` set, and an environment
+  that holds only `HOME`, `PATH` and the locale and font variables: no secret and no
+  cloud credential address. The browser reads no local file itself; the request
+  policy serves the files a page may load.
+- Where neither is available (containers run as a uid outside appuser's group, or
+  an image without the launcher), the browser starts as the service user, which is
+  logged once as a warning.
+- If the unprivileged start fails (for example a runtime that drops `SETUID`,
+  `SETGID` or `SETPCAP` from the container), the browser starts as the service user
+  and an error is logged (`rendering browser could not start as an unprivileged
+  user`), so rendering keeps working and a deployment check sees the error.
+- The profile directory belongs to `nobody` once handed over, so the service cannot
+  remove it when the browser closes; one small directory per browser start stays in
+  the container's `/tmp`.
 
 The wrapper is in `kdcube_ai_app/infra/rendering/unprivileged_browser.py`, and
-`SharedBrowserService.unprivileged` says how the running browser was started.
+`SharedBrowserService.unprivileged` says how the running browser was started. Its
+tests run in the chat-proc image: through the image's entrypoint (as `appuser`) and
+as root.
 
 ### Citations and rendering
 

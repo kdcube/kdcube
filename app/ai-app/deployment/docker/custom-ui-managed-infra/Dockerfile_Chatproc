@@ -59,6 +59,12 @@ RUN --mount=type=cache,target=/root/.cache/pip \
       pip install --no-deps --force-reinstall -r /tmp/kdcube-pip/local-install.txt; \
     fi
 
+# The browser launcher: a setuid-root program that can only start the image's
+# Chromium as nobody (kdcube_ai_app/infra/rendering/unprivileged_browser.py).
+# Compiled last, so a change to it never re-runs the venv layers above.
+COPY src/kdcube-ai-app/kdcube_ai_app/infra/rendering/launcher/kdcube_browser_launcher.c /tmp/kdcube_browser_launcher.c
+RUN gcc -O2 -Wall -Wextra -Werror -o /opt/kdcube-browser-launcher /tmp/kdcube_browser_launcher.c
+
 # Stage 2: the runtime image. Everything that does not depend on the venv
 # comes first, Chromium included, so the venv and the platform source are the
 # only layers that move between two builds.
@@ -127,6 +133,12 @@ RUN python -m venv /opt/playwright-bootstrap \
 # Create non-root user
 RUN groupadd --gid 1000 appuser && \
     useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash appuser
+
+# The service runs as appuser and cannot switch users itself; the launcher, only
+# executable by appuser's group, starts the rendering browser as nobody.
+COPY --from=builder /opt/kdcube-browser-launcher /usr/local/libexec/kdcube-browser-launcher
+RUN chown root:appuser /usr/local/libexec/kdcube-browser-launcher && \
+    chmod 4750 /usr/local/libexec/kdcube-browser-launcher
 
 # Create exec-workspace directory with correct ownership
 RUN mkdir -p /exec-workspace && \
