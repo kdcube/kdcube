@@ -611,6 +611,11 @@ Behaviour:
 - removes superseded dangling images and bounds disposable BuildKit cache
   before and after a source build;
 - restarts the stack (unless `--no-restart` is passed);
+- after a successful `--path <source> --build`, records that source as
+  `repo_root` in `config/install-meta.json` (its other keys kept), so
+  `kdcube info` attests the running images against the tree they were built
+  from; a failed refresh, or one without `--path` or `--build`, leaves it as it
+  was;
 - never modifies `assembly.yaml`, `secrets.yaml`, `bundles.yaml`,
   `bundles.secrets.yaml`, `gateway.yaml`, or `economics.yaml`.
 
