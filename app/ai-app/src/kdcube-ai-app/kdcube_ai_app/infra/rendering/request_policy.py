@@ -153,7 +153,6 @@ async def apply_render_request_policy(
             await route.fulfill(
                 path=str(asset),
                 content_type=_VENDOR_CONTENT_TYPES.get(asset.suffix, "application/octet-stream"),
-                headers={"Access-Control-Allow-Origin": "*"},
             )
             return
         if not allowed(url):

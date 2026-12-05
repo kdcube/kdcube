@@ -129,6 +129,7 @@ def test_bundled_libraries_ship_with_their_licenses():
     assert "MIT" in (VENDOR_DIR / "mermaid/11.3.0/LICENSE").read_text()
     assert "Apache License" in (VENDOR_DIR / "mathjax/3.2.2/LICENSE").read_text()
     assert len(list((VENDOR_DIR / "mathjax/3.2.2/es5/output/chtml/fonts/woff-v2").glob("*.woff"))) == 23
+    assert len(list((VENDOR_DIR / "mathjax/3.2.2/es5/input/tex/extensions").glob("*.js"))) == 35
 
 
 
@@ -334,12 +335,56 @@ async def test_a_rendered_page_typesets_math_with_the_bundled_mathjax_and_its_fo
         await page.evaluate("MathJax.startup.promise")
         await page.evaluate("document.fonts.ready.then(() => true)")
         containers = await page.evaluate("document.querySelectorAll('mjx-container').length")
+        # A cross-origin web font is used only when its response allows the page's origin.
+        loaded_faces = await page.evaluate(
+            "[...document.fonts].filter(f => f.family.includes('MJX') && f.status === 'loaded').length"
+        )
     finally:
         await context.close()
 
     assert containers == 1
     assert failed == []
     assert fonts and all(url.startswith(VENDOR_ORIGIN + "/mathjax/3.2.2/") for url in fonts)
+    assert loaded_faces > 0
+
+
+@pytest.mark.asyncio
+async def test_tex_extensions_that_mathjax_loads_on_demand_are_bundled(browser, tmp_path):
+    # These macros make MathJax fetch an extension from input/tex/extensions/ when first used;
+    # if one is missing, startup fails and no formula on the page is typeset.
+    formulas = [
+        r"x^2 + \sqrt{y}",
+        r"\boldsymbol{v}",
+        r"\cancel{y}",
+        r"\ce{H2O}",
+        r"\color{red}{z}",
+        r"\bbox[yellow]{w}",
+        r"\require{physics} \dv{f}{x}",
+    ]
+    root = tmp_path / "out"
+    root.mkdir()
+    body = "".join(f"<p>\\({f}\\)</p>" for f in formulas)
+    (root / "ext.html").write_text(f'<!doctype html><html><body>{body}<script src="{MATHJAX_URL}"></script></body></html>')
+    failed, extensions = [], []
+    context = await new_render_context(browser, render_roots(root))
+    try:
+        page = await context.new_page()
+        page.on("requestfailed", lambda request: failed.append(request.url))
+        page.on("requestfinished", lambda request: extensions.append(request.url.rsplit("/", 1)[-1])
+                if "/input/tex/extensions/" in request.url else None)
+        await page.goto((root / "ext.html").as_uri(), wait_until="load")
+        await page.wait_for_function("window.MathJax && MathJax.startup && MathJax.startup.promise", timeout=20000)
+        outcome = await page.evaluate("MathJax.startup.promise.then(() => 'ok', e => 'error: ' + e)")
+        containers = await page.evaluate("document.querySelectorAll('mjx-container').length")
+        errors = await page.evaluate("document.querySelectorAll('mjx-merror').length")
+    finally:
+        await context.close()
+
+    assert outcome == "ok"
+    assert failed == []
+    assert containers == len(formulas)
+    assert errors == 0
+    assert {"boldsymbol.js", "cancel.js", "mhchem.js", "color.js", "bbox.js", "physics.js"} <= set(extensions)
 
 
 @pytest.mark.asyncio
