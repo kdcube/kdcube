@@ -40,7 +40,7 @@ from kdcube_cli.host_vault import (
     HostVaultConfigurationError,
     validate_assembly_for_start as validate_host_vault_assembly_for_start,
 )
-from kdcube_cli.host_vault_service import ensure_host_vault_running
+from kdcube_cli.host_vault_service import ensure_host_vault_running, startup_certificate_messages
 from kdcube_cli.hub_signers import (
     hub_signer_bootstrap_command,
     prepare_hub_signing_refs,
@@ -102,6 +102,15 @@ class LocalLifecycleController:
                 assembly,
                 workdir=self._context.workdir,
             )
+            # Advisory only: a certificate near or past expiry never fails the start.
+            if event_sink is not None:
+                for level, message in startup_certificate_messages(vault_config, assembly):
+                    event_sink(
+                        ControlEvent(
+                            kind=ControlEventKind.ERROR if level == "error" else ControlEventKind.WARNING,
+                            message=message,
+                        )
+                    )
             # A configured vault is a startup dependency: Compose leaves every
             # service behind kdcube-secrets in Created while it is unreachable.
             vault_state = ensure_host_vault_running(

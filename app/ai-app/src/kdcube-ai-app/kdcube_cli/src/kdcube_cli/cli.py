@@ -84,7 +84,13 @@ from kdcube_cli.host_vault import (
     runtime_secrets_paths,
 )
 from kdcube_cli.host_vault import (
+    config_from_assembly as host_vault_config_from_assembly,
     validate_assembly_for_start as validate_host_vault_assembly_for_start,
+)
+from kdcube_cli.host_vault_renew import (
+    HostVaultRenewError,
+    HostVaultRenewResult,
+    renew_host_vault_certificates,
 )
 from kdcube_cli.local_python_packages import (
     clear_local_python_package_sources,
@@ -718,10 +724,86 @@ def recover_host_vault_secrets(
     return result
 
 
+def _print_certificate_rows(console: Console, rows: list[dict]) -> None:
+    for row in rows:
+        state = str(row.get("state") or "")
+        style = {"ok": "green", "expiring": "yellow", "expired": "red"}.get(state, "dim")
+        days = row.get("days_left")
+        when = f"{row.get('not_after')} ({days} days)" if row.get("not_after") else str(row.get("detail") or "")
+        console.print(
+            f"  {row.get('name')}: [{style}]{state}[/{style}]  {when}  [dim]{row.get('path') or ''}[/dim]",
+            highlight=False,
+        )
+
+
+def renew_host_vault_certificates_cli(
+    console: Console,
+    *,
+    repo_root: Path,
+    workdir: Path,
+    dry_run: bool,
+    json_output: bool,
+    days: int,
+    vault_home: str = "",
+    vault_python: str = "",
+) -> HostVaultRenewResult:
+    config_dir = workdir / "config"
+    assembly = installer_mod.load_release_descriptor_soft(config_dir / "assembly.yaml")
+    try:
+        vault_config = host_vault_config_from_assembly(assembly)
+    except HostVaultConfigurationError as exc:
+        raise SystemExit(f"Host-vault renewal preflight failed: {exc}") from exc
+    ctx = _build_paths_for_repo(repo_root, workdir)
+    try:
+        result = renew_host_vault_certificates(
+            vault_config,
+            assembly,
+            workdir=workdir,
+            ai_app_root=ctx.ai_app_root,
+            days=days,
+            dry_run=dry_run,
+            vault_home=Path(vault_home) if vault_home else None,
+            vault_python=Path(vault_python) if vault_python else None,
+        )
+    except HostVaultConfigurationError as exc:
+        raise SystemExit(f"Host-vault renewal preflight failed: {exc}") from exc
+    except HostVaultRenewError as exc:
+        if exc.result is not None and json_output:
+            _print_json({**exc.result.to_dict(), "error": str(exc)})
+        elif exc.result is not None:
+            for step in exc.result.next_steps:
+                console.print(f"[yellow]Next:[/yellow] {step}", highlight=False)
+        raise SystemExit(f"Host-vault renewal failed: {exc}") from exc
+
+    if json_output:
+        _print_json(result.to_dict())
+        return result
+    payload = result.to_dict()
+    if dry_run:
+        console.print("[green]Host-vault certificates[/green] [dim](dry run; nothing changed)[/dim]")
+        _print_certificate_rows(console, payload["certificates_before"])
+        console.print("Would:")
+        for item in result.planned:
+            console.print(f"  - {item}", highlight=False)
+        return result
+    console.print("[green]Host-vault certificates renewed.[/green]")
+    _print_certificate_rows(console, payload["certificates_after"])
+    vault = result.vault or {}
+    if vault.get("state") in {"restarted", "started"}:
+        console.print(f"[dim]Host vault restarted (pid {vault.get('pid')}) on {vault.get('address')}.[/dim]")
+    for step in result.next_steps:
+        console.print(f"[yellow]Next:[/yellow] {step}", highlight=False)
+    return result
+
+
 def _control_event_renderer(console: Console):
     def _render(event: ControlEvent) -> None:
         if event.kind == ControlEventKind.COMMAND:
             console.print(f"[dim]{event.message}[/dim]")
+        elif event.kind == ControlEventKind.WARNING:
+            console.print(event.message, style="yellow", markup=False, highlight=False)
+        elif event.kind == ControlEventKind.ERROR:
+            console.print(event.message, style="bold red", markup=False, highlight=False)
         else:
             console.print(event.message)
 
@@ -6788,6 +6870,7 @@ def main() -> None:
                 "stage",
                 "activate",
                 "recover",
+                "renew",
             }:
                 raise SystemExit("Unsupported secrets operation.")
             _workdir = _resolve_subcommand_workdir(
@@ -6821,6 +6904,32 @@ def main() -> None:
                     workdir=_resolved,
                     dry_run=bool(args.dry_run),
                     json_output=bool(args.json_output),
+                )
+                return
+            if args.secrets_action == "renew":
+                if not args.dry_run and not args.yes:
+                    if args.json_output or not sys.stdin.isatty():
+                        raise SystemExit(
+                            "Host-vault certificate renewal requires --yes in non-interactive "
+                            "or JSON mode; run --dry-run first."
+                        )
+                    confirmed = Confirm.ask(
+                        "Renew the host-vault server and client certificates and restart "
+                        "the local vault service now?",
+                        default=False,
+                    )
+                    if not confirmed:
+                        console.print("[dim]Host-vault renewal cancelled; nothing was changed.[/dim]")
+                        return
+                renew_host_vault_certificates_cli(
+                    console,
+                    repo_root=_repo,
+                    workdir=_resolved,
+                    dry_run=bool(args.dry_run),
+                    json_output=bool(args.json_output),
+                    days=int(args.days),
+                    vault_home=str(args.vault_home or ""),
+                    vault_python=str(args.vault_python or ""),
                 )
                 return
             if args.wait_seconds < 5 or args.wait_seconds > 600:

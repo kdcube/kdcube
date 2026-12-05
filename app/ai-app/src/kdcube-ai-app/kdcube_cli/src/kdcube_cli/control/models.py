@@ -42,6 +42,10 @@ class SurfaceKind(str, Enum):
 class ControlEventKind(str, Enum):
     PROGRESS = "progress"
     COMMAND = "command"
+    # Advisory: the operation continues. WARNING needs attention soon; ERROR
+    # names a condition that will break the runtime until it is fixed.
+    WARNING = "warning"
+    ERROR = "error"
 
 
 @dataclass(frozen=True)
