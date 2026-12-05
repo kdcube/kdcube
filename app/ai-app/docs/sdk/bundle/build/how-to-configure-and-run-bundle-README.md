@@ -1376,6 +1376,15 @@ Built-in examples live in the managed-bundle path when the deployment includes
 examples. They do not need one `bundles.yaml` item per example unless you are
 supplying deployment-scoped config for that example.
 
+The platform shares each built-in example into a managed copy named
+`<example dir>__<platform ref>__<source hash>__<timestamp>`, makes a new copy
+when the example's source changes, and removes the older copies. The runtime
+always serves an example id from its current copy. A `bundles.yaml` item for an
+example can therefore name a copy that is gone: `bundle config apply` rewrites
+such a path to the example's newest live copy (reported as
+`shared-example-renewed`) instead of refusing the descriptor. A missing managed
+path that is not one of an example's copies is still refused.
+
 ## Applying Changes Correctly
 
 ### User Flow: Apply Seed Bundle Descriptors
