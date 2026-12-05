@@ -45,9 +45,11 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from kdcube_cli.host_vault import (
+    RENEW_COMMAND,
     HostVaultConfigurationError,
     HostVaultRuntimeConfig,
     certificate_messages,
+    config_from_assembly,
     host_vault_certificate_status,
 )
 
@@ -487,12 +489,70 @@ def startup_certificate_messages(
         return []
 
 
+_RENEWABLE_STATES = frozenset({"expiring", "expired"})
+_REENROLL_ACTION = (
+    "restore the file or enroll the identity again (see the host-vault README, "
+    "Provision and enroll); renewal needs the current certificate"
+)
+
+
+def host_vault_certificates_report(
+    assembly: Mapping[str, object],
+    *,
+    now: float | None = None,
+    platform: str = sys.platform,
+) -> dict[str, object] | None:
+    """For ``kdcube info``: both host-vault certificates with expiry, days left
+    and state, or None when the runtime does not use the host-vault backend.
+
+    Read-only, public certificate data only, and it never raises: a broken
+    descriptor is reported in ``error`` instead.
+    """
+    try:
+        config = config_from_assembly(assembly)
+    except Exception as exc:  # noqa: BLE001 - info never fails on this
+        secrets = assembly.get("secrets") if isinstance(assembly, Mapping) else None
+        service = secrets.get("service") if isinstance(secrets, Mapping) else None
+        backend = str(service.get("backend") or "").strip().lower().replace("_", "-") if isinstance(service, Mapping) else ""
+        if backend != "host-vault":
+            return None
+        return {"certificates": [], "renew_command": "", "error": str(exc)}
+    if not config.enabled:
+        return None
+    try:
+        try:
+            local = local_service_from_assembly(assembly, platform=platform)
+        except HostVaultConfigurationError:
+            local = None
+        rows = []
+        for status in host_vault_certificate_status(
+            config, vault_home=local.home if local else None, now=now
+        ):
+            row = status.to_dict()
+            if status.state in _RENEWABLE_STATES:
+                row["action"] = RENEW_COMMAND
+            elif status.state in {"missing", "unreadable"}:
+                row["action"] = _REENROLL_ACTION
+            else:
+                row["action"] = ""
+            rows.append(row)
+        renewable = any(row["state"] in _RENEWABLE_STATES for row in rows)
+        return {
+            "certificates": rows,
+            "renew_command": RENEW_COMMAND if renewable else "",
+            "error": "",
+        }
+    except Exception as exc:  # noqa: BLE001 - info never fails on this
+        return {"certificates": [], "renew_command": "", "error": type(exc).__name__}
+
+
 __all__ = [
     "DEFAULT_BIND",
     "HostVaultEnsureResult",
     "HostVaultLocalService",
     "HostVaultRestartResult",
     "ensure_host_vault_running",
+    "host_vault_certificates_report",
     "is_docker_host_address",
     "local_service_from_assembly",
     "probe_target",

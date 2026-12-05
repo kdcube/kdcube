@@ -814,7 +814,9 @@ still authenticates both ends.
 ### The vault is a startup dependency, and the CLI ensures it
 
 With `service.backend: host-vault`, the broker's `/health` answers
-`503 {"detail":"backend_unavailable"}` while the vault is unreachable. Compose
+`503 {"detail":"backend_unavailable"}` while the vault is unreachable
+(`server_certificate_expired` when the vault's certificate has expired; see
+"Renew the certificates"). Compose
 gates `chat-ingress` and `chat-proc` on that health check, so an unreachable
 vault leaves ingress, proc, `web-ui` and `web-proxy` in `Created` and prints no
 error. This holds in shadow staging too: the file provider is still
@@ -1125,6 +1127,16 @@ yellow warning; once a certificate has expired they print an error naming
 `kdcube secrets backend host-vault renew`. Neither stops the start. The check
 reads only the public certificates (the server certificate only when the vault
 home is local), never a key.
+
+**Where else the expiry shows.** `kdcube info` (and `--json`, key
+`host_vault_certificates`) lists both certificates with expiry, days left and
+state (`ok`, `expiring`, `expired`, `missing`, `unreadable`, or `unknown` for
+a vault on another host), plus the renew command when one needs it. The
+broker's `/health` adds `vault.server_certificate` (`not_after`, `days_left`,
+`code` `ok`/`expiring`/`expired`), read from the TLS handshake: an expiring
+certificate stays `200`, and a handshake refused for an expired certificate
+answers `503` with detail `server_certificate_expired`. The vault logs its
+certificate's expiry when it starts.
 
 **Recovery: the secrets backend is unavailable after a restart.** Check
 certificate expiry first (`kdcube secrets backend host-vault renew --dry-run`);

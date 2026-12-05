@@ -1844,6 +1844,12 @@ A platform service whose running image predates the receipt feature is
 `UNKNOWN` until it is rebuilt or pulled by the current CLI; matching a mutable
 image tag alone is not presented as source proof.
 
+With the host-vault secrets backend, `kdcube info` also shows both host-vault
+certificates (section "Host Vault Certificates"; `host_vault_certificates` in
+`--json`, `null` for other backends) with expiry, days left, state and the
+renew command when one is due; see
+[Renew the certificates](../secrets/host-vault-README.md#renew-the-certificates).
+
 Show only the stored CLI defaults:
 
 ```bash

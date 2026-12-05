@@ -87,6 +87,7 @@ from kdcube_cli.host_vault import (
     config_from_assembly as host_vault_config_from_assembly,
     validate_assembly_for_start as validate_host_vault_assembly_for_start,
 )
+from kdcube_cli.host_vault_service import host_vault_certificates_report
 from kdcube_cli.host_vault_renew import (
     HostVaultRenewError,
     HostVaultRenewResult,
@@ -1699,7 +1700,36 @@ def _collect_runtime_info(*, repo_root: Path, workdir: Path) -> dict[str, object
         "tenant": status.reference.tenant,
         "project": status.reference.project,
         "deployment": deployment,
+        "host_vault_certificates": _collect_host_vault_certificates(paths.assembly_path),
     }
+
+
+def _collect_host_vault_certificates(assembly_path: Path | None) -> dict[str, object] | None:
+    """Both host-vault certificates' expiry, or None without the host-vault
+    backend. Read-only; ``kdcube info`` never fails on it."""
+    if assembly_path is None or not Path(assembly_path).exists():
+        return None
+    try:
+        assembly = installer_mod.load_release_descriptor_soft(Path(assembly_path))
+        return host_vault_certificates_report(assembly if isinstance(assembly, dict) else {})
+    except Exception as exc:  # noqa: BLE001 - advisory section
+        return {"certificates": [], "renew_command": "", "error": type(exc).__name__}
+
+
+def _print_host_vault_certificates(console: Console, report: object) -> None:
+    if not isinstance(report, dict):
+        return
+    console.print("\n[bold]Host Vault Certificates[/bold]")
+    if report.get("error"):
+        console.print(f"[yellow]Not checked:[/yellow] {report.get('error')}", highlight=False)
+        return
+    rows = [row for row in report.get("certificates") or [] if isinstance(row, dict)]
+    _print_certificate_rows(console, rows)
+    for row in rows:
+        if row.get("action") and row.get("action") != report.get("renew_command"):
+            console.print(f"[yellow]{row.get('name')}:[/yellow] {row.get('action')}", highlight=False)
+    if report.get("renew_command"):
+        console.print(f"[yellow]Renew:[/yellow] {report.get('renew_command')}", highlight=False)
 
 
 def _print_deployment_attestation(console: Console, deployment: object) -> None:
@@ -1812,6 +1842,7 @@ def print_runtime_info(console: Console, *, repo_root: Path, workdir: Path) -> N
             f"[dim]Example mapping:[/dim] {host_managed_bundles_path}/repo__bundle.demo__main "
             f"-> {container_managed_bundles_root}/repo__bundle.demo__main"
         )
+    _print_host_vault_certificates(console, info.get("host_vault_certificates"))
     _print_deployment_attestation(console, info.get("deployment"))
 
 
