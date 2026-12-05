@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 
 """
-Regression tests for the generic ContextVar snapshot and restore (W160).
+Regression tests for the generic ContextVar snapshot and restore.
 
 The snapshot (snapshot._encode_value) stores each value as plain JSON; the
 restore (bootstrap._decode_value) read an older packed form and returned
@@ -48,7 +48,7 @@ def test_a_tuple_is_written_as_a_list():
 
 
 def test_an_in_process_snapshot_and_restore_keeps_the_request_trace():
-    """The W160 path: snapshot, restore into the same process, then bind the request context."""
+    """The in-memory tool path: snapshot, restore into the same process, then bind the request context."""
 
     def run():
         rt.set_trace(request_id="req-1", user_id="u-1")

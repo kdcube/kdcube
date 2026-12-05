@@ -222,7 +222,7 @@ entries: [<namespace>]}`); the chat raises its Open Capabilities banner from it.
 The deny is per turn, in ContextVars of `named_services_providers.client_tools`.
 The tool and event subsystems load their modules from their file paths, so an
 SDK tool or event-source module imports its siblings absolutely: a relative import would load a second
-copy whose deny is never set (W161, pinned by
+copy whose deny is never set (pinned by
 `runtime/tests/test_sdk_tool_modules_load_by_path.py`).
 
 ## Creation, edits, and descriptor changes

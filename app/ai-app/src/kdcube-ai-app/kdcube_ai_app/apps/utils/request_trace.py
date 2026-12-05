@@ -120,8 +120,8 @@ def _clean(fields: Mapping[str, object]) -> Dict[str, str]:
 
 
 def _bound() -> Dict[str, str]:
-    """The current binding; anything but a dict (a context restored as ``None``,
-    W160) reads as no fields, so tracing never breaks the work it describes."""
+    """The current binding; anything but a dict (a context restored as ``None``)
+    reads as no fields, so tracing never breaks the work it describes."""
     value = _TRACE_CV.get()
     return value if isinstance(value, dict) else {}
 

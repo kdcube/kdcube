@@ -62,8 +62,8 @@ def _decode_value(value: Any) -> Any:
     The snapshot writes primitives, lists and dicts as they are, so the value is
     restored as it is. An earlier packed form ``{"kind": ..., "data": ...}`` has no
     producer left; reading a plain dict through it returned ``dict.get("data")``, so
-    every dict-valued ContextVar (the request trace among them) came back as ``None``
-    (W160), and a string or list value raised and was dropped.
+    every dict-valued ContextVar (the request trace among them) came back as ``None``,
+    and a string or list value raised and was dropped.
     """
     return value
 

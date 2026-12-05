@@ -7,7 +7,7 @@ The tool subsystem (and the event subsystem, for event sources) resolves a spec'
 that file as a dynamic module (``load_dynamic_module_for_path``) inside a
 synthetic package. A relative import in such a module then loads a second copy
 of the sibling module, with its own module state: ContextVars, caches,
-registries. W161: ``named_services_providers.tools`` imported ``.client_tools``
+registries. Found when ``named_services_providers.tools`` imported ``.client_tools``
 relatively, so the per-turn capability deny that BaseWorkflow sets on the
 canonical module never reached tool dispatch, and a service the user switched
 off still answered. SDK code uses absolute imports only; this pins it for the
