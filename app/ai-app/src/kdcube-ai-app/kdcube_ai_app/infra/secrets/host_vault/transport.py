@@ -46,10 +46,28 @@ def server_certificate_status(peer_cert: dict[str, Any], *, now: float | None = 
     ``not_after`` (ISO 8601 UTC), ``days_left`` and ``code``: ``ok``,
     ``expiring`` (within ``warning_days``) or ``expired``. Read from the TLS
     handshake, so the vault protocol and its answers stay unchanged."""
+    return expiry_status(float(ssl.cert_time_to_seconds(peer_cert["notAfter"])), now=now,
+                         warning_days=warning_days)
+
+
+def client_certificate_status(cert_file: Path, *, now: float | None = None,
+                              warning_days: int = SERVER_CERT_WARNING_DAYS) -> dict[str, Any]:
+    """Expiry of the client certificate this broker presents, read from its
+    own identity file (public certificate only, never the key). Reading it
+    locally is exact; a vault's TLS alert text is not."""
+    from kdcube_ai_app.infra.secrets.host_vault.identity import certificate_not_after
+
+    not_after = certificate_not_after(Path(cert_file).read_bytes()).timestamp()
+    return expiry_status(not_after, now=now, warning_days=warning_days)
+
+
+def expiry_status(not_after: float, *, now: float | None = None,
+                  warning_days: int = SERVER_CERT_WARNING_DAYS) -> dict[str, Any]:
+    """``not_after`` (ISO 8601 UTC), ``days_left`` and ``code``: ``ok``,
+    ``expiring`` (within ``warning_days``) or ``expired``."""
     import datetime as dt
     import time
 
-    not_after = float(ssl.cert_time_to_seconds(peer_cert["notAfter"]))
     days_left = (not_after - (time.time() if now is None else now)) / 86400.0
     code = "expired" if days_left <= 0 else "expiring" if days_left <= warning_days else "ok"
     return {
@@ -230,6 +248,15 @@ class HostVaultClient:
         certificate. None before any connection. Public certificate data only."""
         return getattr(self._seen, "status", None)
 
+    def client_certificate(self) -> dict[str, Any] | None:
+        """Expiry of the client certificate this client presents
+        (``client_certificate_status`` of its identity file, read on each
+        call so a renewal shows at once). None when the file is unreadable."""
+        try:
+            return client_certificate_status(self._tls.cert_file)
+        except Exception:  # noqa: BLE001 - advisory
+            return None
+
     def _connect(self) -> HTTPSConnection:
         """An HTTPS connection whose TLS server-name check uses the vault's
         configured name even when the socket address is an IP or an alias."""
@@ -310,5 +337,7 @@ __all__ = [
     "HostVaultClient",
     "HostVaultServer",
     "ServerTLS",
+    "client_certificate_status",
+    "expiry_status",
     "server_certificate_status",
 ]

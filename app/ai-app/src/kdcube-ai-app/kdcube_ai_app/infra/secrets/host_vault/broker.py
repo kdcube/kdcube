@@ -180,8 +180,8 @@ class SecretsBroker:
             return BrokerResult(ok=True, code=ErrorCode.NOT_FOUND)
         return BrokerResult(ok=response.ok, code=response.code, generation=response.generation)
 
-    def _server_certificate(self) -> dict[str, Any] | None:
-        reader = getattr(self._transport, "server_certificate", None)
+    def _certificate(self, reader_name: str) -> dict[str, Any] | None:
+        reader = getattr(self._transport, reader_name, None)
         if not callable(reader):
             return None
         try:
@@ -190,35 +190,53 @@ class SecretsBroker:
             return None
         return dict(status) if isinstance(status, dict) else None
 
+    def _server_certificate(self) -> dict[str, Any] | None:
+        return self._certificate("server_certificate")
+
     def health(self) -> dict[str, Any]:
         """``ok``/``code`` (and ``deployment_id``) as before. A healthy answer
-        adds ``server_certificate`` (``not_after``, ``days_left``, ``code``
-        ok/expiring/expired) from the TLS handshake; an expiring certificate
-        never makes health fail. A handshake refused because the certificate
-        expired adds ``server_certificate: {"code": "expired"}`` to the failure."""
+        adds ``server_certificate`` (the vault's, from the TLS handshake) and
+        ``client_certificate`` (the deployment identity this broker presents,
+        from its own file), each ``not_after``, ``days_left``, ``code``
+        ok/expiring/expired; an expiring certificate never makes health fail.
+        A failed call adds whichever of the two has expired, so the failure
+        names its cause; other failures keep their exact answer."""
         try:
             response = self._call(VaultRequest.new(Operation.HEALTH))
         except VaultError as exc:
             result: dict[str, Any] = {"ok": False, "code": exc.code.value}
-            certificate = self._server_certificate()
-            if certificate and certificate.get("code") == "expired":
-                result["server_certificate"] = certificate
+            for name in ("server_certificate", "client_certificate"):
+                certificate = self._certificate(name)
+                if certificate and certificate.get("code") == "expired":
+                    result[name] = certificate
             return result
         result = {"ok": response.ok, "code": response.code.value,
                   **{k: v for k, v in response.extra.items() if k == "deployment_id"}}
-        certificate = self._server_certificate()
-        if response.ok and certificate:
-            result["server_certificate"] = certificate
+        if response.ok:
+            for name in ("server_certificate", "client_certificate"):
+                certificate = self._certificate(name)
+                if certificate:
+                    result[name] = certificate
         return result
 
 
 def health_failure_detail(vault: dict[str, Any]) -> str:
-    """The broker's HTTP ``/health`` 503 detail: the vault error code, or
-    ``server_certificate_expired`` when the handshake failed on an expired
-    vault certificate. The status stays 503 either way."""
-    certificate = vault.get("server_certificate")
-    if isinstance(certificate, dict) and certificate.get("code") == "expired":
-        return "server_certificate_expired"
+    """The broker's HTTP ``/health`` 503 detail. The status stays 503 either way.
+
+    - ``server_certificate_expired``: the vault's certificate has expired;
+    - ``client_certificate_expired``: the deployment identity this broker
+      presents has expired (read from its own file, not from TLS alert text);
+    - both expired: ``server_certificate_expired,client_certificate_expired``
+      (always server first);
+    - otherwise the vault error code, as before.
+    """
+    expired = [
+        f"{name}_expired"
+        for name in ("server_certificate", "client_certificate")
+        if isinstance(vault.get(name), dict) and vault[name].get("code") == "expired"
+    ]
+    if expired:
+        return ",".join(expired)
     return str(vault.get("code") or "backend_unavailable")
 
 

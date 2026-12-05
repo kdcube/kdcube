@@ -205,8 +205,10 @@ def _inventory_value(key: str) -> str:
 
 @app.get("/health")
 def health() -> dict[str, Any]:
-    # A healthy answer carries vault.server_certificate (not_after, days_left,
-    # code ok/expiring/expired); an expiring certificate stays 200.
+    # A healthy answer carries vault.server_certificate and
+    # vault.client_certificate (not_after, days_left, code ok/expiring/expired);
+    # an expiring certificate stays 200. An expired one is named in the 503
+    # detail (health_failure_detail).
     vault = BROKER.health()
     if not vault["ok"]:
         raise HTTPException(status_code=503, detail=health_failure_detail(vault))
