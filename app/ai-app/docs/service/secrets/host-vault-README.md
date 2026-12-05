@@ -646,7 +646,9 @@ back as `None`, the same shape the existing
 app/ai-app/deployment/docker/all_in_one_kdcube/secrets/host_vault/
   vault_server.py    host service entrypoint (KDCUBE_HOST_VAULT_HOME, _BIND, _PORT)
   hostvaultctl.py    operator tool: init, enroll, rotate-identity, revoke, list,
-                     rotate-root-key, deployment-keygen, deployment-install
+                     rotate-root-key, renew-server, renew-identity,
+                     deployment-keygen, deployment-install,
+                     deployment-renew-keygen, deployment-renew-install
   broker_server.py   kdcube-secrets broker with the existing HTTP shape
   requirements.txt   cryptography (all), fastapi/uvicorn/pydantic (broker only)
 ```
@@ -659,6 +661,7 @@ ca/ca.key        issuing CA private key, 0400, service custody
 tls/ca.crt       issuing CA certificate (also shipped to deployments)
 tls/server.crt   vault server certificate for the names given at init
 tls/server.key   0400
+tls/replaced-*/  server pairs kept by each renewal (see "Renew the certificates")
 root-keys/       FileRootKeyProvider directory
 store/           FileDurableSecretStore root
 trust.json       TrustRegistry (atomically replaced on every change)
@@ -1024,6 +1027,7 @@ The provider contract remains uniform after cutover:
 | Restore an administrator's literal private pair | `connection-hub secrets host import` with its stored OAuth session, or `kdcube config import` with an issued delegated bearer | Upsert present values through live Card authority; omitted keys remain unchanged. |
 | Revoke the deployment's vault access | `hostvaultctl revoke` as the vault operator | Reject the broker certificate on its next connection. |
 | Rotate deployment identity or the root key | `hostvaultctl rotate-identity` or `rotate-root-key` | Replace identity with bounded overlap, or rewrap data keys without changing secret values. |
+| Renew both certificates before (or after) they expire | `kdcube secrets backend host-vault renew` | New server and client certificates from the same CA; old files kept; see "Renew the certificates". |
 
 There is no automatic vault-to-descriptor synchronization. The old source
 files are rollback material until the operator explicitly cleans them up.
@@ -1041,6 +1045,98 @@ remain immediate failures.
 This selection is local-Compose-specific. ECS descriptors continue to select
 `aws-sm`; no ECS task definition, IAM policy, or Terraform path is changed by
 the host-vault switch.
+
+### Renew the certificates
+
+The vault's server certificate (`<vault home>/tls/server.crt`) and the
+deployment's client certificate (`<identity_dir>/host-vault-client.crt`) are
+both valid for 90 days, and `init` and `enroll` issue them together, so they
+tend to expire on the same day. A lapsed certificate on either side fails the
+mTLS handshake: after the next restart the broker reports the backend
+unavailable and every service behind it stays down. The CA itself lives ten
+years and is kept.
+
+Check both, changing nothing:
+
+```bash
+kdcube secrets backend host-vault renew \
+  --tenant demo-tenant --project demo-project --dry-run
+```
+
+Renew both:
+
+```bash
+kdcube secrets backend host-vault renew \
+  --tenant demo-tenant --project demo-project --yes
+```
+
+`--days` sets the new validity (default 90), `--json` prints the result
+document, and `--yes` is required in JSON mode and without a terminal; an
+interactive terminal asks instead. The command reads the vault home and the
+vault interpreter from `local_service`. A runtime without `local_service`
+passes `--vault-home` and `--vault-python` on the host that holds the vault
+home, or the vault operator runs the `hostvaultctl.py` steps below there.
+
+What it does, in order:
+
+1. **Server certificate** (`hostvaultctl renew-server`): a new certificate from
+   the existing CA for exactly the names (SAN) of the current one. The old pair
+   moves to `tls/replaced-<UTC time>/`; nothing is deleted. It refuses when the
+   CA key or the current certificate is missing.
+2. **Client identity**, without a moment in which the deployment has none:
+   `deployment-renew-keygen` writes a new key and CSR to
+   `<identity_dir>/renew-staging/`; `renew-identity` issues it on the host
+   side, rotating an active identity (the old certificate stays accepted for
+   24 hours) or reissuing a lapsed one for the same deployment id and
+   namespaces; `deployment-renew-install` checks that the certificate belongs
+   to the staged key and was signed by the vault CA, keeps the current files in
+   `<identity_dir>/replaced-<UTC time>/`, and renames the new ones into place.
+   A failure at any step leaves the current identity in place. A revoked or
+   unknown identity is refused: enroll again.
+3. **Vault restart**: the vault loads its server certificate when it starts, so
+   the command restarts the `local_service` vault. It stops only the PID in
+   `<home>/service.pid`, and only while that PID runs `vault_server.py`; a vault
+   it did not start is left alone and reported.
+
+What remains for the operator, printed as the next step: restart the runtime
+with `kdcube stop` and `kdcube start`. Compose mounts each identity file into
+`kdcube-secrets` by path, and renewal replaces the files, so a running broker
+keeps the old certificate until its container is recreated. After a rotation
+the old certificate stays accepted for 24 hours, so a running deployment keeps
+working until that restart.
+
+**The warning.** `kdcube start`, `kdcube refresh`, and `kdcube init` read both
+certificates' expiry before Compose runs. Within 30 days of expiry they print a
+yellow warning; once a certificate has expired they print an error naming
+`kdcube secrets backend host-vault renew`. Neither stops the start. The check
+reads only the public certificates (the server certificate only when the vault
+home is local), never a key.
+
+**Recovery: the secrets backend is unavailable after a restart.** Check
+certificate expiry first (`kdcube secrets backend host-vault renew --dry-run`);
+if either certificate expired, run `renew --yes`, then `kdcube stop` and
+`kdcube start`.
+
+The same steps by hand, for a vault this runtime does not run (each command
+prints a JSON summary without key material):
+
+```bash
+# Vault host.
+"$HOST_VAULT_PYTHON" "$HOST_VAULT_TOOLS/hostvaultctl.py" renew-server
+# Deployment boundary.
+"$HOST_VAULT_PYTHON" "$HOST_VAULT_TOOLS/hostvaultctl.py" \
+  deployment-renew-keygen --dir "$IDENTITY_DIR"
+# Vault host: transfer the CSR and the current (public) client certificate.
+"$HOST_VAULT_PYTHON" "$HOST_VAULT_TOOLS/hostvaultctl.py" renew-identity \
+  --cert /trusted-transfer/host-vault-client.crt \
+  --csr /trusted-transfer/host-vault-client.csr \
+  --out /trusted-transfer/renewed.crt
+# Deployment boundary: transfer renewed.crt and tls/ca.crt back.
+"$HOST_VAULT_PYTHON" "$HOST_VAULT_TOOLS/hostvaultctl.py" \
+  deployment-renew-install --dir "$IDENTITY_DIR" \
+  --cert /trusted-transfer/renewed.crt --ca /trusted-transfer/ca.crt
+# Then restart the vault service and the KDCube runtime.
+```
 
 ## 8. Audit
 
@@ -1077,6 +1173,14 @@ file-backed root keys: racing create/delete generations, read/list/rewrap and
 recovery serialization, startup during an active candidate write, process
 death before commit, and unsafe lock-file refusal. These tests exercise the
 encrypted disk store without changing a configured vault or provider.
+
+`test_certificate_renewal.py` drives `hostvaultctl.py` against a generated
+vault home: the renewed server certificate keeps its names and the old pair is
+kept, renewal refuses without the CA, a rotated and a lapsed client identity
+are renewed and chain to the CA, and a refused issue, a foreign certificate, or
+a failure half-way through the swap leaves the current identity in place. The
+CLI side (`kdcube_cli/tests/test_host_vault_renew.py`) covers the expiry check,
+the start warning, exact-PID vault stop, and the one-command renewal end to end.
 
 Run from the repository root with the platform venv interpreter:
 

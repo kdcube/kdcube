@@ -388,15 +388,181 @@ def validate_assembly_for_start(
     return config
 
 
+# ── certificate expiry (read-only) ──────────────────────────────────────────
+#
+# Both host-vault certificates live 90 days by default and are issued together,
+# so they tend to lapse on the same day. A lapsed server or client certificate
+# fails the mTLS handshake and the secrets backend becomes unavailable on the
+# next start. These helpers read only the public certificates, never a key.
+
+CERT_WARNING_DAYS = 30
+RENEW_COMMAND = "kdcube secrets backend host-vault renew"
+SERVER_CERT_RELATIVE = Path("tls") / "server.crt"
+
+
+@dataclass(frozen=True)
+class CertificateExpiry:
+    name: str  # "server" | "client"
+    path: str
+    # ok | expiring | expired | missing | unreadable | unknown
+    state: str
+    not_after: str = ""  # ISO 8601 UTC
+    days_left: float | None = None
+    detail: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "name": self.name,
+            "path": self.path,
+            "state": self.state,
+            "not_after": self.not_after,
+            "days_left": None if self.days_left is None else round(self.days_left, 1),
+            "detail": self.detail,
+        }
+
+
+def certificate_not_after(path: Path) -> float:
+    """The notAfter of a PEM certificate file, as a POSIX timestamp.
+
+    Uses ``cryptography`` when installed; otherwise the standard library's
+    certificate decoder, so the CLI needs no extra dependency."""
+    data = Path(path).read_bytes()
+    try:
+        from cryptography import x509  # type: ignore[import-not-found]
+    except Exception:  # noqa: BLE001 - optional dependency
+        x509 = None
+    if x509 is not None:
+        cert = x509.load_pem_x509_certificate(data)
+        value = getattr(cert, "not_valid_after_utc", None)
+        if value is None:
+            import datetime as _dt
+
+            value = cert.not_valid_after.replace(tzinfo=_dt.timezone.utc)
+        return float(value.timestamp())
+    import ssl
+
+    decoded = ssl._ssl._test_decode_cert(str(path))  # type: ignore[attr-defined]
+    return float(ssl.cert_time_to_seconds(decoded["notAfter"]))
+
+
+def certificate_expiry(
+    path: Path | None,
+    *,
+    name: str,
+    now: float | None = None,
+    warning_days: int = CERT_WARNING_DAYS,
+) -> CertificateExpiry:
+    import datetime as _dt
+    import time as _time
+
+    if path is None:
+        return CertificateExpiry(name=name, path="", state="unknown")
+    path = Path(path)
+    if not path.is_file():
+        return CertificateExpiry(name=name, path=str(path), state="missing")
+    try:
+        not_after = certificate_not_after(path)
+    except Exception as exc:  # noqa: BLE001 - a check never fails its caller
+        return CertificateExpiry(
+            name=name, path=str(path), state="unreadable", detail=type(exc).__name__
+        )
+    moment = _time.time() if now is None else now
+    days_left = (not_after - moment) / 86400.0
+    if days_left <= 0:
+        state = "expired"
+    elif days_left <= warning_days:
+        state = "expiring"
+    else:
+        state = "ok"
+    return CertificateExpiry(
+        name=name,
+        path=str(path),
+        state=state,
+        not_after=_dt.datetime.fromtimestamp(not_after, tz=_dt.timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        ),
+        days_left=days_left,
+    )
+
+
+def host_vault_certificate_status(
+    config: HostVaultRuntimeConfig,
+    *,
+    vault_home: Path | None,
+    now: float | None = None,
+    warning_days: int = CERT_WARNING_DAYS,
+) -> list[CertificateExpiry]:
+    """Both certificates: the vault's server certificate (readable only when
+    the vault home is on this host) and the deployment's client certificate."""
+    if not config.enabled:
+        return []
+    if vault_home is None:
+        server = CertificateExpiry(
+            name="server",
+            path="",
+            state="unknown",
+            detail="the vault is not a local service; check its certificate on the vault host",
+        )
+    else:
+        server = certificate_expiry(
+            Path(vault_home) / SERVER_CERT_RELATIVE,
+            name="server",
+            now=now,
+            warning_days=warning_days,
+        )
+    client_path = (
+        config.identity_dir / IDENTITY_FILENAMES[0] if config.identity_dir is not None else None
+    )
+    client = certificate_expiry(client_path, name="client", now=now, warning_days=warning_days)
+    return [server, client]
+
+
+_CERT_LABELS = {
+    "server": "host-vault server certificate",
+    "client": "host-vault client certificate",
+}
+
+
+def certificate_messages(statuses: list[CertificateExpiry]) -> list[tuple[str, str]]:
+    """``(level, message)`` per certificate that needs attention: ``warning``
+    within the warning window, ``error`` once lapsed. Missing, unreadable and
+    unknown certificates are reported by the checks that need them."""
+    messages: list[tuple[str, str]] = []
+    for status in statuses:
+        label = _CERT_LABELS.get(status.name, status.name)
+        if status.state == "expired":
+            messages.append((
+                "error",
+                f"The {label} expired on {status.not_after} ({status.path}). The secrets "
+                f"backend cannot connect to the vault until it is renewed: run "
+                f"`{RENEW_COMMAND}`.",
+            ))
+        elif status.state == "expiring":
+            days = max(0, int(status.days_left or 0))
+            messages.append((
+                "warning",
+                f"The {label} expires on {status.not_after} (in {days} days). Renew it "
+                f"before then with `{RENEW_COMMAND}`.",
+            ))
+    return messages
+
+
 __all__ = [
+    "CERT_WARNING_DAYS",
     "DEPLOYMENT_SECRET_APPLICATION",
     "EPHEMERAL_BACKEND",
     "HOST_VAULT_ACTIVATION_MARKER",
     "HOST_VAULT_BACKEND",
+    "RENEW_COMMAND",
+    "CertificateExpiry",
     "HostVaultConfigurationError",
     "HostVaultRuntimeConfig",
+    "certificate_expiry",
+    "certificate_messages",
+    "certificate_not_after",
     "compose_environment",
     "config_from_assembly",
+    "host_vault_certificate_status",
     "validate_assembly_for_start",
     "validate_configuration",
 ]

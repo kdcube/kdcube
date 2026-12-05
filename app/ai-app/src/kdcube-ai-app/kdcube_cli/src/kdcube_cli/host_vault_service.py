@@ -44,7 +44,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from kdcube_cli.host_vault import HostVaultConfigurationError, HostVaultRuntimeConfig
+from kdcube_cli.host_vault import (
+    HostVaultConfigurationError,
+    HostVaultRuntimeConfig,
+    certificate_messages,
+    host_vault_certificate_status,
+)
 
 # Names that route from a container to the Docker host. Seen from the host
 # itself, the same listener is on loopback.
@@ -308,13 +313,191 @@ def ensure_host_vault_running(
     return HostVaultEnsureResult(state="started", probe_host=probe_host, port=port, pid=pid)
 
 
+# ── restart (certificate renewal) ───────────────────────────────────────────
+#
+# The vault loads its server certificate once, when it starts (the TLS context
+# wraps the listening socket in HostVaultServer.__init__), so a renewed server
+# certificate takes effect only after a restart. kdcube stops only the process
+# it started itself: the exact PID recorded in <home>/service.pid, and only
+# while that PID still runs the vault entrypoint.
+
+STOP_TIMEOUT_SECONDS = 15.0
+ProcessCommand = Callable[[int], str]
+Kill = Callable[[int, int], None]
+Alive = Callable[[int], bool]
+
+
+def _process_command(pid: int) -> str:
+    try:
+        result = subprocess.run(  # noqa: S603 - fixed argv
+            ["ps", "-p", str(pid), "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _recorded_pid(local: HostVaultLocalService) -> int:
+    try:
+        return int((local.home / "service.pid").read_text(encoding="utf-8").strip() or 0)
+    except (OSError, ValueError):
+        return 0
+
+
+def stop_local_service(
+    local: HostVaultLocalService,
+    *,
+    probe_host: str,
+    port: int,
+    probe: Probe = tcp_probe,
+    process_command: ProcessCommand = _process_command,
+    kill: Kill = os.kill,
+    alive: Alive = _pid_alive,
+    timeout_seconds: float = STOP_TIMEOUT_SECONDS,
+) -> int:
+    """Stop the vault kdcube started. Returns its PID, or 0 when none ran.
+
+    Refuses when something answers on the vault port that service.pid does not
+    name: that process belongs to someone else, and kdcube never stops it."""
+    import signal
+
+    pid_file = local.home / "service.pid"
+    pid = _recorded_pid(local)
+    if pid > 0 and alive(pid) and VAULT_SERVER_RELATIVE.name in process_command(pid):
+        kill(pid, signal.SIGTERM)
+        deadline = time.monotonic() + timeout_seconds
+        while alive(pid):
+            if time.monotonic() >= deadline:
+                raise HostVaultConfigurationError(
+                    f"the host vault (pid {pid}) did not stop within {timeout_seconds:.0f}s "
+                    "after SIGTERM; stop it, then run `kdcube start`, which starts it again"
+                )
+            time.sleep(0.2)
+        pid_file.unlink(missing_ok=True)
+        return pid
+    if probe(probe_host, port):
+        raise HostVaultConfigurationError(
+            f"a host vault answers on {probe_host}:{port}, but {pid_file} does not name a "
+            "running vault process that kdcube started, so kdcube does not stop it. "
+            "Restart that vault yourself so it loads the renewed server certificate"
+        )
+    pid_file.unlink(missing_ok=True)
+    return 0
+
+
+@dataclass(frozen=True)
+class HostVaultRestartResult:
+    state: str  # "restarted" | "started" | "not-local"
+    stopped_pid: int = 0
+    pid: int = 0
+    probe_host: str = ""
+    port: int = 0
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "state": self.state,
+            "stopped_pid": self.stopped_pid,
+            "pid": self.pid,
+            "address": f"{self.probe_host}:{self.port}" if self.port else "",
+        }
+
+
+def restart_local_service(
+    config: HostVaultRuntimeConfig,
+    assembly: Mapping[str, object],
+    *,
+    ai_app_root: Path,
+    probe: Probe = tcp_probe,
+    spawn: Spawn = _spawn_detached,
+    process_command: ProcessCommand = _process_command,
+    kill: Kill = os.kill,
+    alive: Alive = _pid_alive,
+    timeout_seconds: float = START_TIMEOUT_SECONDS,
+    platform: str = sys.platform,
+) -> HostVaultRestartResult:
+    """Restart a ``local_service`` vault; ``not-local`` when none is declared."""
+    local = local_service_from_assembly(assembly, platform=platform)
+    if local is None:
+        return HostVaultRestartResult(state="not-local")
+    probe_host, port = probe_target(config.address, local)
+    stopped = stop_local_service(
+        local,
+        probe_host=probe_host,
+        port=port,
+        probe=probe,
+        process_command=process_command,
+        kill=kill,
+        alive=alive,
+    )
+    pid = _start_local_service(
+        local,
+        ai_app_root=ai_app_root,
+        port=port,
+        probe_host=probe_host,
+        probe=probe,
+        spawn=spawn,
+        timeout_seconds=timeout_seconds,
+    )
+    return HostVaultRestartResult(
+        state="restarted" if stopped else "started",
+        stopped_pid=stopped,
+        pid=pid,
+        probe_host=probe_host,
+        port=port,
+    )
+
+
+def startup_certificate_messages(
+    config: HostVaultRuntimeConfig,
+    assembly: Mapping[str, object],
+    *,
+    now: float | None = None,
+    platform: str = sys.platform,
+) -> list[tuple[str, str]]:
+    """Start and refresh preflight: ``(level, message)`` for a certificate that
+    expires within the warning window or has lapsed. Read-only, and it never
+    raises: a start never fails because of this check."""
+    try:
+        if not config.enabled:
+            return []
+        try:
+            local = local_service_from_assembly(assembly, platform=platform)
+        except HostVaultConfigurationError:
+            local = None
+        return certificate_messages(
+            host_vault_certificate_status(
+                config, vault_home=local.home if local else None, now=now
+            )
+        )
+    except Exception:  # noqa: BLE001 - advisory only
+        return []
+
+
 __all__ = [
     "DEFAULT_BIND",
     "HostVaultEnsureResult",
     "HostVaultLocalService",
+    "HostVaultRestartResult",
     "ensure_host_vault_running",
     "is_docker_host_address",
     "local_service_from_assembly",
     "probe_target",
+    "restart_local_service",
+    "startup_certificate_messages",
+    "stop_local_service",
     "tcp_probe",
 ]
