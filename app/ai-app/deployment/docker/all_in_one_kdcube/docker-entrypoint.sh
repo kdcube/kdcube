@@ -41,6 +41,13 @@ case "${KDCUBE_RUN_UID:-}" in
         ;;
 esac
 
+# The browser launcher is executable only by appuser's group (Dockerfile_Chatproc):
+# follow a GID changed above. chgrp clears the setuid bit, so the mode is set again.
+LAUNCHER="/usr/local/libexec/kdcube-browser-launcher"
+if [ -f "$LAUNCHER" ] && [ "$(id -u)" = "0" ]; then
+    chgrp "$APPUSER" "$LAUNCHER" && chmod 4750 "$LAUNCHER" || true
+fi
+
 echo "[entrypoint] Starting Docker-in-Docker setup..."
 
 # Check if docker socket exists and is accessible
