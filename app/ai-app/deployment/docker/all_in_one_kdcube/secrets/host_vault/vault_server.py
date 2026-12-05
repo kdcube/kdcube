@@ -29,11 +29,15 @@ import sys
 from pathlib import Path
 
 from kdcube_ai_app.infra.secrets.host_vault.audit import FileAuditSink
-from kdcube_ai_app.infra.secrets.host_vault.identity import TrustRegistry
+from kdcube_ai_app.infra.secrets.host_vault.identity import TrustRegistry, certificate_not_after
 from kdcube_ai_app.infra.secrets.host_vault.keys import FileRootKeyProvider
 from kdcube_ai_app.infra.secrets.host_vault.service import HostVaultService
 from kdcube_ai_app.infra.secrets.host_vault.storage import FileDurableSecretStore
-from kdcube_ai_app.infra.secrets.host_vault.transport import HostVaultServer, ServerTLS
+from kdcube_ai_app.infra.secrets.host_vault.transport import (
+    SERVER_CERT_WARNING_DAYS,
+    HostVaultServer,
+    ServerTLS,
+)
 
 LOGGER = logging.getLogger("kdcube.host_vault.server")
 
@@ -49,10 +53,36 @@ def build(home: Path) -> tuple[HostVaultService, ServerTLS]:
     return service, tls
 
 
+def log_server_certificate(cert_file: Path, *, now: float | None = None) -> str:
+    """Log the server certificate's expiry once at start (a warning within 30
+    days or once expired) and return its code. Advisory: never stops the vault.
+    Deployments see the same expiry in the broker's /health."""
+    import time
+
+    try:
+        not_after = certificate_not_after(cert_file.read_bytes())
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.warning("host vault server certificate unreadable: %s", type(exc).__name__)
+        return "unreadable"
+    days_left = (not_after.timestamp() - (time.time() if now is None else now)) / 86400.0
+    code = "expired" if days_left <= 0 else "expiring" if days_left <= SERVER_CERT_WARNING_DAYS else "ok"
+    when = not_after.strftime("%Y-%m-%dT%H:%M:%SZ")
+    if code == "ok":
+        LOGGER.info("host vault server certificate valid until %s (%.0f days)", when, days_left)
+    else:
+        LOGGER.warning(
+            "host vault server certificate %s %s (%.0f days); renew with "
+            "`kdcube secrets backend host-vault renew` or `hostvaultctl.py renew-server`",
+            "expired on" if code == "expired" else "expires on", when, days_left,
+        )
+    return code
+
+
 def main() -> int:
     logging.basicConfig(level=os.getenv("KDCUBE_HOST_VAULT_LOG_LEVEL", "INFO").upper(),
                         format="%(asctime)s %(levelname)s:%(name)s:%(message)s")
     home = Path(os.getenv("KDCUBE_HOST_VAULT_HOME", "/var/lib/kdcube-host-vault"))
+    log_server_certificate(home / "tls" / "server.crt")
     service, tls = build(home)
     server = HostVaultServer(
         tls=tls,
