@@ -61,8 +61,10 @@ def _encode_value(v: Any) -> Tuple[bool, Any]:
     if _is_json_primitive(v):
         return True, v
 
-    # Lists: keep encodable elements
-    if isinstance(v, list):
+    # Lists and tuples: keep encodable elements. A tuple is written as a list
+    # (JSON has no tuple); readers that need one rebuild it, as Connection Hub's
+    # account scope does with tuple(claims). Dropping tuples emptied that scope.
+    if isinstance(v, (list, tuple)):
         out = []
         for item in v:
             ok_item, enc_item = _encode_value(item)

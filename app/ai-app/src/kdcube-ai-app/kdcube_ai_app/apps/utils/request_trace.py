@@ -119,14 +119,21 @@ def _clean(fields: Mapping[str, object]) -> Dict[str, str]:
     return cleaned
 
 
+def _bound() -> Dict[str, str]:
+    """The current binding; anything but a dict (a context restored as ``None``,
+    W160) reads as no fields, so tracing never breaks the work it describes."""
+    value = _TRACE_CV.get()
+    return value if isinstance(value, dict) else {}
+
+
 def current_trace() -> Dict[str, str]:
     """The trace fields bound to the current execution context (a copy)."""
-    return dict(_TRACE_CV.get())
+    return dict(_bound())
 
 
 def current_request_id() -> Optional[str]:
     """The request id bound to the current execution context, if any."""
-    return _TRACE_CV.get().get("request_id")
+    return _bound().get("request_id")
 
 
 def request_id_or_new() -> str:
@@ -142,7 +149,7 @@ def bind_trace(**fields: object) -> Iterator[Dict[str, str]]:
     binding is restored on exit. ``None`` or empty values are ignored, and a
     request id that fails ``normalize_request_id`` is dropped.
     """
-    merged = dict(_TRACE_CV.get())
+    merged = dict(_bound())
     merged.update(_clean(fields))
     token = _TRACE_CV.set(merged)
     try:
@@ -172,7 +179,7 @@ def update_trace(**fields: object) -> None:
     cleaned = _clean(fields)
     if not cleaned:
         return
-    merged = dict(_TRACE_CV.get())
+    merged = dict(_bound())
     merged.update(cleaned)
     _TRACE_CV.set(merged)
 
