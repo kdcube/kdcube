@@ -53,6 +53,7 @@ from pygments.lexers import get_lexer_by_name, guess_lexer
 from pygments.util import ClassNotFound
 
 from kdcube_ai_app.infra.rendering.shared_browser import SharedBrowserService
+from kdcube_ai_app.infra.rendering.request_policy import new_render_context, render_roots
 try:
     from playwright.async_api import async_playwright, TimeoutError as PWTimeout
 except Exception:
@@ -416,8 +417,13 @@ class AsyncMarkdownPDF:
                 html_path = html_dir / "index.html"
             html_path.write_text(html_content, encoding="utf-8")
 
-            # High-DPI context for crisp canvas/bitmaps
-            context = await self._browser.new_context(device_scale_factor=3)
+            # High-DPI context for crisp canvas/bitmaps. The page may load only files in its
+            # own directory and the SDK's CDN hosts (infra/rendering/request_policy.py).
+            context = await new_render_context(
+                self._browser,
+                render_roots(html_dir, html_path.parent),
+                device_scale_factor=3,
+            )
             page = await context.new_page()
 
             # 1) Before any page JS runs: spoof DPR and kill animations to avoid mid-print shifts

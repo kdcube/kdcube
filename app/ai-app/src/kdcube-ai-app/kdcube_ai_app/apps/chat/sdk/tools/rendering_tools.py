@@ -28,6 +28,7 @@ from kdcube_ai_app.apps.chat.sdk.runtime.workdir_discovery import resolve_output
 from kdcube_ai_app.apps.chat.sdk.tools.citations import extract_citation_sids_any, extract_local_paths_any
 from kdcube_ai_app.apps.chat.sdk.tools.ctx_tools import SourcesUsedStore
 from kdcube_ai_app.apps.chat.sdk.tools.pptx_renderer import render_pptx
+from kdcube_ai_app.infra.rendering.request_policy import new_render_context, render_roots
 from kdcube_ai_app.apps.chat.sdk.tools.md2pdf_async import AsyncMarkdownPDF, PDFOptions, get_shared_md2pdf
 from kdcube_ai_app.apps.chat.sdk.util import _defence
 from kdcube_ai_app.apps.chat.sdk.config import get_plain, _resolve_current_bundle_id
@@ -602,7 +603,7 @@ class RenderingTools:
             mermaid_cfg: Dict[str, Any] = {
                 "startOnLoad": False,
                 "theme": mermaid_theme or "default",
-                "securityLevel": "loose",
+                "securityLevel": "strict",
                 "logLevel": "debug",
             }
 
@@ -610,6 +611,9 @@ class RenderingTools:
             if user_cfg:
                 mermaid_cfg.update(user_cfg)
             mermaid_cfg["startOnLoad"] = False
+            # The diagram text comes from agents and users: a caller's config may change the
+            # look but never relax mermaid's sanitizing (labels, links, click bindings).
+            mermaid_cfg["securityLevel"] = "strict"
 
             theme_vars = _coerce_dict(mermaid_theme_variables)
             if mermaid_font_size_px and mermaid_font_size_px > 0:
@@ -745,9 +749,13 @@ class RenderingTools:
             html_path.write_text(html_content, encoding="utf-8")
 
             try:
-                context = await conv._browser.new_context(
+                # The page may load only files in the output directory and the SDK's CDN
+                # hosts (infra/rendering/request_policy.py).
+                context = await new_render_context(
+                    conv._browser,
+                    render_roots(base_dir, within=outdir),
                     viewport={"width": width or 1200, "height": height or 800},
-                    device_scale_factor=device_scale_factor or 2
+                    device_scale_factor=device_scale_factor or 2,
                 )
                 page = await context.new_page()
 
@@ -865,7 +873,9 @@ class RenderingTools:
                 <div id="svg-root">{svg_content}</div>
             </body>
             </html>"""
-                    png_context = await conv._browser.new_context(
+                    png_context = await new_render_context(
+                        conv._browser,
+                        (),
                         viewport={"width": width or 2400, "height": height or 1600},
                         device_scale_factor=device_scale_factor or 2,
                     )
@@ -1118,7 +1128,7 @@ class RenderingTools:
                 mermaid.initialize({{ 
                     startOnLoad: true, 
                     theme: 'default',
-                    securityLevel: 'loose',
+                    securityLevel: 'strict',
                     logLevel: 'debug'
                 }});
                 

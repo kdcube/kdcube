@@ -259,6 +259,28 @@ This is especially useful in ReAct flows, where the model can:
 3. call the rendering tool,
 4. return a downloadable artifact tied to the turn timeline.
 
+### What a rendered page may load
+
+The renderers load the content into a headless browser from a local page. That
+page, its frames included, may load only:
+
+- files inside the render's own output directory (a `base_dir` outside it is
+  ignored);
+- `data:` and `blob:` URLs;
+- `https` from the public CDNs the SDK's own templates use: `cdn.jsdelivr.net`,
+  `unpkg.com`, `cdn.tailwindcss.com`, `fonts.googleapis.com` and
+  `fonts.gstatic.com`.
+
+Every other request is blocked: other local files, other hosts, plain `http`,
+and private or loopback addresses. Service workers are blocked and WebSocket
+connections closed. So a remote image or stylesheet referenced by URL does not
+appear in the artifact: pull it into the turn's files first (`react.pull`) and
+reference the local copy. Mermaid diagrams render with `securityLevel: "strict"`,
+which a caller's `mermaid_config` cannot change.
+
+The policy is in `kdcube_ai_app/infra/rendering/request_policy.py`; use
+`new_render_context` for any new rendering browser context.
+
 ### Citations and rendering
 
 Rendering tools participate in provenance:
