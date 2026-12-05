@@ -3857,89 +3857,97 @@ def _format_bool(value: object) -> str:
 
 
 def print_bundle_status(console: Console, status: dict[str, object]) -> None:
-    console.print("[bold]Bundle Status[/bold]")
-    console.print(f"[dim]Bundle:[/dim] {status.get('bundle_id')}")
-    console.print(f"[dim]Declared in staged descriptor:[/dim] {_format_bool(status.get('declared'))}")
-    console.print(f"[dim]Descriptor:[/dim] {status.get('descriptor')}")
+    def out(*args, **kwargs) -> None:
+        # Never wrap: a verifier reads each label with its value on one line, and a long value (a 64-character
+        # signature, a path) wrapped onto the next line read as empty.
+        console.print(*args, soft_wrap=True, **kwargs)
+
+    out("[bold]Bundle Status[/bold]")
+    out(f"[dim]Bundle:[/dim] {status.get('bundle_id')}")
+    out(f"[dim]Declared in staged descriptor:[/dim] {_format_bool(status.get('declared'))}")
+    out(f"[dim]Descriptor:[/dim] {status.get('descriptor')}")
 
     source = status.get("source") if isinstance(status.get("source"), dict) else {}
-    console.print(f"[dim]Source mode:[/dim] {source.get('mode') if isinstance(source, dict) else 'unknown'}")
+    out(f"[dim]Source mode:[/dim] {source.get('mode') if isinstance(source, dict) else 'unknown'}")
     if status.get("runtime_path"):
-        console.print(f"[dim]Runtime path:[/dim] {status.get('runtime_path')}")
+        out(f"[dim]Runtime path:[/dim] {status.get('runtime_path')}")
     if status.get("host_path"):
-        console.print(f"[dim]Host path:[/dim] {status.get('host_path')}")
-        console.print(f"[dim]Host path exists:[/dim] {_format_bool(status.get('host_path_exists'))}")
+        out(f"[dim]Host path:[/dim] {status.get('host_path')}")
+        out(f"[dim]Host path exists:[/dim] {_format_bool(status.get('host_path_exists'))}")
     if isinstance(source, dict) and source.get("repo"):
-        console.print(f"[dim]Git repo:[/dim] {source.get('repo')}")
-        console.print(f"[dim]Git ref:[/dim] {source.get('ref') or 'unset'}")
+        out(f"[dim]Git repo:[/dim] {source.get('repo')}")
+        out(f"[dim]Git ref:[/dim] {source.get('ref') or 'unset'}")
         if source.get("subdir"):
-            console.print(f"[dim]Git subdir:[/dim] {source.get('subdir')}")
-    console.print(f"[dim]Secrets entry:[/dim] {_format_bool(status.get('secrets_declared'))}")
+            out(f"[dim]Git subdir:[/dim] {source.get('subdir')}")
+    out(f"[dim]Secrets entry:[/dim] {_format_bool(status.get('secrets_declared'))}")
 
     runtime = status.get("runtime") if isinstance(status.get("runtime"), dict) else None
     if runtime is None:
         return
-    console.print("\n[bold]Runtime[/bold]")
-    console.print(f"[dim]chat-proc running:[/dim] {_format_bool(runtime.get('chat_proc_running'))}")
+    out("\n[bold]Runtime[/bold]")
+    out(f"[dim]chat-proc running:[/dim] {_format_bool(runtime.get('chat_proc_running'))}")
     if runtime.get("reason"):
-        console.print(f"[yellow]Runtime check limited:[/yellow] {runtime.get('reason')}")
+        out(f"[yellow]Runtime check limited:[/yellow] {runtime.get('reason')}")
 
     live = status.get("live") if isinstance(status.get("live"), dict) else None
     if live is None:
         return
-    console.print("\n[bold]Loaded Bundle Source[/bold]")
+    out("\n[bold]Loaded Bundle Source[/bold]")
     if not live.get("available"):
-        console.print(f"[yellow]Live status unavailable:[/yellow] {live.get('reason') or 'unknown'}")
+        out(f"[yellow]Live status unavailable:[/yellow] {live.get('reason') or 'unknown'}")
         return
-    console.print(f"[dim]Declared in live registry:[/dim] {_format_bool(live.get('declared'))}")
-    console.print(f"[dim]Prepared in this proc:[/dim] {_format_bool(live.get('loaded'))}")
-    console.print(f"[dim]Path exists in proc:[/dim] {_format_bool(live.get('path_exists'))}")
+    out(f"[dim]Declared in live registry:[/dim] {_format_bool(live.get('declared'))}")
+    out(f"[dim]Prepared in this proc:[/dim] {_format_bool(live.get('loaded'))}")
+    out(f"[dim]Path exists in proc:[/dim] {_format_bool(live.get('path_exists'))}")
     if live.get("authority"):
-        console.print(f"[dim]Authority:[/dim] {live.get('authority')}")
+        out(f"[dim]Authority:[/dim] {live.get('authority')}")
     if live.get("last_error"):
         err = live.get("last_error")
         if isinstance(err, dict):
-            console.print(f"[red]Last error:[/red] {err.get('type')}: {err.get('message')}")
+            out(f"[red]Last error:[/red] {err.get('type')}: {err.get('message')}")
             if err.get("where"):
-                console.print(f"[dim]Where:[/dim] {err.get('where')}")
+                out(f"[dim]Where:[/dim] {err.get('where')}")
         else:
-            console.print(f"[red]Last error:[/red] {err}")
+            out(f"[red]Last error:[/red] {err}")
     process = live.get("process") if isinstance(live.get("process"), dict) else {}
-    console.print(
+    out(
         f"[dim]Process:[/dim] component={process.get('component') or 'unknown'} "
         f"instance_id={process.get('instance_id') or 'unknown'} pid={process.get('pid') or 'unknown'}"
     )
     loaded = process.get("loaded") if isinstance(process.get("loaded"), dict) else {}
     server_source = loaded.get("source") if isinstance(loaded.get("source"), dict) else {}
     for field, value in server_source.items():
-        console.print(f"[dim]chat-proc source.{field}:[/dim] {value}")
+        out(f"[dim]chat-proc source.{field}:[/dim] {value}")
     # What this proc process's request path and Data Bus consumers load for the app.
     consumers = live.get("consumers") if isinstance(live.get("consumers"), dict) else None
     if consumers is not None:
         if consumers.get("refused"):
-            console.print(f"[red]Request path and Data Bus (this proc):[/red] refused ({consumers.get('refused')})")
+            out(f"[red]Request path and Data Bus (this proc):[/red] refused ({consumers.get('refused')})")
         else:
-            console.print(f"[dim]Request path and Data Bus load (this proc):[/dim] {consumers.get('path') or 'unknown'}")
+            out(f"[dim]Request path and Data Bus load (this proc):[/dim] {consumers.get('path') or 'unknown'}")
         if consumers.get("prepared_commit"):
-            console.print(f"[dim]Prepared snapshot commit (this proc):[/dim] {consumers.get('prepared_commit')}")
+            out(f"[dim]Prepared snapshot commit (this proc):[/dim] {consumers.get('prepared_commit')}")
     widget = live.get("widget") if isinstance(live.get("widget"), dict) else None
     if widget is None:
-        console.print("[dim]Widget publication:[/dim] unavailable")
+        out(
+        "[dim]Widget publication:[/dim] none published "
+        "(a reload removes it until the app's UI deploy republishes it; check again shortly)"
+    )
     else:
-        console.print(f"[dim]Widget deployment signature:[/dim] {widget.get('deployment_signature') or 'unknown'}")
+        out(f"[dim]Widget deployment signature:[/dim] {widget.get('deployment_signature') or 'unknown'}")
         widget_source = widget.get("source") if isinstance(widget.get("source"), dict) else {}
         for field, value in widget_source.items():
-            console.print(f"[dim]widget source.{field}:[/dim] {value}")
+            out(f"[dim]widget source.{field}:[/dim] {value}")
 
     attestation = status.get("attestation") if isinstance(status.get("attestation"), dict) else None
     if attestation is not None:
         state = str(attestation.get("status") or "UNKNOWN")
         style = "red" if state == "MISMATCH" else ("yellow" if state == "UNKNOWN" else "green")
-        console.print(f"\n[bold]Source Attestation[/bold] [{style}]{state}[/{style}]")
+        out(f"\n[bold]Source Attestation[/bold] [{style}]{state}[/{style}]")
         for comparison in attestation.get("comparisons") or []:
             if not isinstance(comparison, dict):
                 continue
-            console.print(
+            out(
                 f"{comparison.get('status')}: "
                 f"{comparison.get('expected_scope')}.{comparison.get('expected_field')}="
                 f"{json.dumps(comparison.get('expected'), sort_keys=True)}; "
