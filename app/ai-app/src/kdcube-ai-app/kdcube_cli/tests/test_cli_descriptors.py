@@ -41,6 +41,7 @@ from kdcube_cli.cli import (
     _repo_path_from_install_meta,
     _bundle_apply_command,
     _resolve_cli_repo_path,
+    _normalize_bundle_descriptor_paths_for_runtime,
     _resolve_bundle_local_path_for_runtime,
     _resolve_subcommand_repo,
     _resolve_subcommand_workdir,
@@ -568,6 +569,84 @@ def test_resolve_bundle_local_path_rejects_stale_managed_host_cache_path(tmp_pat
     stale_path = managed_root / "demo.bundle__old__missing"
     with pytest.raises(SystemExit, match="does not exist on the host"):
         _resolve_bundle_local_path_for_runtime(str(stale_path), workdir)
+
+
+def _managed_runtime(tmp_path: Path) -> tuple[Path, Path]:
+    workdir = tmp_path / "runtime"
+    managed_root = workdir / "data" / "managed-bundles"
+    managed_root.mkdir(parents=True)
+    config_dir = workdir / "config"
+    config_dir.mkdir(parents=True)
+    (config_dir / "assembly.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "paths": {
+                    "host_bundles_path": str(tmp_path / "src"),
+                    "host_managed_bundles_path": str(managed_root),
+                },
+                "platform": {
+                    "services": {"proc": {"bundles": {"bundles_root": "/bundles", "managed_bundles_root": "/managed-bundles"}}}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    return workdir, managed_root
+
+
+def _shared_example_copy(managed_root: Path, app_dir: str, source_hash: str, stamp: str, epoch: float) -> str:
+    name = f"{app_dir}__latest__{source_hash}__{stamp}"
+    copy_dir = managed_root / name
+    copy_dir.mkdir()
+    (copy_dir / "entrypoint.py").write_text("", encoding="utf-8")
+    (copy_dir / ".kdcube-managed-bundle.json").write_text(
+        json.dumps({"kind": "shared_example_bundle", "bundle_name": app_dir, "created_at_epoch": epoch}),
+        encoding="utf-8",
+    )
+    return name
+
+
+def test_descriptor_naming_a_pruned_example_copy_is_renewed_to_the_live_copy(tmp_path: Path):
+    """The platform renews an SDK example app's managed copy when the example's source
+    changes and removes the older copy; the runtime always serves the current one. A
+    descriptor that still names the removed copy must not block `bundle config apply`:
+    it is rewritten to the newest live copy of the same example."""
+    workdir, managed_root = _managed_runtime(tmp_path)
+    _shared_example_copy(managed_root, "kdcube-services@1-0", "aaaaaaaaaaaa", "20260920212246849", 1.0)
+    newest = _shared_example_copy(managed_root, "kdcube-services@1-0", "bbbbbbbbbbbb", "20261106085809942", 2.0)
+    _shared_example_copy(managed_root, "kdcube-services@1-0-other", "cccccccccccc", "20261201000000000", 9.0)
+    pruned = "/managed-bundles/kdcube-services@1-0__latest__76cf6b357ad7__20260817101040243"
+    data = {"bundles": {"items": [{"id": "kdcube-services@1-0", "path": pruned, "module": "entrypoint"}]}}
+
+    translations = _normalize_bundle_descriptor_paths_for_runtime(data, workdir)
+
+    assert data["bundles"]["items"][0]["path"] == f"/managed-bundles/{newest}"
+    assert translations == [
+        {
+            "bundle_id": "kdcube-services@1-0",
+            "source_path": pruned,
+            "runtime_path": f"/managed-bundles/{newest}",
+            "mode": "shared-example-renewed",
+        }
+    ]
+
+
+def test_descriptor_naming_a_missing_managed_path_that_is_no_example_copy_is_still_refused(tmp_path: Path):
+    workdir, managed_root = _managed_runtime(tmp_path)
+    # A sibling directory without shared-example metadata does not make the path renewable.
+    (managed_root / "demo.bundle__latest__abc__20260101000000000").mkdir()
+    data = {"bundles": {"items": [{"id": "demo.bundle", "path": "/managed-bundles/demo.bundle__latest__old__20250101000000000"}]}}
+
+    with pytest.raises(SystemExit, match="does not exist on the host"):
+        _normalize_bundle_descriptor_paths_for_runtime(data, workdir)
+
+
+def test_descriptor_naming_a_pruned_example_copy_with_no_live_copy_is_still_refused(tmp_path: Path):
+    workdir, _managed_root = _managed_runtime(tmp_path)
+    data = {"bundles": {"items": [{"id": "workspace@1", "path": "/managed-bundles/workspace@1__latest__dead__20250101000000000"}]}}
+
+    with pytest.raises(SystemExit, match="does not exist on the host"):
+        _normalize_bundle_descriptor_paths_for_runtime(data, workdir)
 
 
 def test_resolve_bundle_local_path_rejects_missing_container_visible_path(tmp_path: Path):

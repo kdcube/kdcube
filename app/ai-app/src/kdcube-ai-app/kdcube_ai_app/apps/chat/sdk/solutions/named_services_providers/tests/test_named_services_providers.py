@@ -731,7 +731,7 @@ def _canvas_spec(bundle_id: str) -> NamedServiceProviderSpec:
 
 @pytest.mark.asyncio
 async def test_a_renamed_apps_record_never_shadows_the_live_provider(monkeypatch):
-    """W160: the record of an app renamed to "workspace" tied with the live record and won by key order."""
+    """The surfaced case: the record of an app renamed to "workspace" tied with the live record and won by key order."""
     redis = FakeDiscoveryRedis()
     discovery = RedisNamedServiceDiscovery(redis, tenant="tenant-a", project="project-a")
     await discovery.register_provider(_canvas_spec("versatile@2026-03-31-13-36"), bundle_id="versatile@2026-03-31-13-36")
@@ -3355,7 +3355,7 @@ async def test_per_user_entry_denies_make_operations_and_actions_uncallable():
 
 @pytest.mark.asyncio
 async def test_a_switched_off_service_is_refused_with_the_users_own_fix():
-    """W161: Capabilities > Services > a service switched off for the
+    """Capabilities > Services > a service switched off for the
     conversation. Every operation on it, reads included, is refused before
     dispatch, and the refusal carries the user fix the chat's Open Capabilities
     banner keys on (actor user, the services section, the service's row)."""
@@ -3428,7 +3428,7 @@ async def test_a_switched_off_service_is_refused_with_the_users_own_fix():
 
 @pytest.mark.asyncio
 async def test_the_tools_loaded_by_file_path_see_the_turns_deny():
-    """W161, the surfaced case: the tool subsystem loads this module from its
+    """The surfaced case: the tool subsystem loads this module from its
     file path (``load_dynamic_module_for_path``). With relative imports that
     copy loaded its own ``client_tools`` whose deny ContextVars nothing sets, so
     a switched-off service still dispatched. The copy must read the deny that

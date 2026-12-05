@@ -301,7 +301,7 @@ class RedisNamedServiceDiscovery:
         Records never expire (the TTL defaults to 0), and an app prunes only its own
         withdrawn providers when it registers again. An app that is renamed or removed
         never registers again under its old id, so its records stayed forever and,
-        tying with the live provider of the same spec, could win the tie (W160).
+        tying with the live provider of the same spec, could win the tie.
         """
         installed = installed if installed is not None else await self._installed_bundle_ids()
         if not installed:

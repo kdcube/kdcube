@@ -2190,6 +2190,63 @@ def _config_apply_dry_run(
         op_console.print(change["diff"].rstrip() or "[dim](structural change)[/dim]")
 
 
+_SHARED_EXAMPLE_METADATA_FILE = ".kdcube-managed-bundle.json"
+_SHARED_EXAMPLE_KIND = "shared_example_bundle"
+
+
+def _shared_example_copy_metadata(path: Path) -> dict | None:
+    try:
+        data = json.loads((path / _SHARED_EXAMPLE_METADATA_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("kind") != _SHARED_EXAMPLE_KIND:
+        return None
+    return data
+
+
+def _renewed_shared_example_copy(raw_path: str, workdir: Path) -> str | None:
+    """The live copy of an SDK example app whose descriptor path names a pruned copy.
+
+    The platform shares each SDK example app into a managed copy named
+    ``<app dir>__<platform ref>__<source hash>__<timestamp>``, makes a new copy when
+    the example's source changes, and removes the older ones. The runtime always
+    serves the current copy for an example id, whatever the descriptor says, so a
+    descriptor that names a removed copy is stale, not wrong. Returns the newest
+    existing copy of the same example (by its own metadata), or None when the path
+    is not a missing shared-example copy or no live copy of that example exists.
+    """
+    managed_host_root, managed_container_root = _managed_bundle_runtime_roots(workdir)
+    if managed_host_root is None or not _is_container_visible_path(raw_path, managed_container_root):
+        return None
+    normalized = posixpath.normpath(raw_path.replace("\\", "/"))
+    relative = posixpath.relpath(normalized, posixpath.normpath(managed_container_root))
+    if relative.startswith("..") or "/" in relative or "__" not in relative:
+        return None
+    if (managed_host_root / relative).exists():
+        return None
+    app_dir = relative.split("__", 1)[0]
+    newest: tuple[float, Path] | None = None
+    try:
+        siblings = list(managed_host_root.iterdir())
+    except OSError:
+        return None
+    for candidate in siblings:
+        if not candidate.is_dir() or not candidate.name.startswith(f"{app_dir}__"):
+            continue
+        metadata = _shared_example_copy_metadata(candidate)
+        if metadata is None or metadata.get("bundle_name") != app_dir:
+            continue
+        if not (candidate / "entrypoint.py").exists():
+            continue
+        created = metadata.get("created_at_epoch")
+        created_epoch = float(created) if isinstance(created, (int, float)) else candidate.stat().st_mtime
+        if newest is None or created_epoch > newest[0]:
+            newest = (created_epoch, candidate)
+    if newest is None:
+        return None
+    return posixpath.join(managed_container_root, newest[1].name)
+
+
 def _normalize_bundle_descriptor_paths_for_runtime(data: object, workdir: Path) -> list[dict[str, str]]:
     translations: list[dict[str, str]] = []
     if not isinstance(data, dict):
@@ -2202,6 +2259,18 @@ def _normalize_bundle_descriptor_paths_for_runtime(data: object, workdir: Path) 
             continue
         raw_path = str(item.get("path") or "").strip()
         if not raw_path:
+            continue
+        renewed = _renewed_shared_example_copy(raw_path, workdir)
+        if renewed is not None:
+            item["path"] = renewed
+            translations.append(
+                {
+                    "bundle_id": str(item.get("id") or ""),
+                    "source_path": raw_path,
+                    "runtime_path": renewed,
+                    "mode": "shared-example-renewed",
+                }
+            )
             continue
         runtime_path, mode = _resolve_bundle_local_path_for_runtime(raw_path, workdir)
         if runtime_path != raw_path:

@@ -23,7 +23,7 @@ from kdcube_ai_app.apps.chat.sdk.solutions.widgets.named_service_search import N
 # Absolute imports only (SDK rule): the tool subsystem loads this module from its
 # file path as a dynamic copy, and a relative import would then load a second copy
 # of each sibling with its own module state, such as the per-turn deny ContextVars
-# that BaseWorkflow sets on the canonical client_tools (W161).
+# that BaseWorkflow sets on the canonical client_tools.
 from kdcube_ai_app.apps.chat.sdk.solutions.named_services_providers.client_tools import (
     denied_named_service_entries,
     denied_named_service_namespaces,

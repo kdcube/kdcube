@@ -22,7 +22,7 @@ from kdcube_ai_app.apps.chat.sdk.solutions.canvas.tools_core import DEFAULT_CANV
 from kdcube_ai_app.apps.chat.sdk.solutions.canvas.tools_core import read_canvas_for_agent
 from kdcube_ai_app.apps.chat.sdk.solutions.react.events import default_tool_event_policies
 
-# Absolute imports: the event subsystem loads this module from its file path (W161).
+# Absolute imports: the event subsystem loads this module from its file path.
 from kdcube_ai_app.apps.chat.sdk.solutions.canvas.storage import CanvasStore
 from kdcube_ai_app.apps.chat.sdk.solutions.canvas.events.policies import (  # noqa: F401 - imported so event discovery sees canvas read policies
     canvas_announce_policy,
