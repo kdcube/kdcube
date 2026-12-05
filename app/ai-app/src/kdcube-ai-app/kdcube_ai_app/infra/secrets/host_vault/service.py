@@ -98,7 +98,11 @@ class HostVaultService:
             if error.code is ErrorCode.INTERNAL:
                 LOGGER.warning("[host-vault] internal failure request=%s detail=%s", request_id, error.detail)
             response = VaultResponse.failure(error, request_id=request_id)
-        self._record(identity, request, request_id, response, moment)
+        if not (response.ok and request is not None and request.operation is Operation.HEALTH):
+            # A successful health check is not audited: a container health probe every few seconds made 99.8 % of a
+            # host's audit log, burying the secret operations. A denied or failed health, and every secret
+            # operation, still append one record.
+            self._record(identity, request, request_id, response, moment)
         return response
 
     # ── checks ────────────────────────────────────────────────────────────

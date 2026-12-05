@@ -437,6 +437,21 @@ def test_audit_records_carry_identity_and_digest_never_secrets(rig: Rig):
     assert denied.code == "forbidden" and denied.application == "connection-hub@1-0"
 
 
+def test_a_successful_health_is_not_audited_but_a_refused_one_and_every_secret_operation_are(rig: Rig):
+    """The broker's /health, probed by the container health check every 5 s, reached the vault's HEALTH; auditing
+    each one made 99.8 % of the audit log. Only a successful health goes unrecorded."""
+    for _ in range(3):
+        assert rig.call(rig.request(Operation.HEALTH)).ok
+    assert rig.audit.events == []
+    assert rig.call(rig.request(Operation.HEALTH), cert=None).code is ErrorCode.UNAUTHENTICATED
+    stale = rig.call(rig.request(Operation.HEALTH), now=time.time() + 3600)
+    assert stale.code is ErrorCode.REPLAY_REJECTED
+    assert [(e.operation, e.code) for e in rig.audit.events] == [("", "unauthenticated"), ("health", "replay_rejected")]
+    rig.call(rig.request(Operation.SET, value=CANARY))
+    rig.call(rig.request(Operation.GET))
+    assert [e.operation for e in rig.audit.events[2:]] == ["secret.set", "secret.get"]
+
+
 # 10. adversarial exception text is sanitized ─────────────────────────────
 
 
