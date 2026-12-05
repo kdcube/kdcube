@@ -665,6 +665,13 @@ trust.json       TrustRegistry (atomically replaced on every change)
 audit.log        append-only JSON lines
 ```
 
+`audit.log` holds one line per vault operation, allowed or denied, except a
+successful `health`: a container health check probes the broker every few
+seconds, and recording each probe once made 99.8 % of a host's audit log. A
+denied or failed health is still recorded. The vault opens the file for each
+line and keeps no descriptor, so the host rotates it by renaming it: the next
+line creates a new `audit.log` with mode 0600, with no restart.
+
 ### Provision and enroll
 
 This phase is source-operated. The host service package/installer and
@@ -1059,7 +1066,7 @@ fake certificates and the labeled in-memory root-key provider and covers:
 - restart durability of values and deletions
 - tampered ciphertext, metadata, and root-key version failing closed,
   including rotation refusing to rewrite a record that fails normal decode
-- audit fields without secret bytes
+- audit fields without secret bytes, and no record for a successful health
 - backend exceptions with canaries sanitized
 - a stateless broker that acknowledges only committed writes
 - root-key rotation with rewrap, and identity file modes
