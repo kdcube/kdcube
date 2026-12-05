@@ -1675,7 +1675,10 @@ kdcube secrets backend host-vault renew \
 ```
 
 Then restart the runtime (`kdcube stop`, `kdcube start`) so `kdcube-secrets`
-mounts the new client certificate. What the command does and the manual
+mounts the new client certificate. The old client certificate keeps its own
+expiry until the new one is installed, then stays accepted for 24 hours (the
+command prints the time), so restart within that window. A failed renewal never
+shortens it. What the command does and the manual
 equivalent are in the
 [host-vault README](../secrets/host-vault-README.md#renew-the-certificates).
 

@@ -646,7 +646,7 @@ back as `None`, the same shape the existing
 app/ai-app/deployment/docker/all_in_one_kdcube/secrets/host_vault/
   vault_server.py    host service entrypoint (KDCUBE_HOST_VAULT_HOME, _BIND, _PORT)
   hostvaultctl.py    operator tool: init, enroll, rotate-identity, revoke, list,
-                     rotate-root-key, renew-server, renew-identity,
+                     rotate-root-key, renew-server, renew-identity, retire-identity,
                      deployment-keygen, deployment-install,
                      deployment-renew-keygen, deployment-renew-install
   broker_server.py   kdcube-secrets broker with the existing HTTP shape
@@ -1083,16 +1083,29 @@ What it does, in order:
    the existing CA for exactly the names (SAN) of the current one. The old pair
    moves to `tls/replaced-<UTC time>/`; nothing is deleted. It refuses when the
    CA key or the current certificate is missing.
-2. **Client identity**, without a moment in which the deployment has none:
-   `deployment-renew-keygen` writes a new key and CSR to
-   `<identity_dir>/renew-staging/`; `renew-identity` issues it on the host
-   side, rotating an active identity (the old certificate stays accepted for
-   24 hours) or reissuing a lapsed one for the same deployment id and
-   namespaces; `deployment-renew-install` checks that the certificate belongs
-   to the staged key and was signed by the vault CA, keeps the current files in
-   `<identity_dir>/replaced-<UTC time>/`, and renames the new ones into place.
-   A failure at any step leaves the current identity in place. A revoked or
-   unknown identity is refused: enroll again.
+2. **Client identity**, in two phases, without a moment in which the
+   deployment lacks a valid identity:
+   - `deployment-renew-keygen` writes a new key and CSR to
+     `<identity_dir>/renew-staging/`.
+   - `renew-identity` issues and records the new certificate on the host side.
+     The current certificate is left as it is: it keeps its own expiry, and
+     both are accepted. A lapsed identity is reissued for the same deployment
+     id and namespaces. A revoked or unknown identity is refused: enroll again.
+   - `deployment-renew-install` checks that the certificate belongs to the
+     staged key and was signed by the vault CA, keeps the current files in
+     `<identity_dir>/replaced-<UTC time>/`, and renames the new ones into place.
+   - Only after that install, `retire-identity` shortens the old certificate's
+     acceptance to now + 24 hours (`ROTATION_OVERLAP_SECONDS`, 86400 seconds;
+     the `renew` command has no option for it, `hostvaultctl.py
+     retire-identity --overlap SECONDS` sets another value by hand). A lapsed
+     identity has nothing to retire.
+
+   If the install fails, the current files and the current certificate's
+   expiry in the vault are unchanged, and the certificate issued for the
+   attempt is revoked (or, if that fails too, the command prints the exact
+   `revoke` command). If only the final `retire-identity` fails, the new
+   identity is in place and the old certificate stays accepted until its own
+   expiry, which is safe; the command prints the exact command to finish.
 3. **Vault restart**: the vault loads its server certificate when it starts, so
    the command restarts the `local_service` vault. It stops only the PID in
    `<home>/service.pid`, and only while that PID runs `vault_server.py`; a vault
@@ -1102,8 +1115,9 @@ What remains for the operator, printed as the next step: restart the runtime
 with `kdcube stop` and `kdcube start`. Compose mounts each identity file into
 `kdcube-secrets` by path, and renewal replaces the files, so a running broker
 keeps the old certificate until its container is recreated. After a rotation
-the old certificate stays accepted for 24 hours, so a running deployment keeps
-working until that restart.
+the old certificate stays accepted for 24 hours from the moment the new one was
+installed (the command prints the exact time), so a running deployment keeps
+working until that restart; restart within that window.
 
 **The warning.** `kdcube start`, `kdcube refresh`, and `kdcube init` read both
 certificates' expiry before Compose runs. Within 30 days of expiry they print a
@@ -1127,6 +1141,7 @@ prints a JSON summary without key material):
 "$HOST_VAULT_PYTHON" "$HOST_VAULT_TOOLS/hostvaultctl.py" \
   deployment-renew-keygen --dir "$IDENTITY_DIR"
 # Vault host: transfer the CSR and the current (public) client certificate.
+# Prints the new "fingerprint" and the old one as "supersedes".
 "$HOST_VAULT_PYTHON" "$HOST_VAULT_TOOLS/hostvaultctl.py" renew-identity \
   --cert /trusted-transfer/host-vault-client.crt \
   --csr /trusted-transfer/host-vault-client.csr \
@@ -1135,6 +1150,10 @@ prints a JSON summary without key material):
 "$HOST_VAULT_PYTHON" "$HOST_VAULT_TOOLS/hostvaultctl.py" \
   deployment-renew-install --dir "$IDENTITY_DIR" \
   --cert /trusted-transfer/renewed.crt --ca /trusted-transfer/ca.crt
+# Vault host, only after the install succeeded ("rotated" renewals only):
+"$HOST_VAULT_PYTHON" "$HOST_VAULT_TOOLS/hostvaultctl.py" retire-identity \
+  --fingerprint <supersedes> --overlap 86400
+# If the install failed instead: revoke --fingerprint <fingerprint>.
 # Then restart the vault service and the KDCube runtime.
 ```
 
@@ -1178,9 +1197,14 @@ encrypted disk store without changing a configured vault or provider.
 vault home: the renewed server certificate keeps its names and the old pair is
 kept, renewal refuses without the CA, a rotated and a lapsed client identity
 are renewed and chain to the CA, and a refused issue, a foreign certificate, or
-a failure half-way through the swap leaves the current identity in place. The
-CLI side (`kdcube_cli/tests/test_host_vault_renew.py`) covers the expiry check,
-the start warning, exact-PID vault stop, and the one-command renewal end to end.
+a failure half-way through the swap leaves the current identity in place, its
+expiry in the vault included; `renew-identity` never shortens the current
+certificate, and `retire-identity` shortens it to the overlap and never extends
+it. The CLI side (`kdcube_cli/tests/test_host_vault_renew.py`) covers the
+expiry check, the start warning, exact-PID vault stop, and the one-command
+renewal end to end: the old certificate is shortened only after the install, a
+failed install keeps its expiry and revokes the unused certificate, and a
+failed final step is reported with the old certificate still valid.
 
 Run from the repository root with the platform venv interpreter:
 

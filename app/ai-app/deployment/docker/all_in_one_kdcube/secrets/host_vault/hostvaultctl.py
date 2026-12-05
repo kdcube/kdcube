@@ -23,11 +23,17 @@ Host side (runs as the vault user against KDCUBE_HOST_VAULT_HOME):
       new server certificate from the existing CA for exactly the names of the
       current tls/server.crt; the old pair is kept in tls/replaced-<UTC time>/.
       The vault reads its certificate when it starts: restart it afterwards.
-  renew-identity --cert FILE --csr FILE --out FILE [--days N] [--overlap SECONDS]
-      renews the deployment whose current certificate is --cert: an active
-      identity is rotated (the old certificate stays valid for --overlap), a
-      lapsed one is reissued for the same deployment id and namespaces. A
-      revoked or unknown identity is refused.
+  renew-identity --cert FILE --csr FILE --out FILE [--days N]
+      phase one of a client renewal for the deployment whose current
+      certificate is --cert: records the new identity and leaves the current
+      one untouched (it keeps its own expiry). A lapsed identity is reissued
+      for the same deployment id and namespaces. A revoked or unknown identity
+      is refused.
+  retire-identity --fingerprint FP [--overlap SECONDS]
+      phase two, only after the deployment installed the new identity: the
+      superseded certificate stays accepted for at most --overlap more
+      seconds (default 86400, 24 hours). If an install fails, revoke the
+      unused new identity instead.
 
 Deployment side (runs INSIDE the deployment boundary, never on an operator
 laptop):
@@ -275,13 +281,17 @@ def cmd_renew_identity(args: argparse.Namespace) -> int:
     try:
         cert_pem, record, mode = registry.renew(
             current_fingerprint=fingerprint_of(current_pem), csr_pem=Path(args.csr).read_bytes(),
-            days=args.days, overlap_seconds=args.overlap,
+            days=args.days,
         )
     except VaultError as exc:
         print(f"refusing: {exc}", file=sys.stderr)
         return 2
-    Path(args.out).write_bytes(cert_pem)
-    previous = next((r for r in registry.records() if r.fingerprint == record.supersedes), None)
+    try:
+        Path(args.out).write_bytes(cert_pem)
+    except OSError:
+        # Never leave an issued certificate active that nobody holds.
+        registry.revoke(record.fingerprint)
+        raise
     print(json.dumps({
         "renewed": "identity",
         "mode": mode,
@@ -289,10 +299,22 @@ def cmd_renew_identity(args: argparse.Namespace) -> int:
         "fingerprint": record.fingerprint,
         "supersedes": record.supersedes,
         "old_not_after": _iso(certificate_not_after(current_pem)),
-        "old_accepted_until": (
-            _iso(dt.datetime.fromtimestamp(previous.not_after, tz=dt.timezone.utc)) if previous else ""
-        ),
         "new_not_after": _iso(certificate_not_after(cert_pem)),
+    }))
+    return 0
+
+
+def cmd_retire_identity(args: argparse.Namespace) -> int:
+    registry = TrustRegistry(_home(args) / "trust.json")
+    try:
+        record = registry.retire(args.fingerprint, overlap_seconds=args.overlap)
+    except VaultError as exc:
+        print(f"refusing: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps({
+        "retired": record.fingerprint,
+        "status": record.status,
+        "accepted_until": _iso(dt.datetime.fromtimestamp(record.not_after, tz=dt.timezone.utc)),
     }))
     return 0
 
@@ -398,8 +420,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--csr", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--days", type=int, default=DEFAULT_CERT_DAYS)
-    p.add_argument("--overlap", type=int, default=ROTATION_OVERLAP_SECONDS)
     p.set_defaults(func=cmd_renew_identity)
+
+    p = sub.add_parser("retire-identity")
+    p.add_argument("--fingerprint", required=True, help="the superseded certificate's fingerprint")
+    p.add_argument("--overlap", type=int, default=ROTATION_OVERLAP_SECONDS,
+                   help="seconds it stays accepted (default %(default)s)")
+    p.set_defaults(func=cmd_retire_identity)
 
     p = sub.add_parser("deployment-keygen")
     p.add_argument("--dir", required=True)

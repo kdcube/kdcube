@@ -93,7 +93,7 @@ def _renew_client(ctl, capsys, home: Path, identity_dir: Path, *, days: int = 90
         "--cert", str(identity_dir / "host-vault-client.crt"),
         "--csr", str(staging / "host-vault-client.csr"),
         "--out", str(staging / "host-vault-client.crt"),
-        "--days", str(days), "--overlap", "600",
+        "--days", str(days),
     )
     if code:
         return code, issued, err
@@ -101,7 +101,17 @@ def _renew_client(ctl, capsys, home: Path, identity_dir: Path, *, days: int = 90
         ctl, capsys, "--home", str(home), "deployment-renew-install", "--dir", str(identity_dir),
         "--cert", str(staging / "host-vault-client.crt"), "--ca", str(home / "tls" / "ca.crt"),
     )
-    return code, {**issued, **installed}, err
+    if code or issued.get("mode") != "rotated":
+        return code, {**issued, **installed}, err
+    code, retired, err = _run(
+        ctl, capsys, "--home", str(home), "retire-identity",
+        "--fingerprint", issued["supersedes"], "--overlap", "600",
+    )
+    return code, {**issued, **installed, **retired}, err
+
+
+def _record(home: Path, fingerprint: str):
+    return {r.fingerprint: r for r in identity.TrustRegistry(home / "trust.json").records()}[fingerprint]
 
 
 # ── server certificate ────────────────────────────────────────────────────
@@ -282,10 +292,15 @@ def test_a_failure_while_swapping_puts_the_current_identity_back(ctl, capsys, va
 
     monkeypatch.setattr(ctl.os, "replace", failing_replace)
 
+    enrolled_fp = identity.fingerprint_of(before["host-vault-client.crt"])
+    accepted_until = _record(home, enrolled_fp).not_after
+
     with pytest.raises(OSError, match="simulated failure"):
         _renew_client(ctl, capsys, home, identity_dir)
 
     assert {name: (identity_dir / name).read_bytes() for name in before} == before
+    # The vault still accepts the current certificate for as long as before.
+    assert _record(home, enrolled_fp).not_after == accepted_until
 
 
 def test_renew_keygen_needs_a_current_identity(ctl, capsys, tmp_path):
@@ -293,3 +308,63 @@ def test_renew_keygen_needs_a_current_identity(ctl, capsys, tmp_path):
 
     assert code == 2
     assert "no current identity" in err
+
+
+# ── two phases: record, install, then retire ──────────────────────────────
+
+
+def test_renew_identity_leaves_the_current_identity_untouched(ctl, capsys, vault):
+    home, identity_dir, enrolled = vault
+    before = _record(home, enrolled["fingerprint"]).not_after
+    assert _run(ctl, capsys, "--home", str(home), "deployment-renew-keygen", "--dir", str(identity_dir))[0] == 0
+    staging = identity_dir / "renew-staging"
+
+    code, issued, _ = _run(
+        ctl, capsys, "--home", str(home), "renew-identity",
+        "--cert", str(identity_dir / "host-vault-client.crt"),
+        "--csr", str(staging / "host-vault-client.csr"), "--out", str(staging / "host-vault-client.crt"),
+    )
+
+    assert code == 0 and issued["mode"] == "rotated"
+    current = _record(home, enrolled["fingerprint"])
+    assert current.not_after == before and current.status == "active"
+    assert _record(home, issued["fingerprint"]).status == "active"
+    registry = identity.TrustRegistry(home / "trust.json")
+    current_pem = (identity_dir / "host-vault-client.crt").read_bytes()
+    assert registry.identify(current_pem).fingerprint == enrolled["fingerprint"]
+
+
+def test_retire_shortens_to_the_overlap_and_never_extends(ctl, capsys, vault):
+    home, _, enrolled = vault
+    own_expiry = _record(home, enrolled["fingerprint"]).not_after
+
+    code, summary, _ = _run(ctl, capsys, "--home", str(home), "retire-identity",
+                            "--fingerprint", enrolled["fingerprint"], "--overlap", "600")
+    assert code == 0 and summary["retired"] == enrolled["fingerprint"]
+    shortened = _record(home, enrolled["fingerprint"]).not_after
+    assert time.time() + 590 < shortened <= time.time() + 600
+
+    # A longer overlap never extends past what is already recorded.
+    assert _run(ctl, capsys, "--home", str(home), "retire-identity",
+                "--fingerprint", enrolled["fingerprint"], "--overlap", str(400 * 86400))[0] == 0
+    assert _record(home, enrolled["fingerprint"]).not_after == shortened < own_expiry
+
+
+def test_retire_refuses_an_unknown_identity(ctl, capsys, vault):
+    home, _, _ = vault
+    code, _, err = _run(ctl, capsys, "--home", str(home), "retire-identity", "--fingerprint", "0" * 64)
+    assert code == 2
+    assert "no such identity" in err
+
+
+def test_a_lapsed_identity_has_nothing_to_retire(ctl, capsys, vault):
+    home, identity_dir, enrolled = vault
+    trust = json.loads((home / "trust.json").read_text())
+    for row in trust["records"]:
+        row["not_after"] = time.time() - 60
+    (home / "trust.json").write_text(json.dumps(trust))
+
+    code, summary, _ = _renew_client(ctl, capsys, home, identity_dir)
+
+    assert code == 0 and summary["mode"] == "reissued" and "retired" not in summary
+    assert _record(home, enrolled["fingerprint"]).not_after < time.time()

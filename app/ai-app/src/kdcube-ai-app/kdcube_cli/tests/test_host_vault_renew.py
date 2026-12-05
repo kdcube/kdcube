@@ -27,6 +27,7 @@ from kdcube_cli.host_vault import (
     host_vault_certificate_status,
 )
 from kdcube_cli.host_vault_renew import (
+    ROTATION_OVERLAP_SECONDS,
     HostVaultRenewError,
     renew_host_vault_certificates,
 )
@@ -279,6 +280,12 @@ def _snapshot(*directories: Path) -> dict[str, bytes]:
     }
 
 
+def _record(home: Path, fingerprint: str):
+    from kdcube_ai_app.infra.secrets.host_vault.identity import TrustRegistry
+
+    return {r.fingerprint: r for r in TrustRegistry(home / "trust.json").records()}[fingerprint]
+
+
 def _ctl_runner(calls: list[list[str]]):
     def run(command, env):
         calls.append(command)
@@ -314,8 +321,19 @@ def test_renew_replaces_both_certificates_and_restarts_the_vault(tmp_path, vault
     assembly = _assembly(tmp_path)
     old_server = (home / "tls" / "server.crt").read_bytes()
     old_client = (identity_dir / "host-vault-client.crt").read_bytes()
+    old_fp = identity.fingerprint_of(old_client)
+    own_expiry = _record(home, old_fp).not_after
     calls: list[list[str]] = []
     restarts = []
+    seen_before_retire = []
+    run = _ctl_runner(calls)
+
+    def runner(command, env):
+        if command[4] == "retire-identity":
+            # The old certificate is shortened only after the install, never before.
+            assert (identity_dir / "host-vault-client.crt").read_bytes() != old_client
+            seen_before_retire.append(_record(home, old_fp).not_after)
+        return run(command, env)
 
     def restart(config, assembly_arg, *, ai_app_root, platform):
         restarts.append(ai_app_root)
@@ -323,12 +341,16 @@ def test_renew_replaces_both_certificates_and_restarts_the_vault(tmp_path, vault
 
     result = renew_host_vault_certificates(
         config_from_assembly(assembly), assembly, workdir=tmp_path / "workdir", ai_app_root=AI_APP_ROOT,
-        days=90, dry_run=False, runner=_ctl_runner(calls), restart=restart,
+        days=90, dry_run=False, runner=runner, restart=restart,
     )
 
     assert [command[4] for command in calls] == [
         "renew-server", "deployment-renew-keygen", "renew-identity", "deployment-renew-install",
+        "retire-identity",
     ]
+    assert seen_before_retire == [own_expiry]
+    retired_until = _record(home, old_fp).not_after
+    assert time.time() + ROTATION_OVERLAP_SECONDS - 60 < retired_until <= time.time() + ROTATION_OVERLAP_SECONDS
     new_server = (home / "tls" / "server.crt").read_bytes()
     new_client = (identity_dir / "host-vault-client.crt").read_bytes()
     assert new_server != old_server and new_client != old_client
@@ -343,7 +365,107 @@ def test_renew_replaces_both_certificates_and_restarts_the_vault(tmp_path, vault
     assert payload["client"]["mode"] == "rotated"
     assert payload["vault"]["state"] == "restarted"
     assert any("kdcube stop" in step and "kdcube start" in step for step in payload["next_steps"])
+    assert payload["client"]["old_accepted_until"]
+    assert any("24 hours after the new one was installed" in step for step in payload["next_steps"])
+    assert payload["retire_error"] == ""
     assert "PRIVATE KEY" not in json.dumps(payload)
+
+
+def test_the_cli_overlap_mirrors_the_vault_default():
+    identity = pytest.importorskip("kdcube_ai_app.infra.secrets.host_vault.identity")
+    assert ROTATION_OVERLAP_SECONDS == identity.ROTATION_OVERLAP_SECONDS == 24 * 3600
+
+
+def _failing(run, step: str, message: str = "refusing: simulated failure"):
+    def runner(command, env):
+        if command[4] == step:
+            return subprocess.CompletedProcess(command, 2, stdout="", stderr=message + "\n")
+        return run(command, env)
+
+    return runner
+
+
+def _renew(tmp_path, runner):
+    assembly = _assembly(tmp_path)
+    return renew_host_vault_certificates(
+        config_from_assembly(assembly), assembly, workdir=tmp_path / "workdir", ai_app_root=AI_APP_ROOT,
+        days=90, dry_run=False, runner=runner,
+        restart=lambda *_a, **_k: HostVaultRestartResult(state="restarted", pid=3),
+    )
+
+
+def test_an_install_failure_keeps_the_current_expiry_and_revokes_the_unused_certificate(tmp_path, vault):
+    home, identity_dir, identity = vault
+    pytest.importorskip("kdcube_ai_app.infra.secrets.host_vault.protocol")
+    old_fp = identity.fingerprint_of((identity_dir / "host-vault-client.crt").read_bytes())
+    own_expiry = _record(home, old_fp).not_after
+    calls: list[list[str]] = []
+
+    with pytest.raises(HostVaultRenewError) as caught:
+        _renew(tmp_path, _failing(_ctl_runner(calls), "deployment-renew-install"))
+
+    # The vault accepts the current certificate exactly as long as before.
+    current = _record(home, old_fp)
+    assert current.not_after == own_expiry and current.status == "active"
+    result = caught.value.result
+    orphan = _record(home, result.orphan_fingerprint)
+    assert orphan.supersedes == old_fp and orphan.status == "revoked"
+    assert result.orphan_revoked is True
+    assert "retire-identity" not in [command[4] for command in calls]
+    message = str(caught.value)
+    assert "expiry in the vault are unchanged" in message and "has been revoked" in message
+    assert "24" not in message and "until" not in message
+    assert any("renew --yes" in step and "keeps its own expiry" in step for step in result.next_steps)
+    assert not any("kdcube stop" in step for step in result.next_steps)
+
+
+def test_an_unrevocable_unused_certificate_is_named_with_the_command(tmp_path, vault):
+    home, identity_dir, identity = vault
+    pytest.importorskip("kdcube_ai_app.infra.secrets.host_vault.protocol")
+    runner = _failing(_failing(_ctl_runner([]), "deployment-renew-install"), "revoke", "refusing: store busy")
+
+    with pytest.raises(HostVaultRenewError, match="could not be revoked") as caught:
+        _renew(tmp_path, runner)
+
+    result = caught.value.result
+    assert result.orphan_revoked is False
+    assert _record(home, result.orphan_fingerprint).status == "active"
+    assert any(f"revoke --fingerprint {result.orphan_fingerprint}" in step for step in result.next_steps)
+
+
+def test_a_retire_failure_is_reported_and_the_old_certificate_stays_valid(tmp_path, vault):
+    home, identity_dir, identity = vault
+    pytest.importorskip("kdcube_ai_app.infra.secrets.host_vault.protocol")
+    old_fp = identity.fingerprint_of((identity_dir / "host-vault-client.crt").read_bytes())
+    own_expiry = _record(home, old_fp).not_after
+
+    result = _renew(tmp_path, _failing(_ctl_runner([]), "retire-identity"))
+
+    assert result.client is not None and result.retire_error
+    assert _record(home, old_fp).not_after == own_expiry  # safe: its own expiry
+    assert any(
+        f"retire-identity --fingerprint {old_fp} --overlap {ROTATION_OVERLAP_SECONDS}" in step
+        and "stays accepted until its own expiry" in step
+        for step in result.next_steps
+    )
+
+
+def test_a_lapsed_identity_is_reissued_without_a_retire_step(tmp_path, vault):
+    home, identity_dir, identity = vault
+    pytest.importorskip("kdcube_ai_app.infra.secrets.host_vault.protocol")
+    trust = json.loads((home / "trust.json").read_text())
+    for row in trust["records"]:
+        row["not_after"] = time.time() - 60
+    (home / "trust.json").write_text(json.dumps(trust))
+    calls: list[list[str]] = []
+
+    result = _renew(tmp_path, _ctl_runner(calls))
+
+    assert result.client["mode"] == "reissued"
+    assert "retire-identity" not in [command[4] for command in calls]
+    new_pem = (identity_dir / "host-vault-client.crt").read_bytes()
+    assert identity.TrustRegistry(home / "trust.json").identify(new_pem).deployment_id == "demo-deployment"
+    assert not any("stays accepted" in step for step in result.next_steps)
 
 
 def test_a_client_failure_keeps_the_current_identity_and_still_restarts(tmp_path, vault):

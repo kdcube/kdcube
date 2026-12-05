@@ -5,11 +5,16 @@
 
 1. ``hostvaultctl renew-server``: a new server certificate from the vault's
    existing CA, for exactly the names of the current one;
-2. the client identity, without ever leaving the deployment without one:
+2. the client identity, in two phases, without ever leaving the deployment
+   without a valid one:
    ``deployment-renew-keygen`` (a new key and CSR in a staging folder),
-   ``renew-identity`` (the host side issues it: an active identity is rotated
-   with a short overlap, a lapsed one is reissued for the same deployment and
-   namespaces), ``deployment-renew-install`` (checked, then renamed into place);
+   ``renew-identity`` (the host side records the new identity; the current one
+   keeps its own expiry; a lapsed identity is reissued for the same deployment
+   and namespaces), ``deployment-renew-install`` (checked, then renamed into
+   place), and only then ``retire-identity``, which shortens the superseded
+   certificate to now + the overlap (``ROTATION_OVERLAP_SECONDS``, 24 hours).
+   If the install fails, the new record is revoked instead and the current
+   identity, its expiry included, is exactly as before;
 3. a restart of the vault's ``local_service``, so it loads the new server
    certificate.
 
@@ -53,6 +58,10 @@ HOSTVAULTCTL_RELATIVE = Path(
 )
 RENEW_STAGING = "renew-staging"
 CTL_TIMEOUT_SECONDS = 120.0
+# How long the superseded client certificate stays accepted once the new one is
+# installed. Mirrors the SDK's identity.ROTATION_OVERLAP_SECONDS (the CLI does
+# not import the SDK).
+ROTATION_OVERLAP_SECONDS = 24 * 3600
 
 Runner = Callable[[list[str], Mapping[str, str]], "subprocess.CompletedProcess[str]"]
 Restart = Callable[..., HostVaultRestartResult]
@@ -77,6 +86,13 @@ class HostVaultRenewResult:
     server: dict[str, object] | None = None
     client: dict[str, object] | None = None
     client_error: str = ""
+    # A certificate issued during a failed client renewal and never installed.
+    orphan_fingerprint: str = ""
+    orphan_revoked: bool | None = None
+    orphan_error: str = ""
+    # The final phase (shortening the superseded certificate) failed: safe.
+    retire_error: str = ""
+    ctl_command: str = ""
     vault: dict[str, object] | None = None
     next_steps: list[str] = field(default_factory=list)
 
@@ -99,6 +115,9 @@ class HostVaultRenewResult:
             "server": self.server,
             "client": self.client,
             "client_error": self.client_error,
+            "orphan_fingerprint": self.orphan_fingerprint,
+            "orphan_revoked": self.orphan_revoked,
+            "retire_error": self.retire_error,
             "vault": self.vault,
             "next_steps": list(self.next_steps),
         }
@@ -208,7 +227,11 @@ def renew_host_vault_certificates(
     )
     result.planned = [
         f"renew the server certificate in {home / 'tls'} from the vault's CA, for the same names, valid {days} days",
-        f"renew the client identity in {identity_dir} (new key and certificate, valid {days} days)",
+        (
+            f"renew the client identity in {identity_dir} (new key and certificate, valid {days} days); "
+            "the old certificate keeps its own expiry until the new one is installed, then stays "
+            f"accepted for {ROTATION_OVERLAP_SECONDS // 3600} hours"
+        ),
         (
             "restart the vault's local service so it loads the new server certificate"
             if managed
@@ -238,10 +261,13 @@ def renew_host_vault_certificates(
     # 1. Server certificate. Nothing else runs if this fails.
     result.server = ctl_step(["renew-server", "--days", str(days)])
 
-    # 2. Client identity. The current files stay in place until the new ones
-    #    are issued and checked; a failure here leaves the current identity.
+    # 2. Client identity, two-phase. The current files AND the current trust
+    #    record stay as they are until the new identity is installed; only then
+    #    is the superseded certificate shortened to the overlap.
+    result.ctl_command = f'"{python}" "{ctl}" --home "{home}"'
     staging = identity_dir / RENEW_STAGING
     staged_cert = staging / IDENTITY_FILENAMES[0]
+    issued: dict[str, object] = {}
     try:
         ctl_step(["deployment-renew-keygen", "--dir", str(identity_dir)])
         issued = ctl_step([
@@ -260,6 +286,31 @@ def renew_host_vault_certificates(
         result.client = {**issued, "replaced": installed.get("replaced", "")}
     except HostVaultRenewError as exc:
         result.client_error = str(exc)
+        orphan = str(issued.get("fingerprint") or "")
+        if issued and not orphan:
+            # Issued, but the summary named no fingerprint: it cannot be revoked by name.
+            result.orphan_revoked = False
+        elif orphan:
+            # Issued but never installed: nobody holds that certificate. Revoke it.
+            result.orphan_fingerprint = orphan
+            try:
+                ctl_step(["revoke", "--fingerprint", orphan])
+                result.orphan_revoked = True
+            except HostVaultRenewError as revoke_exc:
+                result.orphan_revoked = False
+                result.orphan_error = str(revoke_exc)
+
+    if result.client is not None and result.client.get("mode") == "rotated":
+        superseded = str(result.client.get("supersedes") or "")
+        try:
+            retired = ctl_step([
+                "retire-identity",
+                "--fingerprint", superseded,
+                "--overlap", str(ROTATION_OVERLAP_SECONDS),
+            ])
+            result.client["old_accepted_until"] = retired.get("accepted_until", "")
+        except HostVaultRenewError as exc:
+            result.retire_error = str(exc)
 
     # 3. The vault loads its server certificate at start: restart it.
     if managed:
@@ -274,9 +325,18 @@ def renew_host_vault_certificates(
     result.after = host_vault_certificate_status(config, vault_home=home, now=now)
     result.next_steps = _next_steps(result, workdir=workdir)
     if result.client_error:
+        if result.orphan_revoked is False:
+            orphan_note = (
+                " The certificate issued for it could not be revoked; it is unused, see the next steps."
+            )
+        elif result.orphan_revoked:
+            orphan_note = " The certificate issued for it was never installed and has been revoked."
+        else:
+            orphan_note = ""
         raise HostVaultRenewError(
             "The server certificate was renewed, but the client identity was not "
-            f"({result.client_error}). The current client identity is unchanged.",
+            f"({result.client_error}). The current client certificate, key and their "
+            f"expiry in the vault are unchanged.{orphan_note}",
             result=result,
         )
     return result
@@ -284,6 +344,34 @@ def renew_host_vault_certificates(
 
 def _next_steps(result: HostVaultRenewResult, *, workdir: Path) -> list[str]:
     steps: list[str] = []
+    if result.client_error:
+        if result.orphan_revoked is False and result.orphan_fingerprint:
+            steps.append(
+                "Revoke the unused certificate issued during this run: "
+                f"`{result.ctl_command} revoke --fingerprint {result.orphan_fingerprint}`"
+                + (f" ({result.orphan_error})." if result.orphan_error else ".")
+            )
+        elif result.orphan_revoked is False:
+            steps.append(
+                "A certificate was issued but not installed and could not be identified for "
+                f"revocation: list the identities with `{result.ctl_command} list` and revoke the "
+                "newest record of this deployment with `revoke --fingerprint <fingerprint>`."
+            )
+        steps.append(
+            "Fix the cause above, then renew the client identity again with "
+            "`kdcube secrets backend host-vault renew --yes` (the server certificate is "
+            "renewed again too, harmlessly). The current client certificate keeps its own "
+            "expiry until then."
+        )
+    if result.retire_error:
+        superseded = str((result.client or {}).get("supersedes") or "")
+        steps.append(
+            "The new client identity is installed, but shortening the old certificate's "
+            f"acceptance failed ({result.retire_error}). That is safe: the old certificate "
+            "stays accepted until its own expiry. To finish, run "
+            f"`{result.ctl_command} retire-identity --fingerprint {superseded} "
+            f"--overlap {ROTATION_OVERLAP_SECONDS}`."
+        )
     vault_state = str((result.vault or {}).get("state") or "")
     if vault_state == "not-local":
         steps.append(
@@ -305,7 +393,13 @@ def _next_steps(result: HostVaultRenewResult, *, workdir: Path) -> list[str]:
         if result.client.get("mode") == "rotated" and result.client.get("old_accepted_until"):
             step += (
                 f" The old client certificate stays accepted until "
-                f"{result.client['old_accepted_until']}; restart before then."
+                f"{result.client['old_accepted_until']} ({ROTATION_OVERLAP_SECONDS // 3600} hours "
+                "after the new one was installed); restart before then."
+            )
+        elif result.client.get("mode") == "rotated":
+            step += (
+                " The old client certificate stays accepted until its own expiry "
+                f"({result.client.get('old_not_after', '')}); restart before then."
             )
         steps.append(step)
     return steps

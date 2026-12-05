@@ -476,20 +476,25 @@ class TrustRegistry:
             self._save()
             return cert_pem, record
 
-    def renew(self, *, current_fingerprint: str, csr_pem: bytes, days: int = DEFAULT_CERT_DAYS,
-              overlap_seconds: int = ROTATION_OVERLAP_SECONDS) -> tuple[bytes, TrustRecord, str]:
+    def renew(self, *, current_fingerprint: str, csr_pem: bytes,
+              days: int = DEFAULT_CERT_DAYS) -> tuple[bytes, TrustRecord, str]:
         """Renew a deployment identity from the host side (the operator tool
         holds the issuing CA, so it is the provisioning channel, as for
-        ``enroll``).
+        ``enroll``). Phase one of two: the new identity is recorded and the
+        current one is left exactly as it is.
 
-        An active identity is rotated (``rotate``: the old certificate stays
-        valid for ``overlap_seconds``). An identity whose certificate already
-        lapsed is reissued for the same deployment id and namespace ACL, since
-        the deployment can no longer prove itself. A revoked or unknown
-        identity is refused: that needs a fresh enrollment.
+        For an active identity both records are then active; the current one
+        keeps its own expiry until the deployment has installed the new files,
+        and only then does ``retire`` shorten it to a bounded overlap. A failed
+        install therefore never shortens the identity the deployment still uses
+        (the caller revokes the unused new record). An identity whose
+        certificate already lapsed is reissued for the same deployment id and
+        namespace ACL, since the deployment can no longer prove itself; there
+        is nothing to retire. A revoked or unknown identity is refused: that
+        needs a fresh enrollment.
 
-        Returns the certificate, the new record, and ``"rotated"`` or
-        ``"reissued"``."""
+        Returns the certificate, the new record, and ``"rotated"`` (an active
+        identity) or ``"reissued"`` (a lapsed one)."""
         self._reload_if_changed()
         with self._lock:
             current = self._records.get(current_fingerprint)
@@ -497,12 +502,7 @@ class TrustRegistry:
                 raise VaultError(ErrorCode.UNAUTHENTICATED, "renewal requires an enrolled identity; enroll again.")
             if current.status != "active":
                 raise VaultError(ErrorCode.UNAUTHENTICATED, "a revoked identity is not renewed; enroll again.")
-            if current.not_after >= time.time():
-                cert_pem, record = self.rotate(
-                    current_fingerprint=current_fingerprint, csr_pem=csr_pem, days=days,
-                    overlap_seconds=overlap_seconds,
-                )
-                return cert_pem, record, "rotated"
+            mode = "rotated" if current.not_after >= time.time() else "reissued"
             cert_pem = self._issuer().issue(csr_pem, deployment_id=current.deployment_id, days=days)
             record = TrustRecord(
                 deployment_id=current.deployment_id,
@@ -513,7 +513,23 @@ class TrustRegistry:
             )
             self._records[record.fingerprint] = record
             self._save()
-            return cert_pem, record, "reissued"
+            return cert_pem, record, mode
+
+    def retire(self, fingerprint: str, *, overlap_seconds: int = ROTATION_OVERLAP_SECONDS) -> TrustRecord:
+        """Phase two of a renewal, after the deployment installed the new
+        identity: the superseded certificate stays accepted for at most
+        ``overlap_seconds`` more (never longer than its own expiry). An
+        unknown identity is refused; a revoked one stays revoked."""
+        if overlap_seconds < 0:
+            raise VaultError(ErrorCode.INVALID_REQUEST, "overlap must not be negative.")
+        self._reload_if_changed()
+        with self._lock:
+            record = self._records.get(fingerprint)
+            if record is None:
+                raise VaultError(ErrorCode.NOT_FOUND, "no such identity.")
+            record.not_after = min(record.not_after, time.time() + overlap_seconds)
+            self._save()
+            return record
 
     def revoke(self, fingerprint: str) -> None:
         self._reload_if_changed()
