@@ -3930,8 +3930,10 @@ def print_bundle_status(console: Console, status: dict[str, object]) -> None:
     widget = live.get("widget") if isinstance(live.get("widget"), dict) else None
     if widget is None:
         out(
-        "[dim]Widget publication:[/dim] none published "
-        "(a reload removes it until the app's UI deploy republishes it; check again shortly)"
+            "[dim]Widget publication:[/dim] none published "
+            "(a reload removes it until the app's UI deploy republishes it; check again shortly; "
+            "if it stays missing, check the app's UI deploy log)"
+        )
     )
     else:
         out(f"[dim]Widget deployment signature:[/dim] {widget.get('deployment_signature') or 'unknown'}")

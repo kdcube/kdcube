@@ -33,4 +33,4 @@ def test_the_signature_stays_on_its_label_line_at_a_narrow_width():
 def test_no_published_widget_says_so_without_reading_as_a_failure():
     lines = _render(_status(None), width=200)
     line = next(item for item in lines if item.startswith("Widget publication:"))
-    assert "none published" in line and "reload" in line
+    assert "none published" in line and "reload" in line and "UI deploy log" in line
