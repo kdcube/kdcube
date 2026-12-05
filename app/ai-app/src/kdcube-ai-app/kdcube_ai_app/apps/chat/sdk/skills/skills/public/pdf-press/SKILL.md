@@ -127,8 +127,11 @@ Enterprise segment contributed 72% of net new ARR...
 Use HTML mode for full layout control.
 
 You provide a complete HTML document (or fragment — it will be wrapped). The
-renderer executes JavaScript, so Chart.js, D3, etc. work. You must handle all
-CSS including `@page`, typography, spacing, and break rules.
+renderer executes JavaScript, but the page has no network: a script, stylesheet,
+font or image referenced by URL (a CDN, Google Fonts, a remote picture) does not
+load. Draw charts as inline SVG or with inline `<script>`, use system font
+stacks, and reference images by their path in the turn's files. You must handle
+all CSS including `@page`, typography, spacing, and break rules.
 
 See the rest of this skill for comprehensive HTML authoring guidance.
 
@@ -451,7 +454,6 @@ Uses brand color tokens and embedded SVG diagrams. Based on KDCube palette.
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap">
 <style>
 @page {
   size: A4;

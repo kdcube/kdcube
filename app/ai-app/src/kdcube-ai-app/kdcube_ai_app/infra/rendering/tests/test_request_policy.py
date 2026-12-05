@@ -21,11 +21,15 @@ from urllib.parse import urlsplit
 import pytest
 
 from kdcube_ai_app.infra.rendering.request_policy import (
+    MATHJAX_URL,
     MAX_REDIRECT_HOPS,
-    RENDER_CDN_HOSTS,
+    MERMAID_URL,
+    VENDOR_DIR,
+    VENDOR_ORIGIN,
     is_render_request_allowed,
     new_render_context,
     render_roots,
+    vendor_asset_path,
 )
 
 
@@ -82,14 +86,14 @@ def test_no_directory_means_no_files(tmp_path):
     assert not is_render_request_allowed(target.as_uri(), [])
 
 
-def test_only_https_to_the_listed_cdn_hosts_is_allowed():
-    for host in RENDER_CDN_HOSTS:
-        assert is_render_request_allowed(f"https://{host}/npm/mermaid@10/dist/mermaid.min.js", [])
+def test_no_network_url_is_allowed():
     for url in (
-        "http://cdn.jsdelivr.net/npm/mermaid",          # plain http
-        "https://cdn.jsdelivr.net:8443/npm/mermaid",    # another port
-        "https://example.com/script.js",                # an unlisted host
-        "https://cdn.jsdelivr.net.example.com/x.js",    # a listed name as a prefix
+        "https://cdn.jsdelivr.net/npm/mermaid@11.3.0/dist/mermaid.min.js",  # the former CDN allowlist
+        "https://unpkg.com/react@18/umd/react.production.min.js",
+        "https://cdn.tailwindcss.com",
+        "https://fonts.googleapis.com/css2?family=Inter",
+        "https://fonts.gstatic.com/s/inter/v1/x.woff2",
+        "https://example.com/script.js",
         "http://127.0.0.1:8080/",                       # loopback
         "http://localhost/",
         "https://169.254.169.254/latest/meta-data/",    # link-local
@@ -97,8 +101,36 @@ def test_only_https_to_the_listed_cdn_hosts_is_allowed():
         "ws://127.0.0.1:9222/devtools",                 # other schemes
         "ftp://example.com/x",
         "chrome://settings",
+        f"{VENDOR_ORIGIN}/mermaid/11.3.0/mermaid.min.js",  # bundled assets are served, never allowed out
     ):
         assert not is_render_request_allowed(url, []), url
+
+
+def test_bundled_assets_map_to_files_inside_the_vendor_folder():
+    assert vendor_asset_path(MERMAID_URL) == (VENDOR_DIR / "mermaid/11.3.0/mermaid.min.js").resolve()
+    assert vendor_asset_path(MATHJAX_URL) == (VENDOR_DIR / "mathjax/3.2.2/es5/tex-chtml.js").resolve()
+    font = f"{VENDOR_ORIGIN}/mathjax/3.2.2/es5/output/chtml/fonts/woff-v2/MathJax_Zero.woff"
+    assert vendor_asset_path(font) is not None
+    assert vendor_asset_path(MERMAID_URL + "?v=1#x") == vendor_asset_path(MERMAID_URL)
+    for url in (
+        f"{VENDOR_ORIGIN}/mermaid/11.3.0/missing.js",           # not bundled
+        f"{VENDOR_ORIGIN}/../request_policy.py",                # climbs out
+        f"{VENDOR_ORIGIN}/mermaid/11.3.0/%2e%2e/%2e%2e/../request_policy.py",
+        f"{VENDOR_ORIGIN}/mermaid",                             # a directory
+        f"{VENDOR_ORIGIN}.example.com/mermaid/11.3.0/mermaid.min.js",  # a look-alike origin
+        "https://cdn.jsdelivr.net/npm/mermaid@11.3.0/dist/mermaid.min.js",
+    ):
+        assert vendor_asset_path(url) is None, url
+
+
+def test_bundled_libraries_ship_with_their_licenses():
+    for folder in ("mermaid/11.3.0", "mathjax/3.2.2"):
+        assert (VENDOR_DIR / folder / "LICENSE").is_file(), folder
+    assert "MIT" in (VENDOR_DIR / "mermaid/11.3.0/LICENSE").read_text()
+    assert "Apache License" in (VENDOR_DIR / "mathjax/3.2.2/LICENSE").read_text()
+    assert len(list((VENDOR_DIR / "mathjax/3.2.2/es5/output/chtml/fonts/woff-v2").glob("*.woff"))) == 23
+    assert len(list((VENDOR_DIR / "mathjax/3.2.2/es5/input/tex/extensions").glob("*.js"))) == 35
+
 
 
 def test_render_roots_never_widen_past_the_output_directory(tmp_path):
@@ -252,6 +284,107 @@ def _probe_page(root: Path, outside: Path, server: str) -> Path:
 <script>fetch("{server}/fetch").catch(() => {{}});</script>
 </body></html>""")
     return page
+
+
+@pytest.mark.asyncio
+async def test_a_rendered_page_draws_mermaid_from_the_bundled_library(browser, tmp_path):
+    root = tmp_path / "out"
+    root.mkdir()
+    page_path = root / "m.html"
+    page_path.write_text(f'''<!doctype html><html><body><div id="out"></div>
+<script src="{MERMAID_URL}"></script>
+<script>
+  window.__done = (async () => {{
+    mermaid.initialize({{startOnLoad: false, securityLevel: "strict"}});
+    const r = await mermaid.render("d1", "flowchart LR\\n  A --> B");
+    document.getElementById("out").innerHTML = r.svg;
+    return "ok";
+  }})().catch(e => "error: " + e);
+</script></body></html>''')
+    failed = []
+    context = await new_render_context(browser, render_roots(root))
+    try:
+        page = await context.new_page()
+        page.on("requestfailed", lambda request: failed.append(request.url))
+        await page.goto(page_path.as_uri(), wait_until="load")
+        result = await page.evaluate("window.__done")
+        nodes = await page.evaluate("document.querySelectorAll('#out svg .node').length")
+    finally:
+        await context.close()
+
+    assert result == "ok"
+    assert nodes == 2
+    assert failed == []
+
+
+@pytest.mark.asyncio
+async def test_a_rendered_page_typesets_math_with_the_bundled_mathjax_and_its_fonts(browser, tmp_path):
+    root = tmp_path / "out"
+    root.mkdir()
+    page_path = root / "math.html"
+    page_path.write_text(f'''<!doctype html><html><body><p id="m">\\(x^2 + \\sqrt{{y}}\\)</p>
+<script src="{MATHJAX_URL}"></script></body></html>''')
+    failed, fonts = [], []
+    context = await new_render_context(browser, render_roots(root))
+    try:
+        page = await context.new_page()
+        page.on("requestfailed", lambda request: failed.append(request.url))
+        page.on("requestfinished", lambda request: fonts.append(request.url) if request.url.endswith(".woff") else None)
+        await page.goto(page_path.as_uri(), wait_until="load")
+        await page.wait_for_function("window.MathJax && MathJax.startup && MathJax.startup.promise", timeout=20000)
+        await page.evaluate("MathJax.startup.promise")
+        await page.evaluate("document.fonts.ready.then(() => true)")
+        containers = await page.evaluate("document.querySelectorAll('mjx-container').length")
+        # A cross-origin web font is used only when its response allows the page's origin.
+        loaded_faces = await page.evaluate(
+            "[...document.fonts].filter(f => f.family.includes('MJX') && f.status === 'loaded').length"
+        )
+    finally:
+        await context.close()
+
+    assert containers == 1
+    assert failed == []
+    assert fonts and all(url.startswith(VENDOR_ORIGIN + "/mathjax/3.2.2/") for url in fonts)
+    assert loaded_faces > 0
+
+
+@pytest.mark.asyncio
+async def test_tex_extensions_that_mathjax_loads_on_demand_are_bundled(browser, tmp_path):
+    # These macros make MathJax fetch an extension from input/tex/extensions/ when first used;
+    # if one is missing, startup fails and no formula on the page is typeset.
+    formulas = [
+        r"x^2 + \sqrt{y}",
+        r"\boldsymbol{v}",
+        r"\cancel{y}",
+        r"\ce{H2O}",
+        r"\color{red}{z}",
+        r"\bbox[yellow]{w}",
+        r"\require{physics} \dv{f}{x}",
+    ]
+    root = tmp_path / "out"
+    root.mkdir()
+    body = "".join(f"<p>\\({f}\\)</p>" for f in formulas)
+    (root / "ext.html").write_text(f'<!doctype html><html><body>{body}<script src="{MATHJAX_URL}"></script></body></html>')
+    failed, extensions = [], []
+    context = await new_render_context(browser, render_roots(root))
+    try:
+        page = await context.new_page()
+        page.on("requestfailed", lambda request: failed.append(request.url))
+        page.on("requestfinished", lambda request: extensions.append(request.url.rsplit("/", 1)[-1])
+                if "/input/tex/extensions/" in request.url else None)
+        await page.goto((root / "ext.html").as_uri(), wait_until="load")
+        await page.wait_for_function("window.MathJax && MathJax.startup && MathJax.startup.promise", timeout=20000)
+        outcome = await page.evaluate("MathJax.startup.promise.then(() => 'ok', e => 'error: ' + e)")
+        containers = await page.evaluate("document.querySelectorAll('mjx-container').length")
+        errors = await page.evaluate("document.querySelectorAll('mjx-merror').length")
+    finally:
+        await context.close()
+
+    assert outcome == "ok"
+    assert failed == []
+    assert containers == len(formulas)
+    assert errors == 0
+    assert {"boldsymbol.js", "cancel.js", "mhchem.js", "color.js", "bbox.js", "physics.js"} <= set(extensions)
 
 
 @pytest.mark.asyncio
@@ -528,8 +661,8 @@ async def test_write_png_mermaid_svg_context_reads_no_files(browser, render_dirs
         path="m.png", content="flowchart LR\n  A --> B", format="mermaid", width=800, height=600,
         fit="viewport", full_page=False,   # the path that screenshots the serialized SVG
     )
-    if not result.get("ok") or len(calls) < 2:
-        pytest.skip("mermaid could not load from its CDN on this host, so the SVG step did not run")
+    assert result.get("ok") is True, result   # Mermaid is bundled, so this runs without network
+    assert len(calls) == 2
     # The page context reads the output directory; the serialized-SVG context reads no files at all.
     _, outdir = render_dirs
     assert calls[0] == (outdir.resolve(),)
@@ -537,7 +670,7 @@ async def test_write_png_mermaid_svg_context_reads_no_files(browser, render_dirs
 
 
 def test_the_svg_context_is_given_no_directories():
-    # Always-on counterpart of the test above, for hosts without CDN access.
+    # Structural counterpart of the test above.
     source = (Path(__file__).resolve().parents[3] / "apps/chat/sdk/tools/rendering_tools.py").read_text()
     call = source.index("png_context = await new_render_context(")
     assert source[call:call + 200].split("\n")[1:3] == ["                        conv._browser,", "                        (),"]
