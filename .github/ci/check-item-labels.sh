@@ -7,7 +7,8 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-pattern='\bW[0-9]{2,4}\b'
+# Word boundaries spelled out: macOS git's extended regex has no \b.
+pattern='(^|[^A-Za-z0-9_])W[0-9]{2,4}([^A-Za-z0-9_]|$)'
 name_pattern='(^|[/_])[wW][0-9]{2,4}([_.]|$)'
 
 status=0

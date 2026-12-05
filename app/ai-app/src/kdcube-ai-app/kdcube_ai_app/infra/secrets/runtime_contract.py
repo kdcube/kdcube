@@ -16,8 +16,9 @@ SCHEMA = "kdcube.runtime_secret_contract.v1"
 POLICY_SCHEMA = "kdcube.runtime_secret_scopes.v1"
 _NAMESPACE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
-# It must work regardless of the backend (a regression of the folder layout made it depend on it): the
-# platform's own runtime-record purposes, enrolled when a deployment declares no secrets.runtime.namespaces.
+# The platform's own runtime-record purposes, enrolled when a deployment declares no
+# secrets.runtime.namespaces, so runtime records work whatever the secrets backend (an earlier folder
+# layout made them depend on it).
 # An explicit list, an empty one included, is the operator's choice and wins. "users" is reserved for
 # per-user secret folders and is never a purpose here.
 DEFAULT_RUNTIME_NAMESPACES = ("login-attempts", "card-credentials", "oauth-refresh-tokens")
