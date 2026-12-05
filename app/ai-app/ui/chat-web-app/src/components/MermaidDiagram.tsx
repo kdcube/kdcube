@@ -2,9 +2,12 @@ import mermaid from 'mermaid';
 import {useEffect, useRef, useState} from 'react';
 import {Loader2} from "lucide-react";
 
+// Diagrams come from agent and user text, and the SVG is inserted as HTML below.
+// 'strict' makes mermaid sanitize labels and drop javascript: links and click
+// bindings; 'loose' keeps them, so it must not be used here.
 mermaid.initialize({
     startOnLoad: false,
-    securityLevel: 'loose',  // safer; change to 'loose' if you need HTML labels
+    securityLevel: 'strict',
     theme: "default",
     fontFamily: 'Inter, ui-sans-serif, system-ui',
 });
