@@ -690,7 +690,7 @@ def _classify_app(app_id: str, status: Mapping[str, object]) -> dict[str, object
         entry["reason"] = str(live.get("reason") or "the live status probe was unavailable")[-300:]
     elif live.get("status") == "ok" and live.get("loaded") is False:
         # chat-proc answers for the process that served the call, and apps load lazily per process: no live
-        # source to compare yet. Reported, not a failure (W45 D5 as refined by the coordinator, 2026-12-01).
+        # source to compare yet. Reported, not a failure.
         pid = (live.get("process") or {}).get("pid") if isinstance(live.get("process"), Mapping) else None
         entry["attestation"] = NOT_LOADED
         entry["reason"] = (f"not loaded in the chat-proc process that answered (pid {pid}); apps load lazily, "
@@ -709,7 +709,7 @@ def _apps_attestation(runner: Runner, workdir: Path, app_ids: Sequence[str]) -> 
 
 def apps_attestation(runner: Runner, workdir: Path, app_ids: Sequence[str], *,
                      sleep: Callable[[float], None] = time.sleep) -> list[dict[str, object]]:
-    """Every app's attestation from ONE live request (W48 trial 6: one request per app tripped chat-proc's
+    """Every app's attestation from ONE live request (one request per app tripped chat-proc's
     anonymous burst limit, 10 per 60 s).
 
     Only a failed **batched** probe is retried, once, after a short wait, and only for the apps it left
@@ -766,8 +766,8 @@ def build_receipt(record: inst.InstanceRecord, *, info: Mapping[str, object], ap
 
 def receipt_exit_code(receipt: Mapping[str, object]) -> int:
     """Nonzero when not ready, on any MISMATCH, or on UNKNOWN for the platform, a component or a loaded app.
-    An app NOT_LOADED in the answering chat-proc process is reported, not a failure (W45 decision D5, refined by
-    the coordinator on 2026-12-01). PROBE_UNAVAILABLE (still, after one retry) fails: nothing was checked."""
+    An app NOT_LOADED in the answering chat-proc process is reported, not a failure.
+    PROBE_UNAVAILABLE (still, after one retry) fails: nothing was checked."""
     running = dict(receipt.get("running") or {})
     statuses = [running.get("attestation")]
     statuses += [item.get("attestation") for item in running.get("components") or []]

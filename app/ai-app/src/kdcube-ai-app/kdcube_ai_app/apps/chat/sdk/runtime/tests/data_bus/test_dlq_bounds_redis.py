@@ -1,4 +1,4 @@
-"""W888: a Data Bus DLQ entry is bounded in size and age, on a real disposable Redis.
+"""A Data Bus DLQ entry is bounded in size and age, on a real disposable Redis.
 
 The operator's policy decision (2026-10-16, option c): each entry keeps its envelope and at most 16 KB of the
 failed body, with the body's size and SHA-256, and entries older than seven days are removed; the 10,000-entry
@@ -144,7 +144,7 @@ async def test_entries_older_than_seven_days_go_and_newer_stay(redis):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("node_entries", [100, 1])
 async def test_with_default_stream_nodes_an_old_entry_beside_a_fresh_one_still_goes(redis, node_entries):
-    """Redis's default node holds 100 entries: an approximate trim would keep this whole small stream (W888 review)."""
+    """Redis's default node holds 100 entries: an approximate trim would keep this whole small stream (found in review)."""
     await redis.config_set("stream-node-max-entries", node_entries)
     stream = _stream(redis)
     seconds, micros = await redis.time()

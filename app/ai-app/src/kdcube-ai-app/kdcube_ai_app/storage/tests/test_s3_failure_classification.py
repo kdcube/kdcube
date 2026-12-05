@@ -1,4 +1,4 @@
-"""W109: an S3 failure keeps its kind, so an outage is never read as a deleted object.
+"""An S3 failure keeps its kind, so an outage is never read as a deleted object.
 
 Only a missing key is FileNotFoundError. A missing bucket, a refused credential,
 a throttle, a timeout and a dropped connection raise StorageUnavailableError,
@@ -88,7 +88,7 @@ async def _drain(iterator):
 
 
 def _all_seven(backend):
-    """Every site W109 names: read, size and modified time (sync and async), and the streaming read."""
+    """Every failure site: read, size and modified time (sync and async), and the streaming read."""
     return [
         ("read_bytes", lambda: backend.read_bytes("a/b.json")),
         ("get_size", lambda: backend.get_size("a/b.json")),

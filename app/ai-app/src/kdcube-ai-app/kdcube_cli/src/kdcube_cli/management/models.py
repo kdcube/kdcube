@@ -41,7 +41,7 @@ _ERROR_CODE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,127}$")
 _HEX_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _CHOICES = frozenset({"allow_once", "allow_always"})
 # A request-bound permit (application reload), or a Card grant (Once/Always) for a resource or operation the
-# Card does not hold yet (secret operations, W929). Both open the same Connection Hub consent page.
+# Card does not hold yet (secret operations). Both open the same Connection Hub consent page.
 CONSENT_RECOVERY_REASONS = frozenset({"delegated_request_permit_required", "delegated_grant_required"})
 _SECRET_SCOPES = frozenset({"platform", "bundle", "user"})
 _SECRET_KEY_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.@-]{0,511}$")
@@ -600,7 +600,7 @@ class ManagementRequest:
         rows: list[Mapping[str, Any]],
         invocation_id: str | None = None,
     ) -> ManagementRequest:
-        """W890: one bounded batch of exported user props; KDCube inserts, never overwrites, and returns
+        """One bounded batch of exported user props; KDCube inserts, never overwrites, and returns
         counts only."""
         exact = [
             {name: _text(row.get(name), maximum=512) for name in ("user_id", "bundle_id", "key", "subsystem")}
@@ -725,7 +725,7 @@ class ConsentRecovery:
             invocation_id=_text(value.get("invocation_id"), maximum=256),
             request_digest=_text(value.get("request_digest"), maximum=64),
             card_revision=card_revision,
-            # A request permit is bound to the catalog it was approved under; a Card grant (W929) is not.
+            # A request permit is bound to the catalog it was approved under; a Card grant is not.
             catalog_version=(
                 _text(value.get("catalog_version"), maximum=256)
                 if value.get("reason") == "delegated_request_permit_required" or value.get("catalog_version")

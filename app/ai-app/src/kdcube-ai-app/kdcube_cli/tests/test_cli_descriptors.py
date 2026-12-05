@@ -4940,7 +4940,7 @@ def test_provider_backed_config_export_writes_one_complete_descriptor_directory(
     )
 
     async def _export_bootstrap(**kwargs):
-        # W885: one bootstrap exchange; its values go through the secrets-file writer.
+        # One bootstrap exchange; its values go through the secrets-file writer.
         assert kwargs["user_data"] is False
         return SimpleNamespace(
             request_digest="a" * 64,

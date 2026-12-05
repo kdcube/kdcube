@@ -349,4 +349,4 @@ kdcube config import --aws-sm-prefix kdcube/<tenant>/<project> --aws-region <reg
 | Import of the pair | `kdcube_cli/management/secret_descriptors.py` |
 | User props import: CLI (batches, request, receipt) | `kdcube_cli/cli.py` (`_load_exported_user_props`), `kdcube_cli/secrets_commands.py` (`apply_user_props_import`), `kdcube_cli/management/models.py` |
 | User props import: route, contract, statement | `kdcube_ai_app/apps/chat/proc/rest/management/routes.py`, `user_props_contracts.py`, `user_props_runtime.py` |
-| AWS Secrets Manager export and import (section 5b) | `kdcube_cli/aws_sm_secrets.py`, `kdcube_cli/cli.py` (`_aws_sm_config_export`, `_aws_sm_config_import`); parity with `kdcube_ai_app/infra/secrets/manager.py` (`AwsSecretsManagerSecretsManager`) in `kdcube_cli/tests/test_w890_aws_sm_config.py` |
+| AWS Secrets Manager export and import (section 5b) | `kdcube_cli/aws_sm_secrets.py`, `kdcube_cli/cli.py` (`_aws_sm_config_export`, `_aws_sm_config_import`); parity with `kdcube_ai_app/infra/secrets/manager.py` (`AwsSecretsManagerSecretsManager`) in `kdcube_cli/tests/test_aws_sm_config.py` |

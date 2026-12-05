@@ -1,4 +1,4 @@
-"""W303: a new keyword on a Connection Hub constructor must not break KDCube's wrapper.
+"""A new keyword on a Connection Hub constructor must not break KDCube's wrapper.
 
 Each KDCube wrapper over a portable Connection Hub class is built with every
 keyword its portable class declares, read by ``inspect.signature`` from the
@@ -85,10 +85,10 @@ def test_a_wrapper_accepts_and_forwards_every_portable_keyword(monkeypatch, key)
         received.update(kwargs)
 
     monkeypatch.setattr(portable, "__init__", record)
-    keywords["w303_future_keyword"] = _Sentinel("w303_future_keyword")  # a parameter the portable class adds later
+    keywords["portable_future_keyword"] = _Sentinel("portable_future_keyword")  # a parameter the portable class adds later
 
     wrapper_only = {k: v for k, v in WRAPPERS[key].items() if k not in keywords}
-    wrapper(**wrapper_only, **keywords)  # TypeError here is the W303 defect
+    wrapper(**wrapper_only, **keywords)  # TypeError here is the dropped-keyword defect
 
     for name, value in keywords.items():
         assert received.get(name) is value, f"{class_name} did not forward {name}"

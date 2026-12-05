@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Elena Viter
-"""Operator, 2026-10-09: every process that caches secrets hears bundles.secrets.update. Ingress listens through
+"""Every process that caches secrets hears bundles.secrets.update. Ingress listens through
 its existing PlatformSettingsUpdateListener (one connection, one loop), not a new subscriber."""
 from __future__ import annotations
 

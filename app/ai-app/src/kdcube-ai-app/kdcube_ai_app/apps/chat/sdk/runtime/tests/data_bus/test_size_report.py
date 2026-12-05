@@ -1,4 +1,4 @@
-"""W827 S2a: the size report returns aggregates only, never a value."""
+"""The size report returns aggregates only, never a value."""
 from __future__ import annotations
 
 import json
@@ -9,7 +9,7 @@ import pytest
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus import size_report
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.types import DataBusMessage, DataBusResult, data_bus_stream_key
 
-SECRET = "w827-must-never-appear"
+SECRET = "size-report-must-never-appear"
 
 
 def _message(subject: str, payload_bytes: int) -> str:

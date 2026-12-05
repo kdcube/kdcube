@@ -118,7 +118,7 @@ class ConversationSearchHit(BaseModel):
     recency_score: Optional[float] = None
     matched_via_role: Optional[str] = None
     ts: Optional[str] = None
-    # W536: "hot" (the live index) or "cold" (the archive), as the backend read it.
+    # "hot" (the live index) or "cold" (the archive), as the backend read it.
     storage: Optional[str] = None
 
 

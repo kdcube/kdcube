@@ -1,6 +1,6 @@
-"""W670 K2: the runtime-secrets folder is config/secrets; host and container paths are separate.
+"""The runtime-secrets folder is config/secrets; host and container paths are separate.
 
-Operator, 2026-10-09: the folder lives "in config folder. make the folder secrets". In the containers it is
+The folder lives in the config folder, named secrets. In the containers it is
 /config/secrets (or a declared secrets.runtime.root inside /config). On the host it is the matching folder
 under the host config folder, derived from the descriptor's location and never the container path. The
 processors already mount /config; only the secrets service (no /config mount) binds the host folder, and it

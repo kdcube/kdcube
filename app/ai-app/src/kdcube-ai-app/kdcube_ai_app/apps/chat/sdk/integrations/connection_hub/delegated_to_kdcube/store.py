@@ -46,7 +46,7 @@ class DelegatedToKdcubeStore(_core.DelegatedToKdcubeStore):
         backend: Any | None = None,
         **kwargs: Any,
     ) -> None:
-        # W303: keywords this wrapper does not handle go to the portable class unchanged.
+        # Keywords this wrapper does not handle go to the portable class unchanged.
         super().__init__(
             user_id=user_id,
             bundle_id=bundle_id,

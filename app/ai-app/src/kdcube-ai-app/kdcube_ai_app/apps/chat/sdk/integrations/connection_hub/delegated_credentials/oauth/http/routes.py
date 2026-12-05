@@ -829,7 +829,7 @@ def _profile_marker_grants(
     *,
     resource: str | None = None,
 ) -> dict[str, tuple[str, ...]]:
-    """The real grants each requested authorization-profile scope stands for (W272).
+    """The real grants each requested authorization-profile scope stands for.
 
     A profile scope such as ``work:profile:worker`` is a request-only selector:
     it names a set of catalog operations, never a grant a person holds. The
@@ -1043,7 +1043,7 @@ def _device_reaches_unproven_card(
     access_id: str,
     card_exists: bool,
 ) -> bool:
-    """Whether a device consent would reach an existing Card without proof (W414).
+    """Whether a device consent would reach an existing Card without proof.
 
     Device login re-authorizes an existing Card only for the one Card whose
     continuity the request proved. A request without proof (no ``access_id``,
@@ -1199,7 +1199,7 @@ async def register_client(request: Request) -> Response:
         "token_endpoint_auth_method": "none",
         "application_type": application_type,
         # The stored grants: a public native client always holds the device
-        # grant (W414), whatever it asked for.
+        # grant, whatever it asked for.
         "grant_types": list(record.get("grant_types") or dict.fromkeys(requested_grant_types)),
         "response_types": ["code"],
         "client_name": body.get("client_name"),
@@ -1259,7 +1259,7 @@ async def device_authorization(request: Request) -> Response:
         client = resolver(client_id)
     if client is None or not client.redirect_uris:
         return device_oauth_error("invalid_client", "unknown client_id")
-    # Device login is built in for public native dynamic clients (W414): this
+    # Device login is built in for public native dynamic clients: this
     # handler derives the grant for one registered before it, because it checks
     # Card continuity below. Stored rows gain it only through the release step
     # run after every process serves this handler.
@@ -1270,7 +1270,7 @@ async def device_authorization(request: Request) -> Response:
         )
     continuity_proven_access_id = ""
     if requested_access_id:
-        # W414 (operator, 2026-09-30): device login re-authorizes an existing
+        # Device login re-authorizes an existing
         # Card only with continuity proof from the requesting machine, the
         # Card's last refresh token, checked against the Card's own credential
         # family for this client. Without it, a tricked approval yields nothing.
@@ -1333,7 +1333,7 @@ async def device_authorization(request: Request) -> Response:
                 parsed.client.snapshot_digest() if parsed.client is not None else ""
             ),
             "catalog_version": catalog_version,
-            # The only existing Card this request may reach (W414). A request
+            # The only existing Card this request may reach. A request
             # without proven continuity may create a new Card, never resolve
             # to an existing one; consent enforces it.
             "continuity_proven_access_id": continuity_proven_access_id,
@@ -2934,7 +2934,7 @@ def _token_error(
 
 # Card identity refusals that no retry clears: the Card the grant would be
 # recorded on cannot be identified as stored (for example a connector Card
-# whose entry door was emptied, W35). Reporting them as temporarily_unavailable
+# whose entry door was emptied). Reporting them as temporarily_unavailable
 # with "retry the request" kept a client retrying a refresh that fails for good.
 _PERMANENT_CARD_IDENTITY_REFUSALS = frozenset({
     "card_identity_entry_resource_missing",
@@ -2984,22 +2984,22 @@ def _refresh_family_resources(
     """The resources a refresh family was issued for.
 
     A family issued here records its one ``resource``. A family issued by the
-    original exchange (W676) records its plan's Card selectors as
-    ``resources`` and no ``resource``; reading only ``resource`` refused every
-    such connector session at its first refresh (W929, 2026-10-23).
+    original exchange records its plan's Card selectors as
+    ``resources`` and no ``resource``; reading only ``resource`` once refused every
+    such connector session at its first refresh.
 
     A family rotated before the rotation kept its resource has neither; its
     session's own resource is then the live Card's ``entry_resource``
-    (W929, 2026-10-23: the second refresh of a CLI session).
+    (found at the second refresh of a CLI session).
 
-    A connector Card's family never falls back to every resource (W937): a
+    A connector Card's family never falls back to every resource: a
     connector belongs to one entry, and an entry-bound row must not widen to
     its pattern. Without its entry such a family holds nothing.
     """
 
     # The selectors first: once a rotation also records the session's entry
     # resource (#420), reading "resource" first would drop every other selector
-    # the original exchange granted (W929 review G1).
+    # the original exchange granted (found in review).
     resources = tuple(
         text
         for text in (str(value or "").strip() for value in rec.get("resources") or ())
@@ -3716,7 +3716,7 @@ async def token(request: Request) -> Response:
         client_id = form.get("client_id")
         if not rt:
             return _token_error("invalid_request", "missing refresh_token")
-        # W408: a client that lost a refresh response retries it with the same
+        # A client that lost a refresh response retries it with the same
         # attempt id. The fingerprint binds that retry to this client,
         # resource and scope. It is never logged, and without an attempt id
         # the refresh is judged exactly as before.
@@ -3766,8 +3766,8 @@ async def token(request: Request) -> Response:
         card_pointer = str(rec.get("registry_access_id") or "").strip()
         refresh_card_kind = str(rec.get("card_kind") or "").strip()
         # The resource the reissued credential names. A family issued by the
-        # original exchange (W676) records no resource; the live Card's entry
-        # resource is that session's own (W929).
+        # original exchange records no resource; the live Card's entry
+        # resource is that session's own.
         refresh_resource = str(rec.get("resource") or "").strip()
         rotation_limits = {}
         if card_pointer:
@@ -3870,7 +3870,7 @@ async def token(request: Request) -> Response:
                 resource_grants=resource_grants,
                 resource_operations=resource_operations,
                 # A connector family records its session's own resource, so a
-                # later refresh still finds it covered (W929: the rotation kept
+                # later refresh still finds it covered (before the fix the rotation kept
                 # only "resource" and dropped an original-exchange family's
                 # "resources", and the second refresh was refused).
                 resource=(

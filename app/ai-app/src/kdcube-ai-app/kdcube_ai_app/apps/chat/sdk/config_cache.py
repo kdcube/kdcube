@@ -8,7 +8,7 @@ from collections.abc import Callable
 from typing import Any, Iterable
 
 _SECRET_CACHE_TTL_SECONDS = 120.0
-# Entry: (expires_at, value, fingerprint). A fingerprinted entry (file-backed secret, W670) is valid exactly
+# Entry: (expires_at, value, fingerprint). A fingerprinted entry (file-backed secret) is valid exactly
 # while its source file's fingerprint is unchanged, independent of the TTL.
 _SECRET_VALUE_CACHE: dict[tuple[str, ...], tuple[float, str | None, tuple | None]] = {}
 _PLAIN_VALUE_CACHE: dict[tuple[str, int, int, str], Any] = {}
@@ -102,12 +102,10 @@ def set_secret_cache(
     content_signal_miss: bool = False,
 ) -> str | None:
     resolved = value or None
-    # W883 (operator: "yes, content hash" for a secret "only when the secrets are in file"): a file-backed
-    # miss may be kept only under a fingerprint that carries the secrets files' content hash.
+    # A file-backed miss may be kept only under a fingerprint that carries the secrets files' content hash.
     if fingerprint is not None and resolved is None and not content_signal_miss:
-        # A file-backed miss is never cached (W670). Other backends may cache a miss: the
-        # bundles.secrets.update invalidation clears it, with the TTL as the safety net (operator: "i think if
-        # we have cache invalidation then not found can be cached").
+        # A file-backed miss is never cached. Other backends may cache a miss: the
+        # bundles.secrets.update invalidation clears it, with the TTL as the safety net.
         _SECRET_VALUE_CACHE.pop(cache_key, None)
         return None
     _SECRET_VALUE_CACHE[cache_key] = (time.monotonic() + _SECRET_CACHE_TTL_SECONDS, resolved, fingerprint)
@@ -123,7 +121,7 @@ def file_fingerprint(path: Any) -> tuple | None:
     every folder above it; None when absent.
 
     A direct read refuses a record whose private folder chain became broad, changed owner or was replaced
-    (W670 review R/U-CACHE-1: a warm entry still answered after a secrets folder became 0755). Any such
+    (found in review: a warm entry still answered after a secrets folder became 0755). Any such
     change to a folder changes this fingerprint, so the cached value is dropped and the next get re-reads
     through the store's own checks. A folder's mtime is left out: writing a sibling secret changes it.
     """

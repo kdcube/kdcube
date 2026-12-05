@@ -1,4 +1,4 @@
-"""One board name is one board-list entry (W100 B3).
+"""One board name is one board-list entry.
 
 The store keyed an entry by the id its caller gave: an explicit canvas_id, or the derived cnv:<user>:<name>. One name
 could therefore hold two entries; a delete removed the first and answered ok, and the other kept the board listed
@@ -64,17 +64,17 @@ class OneEntryPerName(unittest.TestCase):
 
     def test_a_delete_removes_every_entry_of_the_name_and_nothing_stays_listed(self):
         now = int(time.time())
-        self.legacy_duplicate("W68-demo", "explicit-board", 5, ["scenario pin"], now - 341)
-        self.legacy_duplicate("W68-demo", "cnv:u:W68-demo", 1, [], now - 145)  # the derived id
-        self.assertEqual(len(self.entries("W68-demo")), 2)
-        result = self.store.delete_canvas(canvas_name="W68-demo")
+        self.legacy_duplicate("duplicate-demo", "explicit-board", 5, ["scenario pin"], now - 341)
+        self.legacy_duplicate("duplicate-demo", "cnv:u:duplicate-demo", 1, [], now - 145)  # the derived id
+        self.assertEqual(len(self.entries("duplicate-demo")), 2)
+        result = self.store.delete_canvas(canvas_name="duplicate-demo")
         self.assertTrue(result["ok"])
         self.assertEqual(result["removed_entries"], 2)
-        self.assertEqual((self.entries("W68-demo"), self.listed("W68-demo")), ([], []))
-        self.assertEqual((self.files_under("explicit-board"), self.files_under("cnv:u:W68-demo")), ([], []))
-        self.pin("W68-demo", "new pin")  # a later pin starts a new board, not either old one
-        found, doc = self.store.read_document(canvas_id=self.store.canvas_id(canvas_name="W68-demo"),
-                                              canvas_name="W68-demo")
+        self.assertEqual((self.entries("duplicate-demo"), self.listed("duplicate-demo")), ([], []))
+        self.assertEqual((self.files_under("explicit-board"), self.files_under("cnv:u:duplicate-demo")), ([], []))
+        self.pin("duplicate-demo", "new pin")  # a later pin starts a new board, not either old one
+        found, doc = self.store.read_document(canvas_id=self.store.canvas_id(canvas_name="duplicate-demo"),
+                                              canvas_name="duplicate-demo")
         self.assertEqual(([c.get("text") for c in doc["cards"]], doc["revision"]), (["new pin"], 1))
 
     def test_the_list_shows_a_duplicated_name_once_as_its_highest_revision(self):

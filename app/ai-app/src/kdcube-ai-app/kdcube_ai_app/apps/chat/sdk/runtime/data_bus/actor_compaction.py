@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Elena Viter
 
-"""W827 S2c: a Card-bound actor stores only what the worker's live Card re-check needs.
+"""A Card-bound actor stores only what the worker's live Card re-check needs.
 
 The live size report (dev-main, 00:22Z) found ``actor.identity_authority`` at about 77% of each message: every
 message carried the Card's grants and operations for every resource it covers. For an actor bound to a delegated

@@ -1,4 +1,4 @@
-"""W653: the delegated session's authority is the live Card's, call by call (W502 live authority).
+"""The delegated session's authority is the live Card's, call by call.
 
 Each test keeps ONE delivered session (the same bearer and its stored grant record) and changes only the
 live Card between calls, through the real managed MCP guard. identity_scope (whose identities' data the
@@ -135,7 +135,7 @@ def test_a_legacy_record_without_a_registry_pointer_keeps_its_stored_identity_sc
     assert _projection(client)["projection"]["identity_scope"] == IDENTITY_SCOPE_GRANTOR_FAMILY
 
 
-# The record's top-level resource_grants / resource (W652 review: one source for every reader) ------------------
+# The record's top-level resource_grants / resource (found in review: one source for every reader) ------------------
 
 def test_the_resolved_record_carries_the_live_resource_map_not_the_issuance_time_one(monkeypatch):
     redis = _Redis()

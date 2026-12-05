@@ -3,7 +3,7 @@
 
 """Dry-run-first command for a reset into durable authority storage.
 
-It also runs the W414 release step that gives existing public native clients
+It also runs the release step that gives existing public native clients
 the device grant (``grant-device-to-public-native-clients``).
 """
 
@@ -161,7 +161,7 @@ async def _preflight_target(args: argparse.Namespace) -> int:
 
 
 async def _grant_device_to_public_native_clients(args: argparse.Namespace) -> int:
-    """W414 release step: give existing public native clients the device grant.
+    """Release step: give existing public native clients the device grant.
 
     A handler older than the Card continuity check would let a migrated client
     re-authorize any Card by device login without proof. The operator runs
@@ -176,7 +176,7 @@ async def _grant_device_to_public_native_clients(args: argparse.Namespace) -> in
                     "ok": False,
                     "error": "device_grant_migration_requires_checked_rollout",
                     "detail": (
-                        "Run this only after every process serves the W414 "
+                        "Run this only after every process serves the "
                         "Card continuity check, with "
                         "--every-process-checks-card-continuity."
                     ),

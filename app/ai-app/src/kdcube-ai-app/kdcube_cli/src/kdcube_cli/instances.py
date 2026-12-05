@@ -186,7 +186,7 @@ def list_records(base: Optional[Path] = None) -> list[InstanceRecord]:
 
 
 def derive_ports(port_base: int) -> dict[str, int]:
-    """Every keyed host port from one base: ``base + offset`` (W45 design note, section 4.5)."""
+    """Every keyed host port from one base: ``base + offset``."""
     try:
         base = int(port_base)
     except (TypeError, ValueError) as exc:
@@ -277,7 +277,7 @@ def apply_overrides(staging: Path, *, ports: Mapping[str, int], refs: Mapping[st
     ``redis``, ``clamav``, ``pgadmin``), the in-container listen ports pinned to the compose container side
     (``ingress``, ``proc``, ``metrics``) with their host side as ``<name>_host``, ``platform.ref``, and, with an
     ``image_tag``, the code-execution image ``py-code-exec:<image_tag>`` that chat-proc starts.
-    ``bundles.yaml``: the ``ref`` of each named app, which must be a git app (an app given by a local path has no ref to pin; W45 decision D9 is a later step).
+    ``bundles.yaml``: the ``ref`` of each named app, which must be a git app (an app given by a local path has no ref to pin; pinning one is planned as a later step).
     """
     assembly_path = staging / "assembly.yaml"
     assembly = _load_yaml(assembly_path)
@@ -342,7 +342,7 @@ def refuse_non_all_in_one(seed_workdir: Path) -> None:
         raise InstanceError(
             "seed_not_all_in_one",
             f"The seed's KDCUBE_COMPOSE_MODE is {mode!r}; an instance needs an all-in-one seed, which brings its "
-            "own Postgres and Redis (W45 decision D8).",
+            "own Postgres and Redis.",
         )
 
 
@@ -361,7 +361,7 @@ def _key_paths(node: object, prefix: str = "") -> list[str]:
 
 
 def inputs_fingerprint(staging: Path) -> str:
-    """sha256 over the staged inputs, with secrets reduced to their key names (W45 decision D6).
+    """sha256 over the staged inputs, with secrets reduced to their key names.
 
     The descriptors count by content; ``secrets.yaml``, ``bundles.secrets.yaml`` and the ``secrets/`` folder
     count by key name only, so adding or removing a secret changes the fingerprint and a value never enters it.
@@ -413,7 +413,7 @@ def config_digest(directory: Path) -> str:
     the receipt apart from it), every URL's host reduced to ``<host>`` and every absolute path to ``<path>``. Secrets
     count by key name only: the key paths of ``secrets.yaml`` and ``bundles.secrets.yaml`` and the relative names in
     ``secrets/``. So the digest changes when, and only when, the configuration changes, and never with the host,
-    the ports or the folder it runs from (W45 decision D6; the operator's remote-ready receipt, W48).
+    the ports or the folder it runs from.
     """
     digest = hashlib.sha256(f"{CONFIG_DIGEST_SCHEME}\n".encode("utf-8"))
     for name in DESCRIPTOR_FILES:

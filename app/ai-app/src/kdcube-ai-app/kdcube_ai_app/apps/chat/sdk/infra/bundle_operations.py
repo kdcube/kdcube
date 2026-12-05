@@ -573,7 +573,7 @@ async def _invoke_local_bundle_operation_raw(
         raise RuntimeError(f"Bundle {spec_resolved.id} is disabled")
     if not _api_enabled(props, endpoint_spec):
         raise RuntimeError(f"Bundle operation {operation} is not available")
-    # W372: the immediate caller is the bundle whose platform-built context made this call.
+    # The immediate caller is the bundle whose platform-built context made this call.
     caller_bundle_id = str(getattr(getattr(comm_context, "routing", None), "bundle_id", None) or "").strip()
     if not peer_caller_allowed(endpoint_spec, caller_bundle_id):
         raise BundleOperationCallerNotAllowed(operation, caller_bundle_id)
@@ -949,7 +949,7 @@ def bind_bundle_mcp_caller(caller: BundleMCPCaller | None):
         BUNDLE_MCP_CALLER_CV.reset(token)
 
 
-# W372: which bundle invoked the running operation through a platform peer call.
+# Which bundle invoked the running operation through a platform peer call.
 #
 # The platform sets it per invocation, around the target's handler, from the calling bundle's
 # own platform-built context, and resets it after. It is never read from the payload, headers
@@ -991,7 +991,7 @@ class BundleOperationCallerNotAllowed(PermissionError):
 def peer_caller_allowed(endpoint_spec: Any, caller: str) -> bool:
     """True when the operation is open to any caller, or ``caller`` is one of its peer callers.
 
-    An operation is peer-only when it lists peer_callers or declares peer_callers_config (W1053); a configured
+    An operation is peer-only when it lists peer_callers or declares peer_callers_config; a configured
     source with no value admits nobody (fail closed). ``endpoint_spec`` is the spec after apply_api_overrides.
     """
     allowed = tuple(getattr(endpoint_spec, "peer_callers", ()) or ())

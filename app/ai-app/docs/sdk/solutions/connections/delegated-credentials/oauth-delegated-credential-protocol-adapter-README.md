@@ -356,8 +356,7 @@ door), `card_identity_incomplete`, `card_identity_kind_mismatch`,
 `card_identity_collision` and `card_identity_mismatch`, and the host answers
 each with HTTP 400 `invalid_grant`. The description names the reason and says
 to authorize again. On a refresh, the 4xx leaves the rotation consumed, as for
-every other authority refusal. Other Card conflicts keep the retryable 503
-(W35).
+every other authority refusal. Other Card conflicts keep the retryable 503.
 
 Card-bound refresh also requires the portable package's named refusal type.
 A package without it is refused before rotation; unbound refresh retains its

@@ -1,4 +1,4 @@
-"""W937: every delegated door enforces the Hub's entry binding, from the live Card.
+"""Every delegated door enforces the Hub's entry binding, from the live Card.
 
 A connector Card issued for one entry behind an ``entry_bound`` catalog row is
 admitted at that entry and refused at a sibling door that the same row pattern

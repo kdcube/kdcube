@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Elena Viter
 
-"""W885: the browser-approved export's `bootstrap` selection, for a configuration bootstrap from any store.
+"""The browser-approved export's `bootstrap` selection, for a configuration bootstrap from any store.
 
-Operator, 2026-10-16: "this must be simply equal and the same code for any export" and "user props support is
-must". The server filters the inventory before it freezes the manifest (no user secret without user_data, never
+The selection is the same code for any export, and user props are supported. The server filters the inventory before it freezes the manifest (no user secret without user_data, never
 a token Connection Hub acquires), and with user_data the approved exchange also returns the user props.
 """
 from __future__ import annotations
@@ -204,7 +203,7 @@ def test_the_approval_page_says_whether_user_props_are_included(monkeypatch):
     assert "Secrets (0)" in page and "User props:</strong> <strong>included</strong>" in page
 
 
-# --- the bootstrap drops keys it never exports before parsing them (W885, after window 16r) ----------------
+# --- the bootstrap drops keys it never exports before parsing them ----------------
 # dev-main, 2026-10-17 00:03Z: 1 of 67 provider keys was a Hub-acquired token under a user id with ":", which
 # the key contract refuses; inventory parsed every key first, so the whole bootstrap answered
 # secret_export_provider_unavailable.

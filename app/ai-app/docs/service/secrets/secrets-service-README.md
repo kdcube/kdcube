@@ -739,7 +739,7 @@ Read behavior:
 - a `platform.*` lookup also carries the sha256 of the bytes of
   `secrets.yaml` and `bundles.secrets.yaml` (both feed platform keys), so its
   value, or its absence when the key is not set, is kept exactly until either
-  file's content changes, a same-size rewrite included (W883)
+  file's content changes, a same-size rewrite included
 - a missing app or per-user record is never cached: its absence is checked on
   every lookup, so a record added by another process or task is read at once
   (a folder fingerprint is not trusted for this; EFS can serve a stale one)
@@ -852,7 +852,7 @@ config/secrets/
   on the descriptor that created a file, without an error, so the change is
   then made by name (`fchownat`, no-follow, same inode). A record whose owner
   still cannot be set is refused (writers) or reported as deferred (repair),
-  never published or counted as adopted root-owned (W885). The isolated
+  never published or counted as adopted root-owned. The isolated
   runtime receives the records as a payload, and its root supervisor keeps
   its own private copy; generated code (uid 1001) cannot read it.
 - User ids and key paths are percent-encoded (everything outside

@@ -39,12 +39,12 @@ def _reason(exc: BaseException) -> str:
 
 
 def _unavailable(reason: str) -> JSONResponse:
-    """W929: every unavailable answer names its cause in the log, so a deterministic failure is visible."""
+    """Every unavailable answer names its cause in the log, so a deterministic failure is visible."""
     LOGGER.error("[connection-hub.oauth] original code exchange unavailable reason=%s", reason)
     return _error("temporarily_unavailable", 503)
 
 
-# W1018: deterministic Hub refusals the person can act on. Only these exact, non-retryable reason
+# Deterministic Hub refusals the person can act on. Only these exact, non-retryable reason
 # codes leave the generic 503; each answers a fixed OAuth error and a sentence written here, never
 # the exception's own text. Anything else, including the same code marked retryable, stays 503.
 _ACTIONABLE_REFUSALS = {

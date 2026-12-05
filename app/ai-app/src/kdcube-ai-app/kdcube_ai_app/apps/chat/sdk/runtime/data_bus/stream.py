@@ -27,7 +27,7 @@ DATA_BUS_AUTOCLAIM_IDLE_MS = max(1000, int(os.getenv("DATA_BUS_AUTOCLAIM_IDLE_MS
 DATA_BUS_RESULT_STREAM_MAXLEN = max(128, int(os.getenv("DATA_BUS_RESULT_STREAM_MAXLEN", "10000") or "10000"))
 DATA_BUS_DLQ_STREAM_MAXLEN = max(128, int(os.getenv("DATA_BUS_DLQ_STREAM_MAXLEN", "10000") or "10000"))
 
-# W888, the operator's policy decision (2026-10-16 about 23:37Z, "3. yes" to option (c), 16 KB inline plus 7 days):
+# The DLQ policy (16 KB inline plus 7 days):
 # a DLQ entry keeps the envelope (who, what, why) and at most this many UTF-8 bytes of each failed body, with the
 # body's size and SHA-256; the count cap above stays. Measured before: 178 entries held 18 MB, p90 568 KB, max
 # 761 KB, so the 10,000-entry cap alone allowed several GB. Both values are this fixed policy, not configuration:
@@ -37,7 +37,7 @@ DATA_BUS_DLQ_INLINE_BYTES = 16384
 DATA_BUS_DLQ_RETENTION_SECONDS = 7 * 24 * 3600
 DLQ_BODY_SCHEMA = "kdcube.data_bus.dlq_body.v1"
 
-# W827 S2d: result data above this many UTF-8 bytes is stored once under its own key and the results-stream entry
+# Result data above this many UTF-8 bytes is stored once under its own key and the results-stream entry
 # keeps a digest- and size-bound reference (live: p50 574 B, p90 158 KB). The body lives at least
 # DATA_BUS_RESULT_BODY_TTL_SECONDS, and at least the polling caller's declared wait plus a margin, capped at a day.
 DATA_BUS_RESULT_INLINE_BYTES = max(1024, int(os.getenv("DATA_BUS_RESULT_INLINE_BYTES", "16384") or "16384"))
@@ -46,7 +46,7 @@ RESULT_BODY_WAIT_MARGIN_SECONDS = 300
 RESULT_BODY_TTL_CAP_SECONDS = 86400
 RESULT_BODY_SCHEMA = "kdcube.data_bus.result_body.v1"
 # The longest wait a polling caller may declare: its body then lives past the deadline by the margin, within the cap
-# (codex-infra, W827: an inadmissible deadline is refused before acceptance, never silently outlived).
+# (an inadmissible deadline is refused before acceptance, never silently outlived).
 RESULT_WAIT_MAX_MS = (RESULT_BODY_TTL_CAP_SECONDS - RESULT_BODY_WAIT_MARGIN_SECONDS) * 1000
 
 
@@ -84,7 +84,7 @@ def result_body_key(results_key: str, key_suffix: str) -> str:
     prefix = results_key[: -len(":results")] if results_key.endswith(":results") else results_key
     return f"{prefix}:result-body:{key_suffix}"
 
-# W827: the message stream is bounded by age, never by count on insert. A count cap (XADD MAXLEN) removed the
+# The message stream is bounded by age, never by count on insert. A count cap (XADD MAXLEN) removed the
 # oldest entries whether or not every consumer group had read and acknowledged them, so a pending message lost its
 # body while still listed as pending; when the client lacked the argument the cap silently disappeared instead.
 # Messages keep the six-hour transport window of the data-bus README; an entry older than it is removed only once
@@ -106,7 +106,7 @@ if os.getenv("DATA_BUS_STREAM_MAXLEN"):
 #   ARGV[2]  per-call entry limit
 # Every consumer group must have acknowledged an entry; a stream with no group is kept. The boundary is computed
 # here on every Redis version: XTRIM's own ACKED option removed nothing with "~ ... LIMIT" on Redis 8.4.0
-# (Mint, W827 review), and LIMIT requires "~".
+# (found in review), and LIMIT requires "~".
 # Returns the number of entries removed, or -1 when the stream is kept because no group is known.
 _TRIM_SCRIPT = """
 local key = KEYS[1]
@@ -143,7 +143,7 @@ return redis.call('XTRIM', key, 'MINID', '~', boundary, 'LIMIT', limit)
 
 _LAST_TRIM: dict[tuple[int, str], float] = {}
 
-# W827 (EMain, 07:20Z live finding: 532 consumers, all with 0 pending, in one group): every worker start registers a
+# A live finding (532 consumers, all with 0 pending, in one group): every worker start registers a
 # new consumer name (instance:pid:bundle) and nothing removed the old ones. A consumer with nothing pending whose
 # idle time (since its last read ATTEMPT, so a live blocking reader stays near its block time) passes the threshold
 # is deleted; one with pending entries never is. The check and the delete are one atomic script.
@@ -190,7 +190,7 @@ def _json_dump(value: Any) -> str:
 
 
 def _bounded_body(value: Any, limit: int) -> Any:
-    """``value`` itself when its JSON fits ``limit`` bytes, else its size, digest and first ``limit`` bytes (W888).
+    """``value`` itself when its JSON fits ``limit`` bytes, else its size, digest and first ``limit`` bytes.
 
     The head is cut on a UTF-8 character boundary, so it is always valid text, never re-parsed as the body.
     """
@@ -216,7 +216,7 @@ def _json_load(value: Any) -> Any:
     return json.loads(value)
 
 
-# W1052: keep a message this consumer is still processing owned by it. XAUTOCLAIM takes a pending entry whose idle
+# Keep a message this consumer is still processing owned by it. XAUTOCLAIM takes a pending entry whose idle
 # time passed DATA_BUS_AUTOCLAIM_IDLE_MS, and nothing else resets that time while a handler runs, so a handler
 # running past it could be taken and run a second time. One atomic call: only while the entry is still pending for
 # this exact consumer, reset its idle time (XCLAIM to itself, JUSTID: the delivery count is not raised). An entry
@@ -323,7 +323,7 @@ class RedisDataBusStream:
         if marker not in _GROUP_READY:
             await self.ensure_group()
             _GROUP_READY.add(marker)
-        # W827 S2c: a Card-bound actor's Card-rebuilt copies are not stored (the worker re-reads the Card).
+        # A Card-bound actor's Card-rebuilt copies are not stored (the worker re-reads the Card).
         if message.actor:
             message = replace(message, actor=compact_card_actor(message.actor))
         stream_id = await self._xadd(self.messages_key, {"json": message.to_json()})
@@ -479,7 +479,7 @@ class RedisDataBusStream:
         details: Mapping[str, Any] | None = None,
     ) -> str:
         envelope = message.to_dict()
-        # W888: the envelope stays whole; the failed body and the details (an error text can be long) are bounded.
+        # The envelope stays whole; the failed body and the details (an error text can be long) are bounded.
         envelope["payload"] = _bounded_body(envelope.get("payload"), self.dlq_inline_bytes)
         payload = {
             "schema": "kdcube.data_bus.dlq.v1",
@@ -496,7 +496,7 @@ class RedisDataBusStream:
         fields: Mapping[Any, Any],
         reason: str,
     ) -> str:
-        # W888: an unreadable record is kept per field, each bounded the same way.
+        # An unreadable record is kept per field, each bounded the same way.
         safe_fields = {_decode(k): _bounded_body(_decode(v), self.dlq_inline_bytes)
                        for k, v in dict(fields or {}).items()}
         payload = {
@@ -513,11 +513,11 @@ class RedisDataBusStream:
         return entry_id
 
     async def trim_dlq(self, *, force: bool = False) -> int | None:
-        """Remove DLQ entries older than the DLQ retention window (W888).
+        """Remove DLQ entries older than the DLQ retention window.
 
         The DLQ has no consumer group, so age is the only rule: an EXACT XTRIM MINID <server now - window>. Not the
         approximate "~" form: that removes only whole stream nodes (100 entries by default), so a small DLQ, often a
-        single node, would keep entries past the window (codex-infra, W888 review). Exact needs no LIMIT (XTRIM
+        single node, would keep entries past the window (found in review). Exact needs no LIMIT (XTRIM
         allows LIMIT only with "~"); the DLQ is small, written rarely and count-capped, so one call stays short.
         Throttled like trim(); returns the number removed, or None when skipped or refused. Never fails the caller.
         """
@@ -623,7 +623,7 @@ class RedisDataBusStream:
                 raise
 
     async def _xadd(self, stream_key: str, fields: dict[str, str], *, maxlen: int = 0) -> str:
-        # The message stream passes no maxlen: a count cap would drop unread or pending entries (W827); its
+        # The message stream passes no maxlen: a count cap would drop unread or pending entries; its
         # retention is trim(). Results and DLQ keep their existing approximate count caps.
         if not maxlen:
             stream_id = await self.redis.xadd(stream_key, fields)

@@ -415,7 +415,7 @@ async def delete_secret(request: Request) -> JSONResponse:
 
 @router.post("/user-props/import")
 async def import_user_props(request: Request) -> JSONResponse:
-    """W890: insert exported user props, never overwriting; counts only (inserted, equal, different)."""
+    """Insert exported user props, never overwriting; counts only (inserted, equal, different)."""
     _settings, config, _resource = _configuration()
     try:
         resource = user_props_resource(tenant=config.tenant, project=config.project)

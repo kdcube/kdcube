@@ -1,6 +1,6 @@
-"""W673 (W670 regression): runtime-record defaults when secrets.runtime is absent.
+"""Runtime-record defaults when secrets.runtime is absent (a regression of the move to folders).
 
-Operator, 2026-10-09: "it simply must work regardless of the backend". Reported: a local install without
+They must work regardless of the backend. Reported: a local install without
 secrets.runtime refused reconnect with runtime_secret_storage_unavailable and POST
 /runtime-secrets/login-attempts/create 403. With no runtime configuration, install and refresh now enroll the
 platform's own purposes and grant them only to this deployment's own proc read and writer credentials, by

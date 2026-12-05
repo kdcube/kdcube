@@ -17,7 +17,7 @@ DOCKER_SOCK="/var/run/docker.sock"
 APPUSER="appuser"
 APPUSER_UID=1000
 
-# W53: on a Linux host whose user is not uid 1000, the CLI sets KDCUBE_RUN_UID/KDCUBE_RUN_GID to the host
+# On a Linux host whose user is not uid 1000, the CLI sets KDCUBE_RUN_UID/KDCUBE_RUN_GID to the host
 # user's ids. appuser is re-mapped to them here (as root, before any chown and before dropping privileges), so
 # the files the host CLI owns under /config, the storage paths and the secrets folder are appuser's own and
 # nothing on the host is re-owned. Unset (macOS, uid 1000 or root hosts): appuser stays 1000:1000.
@@ -81,7 +81,7 @@ echo "[entrypoint] Switching to user $APPUSER (UID $APPUSER_UID)"
 # Ensure appuser owns the exec workspace (volume overrides image ownership)
 chown -R appuser:appuser /exec-workspace || true
 
-# W677: the secrets folder has ONE owner uid (KDCUBE_SECRETS_OWNER_UID, appuser by default). Root-owned
+# The secrets folder has ONE owner uid (KDCUBE_SECRETS_OWNER_UID, appuser by default). Root-owned
 # private entries (created by docker exec sessions, the one-time migration, kdcube-secrets, or a host copy
 # shown as uid 0) are handed to that owner before the app starts. The repair and all its guards (explicit
 # canonical target, trusted 0700 folder chain, single-link 0600/0400 files, no-follow descriptor walk,

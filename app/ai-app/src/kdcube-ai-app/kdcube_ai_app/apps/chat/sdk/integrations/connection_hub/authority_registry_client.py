@@ -46,7 +46,7 @@ class AuthorityRegistryClient(PortableAuthorityRegistryClient):
         bundle_props: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> None:
-        # W303: keywords this wrapper does not handle go to the portable class unchanged.
+        # Keywords this wrapper does not handle go to the portable class unchanged.
         kwargs.setdefault("bundle_props_loader", _load_bundle_props)
         super().__init__(
             entrypoint,

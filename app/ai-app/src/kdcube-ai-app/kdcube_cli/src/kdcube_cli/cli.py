@@ -2657,7 +2657,7 @@ def _denormalize_exported_assembly_descriptor(data: dict[str, object]) -> bool:
 def _export_platform_descriptor_file(
     source: Path, target: Path, *, user_data_gate: bool | None = None
 ) -> tuple[int, int]:
-    """Copy one platform descriptor. With ``user_data_gate`` set (a secrets-file bootstrap export, W885),
+    """Copy one platform descriptor. With ``user_data_gate`` set (a secrets-file bootstrap export),
     ``secrets.yaml`` is written already filtered, so its users root never reaches the output unless the gate
     is open. Returns (user entries left out, acquired tokens left out)."""
     if source.name == "secrets.yaml" and user_data_gate is not None:
@@ -2764,7 +2764,7 @@ def _export_platform_descriptors(
 
 def _runtime_secrets_host_root(config_dir: Path) -> Path:
     """The host folder of the runtime secrets: ``secrets.runtime.root`` mapped under the config folder,
-    else ``<config folder>/secrets`` (W670 K2), resolved exactly as the installer mounts it."""
+    else ``<config folder>/secrets``, resolved exactly as the installer mounts it."""
     assembly = installer_mod.load_release_descriptor_soft(config_dir / "assembly.yaml")
     try:
         _, host_root = runtime_secrets_paths(
@@ -2822,7 +2822,7 @@ def _read_user_props(*, repo_root: Path, workdir: Path, config_dir: Path) -> lis
 
 
 def _load_exported_user_props(source_dir: Path) -> tuple[list[dict[str, object]], int]:
-    """W890: the rows of an export's ``user-data/user_bundle_props.json``, without Connection Hub's props."""
+    """The rows of an export's ``user-data/user_bundle_props.json``, without Connection Hub's props."""
     path = source_dir / "user-data" / "user_bundle_props.json"
     if path.is_symlink() or not path.is_file():
         raise SystemExit(f"--include-user-data needs {path} from `kdcube config export --include-user-data`.")
@@ -2880,7 +2880,7 @@ def _write_bootstrap_export(
     source: str,
     quiet: bool = False,
 ) -> list[dict[str, object]]:
-    """W885: approved provider values written exactly as a secrets-file export: ``secrets/``, the app
+    """Approved provider values written exactly as a secrets-file export: ``secrets/``, the app
     secrets also as ``secrets:`` blocks in ``bundles.secrets.yaml``, ``platform.*`` in ``secrets.yaml``, and
     with ``include_user_data`` the user props. Counts only, never a name or value."""
     values = [
@@ -2892,7 +2892,7 @@ def _write_bootstrap_export(
     try:
         secrets_document = _nest_platform_values(exported.platform_values)
         if include_user_data and exported.user_secrets:
-            # W890: the users root the cloud secrets intake reads, from the same values as secrets/.
+            # The users root the cloud secrets intake reads, from the same values as secrets/.
             secrets_document = merge_user_secrets(secrets_document, exported.user_secrets)
         bundles_document = merge_app_secrets({}, exported.app_secrets)
     except RuntimeSecretsExportError:
@@ -2943,7 +2943,7 @@ def _export_runtime_secrets(
     workdir: Path | None = None,
     legacy_yaml: dict[str, object] | None = None,
 ) -> list[dict[str, object]]:
-    """W885: the runtime secrets folder as ``out_dir/secrets``, its app secrets also as ``secrets:`` blocks
+    """The runtime secrets folder as ``out_dir/secrets``, its app secrets also as ``secrets:`` blocks
     in ``bundles.secrets.yaml``, and with ``include_user_data`` the user props. Counts only, never a name or
     value."""
     exported = export_runtime_secrets_folder(
@@ -2972,7 +2972,7 @@ def _export_runtime_secrets(
         # Both merged documents are built before either is written, so a refusal writes neither.
         merged_secrets = None
         if include_user_data and exported.user_secrets and secrets_path.exists():
-            # W890: the users root the cloud secrets intake reads, from the same values as secrets/.
+            # The users root the cloud secrets intake reads, from the same values as secrets/.
             current_secrets = yaml.safe_load(secrets_path.read_text(encoding="utf-8")) or {}
             merged_secrets = merge_user_secrets(current_secrets, exported.user_secrets)
         merged_bundles = None
@@ -3447,7 +3447,7 @@ def _runtime_proc_status(ctx: installer_mod.PathsContext, env_main_path: Path) -
     }
 
 
-# The gateway's default anonymous burst is 10 requests per 60 s (W48). On a chat-proc without the batched form,
+# The gateway's default anonymous burst is 10 requests per 60 s. On a chat-proc without the batched form,
 # per-app calls are paced across burst windows: at most this many requests per window (the rejected batch counts
 # in the first), then the rest of the window is waited out, and the total extra wait is bounded. An app still not
 # asked when the bound is reached is reported as not probed (coordinator, 2026-12-01: nothing passes unchecked).
@@ -3521,7 +3521,7 @@ def _live_bundles_status(
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, dict[str, object]]:
-    """Live status of several apps in ONE ``docker compose exec`` and ONE request (W48): the in-container probe
+    """Live status of several apps in ONE ``docker compose exec`` and ONE request: the in-container probe
     is an anonymous caller, and one request per app tripped the gateway's anonymous burst limit. A probe that
     fails yields the same ``available: false`` answer for every id.
 
@@ -3762,7 +3762,7 @@ def print_bundle_status(console: Console, status: dict[str, object]) -> None:
     server_source = loaded.get("source") if isinstance(loaded.get("source"), dict) else {}
     for field, value in server_source.items():
         console.print(f"[dim]chat-proc source.{field}:[/dim] {value}")
-    # W333: what this proc process's request path and Data Bus consumers load for the app.
+    # What this proc process's request path and Data Bus consumers load for the app.
     consumers = live.get("consumers") if isinstance(live.get("consumers"), dict) else None
     if consumers is not None:
         if consumers.get("refused"):
@@ -3821,7 +3821,7 @@ def _bundle_reload_summary_lines(
         lines.append("Eviction: " + ", ".join(parts))
     elif eviction is not None:
         lines.append(f"Eviction: {eviction}")
-    # What loaded, read from the receipt and checked against the pin (W209).
+    # What loaded, read from the receipt and checked against the pin.
     lines.extend(bundle_activation.activation_lines(result, payload or {"bundle_id": bundle_id}))
     activation = result.get("activation")
     if isinstance(activation, dict) and activation.get("mode") == "snapshot":
@@ -3946,7 +3946,7 @@ def reload_bundle_from_descriptor(
             f"Known bundles: {known}"
         )
 
-    # An activation at a commit pins the ref on this host first (W209), so a
+    # An activation at a commit pins the ref on this host first, so a
     # ref that moves before the proc reads it is refused there, not loaded.
     host_bundle_path: Path | None = None
     if commit:
@@ -7505,12 +7505,12 @@ def main() -> None:
                         out_dir=_out_dir,
                         quiet=bool(args.quiet or args.json_output),
                         include_secret_descriptor=not _provider_backed_export,
-                        # W885: secrets.yaml is written already filtered, before anything else can fail.
+                        # secrets.yaml is written already filtered, before anything else can fail.
                         user_data_gate=None if _provider_backed_export else bool(args.include_user_data),
                     )
                 if args.include_platform_descriptors and not _provider_backed_export:
-                    # W885: app secrets, per-user secrets and runtime records live only in the runtime
-                    # secrets folder since W670; the export carries it as secrets/.
+                    # App secrets, per-user secrets and runtime records live only in the runtime
+                    # secrets folder since the move to folders; the export carries it as secrets/.
                     _platform_files.extend(
                         _export_runtime_secrets(
                             _op_console,
@@ -7532,7 +7532,7 @@ def main() -> None:
                 _provider_export: dict[str, object] | None = None
                 if _provider_backed_export:
                     _management_target = local_management_target(_resolved)
-                    # W885: the same output as a secrets-file export, from one browser-approved
+                    # The same output as a secrets-file export, from one browser-approved
                     # bootstrap exchange; the server filters before it reads any value. The destination
                     # is checked before anything is disclosed (codex-infra on #381).
                     _validate_bootstrap_destination(
@@ -7633,7 +7633,7 @@ def main() -> None:
                 _skip_secret_values = bool(args.skip_secret_values)
                 _secret_import = None
                 _secret_apply = None
-                # W890: --include-user-data imports the exported user props into the running runtime.
+                # --include-user-data imports the exported user props into the running runtime.
                 _props_rows, _props_left_out = (
                     _load_exported_user_props(_source_dir) if args.include_user_data else ([], 0)
                 )

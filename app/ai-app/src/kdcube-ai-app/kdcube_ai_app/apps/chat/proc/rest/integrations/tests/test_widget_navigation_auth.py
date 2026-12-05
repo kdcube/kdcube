@@ -172,7 +172,7 @@ async def test_protected_widget_handlers_redirect_before_serving_app_content(
 
 
 def test_a_navigation_just_after_sign_out_shows_signed_out_instead_of_signing_in_again() -> None:
-    """W260: the signed-out route returns with signed_out=1. Bouncing that load to
+    """The signed-out route returns with signed_out=1. Bouncing that load to
     sign-in would let a provider still signed in upstream sign the person back in."""
 
     request = _request(query="tab=people&signed_out=1")
@@ -199,7 +199,7 @@ def _sign_in_link(body: str) -> tuple[str, dict]:
 
 @pytest.mark.parametrize("fetch_destination", ["iframe", "frame"])
 def test_a_framed_widget_navigation_shows_a_top_level_sign_in_instead_of_json(fetch_destination: str) -> None:
-    """W847: the platform app frames widgets (a pane). A signed-out frame load is a person's page, so it gets
+    """The platform app frames widgets (a pane). A signed-out frame load is a person's page, so it gets
     the sign-in prompt, never the raw JSON body, and never an identity-provider redirect inside the frame."""
 
     request = _request(fetch_destination=fetch_destination)

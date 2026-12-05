@@ -1,4 +1,4 @@
-"""Conversation cold-tier rewrites against real PostgreSQL and files (W536).
+"""Conversation cold-tier rewrites against real PostgreSQL and files.
 
 A legacy move and a deletion that overlap must never record deleted rows
 again, and the legacy move stays inside the run's budget. Runs only with
@@ -52,7 +52,7 @@ async def env(tmp_path):
         pytest.skip("KDCUBE_TEST_POSTGRES_DSN is not set")
     import asyncpg
 
-    schema = f"w536_{uuid.uuid4().hex[:8]}"
+    schema = f"conv_retention_{uuid.uuid4().hex[:8]}"
     pool = await asyncpg.create_pool(dsn, min_size=1, max_size=4)
     sql = (Path(__file__).parents[1] / "conv_index.sql").read_text().replace("<SCHEMA>", schema)
     async with pool.acquire() as con:
@@ -162,7 +162,7 @@ async def test_moving_legacy_parts_counts_toward_the_run_budget(env):
 
 @pytest.mark.asyncio
 async def test_a_dated_search_finds_archived_turns_and_names_each_hits_storage(env):
-    """W536: a date filter past the watermark reaches cold turns; each hit says hot or cold."""
+    """A date filter past the watermark reaches cold turns; each hit says hot or cold."""
 
     from kdcube_ai_app.apps.chat.sdk.context.vector.conv_index import ConvIndex
     from kdcube_ai_app.apps.chat.sdk.solutions.conversation.ctx_rag import search_context
@@ -208,7 +208,7 @@ async def test_a_dated_search_finds_archived_turns_and_names_each_hits_storage(e
     assert old_only == {"t-old": "cold"}
 
     # Opening the conversation pages through its hot row and then its
-    # archived rows on one newest-first keyset (W536), so a cold match opens.
+    # archived rows on one newest-first keyset, so a cold match opens.
     first = await index.fetch_message_page(user_id="u1", conversation_id="c1", limit=2, days=3650)
     assert [(r["turn_id"], r.get("storage", "hot")) for r in first] == [("t-new", "hot"), ("t-old-other", "cold")]
     last = first[-1]
@@ -219,7 +219,7 @@ async def test_a_dated_search_finds_archived_turns_and_names_each_hits_storage(e
     assert [(r["turn_id"], r["storage"]) for r in second] == [("t-old", "cold")]
 
 
-# Nightly runs (ported from scratch/W536 sim_conv_archive.py / sim_conv_poison.py):
+# Nightly runs (ported from the sim_conv_archive.py / sim_conv_poison.py simulations):
 # hot_days=14 at 02:20 UTC, as the admin-bundle cron computes the cutoff.
 
 UTC = timezone.utc
@@ -358,7 +358,7 @@ async def test_a_stuck_batch_holds_back_only_its_own_utc_day(env, tmp_path):
     assert await _cold_ids(retention) == [other_day]
 
 
-# ---------- W536 D1/D2: a hard delete covers the cold tier and stays deleted ----------
+# ---------- A hard delete covers the cold tier and stays deleted ----------
 
 
 class _RecordingStore:
@@ -551,7 +551,7 @@ async def test_a_deletion_waits_for_a_running_archive_and_nothing_comes_back(env
     assert await _scope_ids(pool, schema, retention, "u2", "c1") == ([], [other])
 
 
-# ---------- W536 review: hot bundle scope, a per-batch lock, a bounded deletion wait ----------
+# ---------- From review: hot bundle scope, a per-batch lock, a bounded deletion wait ----------
 
 
 @pytest.mark.asyncio

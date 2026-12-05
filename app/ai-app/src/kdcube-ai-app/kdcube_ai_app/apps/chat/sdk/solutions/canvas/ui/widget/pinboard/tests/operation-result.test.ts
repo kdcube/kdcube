@@ -14,7 +14,7 @@ test('an archive that changed nothing is a failure', () => {
 })
 
 test('a successful delete passes through unchanged', () => {
-  const result = { ok: true, canvas_id: 'cnv:u:w68', canvas_name: 'w68' }
+  const result = { ok: true, canvas_id: 'cnv:u:demo-board', canvas_name: 'demo-board' }
   assert.equal(requireOperationOk('canvas_delete', result), result)
 })
 
@@ -30,7 +30,7 @@ test('the real envelope: a not-found delete inside {canvas_delete: ...} is a fai
 })
 
 test('the real envelope: a deleted board passes', () => {
-  const payload = { canvas_delete: { ok: true, user_id: 'u', canvas_id: 'cnv:u:w68', canvas_name: 'w68' } }
+  const payload = { canvas_delete: { ok: true, user_id: 'u', canvas_id: 'cnv:u:demo-board', canvas_name: 'demo-board' } }
   const result = requireOperationOk('canvas_delete', unwrapOperationResponse('canvas_delete', payload))
   assert.equal((result as { ok: boolean }).ok, true)
 })

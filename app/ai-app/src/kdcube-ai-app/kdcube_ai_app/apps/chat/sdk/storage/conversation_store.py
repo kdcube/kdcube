@@ -428,7 +428,7 @@ class ConversationStore:
         # rel_name = f"{ts}-{safe_name}"
         meta = {"ContentType": mime} if mime else None
         if origin == "user":
-            # W210: an upload never replaces another. The name is microsecond-stamped and the write is
+            # An upload never replaces another. The name is microsecond-stamped and the write is
             # create-only, so a collision is refused by the store and the upload draws a fresh name.
             for attempt in range(_UPLOAD_NAME_ATTEMPTS):
                 rn, rel_name = await attachment_rn_and_rel_name(
@@ -443,7 +443,7 @@ class ConversationStore:
                         raise
         else:
             # Agent-written files keep the plain basename the resolver matches (conv:fi: refs); a
-            # same-name write replaces by design (W210 leaves that question to its own item).
+            # same-name write replaces by design (that question is left open).
             rn, rel_name = await file_rn_and_rel_name(
                 tenant, project, user_or_fp, conversation_id, turn_id, role, filename
             )

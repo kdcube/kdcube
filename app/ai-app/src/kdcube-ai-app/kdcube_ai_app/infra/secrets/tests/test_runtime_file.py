@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Elena Viter
 """Real private files, process restart, writer races, expiry and scope refusal.
 
-W670 layout: <root>/<owner bundle or platform>/<namespace>/<ref>.json, one file per secret, no lock.
+Layout: <root>/<owner bundle or platform>/<namespace>/<ref>.json, one file per secret, no lock.
 """
 import os
 import subprocess

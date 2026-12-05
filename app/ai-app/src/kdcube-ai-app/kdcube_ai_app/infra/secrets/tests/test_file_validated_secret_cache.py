@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Elena Viter
-"""W670: file-backed secrets are cached with their source file's fingerprint, never as a miss.
+"""File-backed secrets are cached with their source file's fingerprint, never as a miss.
 
-Operator, 2026-10-09: "i am also worried about cache and how its populated" / "yes" (validated cache and no
-cached misses in PR #340). A write by any other process is visible on the next get, with no TTL wait.
+A validated cache and no cached misses (PR #340). A write by any other process is visible on the next get, with no TTL wait.
 """
 from __future__ import annotations
 
@@ -117,7 +116,7 @@ async def test_a_record_made_unsafe_is_re_read_and_refused(rig):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("level", ["secrets root", "bundle folder"])
 async def test_a_warm_entry_is_not_served_once_a_private_folder_above_it_becomes_broad(rig, level):
-    """W670 review R/U-CACHE-1 (Infra, exact cc45723d): a warm SDK cache still returned the value after a
+    """Found in review: a warm SDK cache still returned the value after a
     private secrets folder became 0755, while a direct manager read refused it."""
     rig.other.set_app(bundle_id=HUB, key="google.client_secret", value="synthetic-1")
     assert await _get(APP_KEY) == "synthetic-1"  # warm

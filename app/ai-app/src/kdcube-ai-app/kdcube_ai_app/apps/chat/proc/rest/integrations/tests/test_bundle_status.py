@@ -121,7 +121,7 @@ async def test_live_bundle_status_reads_loaded_and_widget_receipts_without_impor
 
 @pytest.mark.asyncio
 async def test_several_explicit_ids_are_answered_in_one_request(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
-    """W48 trial 6: one request per app tripped the gateway's anonymous burst limit (10 per 60 s)."""
+    """One request per app tripped the gateway's anonymous burst limit (10 per 60 s)."""
     request, source = _wire(monkeypatch, tmp_path)
     result = await integrations.internal_bundle_status(
         integrations.BundleStatusRequest(bundle_ids=["app@1-0", "other@1", "app@1-0", " "]),

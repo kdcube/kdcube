@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Elena Viter
 
-"""The burst window counts admitted requests only (W435).
+"""The burst window counts admitted requests only.
 
 A registered user opening a Connection Hub Card got "Burst limit exceeded
 (162/160)": the limiter recorded every request before checking it, so 429s
@@ -46,7 +46,7 @@ def _limiter(burst: int, hourly: int) -> tuple[RateLimiter, _Monitor]:
     )
     monitor = _Monitor()
     limiter.monitor = monitor
-    limiter.RATE_LIMIT_PREFIX = f"test:w435:{uuid.uuid4().hex}"
+    limiter.RATE_LIMIT_PREFIX = f"test:rate-admission:{uuid.uuid4().hex}"
     limiter.limits = {UserType.REGISTERED: RateLimitConfig(requests_per_hour=hourly, burst_limit=burst, burst_window=60)}
     return limiter, monitor
 

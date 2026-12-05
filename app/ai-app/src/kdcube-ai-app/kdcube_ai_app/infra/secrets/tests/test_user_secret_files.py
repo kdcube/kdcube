@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Elena Viter
-"""W670 (U): per-user secrets of the secrets-file provider live in <root>/<bundle>/users/<user>/<key>.json.
+"""Per-user secrets of the secrets-file provider live in <root>/<bundle>/users/<user>/<key>.json.
 
-Operator, 2026-10-09: "step 2 should not stay in secrets.yaml. it should be also in folder" / "this makes
-sense. not in platform."
+They do not stay in secrets.yaml; they go in the folder, under the bundle, not under platform.
 """
 from __future__ import annotations
 
@@ -304,8 +303,7 @@ def test_the_host_command_migrates_a_config_folder_and_prints_counts_only(tmp_pa
     assert json.loads(capsys.readouterr().out)["reason"] == "global_secrets_yaml_not_found"
 
 
-# W670 extension (operator: "the persons secrets and the stuff stored in bundles.secrets.yaml is now read from
-# folders"): app secrets live in <root>/<bundle>/<key path>.json.
+# A person's secrets and what bundles.secrets.yaml held are now read from folders: app secrets live in <root>/<bundle>/<key path>.json.
 
 def _app_key(bundle=HUB, key="google.client_secret"):
     return f"bundles.{bundle}.secrets.{key}"

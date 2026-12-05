@@ -890,7 +890,7 @@ Processing flow:
 **A message in progress stays with its worker.** A pending entry whose idle
 time passes `DATA_BUS_AUTOCLAIM_IDLE_MS` (60 s) is taken by another worker
 with `XAUTOCLAIM`. That recovers the messages of a worker that stopped, but
-before W1052 nothing reset the idle time while a handler ran, so a handler
+before the fix nothing reset the idle time while a handler ran, so a handler
 running past it (the default handler timeout is 120 s) could be claimed and run a
 second time; with a partition lock, the second worker requeued a copy that ran
 again later. Now, while a message is processed, the worker resets its idle
@@ -930,7 +930,7 @@ Retention is operational policy:
 - result stream: short retention for debugging and near-term reconnects;
 - DLQ stream: longer retention and alertable.
 
-The message stream is bounded by age, never by a count cap on insert (W827). A
+The message stream is bounded by age, never by a count cap on insert. A
 count cap (`XADD ... MAXLEN`) removed the oldest entries whether or not every
 consumer group had read and acknowledged them, so an unread or pending message
 could lose its body while still listed as pending.
@@ -947,9 +947,8 @@ could lose its body while still listed as pending.
 - **Result stream: unchanged count cap.** It has no consumer group and keeps
   `DATA_BUS_RESULT_STREAM_MAXLEN` (10,000); a result body above
   `DATA_BUS_RESULT_INLINE_BYTES` is stored by reference.
-- **DLQ stream: bounded entries, seven days, and the count cap (W888).** The
-  operator's policy decision (2026-10-16, option c). A dead-letter entry keeps
-  its whole envelope (message id, subject, object, idempotency key, actor,
+- **DLQ stream: bounded entries, seven days, and the count cap.** A
+  dead-letter entry keeps its whole envelope (message id, subject, object, idempotency key, actor,
   reason) and at most 16,384 UTF-8 bytes of the failed body and of the
   details. A larger value becomes
   `{"schema": "kdcube.data_bus.dlq_body.v1", "truncated": true, "bytes", "sha256", "head"}`,
@@ -1045,7 +1044,7 @@ events stay at INFO. A rejected package or message is answered in the publish
 ack. A valid message the stream fails to take logs one WARNING,
 `[data_bus.publish] stream write failed ... message_id=... index=... error=<exception class>`,
 without the payload or the exception text; other WARNING and ERROR lines are
-unchanged. Why DEBUG (W875): idle agent
+unchanged. Why DEBUG: idle agent
 clients publish a few commands a second per deployment, and four INFO lines per
 command came to about 12,000 log lines every ten minutes with nothing
 happening. To trace individual messages, set the `kdcube.data_bus.socketio`

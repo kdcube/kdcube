@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""W1052: opt-in concurrent messages per application, a per-application timeout, and in-progress messages kept owned.
+"""Opt-in concurrent messages per application, a per-application timeout, and in-progress messages kept owned.
 
 The real-Redis tests need a disposable Redis: DATA_BUS_TEST_REDIS_URL, or KDCUBE_TEST_REDIS_URL as exported by the
 source test runner (each test flushes its database). The others run anywhere.
@@ -321,7 +321,7 @@ async def _two_workers_one_long_message(redis, monkeypatch, *, keep: bool) -> Co
     """A handler running 2.5 s against a 1 s autoclaim idle time, with a second worker polling the same group."""
     monkeypatch.setattr(worker_module, "DATA_BUS_CLAIM_BLOCK_MS", 100)
     monkeypatch.setattr(worker_module, "DATA_BUS_CLAIM_KEEP_INTERVAL_SECONDS", 0.3)
-    if not keep:  # the behaviour before W1052: nothing refreshes a running message's idle time
+    if not keep:  # the behaviour before the fix: nothing refreshes a running message's idle time
         async def never(self, claim):
             await asyncio.Event().wait()
         monkeypatch.setattr(DataBusBundleWorker, "_keep_claim_owned", never)
@@ -357,7 +357,7 @@ async def _two_workers_one_long_message(redis, monkeypatch, *, keep: bool) -> Co
 @pytest.mark.asyncio
 async def test_before_the_fix_a_handler_running_past_the_autoclaim_idle_time_runs_twice(redis, monkeypatch):
     runs = await _two_workers_one_long_message(redis, monkeypatch, keep=False)
-    assert list(runs.values()) == [2], runs  # the double run W1052 fixes
+    assert list(runs.values()) == [2], runs  # the double run this fixes
 
 
 @needs_redis

@@ -107,10 +107,10 @@ DATA_BUS_LOCK_RETRY_SLEEP_SECONDS = max(
     0.0,
     float(os.getenv("DATA_BUS_LOCK_RETRY_SLEEP_SECONDS", "0.05") or "0.05"),
 )
-# W1052: how often a message in progress is kept owned by its consumer: well under the autoclaim idle time, so
+# How often a message in progress is kept owned by its consumer: well under the autoclaim idle time, so
 # XAUTOCLAIM takes only messages whose worker really stopped.
 DATA_BUS_CLAIM_KEEP_INTERVAL_SECONDS = max(0.2, min(20.0, DATA_BUS_AUTOCLAIM_IDLE_MS / 1000.0 / 3.0))
-# W1052: on stop, how long a concurrent worker lets its in-flight messages finish before cancelling them (a
+# On stop, how long a concurrent worker lets its in-flight messages finish before cancelling them (a
 # cancelled message stays pending and is reclaimed, as before).
 DATA_BUS_DRAIN_SECONDS = max(0.0, float(os.getenv("DATA_BUS_DRAIN_SECONDS", "30") or "30"))
 
@@ -527,7 +527,7 @@ class DataBusBundleWorker:
         self.handler_specs = dict(handler_specs or {})
         self.bundle_allowed_roles = tuple(bundle_allowed_roles or ())
         self.instance_id = instance_id
-        # W1052: the application's handler time limit (property data_bus.handler_timeout_seconds), else the default.
+        # The application's handler time limit (property data_bus.handler_timeout_seconds), else the default.
         self.handler_timeout_seconds = handler_timeout_seconds
         self.consumer_name = f"{instance_id or os.getpid()}:{os.getpid()}:{bundle_id}"
         self.stream = RedisDataBusStream(
@@ -545,7 +545,7 @@ class DataBusBundleWorker:
 
     @property
     def capacity(self) -> int:
-        """W1052: how many messages this application's worker runs at once: the largest max_concurrency (default 1)."""
+        """How many messages this application's worker runs at once: the largest max_concurrency (default 1)."""
         return max([1] + [int(getattr(spec, "max_concurrency", 1) or 1) for spec in self.handler_specs.values()])
 
     def _subject_slot(self, subject: str) -> asyncio.Semaphore:
@@ -593,7 +593,7 @@ class DataBusBundleWorker:
             _log.info("[data_bus] Worker stopped: bundle=%s", self.bundle_id)
 
     async def _run_concurrent(self) -> None:
-        """W1052: claim whenever fewer than ``capacity`` messages are in progress; each runs in its own task.
+        """Claim whenever fewer than ``capacity`` messages are in progress; each runs in its own task.
 
         Partition locks still keep same-partition messages serial, and each handler keeps to its own
         max_concurrency. On stop, in-flight messages get DATA_BUS_DRAIN_SECONDS to finish; on cancel (a reload or
@@ -655,7 +655,7 @@ class DataBusBundleWorker:
             slots.release()
 
     async def _process_owned_claim(self, claim: DataBusClaim, *, subject_slot: asyncio.Semaphore | None = None) -> None:
-        """W1052: process one claim while keeping it owned by this consumer, so XAUTOCLAIM never hands a message
+        """Process one claim while keeping it owned by this consumer, so XAUTOCLAIM never hands a message
         that is still running to another worker (a handler running past DATA_BUS_AUTOCLAIM_IDLE_MS used to)."""
         keeper = asyncio.create_task(self._keep_claim_owned(claim),
                                      name=f"data-bus-keep:{self.bundle_id}:{claim.stream_id}")
@@ -1116,7 +1116,7 @@ class DataBusBundleWorker:
         ):
             observe(Phase.PREPARATION_END)
             observe(Phase.HANDLER_START)
-            # W1052: the application's own timeout (data_bus.handler_timeout_seconds), else the platform default.
+            # The application's own timeout (data_bus.handler_timeout_seconds), else the platform default.
             timeout = float(getattr(self, "handler_timeout_seconds", None) or DATA_BUS_HANDLER_TIMEOUT_SECONDS)
             try:
                 if inspect.iscoroutinefunction(fn):
@@ -1157,7 +1157,7 @@ class DataBusBundleWorker:
 
 
 def _application_handler_timeout(bundle_id: str, props: Mapping[str, Any] | None) -> float | None:
-    """W1052: the application's data_bus.handler_timeout_seconds property, or None for the platform default."""
+    """The application's data_bus.handler_timeout_seconds property, or None for the platform default."""
 
     from kdcube_ai_app.infra.plugin.bundle_store import resolve_dot_path
 
@@ -1234,7 +1234,7 @@ class DataBusRuntimeManager:
                 )
                 continue
             path = entry.path if hasattr(entry, "path") else entry.get("path", "")
-            # W333: a pinned app's consumers run its prepared snapshot; when it is not
+            # A pinned app's consumers run its prepared snapshot; when it is not
             # ready they stay inactive with a log line, never on the mounted folder.
             try:
                 snapshot_path = pinned_snapshot_path(entry, tenant=self._tenant, project=self._project)

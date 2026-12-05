@@ -56,7 +56,7 @@ def _merge_record(
     incoming_sign_in = user_data.get("platform_session_id")
     if incoming_sign_in and incoming_sign_in != existing.get("platform_session_id"):
         # A new sign-in rebuilds the facts: a field it does not state is
-        # unknown, not whatever an earlier sign-in left there (W260).
+        # unknown, not whatever an earlier sign-in left there.
         for field in _USER_UPDATE_FIELDS:
             merged[field] = None
         existing = {**existing, **{field: None for field in _USER_UPDATE_FIELDS}}

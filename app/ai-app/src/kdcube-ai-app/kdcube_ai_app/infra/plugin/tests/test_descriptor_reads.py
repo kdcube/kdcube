@@ -1,4 +1,4 @@
-"""W389: a descriptor read scans the examples folder once, and a props read parses only its bundle."""
+"""A descriptor read scans the examples folder once, and a props read parses only its bundle."""
 from __future__ import annotations
 
 import json
@@ -46,7 +46,7 @@ def test_one_registry_read_scans_the_examples_folder_once(tmp_path, monkeypatch)
     assert len(scans) <= 2  # once per mode (respecting the enabled flag, and not), not once per bundle
     scans.clear()
     store.load_registry_readonly()
-    assert scans == []  # W883: an unchanged descriptor is not parsed again, so nothing is rescanned
+    assert scans == []  # An unchanged descriptor is not parsed again, so nothing is rescanned
     bundle_store.forget_descriptor_registry()
     store.load_registry_readonly()
     assert 1 <= len(scans) <= 2  # the memo lives for one build only: the next build scans again

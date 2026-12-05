@@ -465,7 +465,7 @@ def _entry_field(entry: Any, name: str) -> Any:
 
 
 def pinned_snapshot_path(entry: Any, *, tenant: str, project: str, readiness: Any = None) -> Optional[str]:
-    """W333: the snapshot a pinned app runs in this process, from this process's own preparation.
+    """The snapshot a pinned app runs in this process, from this process's own preparation.
 
     ``None`` means the app runs its declared path: a Git (``repo``) entry, an entry the
     lifecycle already resolved (``mounted_path`` set), or an app this process prepared

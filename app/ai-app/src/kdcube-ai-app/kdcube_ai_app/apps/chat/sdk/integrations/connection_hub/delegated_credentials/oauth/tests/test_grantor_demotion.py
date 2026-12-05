@@ -1,4 +1,4 @@
-"""W342: a grantor profile demotion must narrow the next delegated call.
+"""A grantor profile demotion must narrow the next delegated call.
 
 This disposable witness uses the real bundle-session signer, authenticator and
 managed MCP guard with in-memory stores. It is not an external IdP, OAuth
@@ -129,7 +129,7 @@ def test_next_call_no_longer_projects_the_demoted_grantors_paid_role(signed_dele
         return
     assert after.status_code == 200
     assert PAID not in after.json()["projection"]["roles"], (
-        "W342 RED: the next managed call still projects the consent-time paid "
+        "Regression: the next managed call still projects the consent-time paid "
         "role after the grantor's authoritative profile became registered"
     )
 

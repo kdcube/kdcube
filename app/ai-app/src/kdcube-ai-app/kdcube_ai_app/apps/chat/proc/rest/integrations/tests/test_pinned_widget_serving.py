@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""A commit-pinned app serves its deployed widget from every proc process (W202).
+"""A commit-pinned app serves its deployed widget from every proc process.
 
 On 2026-09-24 08:31Z the operator's pinned app answered every widget request
 with ``widget_artifact_stale / deployment_manifest_mismatch`` while the reload

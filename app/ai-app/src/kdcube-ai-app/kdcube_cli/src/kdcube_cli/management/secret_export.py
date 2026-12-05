@@ -115,7 +115,7 @@ class SecretExportRequest:
     code_challenge: str
     targets: tuple[ManagementSecretTarget, ...]
     selection: str = ""
-    # W885: with the bootstrap selection, user secrets and the user props travel only with user_data.
+    # With the bootstrap selection, user secrets and the user props travel only with user_data.
     user_data: bool = False
 
     @property

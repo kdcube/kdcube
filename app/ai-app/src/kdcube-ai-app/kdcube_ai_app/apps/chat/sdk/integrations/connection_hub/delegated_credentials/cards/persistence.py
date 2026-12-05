@@ -40,7 +40,7 @@ class DurableCardPersistence(_PortableDurableCardPersistence):
         authority_backend: str = AUTHORITY_BACKEND_REDIS_MIGRATION_SOURCE,
         **kwargs: Any,
     ) -> None:
-        # W303: keywords this wrapper does not handle go to the portable class unchanged.
+        # Keywords this wrapper does not handle go to the portable class unchanged.
         super().__init__(
             redis=redis,
             tenant=tenant,

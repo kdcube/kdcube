@@ -160,7 +160,7 @@ def test_local_compose_mounts_identity_only_into_secrets_broker():
         assert "host.docker.internal:host-gateway" in broker["extra_hosts"]
         assert "ports" not in broker
         assert serialized_broker.count("/run/kdcube-host-vault-identity/") == 3
-        # W670 K2: the runtime-secrets folder is the broker's one writable bind (it stores runtime
+        # The runtime-secrets folder is the broker's one writable bind (it stores runtime
         # records there); every identity file stays read-only.
         runtime_bind = "${KDCUBE_SECRETS_RUNTIME_ROOT:-/config/secrets}"
         assert len(broker["volumes"]) == 5

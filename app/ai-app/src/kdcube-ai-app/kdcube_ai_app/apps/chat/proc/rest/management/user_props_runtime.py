@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Elena Viter
 
-"""Insert imported user props without overwriting any (W890); the runtime is the only database writer."""
+"""Insert imported user props without overwriting any; the runtime is the only database writer."""
 
 from __future__ import annotations
 

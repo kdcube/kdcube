@@ -74,8 +74,8 @@ range. `ConvIndex.fetch_turn_catalog`, which serves temporal conversation
 search, appends cold turns by time, without ranking and without ordinals,
 marked `"storage": "cold"`.
 
-Topic search (the hybrid path, a query plus a date filter) reads them too
-(W536). `ConvIndex.search_cold_turns` takes the lower bound of the search's
+Topic search (the hybrid path, a query plus a date filter) reads them too.
+`ConvIndex.search_cold_turns` takes the lower bound of the search's
 `timestamp_filters` (`>` or `>=`; without one it reads nothing), reads the cold
 records in that range under the hot index's scope rules (user, conversation
 when scoped, bundle, agent, roles, any of the target's tags, TTL, recovery
@@ -104,7 +104,7 @@ than the window is neither listed nor opened, hot or cold):
 - `fetch_message_page` with a `conversation_id` does the same on its keyset:
   once the hot rows run out, the conversation's archived messages continue
   newest-first strictly before the cursor's `(ts, id)`, each marked
-  `"storage": "cold"`, so a cold search match can be opened (W536).
+  `"storage": "cold"`, so a cold search match can be opened.
 
 These reads use `conv_archive_conversations`, written in the same transaction
 as each batch's ledger row: one row per conversation scope in a batch, with its

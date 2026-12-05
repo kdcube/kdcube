@@ -1,6 +1,6 @@
-"""W827: Data Bus retention never drops unread or pending work, on a real disposable Redis.
+"""Data Bus retention never drops unread or pending work, on a real disposable Redis.
 
-Only the message stream changed: results and DLQ keep their count caps (the DLQ size and age bounds of W888 are
+Only the message stream changed: results and DLQ keep their count caps (the DLQ size and age bounds are
 in test_dlq_bounds_redis.py). Set DATA_BUS_TEST_REDIS_URL to a
 disposable Redis (never a running KDCube Redis: each test flushes its own
 database). The script computes the acknowledged boundary on every version; run it on Redis 7, 8.4 and the live
@@ -167,7 +167,7 @@ async def test_publish_never_trims_by_count(redis):
 
 @pytest.mark.asyncio
 async def test_results_and_dlq_keep_their_existing_count_caps(redis):
-    """Results and DLQ have no consumer group; their documented count caps are unchanged by W827."""
+    """Results and DLQ have no consumer group; their documented count caps are unchanged by the message-stream retention."""
     from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.types import DataBusResult
 
     stream = _stream(redis, result_stream_maxlen=128, dlq_stream_maxlen=128)

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Elena Viter
-"""W677: one canonical owner uid for the secrets folder, whatever uid each container runs as.
+"""One canonical owner uid for the secrets folder, whatever uid each container runs as.
 
 The apps run as appuser (1000); docker exec sessions, the one-time migration and kdcube-secrets run as root.
 Every process checks entries against KDCUBE_SECRETS_OWNER_UID; root hands what it creates to that owner
@@ -190,7 +190,7 @@ def test_the_exec_supervisor_owns_the_materialized_secrets_and_the_executor_cann
         store.get(user_id="u", bundle_id=HUB, key="k")
 
 
-# W677 acceptance: both creation orders, every runtime namespace, qualify/create/read/delete, then the
+# Acceptance: both creation orders, every runtime namespace, qualify/create/read/delete, then the
 # negative cases. SYNTHETIC uids: "root" is os.geteuid patched to 0 (a chown to one's own uid is a real call),
 # the owner is this test user; no test runs with real uid changes.
 NAMESPACES = ("card-credentials", "login-attempts", "oauth-refresh-tokens")

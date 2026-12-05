@@ -136,7 +136,7 @@ local function merge_user_data(existing_obj, user_obj)
 
     -- A new sign-in (another platform session than the one this app session
     -- was built from) rebuilds the facts: nothing an earlier sign-in left may
-    -- stand for a field the new one does not state (W260).
+    -- stand for a field the new one does not state.
     local incoming_sign_in = user_obj["platform_session_id"]
     if incoming_sign_in ~= nil and incoming_sign_in ~= cjson.null
         and existing_obj["platform_session_id"] ~= incoming_sign_in then
@@ -402,7 +402,7 @@ class UserSession:
     identity_authority: Optional[Dict[str, Any]] = None
     rate_limit_subject: Optional[str] = None
     # The platform sign-in (bundle session id) this app session's facts come
-    # from. A request from another sign-in rebuilds them (W260).
+    # from. A request from another sign-in rebuilds them.
     platform_session_id: Optional[str] = None
 
     def __post_init__(self):
@@ -486,7 +486,7 @@ def session_user_data(
     if isinstance(verified, bool):
         data["email_verified"] = verified
     # The sign-in this login belongs to, when the authenticator knows it: a
-    # different one rebuilds the session's facts instead of merging (W260).
+    # different one rebuilds the session's facts instead of merging.
     platform_session_id = getattr(user, "session_id", None)
     if isinstance(platform_session_id, str) and platform_session_id.strip():
         data["platform_session_id"] = platform_session_id.strip()

@@ -232,7 +232,7 @@ def test_apply_uses_transactional_runtime_and_closes_dependencies(
     }
 
 
-# W414: the device grant release step runs only after every process serves the
+# The device grant release step runs only after every process serves the
 # Card continuity check, which the operator states with the flag.
 def test_device_grant_step_refuses_without_the_rollout_statement(monkeypatch, capsys) -> None:
     async def must_not_open(_settings):

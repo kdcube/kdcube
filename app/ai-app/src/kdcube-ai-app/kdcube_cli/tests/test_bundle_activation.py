@@ -1,4 +1,4 @@
-"""`kdcube bundle reload <id> --commit <ref>` pins on the host, sends the pin, and reads the receipt back (W209)."""
+"""`kdcube bundle reload <id> --commit <ref>` pins on the host, sends the pin, and reads the receipt back."""
 
 from __future__ import annotations
 

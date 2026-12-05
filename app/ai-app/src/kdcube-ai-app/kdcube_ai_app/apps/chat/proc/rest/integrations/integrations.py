@@ -1597,7 +1597,7 @@ class BundleReloadAuthorityRequest(BaseModel):
     tenant: Optional[str] = None
     project: Optional[str] = None
     bundle_id: Optional[str] = None
-    # Activation at a commit (W209): `commit` is the ref to load, pinned in
+    # Activation at a commit: `commit` is the ref to load, pinned in
     # the bundle's repository here; `expected_commit` is the sha the caller
     # pinned, and a different pin is refused before anything is evicted.
     commit: Optional[str] = None
@@ -1622,7 +1622,7 @@ class BundleStatusRequest(BaseModel):
     tenant: Optional[str] = None
     project: Optional[str] = None
     bundle_id: Optional[str] = None
-    bundle_ids: Optional[List[str]] = None  # explicit ids answered in one request (W48); never a listing
+    bundle_ids: Optional[List[str]] = None  # explicit ids answered in one request; never a listing
 
 
 class BundleCatalogCheckRequest(BaseModel):
@@ -1734,7 +1734,7 @@ async def _resolve_bundle_spec_from_runtime(
             bundle_id=bundle_id,
         )
     except BundleSnapshotError as exc:
-        # W333: a pinned app whose snapshot is not prepared refuses; it never runs the mounted folder.
+        # A pinned app whose snapshot is not prepared refuses; it never runs the mounted folder.
         logger.warning("Pinned application source unavailable: bundle=%s code=%s reason=%s", bundle_id, exc.code, exc)
         raise HTTPException(status_code=503, detail={"code": exc.code, "message": str(exc)}) from exc
 
@@ -2803,7 +2803,7 @@ async def internal_bundle_status(payload: BundleStatusRequest, request: Request)
     explicit bundle id (``bundle_id``), or several explicit ids (``bundle_ids``,
     answered as ``{"bundles": {id: <the same per-bundle payload>}}`` in one
     request, so a caller attesting every app stays within the gateway's
-    anonymous burst limit, W48). It never lists other bundles, and is guarded by
+    anonymous burst limit). It never lists other bundles, and is guarded by
     the same localhost-only check as the internal reload endpoint.
     """
     client_ip = request.client.host if request.client else ""
@@ -2907,7 +2907,7 @@ async def _internal_bundle_status_one(request: Request, *, tenant_id: str, proje
             "widgets": sorted(widget_manifest.widgets),
         }
 
-    # W333: what this process's request path, peer calls and Data Bus load for the app (this
+    # What this process's request path, peer calls and Data Bus load for the app (this
     # process only; another proc process answers for itself).
     from kdcube_ai_app.infra.plugin.app_readiness import application_readiness_registry
     from kdcube_ai_app.infra.plugin.bundle_snapshot import pinned_snapshot_path
@@ -3344,7 +3344,7 @@ async def _do_reload_bundles_from_authority(
         reload_registry_from_authority,
     )
 
-    # W389 / W883: a reload is a configuration change; the parsed descriptor registry is dropped.
+    # A reload is a configuration change; the parsed descriptor registry is dropped.
     forget_descriptor_registry()
     from kdcube_ai_app.infra.plugin.bundle_registry import get_all as get_registry_entries, set_registry_async
     from kdcube_ai_app.infra.plugin.bundle_snapshot import BundleSnapshotError, prepare_activation
@@ -3900,7 +3900,7 @@ async def internal_remove_bundle(payload: BundleRemoveRequest, request: Request)
         raise HTTPException(status_code=403, detail="Internal endpoint: localhost only")
     from kdcube_ai_app.infra.plugin.bundle_store import forget_descriptor_registry
 
-    forget_descriptor_registry()  # W389 / W883: removing a bundle is a configuration change
+    forget_descriptor_registry()  # removing a bundle is a configuration change
     automation_session = UserSession(
         session_id="internal-automation",
         user_type=UserType.PRIVILEGED,
@@ -4981,7 +4981,7 @@ def _serving_source_generation(request: Request, entry: Any) -> str:
     The registry entry's declared coordinates give it in every process
     (``source_generation_for_spec``). A process whose lifecycle prepared an
     activation whose commit came only from a reload request holds that
-    activation's generation, which the descriptor cannot give (W202).
+    activation's generation, which the descriptor cannot give.
     """
     lifecycle = getattr(getattr(getattr(request, "app", None), "state", None), "application_lifecycle", None)
     reader = getattr(lifecycle, "loaded_source_diagnostic", None)
@@ -6459,7 +6459,7 @@ async def _call_bundle_op_inner(
         _peer_caller_bundle_id: str = "",
 ):
     uploaded_files = list(uploaded_files or [])
-    # W389: a nested peer call is timed by phase (the calling app waits on all of it).
+    # A nested peer call is timed by phase (the calling app waits on all of it).
     phases: Optional[Dict[str, float]] = {"start": time.monotonic()} if _internal_peer_call else None
     outcome = "error"
     try:
@@ -6468,7 +6468,7 @@ async def _call_bundle_op_inner(
             uploaded_files=uploaded_files, request=request, operation=operation, route=route,
             session=session, path_tail=path_tail, method_override=method_override,
             _internal_peer_call=_internal_peer_call, phases=phases,
-            # W372: only a platform peer closure names a caller; a direct request has none.
+            # Only a platform peer closure names a caller; a direct request has none.
             peer_caller_bundle_id=(_peer_caller_bundle_id if _internal_peer_call else ""),
         )
         outcome = "ok"
@@ -6613,7 +6613,7 @@ async def _call_bundle_op_phases(
         internal_peer_call=_internal_peer_call,
     )
     if not peer_caller_allowed(endpoint_spec, peer_caller_bundle_id):
-        # W372: names only the caller bundle id, never the operation's own details.
+        # Names only the caller bundle id, never the operation's own details.
         raise HTTPException(
             status_code=403,
             detail={"code": BUNDLE_OPERATION_CALLER_NOT_ALLOWED, "caller": peer_caller_bundle_id},

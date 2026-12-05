@@ -580,7 +580,7 @@ def test_bundle_file_lock_writes_observable_metadata(monkeypatch, tmp_path):
 @pytest.mark.asyncio
 async def test_ensure_git_bundle_logs_the_allow_listed_fields_when_it_reuses_a_current_cache(monkeypatch, tmp_path):
     """A cache hit writes no "cache marker written" line; a deployment's log must still name the app's ref and commit
-    after a restart or a scale-out that reused the shared cache (W51)."""
+    after a restart or a scale-out that reused the shared cache."""
     lines = []
 
     class _Logger:

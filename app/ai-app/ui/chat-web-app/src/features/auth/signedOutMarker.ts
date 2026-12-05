@@ -1,4 +1,4 @@
-// The signed-out route sends the browser back with ?signed_out=1 (W260).
+// The signed-out route sends the browser back with ?signed_out=1.
 // The app starts signed out on that load, so it does not begin a login by
 // itself, and removes the marker so a later reload behaves normally.
 

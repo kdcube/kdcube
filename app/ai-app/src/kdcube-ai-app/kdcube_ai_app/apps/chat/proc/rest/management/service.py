@@ -147,7 +147,7 @@ def _authority_evidence(payload: Mapping[str, Any]) -> dict[str, Any]:
     return evidence
 
 
-# W929: how long a Card-grant consent stays open in the CLI (the request-permit TTL).
+# How long a Card-grant consent stays open in the CLI (the request-permit TTL).
 GRANT_RECOVERY_TTL_SECONDS = 600
 _RECOVERY_REASONS = {
     # A request-bound operation's exact permit (application reload).

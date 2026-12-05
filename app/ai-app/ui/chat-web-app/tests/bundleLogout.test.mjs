@@ -5,7 +5,7 @@ import test from "node:test";
 import {fileURLToPath} from "node:url";
 import ts from "typescript";
 
-// W260: logout must reach the identity provider's sign-out before any
+// Logout must reach the identity provider's sign-out before any
 // signed-out state, because that state starts a new login and the provider's
 // live session signs the browser straight back in.
 

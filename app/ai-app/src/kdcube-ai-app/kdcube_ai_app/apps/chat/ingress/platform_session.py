@@ -223,7 +223,7 @@ def create_platform_session_router(*, flow_provider: FlowProvider | None = None)
         # The page the browser lands on must know the person just signed out:
         # a fresh load would otherwise start a login, and a provider still
         # signed in upstream (a federated one) signs the browser straight
-        # back in (W260, review on kdcube#302).
+        # back in (review on kdcube#302).
         response = RedirectResponse(
             with_signed_out_marker(destination), status_code=302, headers=NO_STORE
         )

@@ -62,7 +62,7 @@ class AutomationAccessService(_core.AutomationAccessService):
         invocation_policy_service: Any | None = None,
         **kwargs: Any,
     ) -> None:
-        # W303: keywords this wrapper does not handle go to the portable class unchanged.
+        # Keywords this wrapper does not handle go to the portable class unchanged.
         super().__init__(
             redis=redis,
             tenant=tenant,

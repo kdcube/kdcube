@@ -139,7 +139,7 @@ and website declarations. `assembly.yaml` selects deployment/platform behavior;
 it is not the long-term owner of app provider internals or Scene composition.
 
 The app store keeps, per process, the registry parsed from `bundles.yaml`,
-keyed by the sha256 of the exact bytes it was parsed from (W883). Every read
+keyed by the sha256 of the exact bytes it was parsed from. Every read
 re-reads and hashes the file, so any change (a hand edit, a CLI write, another
 process or ECS task on shared EFS) is parsed on the next read in every process.
 A platform write, a reload or a removal also drops it, and the config listener

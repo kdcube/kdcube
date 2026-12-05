@@ -87,14 +87,14 @@ def _settings_secret_scope(settings: Any) -> tuple[str, str]:
 
 
 async def _file_validated_secret(manager: Any, cache_key: tuple[str, ...], provider_key: str, read) -> tuple[bool, str | None]:
-    """W670 (operator: "i am also worried about cache and how its populated"): a file-backed secret is cached
-    with its source file's fingerprint and re-read the moment that file changes; a miss is never cached.
+    """A file-backed secret is cached with its source file's fingerprint and re-read the moment that file changes;
+    a miss is never cached.
     Returns (handled, value); unhandled callers keep the time-bounded cache."""
     source = getattr(manager, "secret_source", None)
     path = source(provider_key) if callable(source) else None
     if path is None:
         return False, None
-    # W883: a platform key read from the local secrets yaml also carries their content hash, so a value or
+    # A platform key read from the local secrets yaml also carries their content hash, so a value or
     # a miss is kept exactly until either file's bytes change. Per-secret record files have no such signal:
     # their miss is decided by the file's existence on each lookup, as before.
     signal_of = getattr(manager, "secret_miss_signal", None)
@@ -1173,7 +1173,7 @@ class Settings(PLATFORM_CONFIG):
         # Runtime custody roots and grants are operator descriptor policy;
         # ambient environment must not create or override that authority.
         self.SECRETS_RUNTIME_ROOT = self._assembly_str("secrets.runtime.root")
-        # W673: an absent section or omitted namespaces enroll the platform's own purposes; an explicit
+        # An absent section or omitted namespaces enroll the platform's own purposes; an explicit
         # list, [] included, is exact (the CLI projection's rule).
         from kdcube_ai_app.infra.secrets.runtime_contract import runtime_section_namespaces
         self.SECRETS_RUNTIME_NAMESPACES = runtime_section_namespaces(_load_assembly_plain("secrets.runtime"))

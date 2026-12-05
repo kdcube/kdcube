@@ -1,4 +1,4 @@
-"""W827: idle consumers with nothing pending are pruned from the handler group; pending work never is.
+"""Idle consumers with nothing pending are pruned from the handler group; pending work never is.
 
 Set DATA_BUS_TEST_REDIS_URL to a disposable Redis (each test flushes its database).
 """

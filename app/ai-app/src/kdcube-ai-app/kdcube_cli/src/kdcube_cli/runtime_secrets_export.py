@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: MIT
-"""The runtime secrets folder of a secrets-file runtime, exported as ``secrets/`` beside the descriptors (W885).
+"""The runtime secrets folder of a secrets-file runtime, exported as ``secrets/`` beside the descriptors.
 
-Since the move to folders (W670), app and per-user secrets live only in that folder, so an export that copies
-the descriptor YAML alone loses them. Operator, 2026-10-16: the export is "something that can be used to
-bootstrap the configuration part. and no. not the tokens that conn hub acuqires", with user data behind
-"include-user-data". The layout is the one the services read, copied byte for byte:
+Since the move to folders, app and per-user secrets live only in that folder, so an export that copies
+the descriptor YAML alone loses them. The export is what can bootstrap the configuration part, never the
+tokens Connection Hub acquires, with user data behind include-user-data. The layout is the one the services read, copied byte for byte:
 
     <bundle>/<key>.json                       app secrets
     <bundle>/users/<user>/<key>.json          per-user secrets (only with include_user_data)
@@ -58,7 +57,7 @@ class RuntimeSecretsExport:
     acquired_tokens_left_out: int = 0
     runtime_record_folders_left_out: int = 0
     platform_values: dict[str, str] = field(default_factory=dict)  # provider exports only
-    # W890: (user id, bundle id or "" for a bundle-less one) -> key -> value, for the users root of secrets.yaml
+    # (user id, bundle id or "" for a bundle-less one) -> key -> value, for the users root of secrets.yaml
     user_secrets: dict[tuple[str, str], dict[str, str]] = field(default_factory=dict)
 
 
@@ -193,7 +192,7 @@ def _flatten(prefix: str, node: object, output: dict[str, object]) -> None:
 def nest_values(flat: dict[str, object], *, where: str) -> dict[str, object]:
     """Dotted keys as the nested mapping the secrets readers resolve (aws-sm and the secrets-file provider
     read ``a.b`` as ``doc["a"]["b"]``). A key with another key below it (``token`` and ``token.child``)
-    cannot be nested; the export refuses rather than drop one (W890)."""
+    cannot be nested; the export refuses rather than drop one."""
     root: dict[str, object] = {}
     for key in sorted(flat):
         node = root
@@ -244,7 +243,7 @@ def merge_app_secrets(bundles_secrets: dict, app_secrets: dict[str, dict[str, st
 def merge_user_secrets(global_secrets: dict, user_secrets: dict[tuple[str, str], dict[str, str]]) -> dict:
     """``secrets.yaml`` with the ``users`` root the secrets readers and the cloud intake read:
     ``users.<user>.bundles.<bundle>.secrets`` and bundle-less ``users.<user>.secrets``, nested, from the same
-    values the ``secrets/`` folder holds (W890). An existing legacy entry is kept; the folder value wins."""
+    values the ``secrets/`` folder holds. An existing legacy entry is kept; the folder value wins."""
     document = dict(global_secrets or {})
     users = {user: dict(entry) for user, entry in dict(document.get("users") or {}).items() if isinstance(entry, dict)}
     for (user_id, bundle_id), values in sorted(user_secrets.items()):
@@ -338,10 +337,10 @@ def record_bytes(value: str) -> bytes:
 def write_provider_values(
     out_dir: Path, values: list[tuple[str, str, str, str, str]], *, include_user_data: bool
 ) -> RuntimeSecretsExport:
-    """W885: approved provider values (scope, bundle_id, user_id, key, value) in the same ``secrets/`` layout a
+    """Approved provider values (scope, bundle_id, user_id, key, value) in the same ``secrets/`` layout a
     secrets-file export copies, so every source store gives the same output. Platform values are returned in
     ``platform_values`` for ``secrets.yaml``. A user secret with no bundle has no folder home: with
-    include_user_data it goes only to the ``users`` root of ``secrets.yaml`` (W890)."""
+    include_user_data it goes only to the ``users`` root of ``secrets.yaml``."""
     target = out_dir / EXPORT_FOLDER
     if target.exists() or target.is_symlink():
         raise RuntimeSecretsExportError(

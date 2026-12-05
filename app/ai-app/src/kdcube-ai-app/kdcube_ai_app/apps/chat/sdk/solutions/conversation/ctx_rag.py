@@ -3519,7 +3519,7 @@ async def search_context(
             "text": r.get("text", ""),
             "matched_text": r.get("matched_text", ""),
             "hosted_uri": r.get("hosted_uri"),
-            # W536: where the matched row was read from. Only the cold arm
+            # Where the matched row was read from. Only the cold arm
             # sets it; every index row is hot.
             "storage": r.get("storage") or "hot",
         }

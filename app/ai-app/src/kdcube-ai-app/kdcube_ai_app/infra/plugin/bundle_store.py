@@ -57,10 +57,9 @@ _log = logging.getLogger(__name__)
 # both changes the stat key and explicitly pops this cache.
 _DESCRIPTOR_MAPPING_CACHE: Dict[str, Tuple[Tuple[int, int], Dict[str, Any]]] = {}
 _DESCRIPTOR_MAPPING_CACHE_LOCK = threading.Lock()
-# W389 (operator, W883, verbatim: "the first cache which you said exist is invalidated when soemthing
-# changes. when config changes. if we have something additional it also should be invalidated"):
-# the registry parsed from bundles.yaml, keyed by the sha256 of the exact bytes it was parsed from
-# (operator, W883: "yes, content hash"), so any rewrite is seen on the next read, a same-size one
+# Every cache is invalidated when the configuration changes, this one included:
+# the registry parsed from bundles.yaml, keyed by the sha256 of the exact bytes it was parsed from,
+# so any rewrite is seen on the next read, a same-size one
 # within a timestamp tick included. Also dropped on every _write_mapping, clear_descriptor_read_caches,
 # and forget_descriptor_registry for configuration changes that do not touch the file (bundle reload,
 # removal). Readers get copies; what is kept is only the parse of bundles.yaml (no Cards, grants or
@@ -106,7 +105,7 @@ def _record_redis_writeback(key: str, state: Optional[Tuple[int, int]]) -> None:
 
 
 def forget_descriptor_registry() -> None:
-    """Drop the parsed descriptor registry (W389): the next read parses bundles.yaml again."""
+    """Drop the parsed descriptor registry: the next read parses bundles.yaml again."""
     with _DESCRIPTOR_MAPPING_CACHE_LOCK:
         _DESCRIPTOR_REGISTRY_CACHE.clear()
 
@@ -146,7 +145,7 @@ def _admin_bundle_entry() -> "BundleEntry":
         description="Built-in admin-only bundle",
     )
 
-# W389: the image's examples folder, from this module's own location and a fixed relative path.
+# The image's examples folder, from this module's own location and a fixed relative path.
 # Computed once at import: resolving it on every call cost about 900 lstat calls per registry load
 # (22 calls), on every peer bundle operation.
 _EXAMPLES_ROOT = (Path(__file__).resolve().parents[2] / _EXAMPLES_REL_PATH).resolve()
@@ -591,7 +590,7 @@ def _load_example_bundles() -> Dict[str, "BundleEntry"]:
         )
     return bundles
 
-# W389: one descriptor read asks "is this an example id?" once per bundle item. Inside one read
+# One descriptor read asks "is this an example id?" once per bundle item. Inside one read
 # the examples folder does not change, so it is scanned once for that read. The memo lives only
 # for the read that binds it (a ContextVar reset in finally), never across reads or processes.
 _EXAMPLE_IDS_FOR_READ: ContextVar[Optional[Dict[bool, Set[str]]]] = ContextVar(
@@ -789,7 +788,7 @@ def _parse_descriptor_bytes(raw: bytes) -> Dict[str, Any]:
 
 
 def _registry_copy(reg: "BundlesRegistry") -> "BundlesRegistry":
-    """A registry the caller may change without reaching the cached parse (W389)."""
+    """A registry the caller may change without reaching the cached parse."""
     return BundlesRegistry(
         default_bundle_id=reg.default_bundle_id,
         bundles={bid: entry.model_copy(deep=True) for bid, entry in (reg.bundles or {}).items()},
@@ -1134,7 +1133,7 @@ async def resolve_bundle_spec_from_store(
     entry = (reg.bundles or {}).get(bid)
     if entry is None:
         return None
-    # W333: a descriptor-pinned app loads its prepared snapshot, never the mounted folder;
+    # A descriptor-pinned app loads its prepared snapshot, never the mounted folder;
     # an unprepared or non-sha pin raises BundleSnapshotError, which the caller refuses.
     from kdcube_ai_app.infra.plugin.bundle_snapshot import pinned_snapshot_path
 
@@ -1599,7 +1598,7 @@ class _FileBundleDescriptorStore:
             with _DESCRIPTOR_MAPPING_CACHE_LOCK:
                 entry = _DESCRIPTOR_MAPPING_CACHE.get(self._bundles_yaml_uri)
             if entry is not None and entry[0] == state_before:
-                # copy_result=False is for a read-only caller that copies only what it keeps (W389).
+                # copy_result=False is for a read-only caller that copies only what it keeps.
                 return copy.deepcopy(entry[1]) if copy_result else entry[1]
         payload = _load_yaml_mapping_from_storage(self._bundles_yaml_uri, missing_ok=True)
         if state_before is not None and self.descriptor_state_key() == state_before:
@@ -1677,7 +1676,7 @@ class _FileBundleDescriptorStore:
 
     def load_registry(self) -> tuple["BundlesRegistry", Dict[str, Dict[str, Any]]] | None:
         with self._lock, self._acquire_file_lock():
-            # W883: the same content-hashed parse as the read-only path, read under the file lock; copies out.
+            # The same content-hashed parse as the read-only path, read under the file lock; copies out.
             cached = self._cached_registry()
             if cached is None:
                 return None
@@ -1694,11 +1693,11 @@ class _FileBundleDescriptorStore:
             if cached is None:
                 return None
             reg, props_map = cached
-            # include_props=False: a caller that needs no props skips copying them (W389).
+            # include_props=False: a caller that needs no props skips copying them.
             return _registry_copy(reg), (copy.deepcopy(props_map) if include_props else {})
 
     def _cached_registry(self) -> tuple["BundlesRegistry", Dict[str, Dict[str, Any]]] | None:
-        """W389 / W883: the registry parsed from the current descriptor bytes, built once per content.
+        """The registry parsed from the current descriptor bytes, built once per content.
 
         Shared objects: callers copy what they hand out (load_registry_readonly, load_bundle_props).
         A descriptor with no local file path is not kept: it is parsed on every read, as before.
@@ -1787,7 +1786,7 @@ class _FileBundleDescriptorStore:
         # atomically, so lock-free reads are consistent (see
         # load_registry_readonly); this keeps request-path reads off the
         # (potentially networked) lock file entirely.
-        # W389: one bundle's props from the registry parsed once per descriptor state, copied.
+        # One bundle's props from the registry parsed once per descriptor state, copied.
         with self._lock:
             cached = self._cached_registry()
         if cached is None:
@@ -2196,7 +2195,7 @@ async def load_registry(redis, tenant: Optional[str] = None, project: Optional[s
         # Refresh the Redis runtime cache only when the descriptor changed (or
         # periodically, to self-heal after a Redis flush). Admin mutation paths
         # rewrite the descriptor file AND set these keys directly, so a skipped
-        # write-back here never hides an admin update. Props are copied only then (W389).
+        # write-back here never hides an admin update. Props are copied only then.
         state = store.descriptor_state_key()
         writeback_due = _redis_writeback_due(key, state)
         loaded = store.load_registry_readonly(include_props=writeback_due)

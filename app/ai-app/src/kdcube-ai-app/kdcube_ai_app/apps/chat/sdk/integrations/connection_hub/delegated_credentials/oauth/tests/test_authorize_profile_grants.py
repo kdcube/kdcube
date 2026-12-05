@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Elena Viter
 
-"""A profile scope is judged by the grants its operations need (W272).
+"""A profile scope is judged by the grants its operations need.
 
 On 2026-09-24 the operator re-authorized a worker with
 `pb worker authorize <profile> --replace-card`, which requests the scope

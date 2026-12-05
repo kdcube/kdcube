@@ -1,4 +1,4 @@
-"""The device approval page names the agent that was authorized (W304 E16).
+"""The device approval page names the agent that was authorized.
 
 On 2026-09-24 the first full device authorization of a worker on a headless
 host ended on "Device connected. Return to the terminal to continue", which

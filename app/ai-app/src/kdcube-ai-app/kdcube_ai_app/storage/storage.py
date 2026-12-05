@@ -52,7 +52,7 @@ _S3_RETRYABLE_CODES = frozenset({
 
 
 def _s3_failure(path: str, exc: BaseException) -> BaseException:
-    """W109: classify a provider failure by its type and code, never by its text.
+    """Classify a provider failure by its type and code, never by its text.
 
     A missing key becomes FileNotFoundError; a store that could not answer becomes
     StorageUnavailableError; anything else is returned unchanged so it raises as itself.
@@ -168,7 +168,7 @@ class IStorageBackend(ABC):
         return await asyncio.to_thread(self.write_bytes, path, data, meta)
 
     async def create_bytes_a(self, path: str, data: bytes, meta: Optional[dict] = None) -> None:
-        """Write only when nothing is stored at ``path``; otherwise raise FileExistsError (W210).
+        """Write only when nothing is stored at ``path``; otherwise raise FileExistsError.
 
         The refusal is atomic in every built-in backend, so two writers drawing the same key
         never silently replace each other. A backend without an atomic create does not

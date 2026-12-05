@@ -3,9 +3,8 @@
 
 """Per-user secrets of the secrets-file provider, one private file per secret under the owning bundle.
 
-Operator, 2026-10-09: "step 2 should not stay in secrets.yaml. it should be also in folder" / "i would place
-the secrets that were created even if for users but by connection hub - there" / "this makes sense. not in
-platform." Layout, under the runtime secrets root:
+Per-user secrets do not stay in secrets.yaml; they go in the folder, under the owning bundle (secrets created
+for users by Connection Hub included), not under platform. Layout, under the runtime secrets root:
 
     <root>/<bundle id>/users/<user id>/<key>.json      for users.<user>.bundles.<bundle>.secrets.<key>
 
@@ -127,7 +126,7 @@ class UserSecretFileStore:
 
     def _existing(self, chain: list[Path]) -> bool:
         try:
-            require_writer(_owner_uid())  # only the owner or root reads these entries (W677)
+            require_writer(_owner_uid())  # only the owner or root reads these entries
         except RuntimeFileError:
             raise UserSecretFileError("user_secret_storage_unavailable") from None
         for folder in chain:

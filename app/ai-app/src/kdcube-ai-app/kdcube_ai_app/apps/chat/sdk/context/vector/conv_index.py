@@ -1048,7 +1048,7 @@ class ConvIndex:
             rows = await con.fetch(q, *args)
         out = [dict(row) for row in rows]
         if conversation_id and len(out) < page_limit:
-            # W536: a conversation's archived messages continue the same
+            # A conversation's archived messages continue the same
             # newest-first keyset once its hot rows run out, so a cold search
             # match can be opened. They are older than every hot row.
             cold = await self._cold_window_records(

@@ -174,7 +174,7 @@ class PlatformSessionBackend:
                 **{k: v for k, v in dict(metadata or {}).items() if isinstance(v, (str, int, float, bool))},
                 # The provider's verdict on the email, recorded only when it
                 # gave one: an absent claim stays absent, so the session
-                # reads it as unknown rather than as "not verified" (W260).
+                # reads it as unknown rather than as "not verified".
                 **(
                     {"email_verified": identity.email_verified}
                     if isinstance(getattr(identity, "email_verified", None), bool)

@@ -80,7 +80,7 @@ async def _upload(store, filename, data):
 
 @pytest.mark.asyncio
 async def test_three_uploads_with_one_name_are_three_stored_objects(tmp_path):
-    """W210: three files named image.png in one click keep three distinct objects and sizes."""
+    """Three files named image.png in one click keep three distinct objects and sizes."""
     store = ConversationStore(storage_uri=tmp_path.as_uri())
     payloads = [b"a" * 91, b"b" * 264, b"c" * 183]
 
@@ -93,7 +93,7 @@ async def test_three_uploads_with_one_name_are_three_stored_objects(tmp_path):
 
 @pytest.mark.asyncio
 async def test_an_upload_never_replaces_an_existing_attachment(tmp_path, monkeypatch):
-    """W210: even when two uploads draw the same stored name, the first keeps its bytes."""
+    """Even when two uploads draw the same stored name, the first keeps its bytes."""
     import kdcube_ai_app.apps.chat.sdk.storage.conversation_store as module
 
     store = ConversationStore(storage_uri=tmp_path.as_uri())

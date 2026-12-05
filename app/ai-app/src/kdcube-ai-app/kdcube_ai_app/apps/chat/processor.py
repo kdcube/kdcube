@@ -2472,7 +2472,7 @@ class EnhancedChatRequestProcessor:
                         continue
 
                     if evt.get("type") == "bundles.update":
-                        # W883 fast path: a published change drops this process's parsed descriptor
+                        # Fast path: a published change drops this process's parsed descriptor
                         # registry at once; the content hash on every read is the guarantee.
                         from kdcube_ai_app.infra.plugin.bundle_store import forget_descriptor_registry
 
@@ -2724,7 +2724,7 @@ class EnhancedChatRequestProcessor:
                     ):
                         from kdcube_ai_app.infra.plugin.bundle_store import forget_descriptor_registry
 
-                        forget_descriptor_registry()  # W883 fast path, as for bundles.update
+                        forget_descriptor_registry()  # fast path, as for bundles.update
                         evt = {}
                         try:
                             evt = json.loads((message.get("data") or b"{}").decode("utf-8"))

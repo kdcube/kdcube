@@ -412,7 +412,7 @@ async def test_real_host_vault_http_app_maps_conflict_to_409_and_reads_race_winn
     monkeypatch.setenv("KDCUBE_SECRETS_PROJECT", "fixture")
     monkeypatch.setenv("ASSEMBLY_YAML_DESCRIPTOR_PATH", str(tmp_path / "absent-assembly.yaml"))
     script = Path(__file__).resolve().parents[6] / "deployment/docker/all_in_one_kdcube/secrets/host_vault/broker_server.py"
-    spec = importlib.util.spec_from_file_location("w1019_broker_http_app", script)
+    spec = importlib.util.spec_from_file_location("broker_http_app_under_test", script)
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)

@@ -7,7 +7,7 @@ x-kdcube-logging: &kdcube-logging
 services:
 
   postgres-setup:
-    user: "${KDCUBE_RUN_UID:-1000}:${KDCUBE_RUN_GID:-1000}"  # W53: the host uid on Linux hosts whose user is not 1000
+    user: "${KDCUBE_RUN_UID:-1000}:${KDCUBE_RUN_GID:-1000}"  # the host uid on Linux hosts whose user is not 1000
     logging: *kdcube-logging
     image: kdcube-postgres-setup:${KDCUBE_IMAGE_TAG:-latest}
     build:
@@ -17,7 +17,7 @@ services:
       - path: ${KDCUBE_CONFIG_DIR:-.}/.env.postgres.setup
         required: false
     environment:
-      - HOME=${KDCUBE_RUN_HOME:-/home/appuser}  # W53: a writable HOME when running as a uid without a passwd entry
+      - HOME=${KDCUBE_RUN_HOME:-/home/appuser}  # a writable HOME when running as a uid without a passwd entry
       - PLATFORM_DESCRIPTORS_DIR=/config
     volumes:
       - ${KDCUBE_CONFIG_DIR:-.}:/config
@@ -28,7 +28,7 @@ services:
 
   clamav:
     logging: *kdcube-logging
-    # W54: ClamAV's official multi-arch image (amd64, arm64, ppc64le); clamav/clamav is amd64-only.
+    # ClamAV's official multi-arch image (amd64, arm64, ppc64le); clamav/clamav is amd64-only.
     image: clamav/clamav-debian:stable
     restart: unless-stopped
     networks:
@@ -57,7 +57,7 @@ services:
       - path: ${KDCUBE_CONFIG_DIR:-.}/.env
         required: false
     environment:
-      - KDCUBE_SECRETS_OWNER_UID=${KDCUBE_SECRETS_OWNER_UID:-${KDCUBE_RUN_UID:-1000}}  # W677/W53: one owner uid for the secrets folder, the run uid
+      - KDCUBE_SECRETS_OWNER_UID=${KDCUBE_SECRETS_OWNER_UID:-${KDCUBE_RUN_UID:-1000}}  # one owner uid for the secrets folder, the run uid
       - SECRETS_ADMIN_TOKEN=${SECRETS_ADMIN_TOKEN:-}
       - SECRETS_READ_TOKENS=${SECRETS_READ_TOKENS:-}
       - KDCUBE_SECRETS_SERVICE_BACKEND=${KDCUBE_SECRETS_SERVICE_BACKEND:-ephemeral}
@@ -106,7 +106,7 @@ services:
       - kdcube-host-vault
 
   chat-ingress:
-    user: "${KDCUBE_RUN_UID:-1000}:${KDCUBE_RUN_GID:-1000}"  # W53: the host uid on Linux hosts whose user is not 1000
+    user: "${KDCUBE_RUN_UID:-1000}:${KDCUBE_RUN_GID:-1000}"  # the host uid on Linux hosts whose user is not 1000
     logging: *kdcube-logging
     image: kdcube-chat-ingress:${KDCUBE_IMAGE_TAG:-latest}
     build:
@@ -116,8 +116,8 @@ services:
       - path: ${KDCUBE_CONFIG_DIR:-.}/.env.ingress
         required: false
     environment:
-      - HOME=${KDCUBE_RUN_HOME:-/home/appuser}  # W53: a writable HOME when running as a uid without a passwd entry
-      - KDCUBE_SECRETS_OWNER_UID=${KDCUBE_SECRETS_OWNER_UID:-${KDCUBE_RUN_UID:-1000}}  # W677/W53: one owner uid for the secrets folder, the run uid
+      - HOME=${KDCUBE_RUN_HOME:-/home/appuser}  # a writable HOME when running as a uid without a passwd entry
+      - KDCUBE_SECRETS_OWNER_UID=${KDCUBE_SECRETS_OWNER_UID:-${KDCUBE_RUN_UID:-1000}}  # one owner uid for the secrets folder, the run uid
       - CLAMAV_HOST=clamav
       - CLAMAV_PORT=3310
       - LOG_FILE_PREFIX=chat-ingress
@@ -165,10 +165,10 @@ services:
       - path: ${KDCUBE_CONFIG_DIR:-.}/.env.proc
         required: false
     environment:
-      - KDCUBE_RUN_UID=${KDCUBE_RUN_UID:-}  # W53: the entrypoint runs appuser as this uid
-      - KDCUBE_RUN_GID=${KDCUBE_RUN_GID:-}  # W53: the entrypoint runs appuser as this gid
-      - KDCUBE_SECRETS_OWNER_UID=${KDCUBE_SECRETS_OWNER_UID:-${KDCUBE_RUN_UID:-1000}}  # W677/W53: one owner uid for the secrets folder, the run uid
-      - KDCUBE_SECRETS_RUNTIME_ROOT=${KDCUBE_SECRETS_RUNTIME_ROOT:-}  # W677: entrypoint ownership repair
+      - KDCUBE_RUN_UID=${KDCUBE_RUN_UID:-}  # the entrypoint runs appuser as this uid
+      - KDCUBE_RUN_GID=${KDCUBE_RUN_GID:-}  # the entrypoint runs appuser as this gid
+      - KDCUBE_SECRETS_OWNER_UID=${KDCUBE_SECRETS_OWNER_UID:-${KDCUBE_RUN_UID:-1000}}  # one owner uid for the secrets folder, the run uid
+      - KDCUBE_SECRETS_RUNTIME_ROOT=${KDCUBE_SECRETS_RUNTIME_ROOT:-}  # entrypoint ownership repair
       - LOG_FILE_PREFIX=chat-proc
       - HOST_KDCUBE_STORAGE_PATH=${HOST_KDCUBE_STORAGE_PATH}
       - HOST_BUNDLES_PATH=${HOST_BUNDLES_PATH}
@@ -228,7 +228,7 @@ services:
       start_period: 180s
 
   metrics:
-    user: "${KDCUBE_RUN_UID:-1000}:${KDCUBE_RUN_GID:-1000}"  # W53: the host uid on Linux hosts whose user is not 1000
+    user: "${KDCUBE_RUN_UID:-1000}:${KDCUBE_RUN_GID:-1000}"  # the host uid on Linux hosts whose user is not 1000
     logging: *kdcube-logging
     image: kdcube-metrics:${KDCUBE_IMAGE_TAG:-latest}
     build:
@@ -238,7 +238,7 @@ services:
       - path: ${KDCUBE_CONFIG_DIR:-.}/.env.metrics
         required: false
     environment:
-      - HOME=${KDCUBE_RUN_HOME:-/home/appuser}  # W53: a writable HOME when running as a uid without a passwd entry
+      - HOME=${KDCUBE_RUN_HOME:-/home/appuser}  # a writable HOME when running as a uid without a passwd entry
       - LOG_FILE_PREFIX=metrics
       - HOST_KDCUBE_STORAGE_PATH=${HOST_KDCUBE_STORAGE_PATH}
     volumes:

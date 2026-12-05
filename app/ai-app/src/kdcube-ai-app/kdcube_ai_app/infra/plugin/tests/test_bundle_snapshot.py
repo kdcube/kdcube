@@ -1,4 +1,4 @@
-"""An activation names what it loads (W209).
+"""An activation names what it loads.
 
 The case a dirty-tree guard cannot catch: a clean tree at commit A moves to
 a clean tree at commit B between the caller's look and the import. Here the
