@@ -146,6 +146,23 @@ def test_update_does_not_leak_between_concurrent_tasks():
     assert parent == {"request_id": "parent"}
 
 
+def test_a_binding_restored_as_none_reads_as_empty(monkeypatch):
+    """W160: a context restored with the trace set to None must not break the work it traces."""
+    from contextvars import copy_context
+
+    def run():
+        rt._TRACE_CV.set(None)
+        assert rt.current_trace() == {}
+        assert rt.current_request_id() is None
+        with rt.bind_trace(request_id="req-9") as bound:
+            assert bound == {"request_id": "req-9"}
+        rt.update_trace(user_id="u-9")
+        assert rt.current_trace() == {"user_id": "u-9"}
+        assert rt.trace_headers() == {}
+
+    copy_context().run(run)
+
+
 def test_request_id_or_new():
     rt.clear_trace()
     minted = rt.request_id_or_new()

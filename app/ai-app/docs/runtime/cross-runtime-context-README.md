@@ -89,6 +89,22 @@ Child runtimes restore it in:
 kdcube_ai_app/apps/chat/sdk/runtime/bootstrap.py
 ```
 
+In-memory tool execution restores it in the host process itself, through
+`ToolSubsystem.prebind_for_in_memory`. The restore runs in this order:
+
+1. Each owning module restores its own variables: `run_ctx`, `accounting`,
+   and `comm_ctx` (request context, bundle id, bundle call context, named-service
+   discovery).
+2. The generic snapshot (`cv_snapshot`) restores the remaining module-level
+   ContextVars, such as the request trace and Connection Hub's account scope.
+   It never overwrites a variable that step 1 owns.
+
+The generic snapshot stores each value as plain JSON, and the restore sets it
+back unchanged. It finds variables through `gc.get_objects()`, so it covers
+those whose name or default is a tracked object, in practice dict- and
+list-valued ones. A variable that must cross a runtime boundary with any other
+value needs a dedicated restore like those in step 1.
+
 The context accessors live in:
 
 ```text

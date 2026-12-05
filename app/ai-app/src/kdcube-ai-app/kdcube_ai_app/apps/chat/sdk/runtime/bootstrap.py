@@ -56,17 +56,40 @@ except Exception:  # pragma: no cover
 # helpers for generic CV blob
 # ---------------------------
 
-def _decode_value(packed: dict) -> Any:
-    kind = packed.get("kind")
-    data = packed.get("data")
-    if kind == "json":
-        return data
-    if kind == "pickle_b64" and cloudpickle is not None:
-        return cloudpickle.loads(base64.b64decode(data.encode("ascii")))
-    if kind == "repr":
-        # last resort; you may choose to leave it as string
-        return data
-    return data
+def _decode_value(value: Any) -> Any:
+    """The inverse of ``snapshot._encode_value``, which stores a value as plain JSON.
+
+    The snapshot writes primitives, lists and dicts as they are, so the value is
+    restored as it is. An earlier packed form ``{"kind": ..., "data": ...}`` has no
+    producer left; reading a plain dict through it returned ``dict.get("data")``, so
+    every dict-valued ContextVar (the request trace among them) came back as ``None``
+    (W160), and a string or list value raised and was dropped.
+    """
+    return value
+
+
+# ContextVars that bootstrap restores through their own module's restore
+# (run_ctx, comm_ctx, accounting). The generic snapshot restore runs after those
+# and must not overwrite them: in a sandbox child the dedicated restore sets the
+# child's own values (run_ctx's output and work dirs come from the child's
+# environment), and the generic snapshot only holds the parent's.
+_DEDICATED_RESTORE_MODULES = (
+    "kdcube_ai_app.apps.chat.sdk.runtime.run_ctx",
+    "kdcube_ai_app.apps.chat.sdk.runtime.comm_ctx",
+    "kdcube_ai_app.infra.accounting",
+)
+
+
+def _dedicated_contextvars() -> set[int]:
+    owned: set[int] = set()
+    for name in _DEDICATED_RESTORE_MODULES:
+        module = sys.modules.get(name)
+        if module is None:
+            continue
+        for value in vars(module).values():
+            if isinstance(value, ContextVar):
+                owned.add(id(value))
+    return owned
 
 
 def _find_cv_in_child(entry: dict) -> Optional[ContextVar]:
@@ -99,11 +122,14 @@ def _find_cv_in_child(entry: dict) -> Optional[ContextVar]:
 
 def restore_all_contextvars(snapshot: dict) -> dict:
     restored, missing = 0, 0
+    dedicated = _dedicated_contextvars()
     for e in (snapshot or {}).get("entries", []):
         cv = _find_cv_in_child(e)
         if not cv:
             missing += 1
             continue
+        if id(cv) in dedicated:
+            continue  # restored by its own module's restore_ctxvars
         try:
             cv.set(_decode_value(e["value"]))
             restored += 1
