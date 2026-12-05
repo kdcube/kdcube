@@ -5,7 +5,8 @@ app-foundation[mcp]>=2026.09.03.1835,<2027
 langchain==1.2.0
 langgraph==1.0.10
 langgraph-prebuilt==1.0.8
-langgraph-checkpoint-postgres==3.0.5
+langgraph-checkpoint==4.3.2
+langgraph-checkpoint-postgres==3.2.1
 psycopg[binary,pool]==3.3.4
 asyncpg==0.31.0
 semantic-kernel

@@ -306,7 +306,7 @@ the title call resolves to no model and the conversation stays "Untitled".
 The model remembers only what you feed it or what its store restores. KDCube
 hands the turn body the **current** turn input; **prior turns come from the
 agent's own memory**. For a LangGraph agent that memory is its **checkpointer**,
-and three things make it durable and correct:
+and four things make it durable and correct:
 
 1. **Key `thread_id` by the platform `conversation_id`.** LangGraph restores a
    thread's messages by `thread_id`; use the conversation id (e.g.
@@ -325,6 +325,9 @@ and three things make it durable and correct:
    `requirements-chat-processor.txt` and `requirements-chat.txt`. Degrading to
    an in-memory saver is acceptable **only if the fallback logs at WARNING** — a
    silent fallback turns a missing dependency into invisible memory loss.
+4. **Read it back strictly.** Open the saver with strict deserialization and
+   keep its state to messages, primitives, dicts and lists; see
+   [Checkpoint state](../../agents/langgraph/langgraph-agent-README.md#checkpoint-state).
 
 If you would rather the agent mirror exactly what is on screen, the alternative
 is to reconstruct prior turns server-side from the conversation record each turn

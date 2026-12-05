@@ -15,7 +15,7 @@ from typing import Any
 
 import yaml
 from langchain.agents import create_agent
-from langgraph.checkpoint.memory import MemorySaver
+from kdcube_ai_app.apps.chat.sdk.frameworks.langgraph import memory_checkpointer
 
 
 HERE = Path(__file__).resolve().parent
@@ -150,14 +150,16 @@ def build_graph(
 
 @asynccontextmanager
 async def open_postgres_checkpointer(settings: Any, database_url: str):
-    from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+    from kdcube_ai_app.apps.chat.sdk.frameworks.langgraph import (
+        open_postgres_checkpointer as open_strict_postgres_checkpointer,
+    )
 
     stack = AsyncExitStack()
     try:
+        # Strict deserialization, and the saver's setup() run once.
         checkpointer = await stack.enter_async_context(
-            AsyncPostgresSaver.from_conn_string(database_url)
+            open_strict_postgres_checkpointer(database_url)
         )
-        await checkpointer.setup()
     except Exception as exc:
         await stack.aclose()
         raise RuntimeError(
@@ -472,7 +474,7 @@ async def main_async(args: argparse.Namespace) -> None:
     )
     if args.check:
         tools = build_tools(None, configured_ids=configured_ids)
-        graph = build_graph(model, MemorySaver(), tools, instructions=instructions)
+        graph = build_graph(model, memory_checkpointer(), tools, instructions=instructions)
         if graph is None:
             raise RuntimeError("LangGraph construction failed")
         print("check: PASS")

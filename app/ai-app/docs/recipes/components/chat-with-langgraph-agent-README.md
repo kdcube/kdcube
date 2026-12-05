@@ -138,6 +138,9 @@ Durable continuity belongs in the checkpointer. Scope its thread key with:
 tenant + project + app agent + user + conversation
 ```
 
+Open it with strict deserialization and keep its state to messages, primitives,
+dicts and lists; see [Checkpoint state](../../sdk/agents/langgraph/langgraph-agent-README.md#checkpoint-state).
+
 Reuse infrastructure connections where safe. Rebuild request-bound graph
 objects. Keep app-owned tables in the tenant/project schema with explicit app,
 agent, and user columns rather than creating one database per agent.

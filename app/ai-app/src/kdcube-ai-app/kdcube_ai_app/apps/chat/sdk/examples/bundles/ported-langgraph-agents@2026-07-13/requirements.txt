@@ -16,7 +16,10 @@
 #   1. add them to requirements-chat-processor.txt / requirements-chat.txt, or
 #   2. isolate them via the @venv contract using this file as the env spec.
 langgraph>=1.0.0
-langgraph-checkpoint-postgres>=2.0.0
+# >= 4.1.1: the checkpointer opens in strict deserialization mode (the SDK's
+# frameworks.langgraph helpers), which needs allowed_msgpack_modules.
+langgraph-checkpoint>=4.1.1
+langgraph-checkpoint-postgres>=3.1.1
 langchain-core>=1.0.0
 langchain-openai>=0.2.0
 # Conversation compaction (running-summary of older turns) for BOTH agents:
