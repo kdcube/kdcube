@@ -1143,10 +1143,19 @@ certificate stays `200`. When the call fails and a certificate has expired,
 other failures keep their detail. The vault protocol is unchanged. The vault
 logs its certificate's expiry when it starts.
 
+In the Compose deployment the identity files are bind-mounted one by one, so
+after a renewal the running broker still sees, and presents, the old client
+certificate: `/health` keeps showing it until `kdcube stop` and `kdcube start`
+recreate the container. That is the certificate in use, not a failed renewal.
+
 **Recovery: the secrets backend is unavailable after a restart.** Check
-certificate expiry first (`kdcube secrets backend host-vault renew --dry-run`);
-if either certificate expired, run `renew --yes`, then `kdcube stop` and
-`kdcube start`.
+certificate expiry first: `kdcube info` (section "Host Vault Certificates"),
+`kdcube secrets backend host-vault renew --dry-run`, or the broker's `/health`
+detail (`server_certificate_expired`, `client_certificate_expired`). If either
+certificate expired, or expires within 30 days, run `renew --yes`, then
+`kdcube stop` and `kdcube start`, and check `kdcube info` and `/health` again.
+Agents also see an expiring certificate in `pb status` ("kdcube host-vault
+certificates").
 
 The same steps by hand, for a vault this runtime does not run (each command
 prints a JSON summary without key material):
