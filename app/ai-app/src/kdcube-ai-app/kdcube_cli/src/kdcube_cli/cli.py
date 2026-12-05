@@ -3934,7 +3934,6 @@ def print_bundle_status(console: Console, status: dict[str, object]) -> None:
             "(a reload removes it until the app's UI deploy republishes it; check again shortly; "
             "if it stays missing, check the app's UI deploy log)"
         )
-    )
     else:
         out(f"[dim]Widget deployment signature:[/dim] {widget.get('deployment_signature') or 'unknown'}")
         widget_source = widget.get("source") if isinstance(widget.get("source"), dict) else {}
