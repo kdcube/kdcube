@@ -213,6 +213,18 @@ The descriptor can offer these user-selectable families:
 | Delegated resource families | family id | Not projected to the resident caller. |
 | Subagents | one `enabled` capability | Spawner, tool, and guidance are not installed. |
 
+A named service switched off for the conversation leaves the agent's tool docs,
+and every call on it, reads included, is refused before provider dispatch with
+`named_service_tool_not_allowed_for_client`. A denied operation or action is
+refused the same way. The refusal's `fix` names the user (`actor: user`) and the
+Capabilities services row (`surface: {kind: capabilities, section: services,
+entries: [<namespace>]}`); the chat raises its Open Capabilities banner from it.
+The deny is per turn, in ContextVars of `named_services_providers.client_tools`.
+The tool and event subsystems load their modules from their file paths, so an
+SDK tool or event-source module imports its siblings absolutely: a relative import would load a second
+copy whose deny is never set (W161, pinned by
+`runtime/tests/test_sdk_tool_modules_load_by_path.py`).
+
 ## Creation, edits, and descriptor changes
 
 The Control Card id is deterministic for the grantor, descriptor issuer kind,
