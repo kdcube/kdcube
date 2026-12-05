@@ -20,8 +20,13 @@ from kdcube_ai_app.apps.chat.sdk.runtime.harness.workspace.references import (
 )
 from kdcube_ai_app.apps.chat.sdk.solutions.widgets.named_service_search import NamedServiceSearchResultsWidget
 
-from .client_tools import (
+# Absolute imports only (SDK rule): the tool subsystem loads this module from its
+# file path as a dynamic copy, and a relative import would then load a second copy
+# of each sibling with its own module state, such as the per-turn deny ContextVars
+# that BaseWorkflow sets on the canonical client_tools (W161).
+from kdcube_ai_app.apps.chat.sdk.solutions.named_services_providers.client_tools import (
     denied_named_service_entries,
+    denied_named_service_namespaces,
     named_service_namespace_client_tools_config,
     named_service_namespace_provider_configs,
     named_service_namespaces,
@@ -29,9 +34,9 @@ from .client_tools import (
 from kdcube_ai_app.apps.chat.sdk.solutions.named_services_providers.consent import (
     raise_named_service_consent_demand as _raise_named_service_consent_demand,
 )
-from .discovery import get_current_named_service_discovery
-from .transports.api_client import NamedServiceEndpoint, call_named_service_endpoint
-from .types import (
+from kdcube_ai_app.apps.chat.sdk.solutions.named_services_providers.discovery import get_current_named_service_discovery
+from kdcube_ai_app.apps.chat.sdk.solutions.named_services_providers.transports.api_client import NamedServiceEndpoint, call_named_service_endpoint
+from kdcube_ai_app.apps.chat.sdk.solutions.named_services_providers.types import (
     OBJECT_ACTION,
     OBJECT_DELETE,
     OBJECT_GET,
@@ -89,15 +94,18 @@ def _error(code: str, message: str, fix: Dict[str, Any] | None = None, **details
     return payload
 
 
-def _user_toggle_fix(namespace: str, entry_label: str) -> Dict[str, Any]:
+def _user_toggle_fix(namespace: str, entry_label: str | None) -> Dict[str, Any]:
     """The caller's own selection turned the entry off — user-fixable in the
-    capability picker (Capabilities), spotlighting the service row."""
+    capability picker (Capabilities), spotlighting the service row. Without an
+    entry label the whole service is off."""
+    turned_off = (
+        f"You have turned off {entry_label} for the '{namespace}' service"
+        if entry_label
+        else f"You have turned off the '{namespace}' service"
+    )
     return {
         "actor": "user",
-        "summary": (
-            f"You have turned off {entry_label} for the '{namespace}' service in "
-            "Capabilities. Re-enable it there and retry."
-        ),
+        "summary": f"{turned_off} in Capabilities. Re-enable it there and retry.",
         "surface": {"kind": "capabilities", "section": "services", "entries": [namespace]},
     }
 
@@ -375,8 +383,16 @@ def _provider_declared_operations(namespace: str) -> set[str] | None:
     return declared if found else None
 
 
+def _namespace_denied(namespace: str) -> bool:
+    """The caller's own selection switched the whole service off this turn."""
+    return _base_namespace(namespace) in denied_named_service_namespaces()
+
+
 def _operation_allowed(namespace: str, operation: str) -> bool:
-    # Per-user selection: a denied operation is uncallable this turn.
+    # Per-user selection: a switched-off service, or a denied operation, is
+    # uncallable this turn.
+    if _namespace_denied(namespace):
+        return False
     if operation in denied_named_service_entries(namespace):
         return False
     # The provider's own declaration bounds everything: an operation it does
@@ -524,6 +540,8 @@ def _action_allowed(namespace: str, action: str) -> bool:
     action name via the `object.action.<name>` key — this dispatch check is
     the enforcement mechanism (config expresses operations, not action
     names)."""
+    if _namespace_denied(namespace):
+        return False
     return f"{OBJECT_ACTION}.{str(action or '').strip()}" not in denied_named_service_entries(namespace)
 
 
@@ -838,20 +856,23 @@ async def _call(
         _policy = _client_namespace_policy(base_ns)
         _ceiling = _allowed_values(_policy.get("allowed_operations"), _DEFAULT_READ_OPERATIONS)
         config_allows = "*" in _ceiling or operation in _ceiling
-        user_denied = config_allows and operation in denied_named_service_entries(base_ns)
+        service_off = _namespace_denied(base_ns)
+        user_denied = service_off or (config_allows and operation in denied_named_service_entries(base_ns))
         exclusion_note = {} if user_denied else _declared_exclusion_note(_policy, operation)
-        if user_denied:
+        if service_off:
+            fix = _user_toggle_fix(base_ns, None)
+        elif user_denied:
             fix = _user_toggle_fix(base_ns, f"'{tool_name}'")
         elif str(exclusion_note.get("agent_hint") or "").strip():
             fix = _agent_reroute_fix(exclusion_note)
         else:
             fix = _admin_grant_fix(base_ns, operation)
-        message = (
-            f"'{operation}' on namespace {base_ns!r} rides another path for this agent; "
-            "fix.summary names it."
-            if fix.get("actor") == "agent"
-            else f"Client {_client_id()!r} is not configured to call tool {tool_name!r} on namespace {base_ns!r}."
-        )
+        if service_off:
+            message = f"The {base_ns!r} service is switched off in Capabilities for this conversation."
+        elif fix.get("actor") == "agent":
+            message = f"'{operation}' on namespace {base_ns!r} rides another path for this agent; fix.summary names it."
+        else:
+            message = f"Client {_client_id()!r} is not configured to call tool {tool_name!r} on namespace {base_ns!r}."
         return _error(
             "named_service_tool_not_allowed_for_client",
             message,

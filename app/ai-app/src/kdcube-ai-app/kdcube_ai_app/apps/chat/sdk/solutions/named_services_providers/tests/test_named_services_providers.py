@@ -3354,6 +3354,107 @@ async def test_per_user_entry_denies_make_operations_and_actions_uncallable():
 
 
 @pytest.mark.asyncio
+async def test_a_switched_off_service_is_refused_with_the_users_own_fix():
+    """W161: Capabilities > Services > a service switched off for the
+    conversation. Every operation on it, reads included, is refused before
+    dispatch, and the refusal carries the user fix the chat's Open Capabilities
+    banner keys on (actor user, the services section, the service's row)."""
+    from kdcube_ai_app.apps.chat.sdk.solutions.named_services_providers.client_tools import (
+        set_denied_named_service_namespaces,
+    )
+
+    redis = FakeDiscoveryRedis()
+    discovery = RedisNamedServiceDiscovery(redis, tenant="tenant-a", project="project-a")
+    await discovery.register_provider(
+        NamedServiceProviderSpec(
+            provider_id="sdk.canvas.pins",
+            bundle_id="workspace@1-0",
+            namespace="cnv",
+            refs=("cnv:*",),
+            object_kinds=("canvas.pin",),
+            operations={
+                "object.search": {"transports": ["local"]},
+                "object.action": {"transports": ["local"]},
+            },
+        ),
+        bundle_id="workspace@1-0",
+    )
+    props = {
+        "named_services": {
+            "namespaces": {
+                "cnv": {"clients": {"main": {"tools": {"allowed_operations": ["object.search", "object.action"]}}}},
+            },
+        }
+    }
+    calls = []
+
+    async def _named_service_caller(call):
+        calls.append(call)
+        return BundleNamedServiceResult(
+            NamedServiceResponse.ok_response(
+                provider={"provider_id": call.request.provider},
+                namespace=call.request.namespace,
+            )
+        )
+
+    named_service_client_tools.bind_registry({"bundle_props": props, "client_id": "main"})
+    try:
+        with bind_named_service_discovery(discovery), bind_bundle_named_service_caller(_named_service_caller):
+            switched_on = await named_service_client_tools.search_objects(namespace="cnv", query="q")
+            set_denied_named_service_namespaces({"cnv"})
+            searched = await named_service_client_tools.search_objects(namespace="cnv", query="q")
+            acted = await named_service_client_tools.object_action(
+                namespace="cnv", object_ref="cnv:pin-1", action="describe",
+            )
+            tool_doc = named_service_client_tools.list_tools()
+    finally:
+        set_denied_named_service_namespaces(None)
+
+    assert switched_on["ok"] is True
+    for refused in (searched, acted):
+        assert refused["ok"] is False
+        assert refused["error"] == "named_service_tool_not_allowed_for_client"
+        assert refused["fix"] == {
+            "actor": "user",
+            "summary": "You have turned off the 'cnv' service in Capabilities. Re-enable it there and retry.",
+            "surface": {"kind": "capabilities", "section": "services", "entries": ["cnv"]},
+        }
+        assert "switched off" in refused["message"]
+    # Only the call made before the switch-off reached dispatch, and the
+    # agent's tool docs no longer offer the service.
+    assert [c.request.operation for c in calls] == ["object.search"]
+    assert all("cnv" not in (meta.get("namespaces_applicable") or []) for meta in tool_doc.values())
+
+
+@pytest.mark.asyncio
+async def test_the_tools_loaded_by_file_path_see_the_turns_deny():
+    """W161, the surfaced case: the tool subsystem loads this module from its
+    file path (``load_dynamic_module_for_path``). With relative imports that
+    copy loaded its own ``client_tools`` whose deny ContextVars nothing sets, so
+    a switched-off service still dispatched. The copy must read the deny that
+    BaseWorkflow sets on the canonical module."""
+    import sys
+
+    from kdcube_ai_app.apps.chat.sdk.runtime.dynamic_module_loader import load_dynamic_module_for_path
+    from kdcube_ai_app.apps.chat.sdk.solutions.named_services_providers import client_tools as canonical
+
+    before = set(sys.modules)
+    name, loaded = load_dynamic_module_for_path(named_service_client_tools.__file__)
+    try:
+        canonical.set_denied_named_service_namespaces({"cnv"})
+        canonical.set_denied_named_service_entries({"mail": ["object.search"]})
+        assert loaded._operation_allowed("cnv", "object.search") is False
+        assert loaded._action_allowed("cnv", "describe") is False
+        assert loaded._operation_allowed("mail", "object.search") is False
+        assert loaded.named_service_namespaces is canonical.named_service_namespaces
+    finally:
+        canonical.set_denied_named_service_namespaces(None)
+        canonical.set_denied_named_service_entries(None)
+        for added in set(sys.modules) - before:
+            sys.modules.pop(added, None)
+
+
+@pytest.mark.asyncio
 async def test_denial_fix_affordance_admin_when_config_ceiling_blocks():
     """Regression for the surfaced case: `object.get` absent from the
     namespace's allowed list. The denial explains its own fix — the ADMIN
