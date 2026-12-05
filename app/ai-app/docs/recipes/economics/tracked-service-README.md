@@ -226,6 +226,12 @@ lighter move.
 > token-billed generation) and carry the real `cost_usd`. Extending the calculator
 > to price a brand-new service type natively is a platform change, not a bundle
 > change.
+>
+> Speech to text follows the same rule. A token-billed transcription model is an
+> `llm` call: record it with `track_llm` and the tokens the endpoint reports, and
+> the llm row prices it. The baseline table carries
+> `openai / gpt-4o-mini-transcribe`. A model billed by duration only (for example
+> `whisper-1`) has no token row and needs a reported `cost_usd`.
 
 For reference, the platform anchors its token-denominated quota to a reference
 model (`llm_reference_service()`), converting each event's USD into reference

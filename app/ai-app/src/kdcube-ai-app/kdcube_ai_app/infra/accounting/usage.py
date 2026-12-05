@@ -307,6 +307,18 @@ DEFAULT_PRICE_TABLE = {
                 "cache_read_tokens_1M": 0.075,
             },
             {
+                # Speech to text, billed in tokens, so a transcription recorded as llm usage is priced here.
+                # OpenAI API pricing, Audio > Transcription, read 2026-12-01
+                # (https://developers.openai.com/api/docs/pricing): input $1.25, output $5.00 per 1M tokens,
+                # estimated $0.003 / minute. Without this row a transcription would settle at $0.00.
+                "model": "gpt-4o-mini-transcribe",
+                "provider": "openai",
+                "input_tokens_1M": 1.25,
+                "output_tokens_1M": 5.00,
+                "cache_write_tokens_1M": 0.00,
+                "cache_read_tokens_1M": 0.00,
+            },
+            {
                 "model": "o1",
                 "provider": "openai",
                 "input_tokens_1M": 15.00,
