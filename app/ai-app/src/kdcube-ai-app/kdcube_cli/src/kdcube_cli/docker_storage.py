@@ -8,7 +8,12 @@ from typing import Callable
 
 @dataclass(frozen=True)
 class DockerBuildStoragePolicy:
-    max_cache_size: str = "12GB"
+    # The cap is what keeps the cache bounded. `--min-free-space` is passed too, but some engines ignore it: on
+    # Docker Desktop 28.4.0 (buildx v0.28.0-desktop.1) a prune with only `--min-free-space` above the free space
+    # reclaimed nothing, while `--max-used-space` freed down to its cap. The cap counts the cache's private part
+    # (what `docker system df` reports), not the layers it shares with images; 12GB left a 60GB Desktop disk with
+    # 6.6GB free after a refresh, 8GB with 16GB.
+    max_cache_size: str = "8GB"
     min_free_space: str = "8GB"
     legacy_cache_age: str = "24h"
 

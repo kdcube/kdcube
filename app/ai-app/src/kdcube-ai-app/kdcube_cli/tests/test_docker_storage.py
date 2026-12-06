@@ -24,10 +24,19 @@ def test_modern_builder_cleanup_bounds_cache_and_reserves_free_space():
         "prune",
         "-f",
         "--max-used-space",
-        "12GB",
+        "8GB",
         "--min-free-space",
         "8GB",
     )
+
+
+def test_the_cache_cap_alone_bounds_the_cache():
+    """Docker Desktop 28.4.0 ignores `--min-free-space`, so the cap must be low enough on its own: a refresh's
+    prune with a 12GB cap reclaimed nothing on a 60GB Desktop disk with 6.6GB free, an 8GB cap freed 10GB."""
+    command = builder_cache_prune_command("--max-used-space bytes\n--min-free-space bytes")
+    cap = command[command.index("--max-used-space") + 1]
+    assert cap == "8GB"
+    assert DockerBuildStoragePolicy().max_cache_size == cap
 
 
 def test_legacy_builder_cleanup_uses_supported_storage_limit():
@@ -39,7 +48,7 @@ def test_legacy_builder_cleanup_uses_supported_storage_limit():
         "prune",
         "-f",
         "--keep-storage",
-        "12GB",
+        "8GB",
     )
 
 
@@ -97,7 +106,7 @@ def test_build_storage_maintenance_reports_concise_results(monkeypatch):
             "prune",
             "-f",
             "--max-used-space",
-            "12GB",
+            "8GB",
             "--min-free-space",
             "8GB",
         ),

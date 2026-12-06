@@ -1957,10 +1957,14 @@ Docker storage maintenance before and after the build:
   else: an image that still has a tag, or that a container (running or stopped)
   uses, is kept. A `py-code-exec` copy left dangling by an older CLI carries no
   label; remove it once by ID (`docker images --filter dangling=true`).
-- `docker builder prune -f` bounded to 12GB of cache with 8GB kept free (or
-  `--keep-storage`/`until` on older Docker). BuildKit's cache carries no
-  labels, so this prune cannot be scoped. On a host shared with other Docker
-  users it can remove their build cache too.
+- `docker builder prune -f` bounded to 8GB of cache (`--max-used-space`;
+  `--keep-storage`/`until` on older Docker), with 8GB kept free
+  (`--min-free-space`) where the engine honours it. The cap is what bounds
+  the cache: Docker Desktop 28.4.0 ignores `--min-free-space`, and the cap
+  counts the cache's own part (`docker system df`'s Build Cache), not the
+  layers it shares with images. BuildKit's cache carries no labels, so this
+  prune cannot be scoped. On a host shared with other Docker users it can
+  remove their build cache too.
 
 `kdcube start --build --no-docker-maintenance` skips both. `kdcube provision`
 (section 12) always passes it.
