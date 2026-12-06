@@ -141,13 +141,15 @@ bundles:
               title: KDCube Workspace
               scene_application_id: workspace@2026-03-31-13-36
               discovery:
-                mcp_endpoint: workspace
+                mcp_endpoint: <mcp alias>
 ```
 
 Every enabled site is reachable at `/sites/{alias}`. A site that declares
 `discovery.mcp_endpoint` also answers `GET /sites/{alias}/.well-known/application`
 with the tenant, project, app id and that public MCP endpoint's same-origin path,
-so a client given only the site's address can find the app
+so a client given only the site's address can find the app. `<mcp alias>` must
+name a public MCP endpoint the app declares; the route does not check that it
+exists, and a client checks the endpoint's own sign-in challenge before using it
 ([application sites](../sdk/solutions/sites/application-sites-README.md#discovery-sitesaliaswell-knownapplication)). Many apps may register
 sites, but aliases must be unique. Root `/` resolves the single matching
 `hosts` declaration first and otherwise the single site with `default: true`.
