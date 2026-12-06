@@ -140,9 +140,15 @@ bundles:
                 - workspace.example.com
               title: KDCube Workspace
               scene_application_id: workspace@2026-03-31-13-36
+              discovery:
+                mcp_endpoint: workspace
 ```
 
-Every enabled site is reachable at `/sites/{alias}`. Many apps may register
+Every enabled site is reachable at `/sites/{alias}`. A site that declares
+`discovery.mcp_endpoint` also answers `GET /sites/{alias}/.well-known/application`
+with the tenant, project, app id and that public MCP endpoint's same-origin path,
+so a client given only the site's address can find the app
+([application sites](../sdk/solutions/sites/application-sites-README.md#discovery-sitesaliaswell-knownapplication)). Many apps may register
 sites, but aliases must be unique. Root `/` resolves the single matching
 `hosts` declaration first and otherwise the single site with `default: true`.
 Multiple defaults or ambiguous host matches are configuration errors.
