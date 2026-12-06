@@ -8,6 +8,8 @@ from typing import Any, Iterable, Mapping, Optional, Sequence
 
 
 _ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+# An MCP endpoint alias as the public MCP route takes it: one path segment.
+_MCP_ENDPOINT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 SITE_AUTH_PUBLIC = "public"
 SITE_AUTH_PLATFORM_SESSION = "platform_session"
 _SITE_AUTH_MODES = frozenset({SITE_AUTH_PUBLIC, SITE_AUTH_PLATFORM_SESSION})
@@ -47,6 +49,10 @@ class ApplicationSite:
     hosts: tuple[str, ...]
     target: Optional[ApplicationSiteTarget] = None
     auth_mode: str = SITE_AUTH_PUBLIC
+    # Opt-in to the public discovery route (/sites/{alias}/.well-known/application):
+    # the app's public MCP endpoint alias a client connects to. Empty means the
+    # site is not discoverable.
+    discovery_mcp_endpoint: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         value = {
@@ -60,6 +66,9 @@ class ApplicationSite:
         # site authentication became descriptor-owned.
         if self.auth_mode != SITE_AUTH_PUBLIC:
             value["auth"] = {"mode": self.auth_mode}
+        # Likewise omitted when off, so catalogs without discovery keep their revision.
+        if self.discovery_mcp_endpoint:
+            value["discovery"] = {"mcp_endpoint": self.discovery_mcp_endpoint}
         return value
 
     @classmethod
@@ -83,6 +92,7 @@ class ApplicationSite:
                 else None
             ),
             auth_mode=_site_auth_mode(value.get("auth")),
+            discovery_mcp_endpoint=_site_discovery_mcp_endpoint(value.get("discovery")),
         )
 
 
@@ -174,6 +184,20 @@ def _site_auth_mode(value: Any) -> str:
     return mode
 
 
+def _site_discovery_mcp_endpoint(value: Any) -> str:
+    """The MCP endpoint alias a site declares under ``discovery.mcp_endpoint``."""
+    if value is None:
+        return ""
+    if not isinstance(value, Mapping):
+        raise SiteRegistryError("application site discovery must be a mapping with mcp_endpoint")
+    endpoint = str(value.get("mcp_endpoint") or "").strip()
+    if endpoint and not _MCP_ENDPOINT_RE.fullmatch(endpoint):
+        raise SiteRegistryError(
+            f"application site discovery.mcp_endpoint must be one path segment: {endpoint!r}"
+        )
+    return endpoint
+
+
 def _normalize_host(value: Any) -> str:
     host = str(value or "").strip().lower().rstrip(".")
     if not host:
@@ -229,6 +253,7 @@ def application_site_from_props(
             else None
         ),
         auth_mode=_site_auth_mode(site.get("auth")),
+        discovery_mcp_endpoint=_site_discovery_mcp_endpoint(site.get("discovery")),
     )
 
 

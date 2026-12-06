@@ -4270,6 +4270,68 @@ async def application_site_landing_path(path: str, request: Request):
     )
 
 
+_SITE_DISCOVERY_HEADERS = {"Cache-Control": "no-store"}
+
+
+def _site_discovery_not_found() -> JSONResponse:
+    # One answer for every site that is not discoverable (unknown alias,
+    # disabled, not opted in, no target), so the route cannot tell them apart.
+    return JSONResponse({"detail": "Not found"}, status_code=404, headers=_SITE_DISCOVERY_HEADERS)
+
+
+@router.get("/sites/{site_alias}/.well-known/application")
+async def application_site_discovery(site_alias: str, request: Request):
+    """Public routing coordinates of an application site that opts in to discovery.
+
+    A client given only a site's address (``/sites/{alias}``) learns which
+    tenant, project and application serve it, and the path of the public MCP
+    endpoint the site declares, on the same origin. The answer is the routing
+    that endpoint's own address already exposes; it names no person, session, version or
+    other site. It is answered before the site's sign-in check, reads no
+    cookie or token, never redirects and is never cached. Only a site that
+    declares ``ui.main_view.site.discovery.mcp_endpoint`` answers; every other
+    alias gets the same 404.
+    """
+
+    try:
+        catalog = await _application_site_catalog(request)
+        site = catalog.resolve(alias=site_alias)
+    except SiteRegistryError as exc:
+        logger.error("Invalid application site registry: %s", exc)
+        return JSONResponse(
+            {"detail": "Application site registry is unavailable"},
+            status_code=503,
+            headers=_SITE_DISCOVERY_HEADERS,
+        )
+    except Exception:
+        logger.exception("Failed to resolve application site for discovery")
+        return JSONResponse(
+            {"detail": "Application site registry is unavailable"},
+            status_code=503,
+            headers=_SITE_DISCOVERY_HEADERS,
+        )
+
+    if site is None or not site.discovery_mcp_endpoint or site.target is None or not site.target.path:
+        return _site_discovery_not_found()
+
+    tenant = catalog.tenant
+    project = catalog.project
+    return JSONResponse(
+        {
+            "schema_version": 1,
+            "tenant": tenant,
+            "project": project,
+            "application_id": site.application_id,
+            "site_alias": site.alias,
+            "mcp_endpoint_path": (
+                f"/api/integrations/bundles/{tenant}/{project}/{site.application_id}"
+                f"/public/mcp/{site.discovery_mcp_endpoint}"
+            ),
+        },
+        headers=_SITE_DISCOVERY_HEADERS,
+    )
+
+
 @router.get("/sites/{site_alias}")
 async def application_site_root(site_alias: str, request: Request):
     return await _serve_application_site(

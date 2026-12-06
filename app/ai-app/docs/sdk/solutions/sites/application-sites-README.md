@@ -42,6 +42,7 @@ is not interpreted by the CLI.
 | `auth.mode` | Browser authentication owner: `public` (default) or `platform_session`. A signed-out document request for a `platform_session` site enters the configured sign-in lane before the shell loads. |
 | `default` | Optional root fallback. At most one enabled site may be default. |
 | `hosts` | Optional exact hosts or `*.example.com` patterns used before the default. |
+| `discovery.mcp_endpoint` | Optional. The alias of the app's public MCP endpoint that a client given only the site's address should connect to. Declaring it opts the site into the discovery route (below); without it the site is not discoverable. One path segment (letters, digits, `.`, `_`, `-`). |
 
 ## App And Deployment Cardinality
 
@@ -172,7 +173,46 @@ control-plane mount.
 | any `platform_session` site non-document request | signed-out caller | Return `401`; site bytes are not served. |
 | any `platform_session` site request | verified platform user | Continue normal site serving; app operations still enforce their own authorization. |
 | `/sites/{alias}` | unknown alias | Return controlled `404`. |
+| `GET /sites/{alias}/.well-known/application` | site declares `discovery.mcp_endpoint` and has a target | Return the routing coordinates (below), before any sign-in check. |
+| `GET /sites/{alias}/.well-known/application` | unknown, disabled, not opted in, or no target | Return the same `404` `{"detail": "Not found"}` for every case. |
 | any site route | invalid or unavailable catalog | Return `503` while the last valid hot catalog remains active. |
+
+## Discovery: `/sites/{alias}/.well-known/application`
+
+A client that knows only a site's address (for example a machine connecting to
+an app with `pb connect https://host/sites/project-board`) needs the app's
+endpoint, which lives under `/api/integrations/bundles/<tenant>/<project>/<app>/...`.
+A site that declares `discovery.mcp_endpoint` answers a public `GET` with:
+
+```json
+{
+  "schema_version": 1,
+  "tenant": "<tenant>",
+  "project": "<project>",
+  "application_id": "<app id>",
+  "site_alias": "<alias>",
+  "mcp_endpoint_path": "/api/integrations/bundles/<tenant>/<project>/<app id>/public/mcp/<mcp_endpoint>"
+}
+```
+
+**What it exposes, and why that is acceptable:** exactly these six fields. They
+are the routing coordinates already written into the declared endpoint's own
+address, which anyone can see, and that endpoint still requires its own sign-in.
+The answer names no person, session, version, commit, operator, host or other
+site, and there is no list of sites: each site is asked for by its own alias.
+
+**How it is served:**
+
+- Before the site's sign-in check, so a `platform_session` site that opts in
+  answers too. The route reads no cookie, token or request header.
+- `mcp_endpoint_path` is a path on the same origin, with one leading `/` and no
+  scheme or host. A client joins it to the address it was given and never
+  follows it to another origin.
+- `Cache-Control: no-store`, no `Set-Cookie`, never a redirect, no CORS headers.
+  Only `GET`; any other method answers `405`.
+- An unknown alias, a disabled site, a site that does not declare
+  `discovery.mcp_endpoint`, and a site with no target all answer the same
+  `404` with the same body, so the route does not reveal which sites exist.
 
 ## Multipage And Edge Routing
 
