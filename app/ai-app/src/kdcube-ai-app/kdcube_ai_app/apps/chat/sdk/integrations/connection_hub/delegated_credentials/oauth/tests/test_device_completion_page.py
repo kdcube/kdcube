@@ -11,6 +11,7 @@ from __future__ import annotations
 import urllib.parse as up
 
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.oauth.http.device import (
+    device_completion_kind,
     device_completion_name,
     device_completion_page,
 )
@@ -120,3 +121,20 @@ def test_approving_a_worker_s_device_names_it_on_the_page(device_client):
     redirect = approved.json()["redirect_url"]
     assert up.parse_qs(up.urlsplit(redirect).query) == {"result": ["approved"], "agent": ["claude-ops"]}
     assert "<h1>Agent authorized: claude-ops</h1>" in client.get(redirect).text
+
+
+def test_a_machine_is_named_by_its_machine_name_and_never_called_an_agent():
+    # Project Board's walk (6 Dec 2026): "a machine is not an agent", and it shows by its name, not an id
+    machine = {"client_name": "Connection Hub CLI", "client_metadata": {
+        "kdcube_authorization_profile": "machine", "kdcube_machine_label": "Lab Mac", "kdcube_machine_id": "lab-mac"}}
+    assert device_completion_kind(machine) == "machine"
+    assert device_completion_name(machine) == "Lab Mac"
+    assert device_completion_kind({"client_metadata": {"kdcube_worker_alias": "claude-ops"}}) == "agent"
+    html = _html(device_completion_page(approved=True, agent="Lab Mac", kind="machine"))
+    assert "<h1>Lab Mac is connected as your machine.</h1>" in html
+    assert "Agent" not in html and "lab-mac" not in html
+
+
+def test_the_result_page_has_the_same_plain_style_as_the_code_page():
+    html = _html(device_completion_page(approved=True, agent="claude-ops"))
+    assert "<style>" in html and "font-family: ui-sans-serif" in html
