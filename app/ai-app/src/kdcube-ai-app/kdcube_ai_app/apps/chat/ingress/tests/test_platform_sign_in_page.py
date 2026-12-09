@@ -214,11 +214,15 @@ def test_another_browser_cannot_continue_the_sign_in():
 
 def test_the_reset_answers_the_same_for_an_unknown_email_and_confirms_with_the_code():
     client, cognito = _harness()
-    cognito.script["ForgotPassword"] = [CognitoError("UserNotFoundException", ""), {"CodeDeliveryDetails": {"DeliveryMedium": "EMAIL"}}]
+    cognito.script["ForgotPassword"] = [CognitoError("UserNotFoundException", ""), {"CodeDeliveryDetails": {"DeliveryMedium": "EMAIL"}},
+                                        CognitoError("LimitExceededException", ""), CognitoError("CodeDeliveryFailureException", "")]
     cognito.script["ConfirmForgotPassword"] = [CognitoError("CodeMismatchException", ""), {}]
     unknown = _post(client, "/api/platform/session/reset", {"email": "nobody@example.test"})
     known = _post(client, "/api/platform/session/reset", {"email": "person@example.test"})
-    assert unknown.json() == known.json() == {"status": "sent"}
+    limited = _post(client, "/api/platform/session/reset", {"email": "person@example.test"})
+    undelivered = _post(client, "/api/platform/session/reset", {"email": "person@example.test"})
+    assert unknown.json() == known.json() == limited.json() == undelivered.json() == {"status": "sent"}
+    assert {r.status_code for r in (unknown, known, limited, undelivered)} == {200}
     wrong = _post(client, "/api/platform/session/reset/confirm", {"email": "person@example.test", "code": "1", "new_password": "a new long password"})
     assert wrong.json()["reason"] == "code_rejected"
     done = _post(client, "/api/platform/session/reset/confirm", {"email": "person@example.test", "code": "123456", "new_password": "a new long password"})

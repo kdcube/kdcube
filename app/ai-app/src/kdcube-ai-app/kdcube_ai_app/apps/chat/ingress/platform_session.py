@@ -347,8 +347,8 @@ def create_platform_session_router(
         try:
             await flow.request_password_reset(email)
         except PasswordRejected as exc:
-            if exc.reason in {"try_later", "code_not_sent"}:
-                return _error(exc.reason, status_code=429 if exc.reason == "try_later" else 400)
+            # Cognito's rate limit and a failed delivery only happen to real
+            # accounts: passing them on would tell, so they answer "sent" too.
             logger.info("platform password reset refused: %s", exc.reason)
         # The same answer whether or not the account exists.
         return _answer({"status": "sent"})
