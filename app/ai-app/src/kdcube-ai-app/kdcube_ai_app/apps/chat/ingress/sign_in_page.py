@@ -10,8 +10,9 @@ one button per listed social provider. It posts JSON to the same origin only
 and never sees a token: the session arrives as the platform's HttpOnly cookie.
 
 Served with a strict Content-Security-Policy: scripts and styles only by this
-response's nonce, requests only to this origin, no framing. A website themes
-it with CSS custom properties (``--signin-*``); it cannot add script.
+response's nonce, requests only to this origin, no framing. Its name, logo and
+colours come from the lane's descriptor (``issuer.sign_in``, see
+``auth/bundle/sign_in_look.py``); without them it has a neutral look.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ import json
 import secrets
 from typing import Iterable
 
+from kdcube_ai_app.auth.bundle.sign_in_look import BASE_CSS, SignInLook, brand_html
 from kdcube_ai_app.auth.bundle.login_lane import (
     CHALLENGE_ROUTE,
     LOGIN_ROUTE,
@@ -53,9 +55,11 @@ def render_sign_in_page(
     title: str = "",
     identity_providers: Iterable[str] = (),
     nonce: str | None = None,
+    look: SignInLook | None = None,
 ) -> tuple[str, str]:
     """The page and its CSP nonce."""
     nonce = nonce or secrets.token_urlsafe(18)
+    look = look or SignInLook()
     heading = title or "Sign in"
     config = {
         "state": state,
@@ -71,39 +75,38 @@ def render_sign_in_page(
     }
     # JSON in a script element: escape what could end the element or start markup.
     config_json = json.dumps(config).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
-    page = _TEMPLATE.replace("__NONCE__", nonce).replace("__TITLE__", html.escape(heading)).replace("__CONFIG__", config_json)
+    page = (_TEMPLATE.replace("__NONCE__", nonce)
+            .replace("__PAGE_TITLE__", html.escape(f"{heading} · {look.name}" if look.name else heading))
+            .replace("__VARS__", look.css_variables()).replace("__BASE_CSS__", BASE_CSS)
+            .replace("__BRAND__", brand_html(look)).replace("__TITLE__", html.escape(heading))
+            .replace("__CONFIG__", config_json))
     return page, nonce
 
 
 _TEMPLATE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="referrer" content="no-referrer"><title>__TITLE__</title>
+<meta name="referrer" content="no-referrer"><title>__PAGE_TITLE__</title>
 <style nonce="__NONCE__">
-:root{--signin-bg:#F4F7F7;--signin-card:#FFFFFF;--signin-text:#0D1E2C;--signin-muted:#5B6B78;--signin-accent:#009C92;
---signin-accent-text:#FFFFFF;--signin-border:#D5DEE2;--signin-error:#B42318;--signin-radius:10px;
---signin-font:system-ui,-apple-system,"Segoe UI",sans-serif}
-*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--signin-bg);
-color:var(--signin-text);font:15px/1.45 var(--signin-font)}
-main{width:min(400px,100% - 32px);background:var(--signin-card);border:1px solid var(--signin-border);
-border-radius:var(--signin-radius);padding:28px 24px}
-h1{font-size:22px;margin:0 0 6px}p{margin:0 0 14px;color:var(--signin-muted)}
-label{display:block;font-weight:600;margin:12px 0 4px}
-input{width:100%;padding:10px 12px;font:inherit;border:1px solid var(--signin-border);border-radius:8px;color:inherit;background:#fff}
+:root{__VARS__}
+__BASE_CSS__
+label{display:block;font-weight:600;font-size:13px;margin:10px 0 3px}
+input{width:100%;padding:6px 9px;font:inherit;border:1px solid var(--signin-border);border-radius:6px;color:inherit;
+background:var(--signin-surface)}
 input:focus{outline:2px solid var(--signin-accent);outline-offset:1px}
-button,a.button{display:block;width:100%;margin-top:16px;padding:10px 12px;font:inherit;font-weight:600;text-align:center;
-border-radius:8px;border:1px solid var(--signin-accent);background:var(--signin-accent);color:var(--signin-accent-text);
-cursor:pointer;text-decoration:none}
-button.secondary,a.button.secondary{background:transparent;color:var(--signin-text);border-color:var(--signin-border)}
+button{display:block;width:100%;margin-top:12px;padding:6px 10px;font:inherit;font-weight:600;text-align:center;
+border-radius:6px;border:1px solid var(--signin-accent);background:var(--signin-accent);color:var(--signin-accent-text);
+cursor:pointer}
+button.secondary,a.button.secondary{background:transparent;color:var(--signin-text);border-color:var(--signin-border);margin-top:8px}
 button[disabled]{opacity:.6;cursor:progress}
-.link{background:none;border:0;color:var(--signin-accent);padding:0;margin-top:12px;width:auto;font-weight:500}
-.divider{display:flex;align-items:center;gap:10px;margin:18px 0 0;color:var(--signin-muted);font-size:13px}
+.link{background:none;border:0;color:var(--signin-accent);padding:0;margin-top:10px;width:auto;font-weight:500;font-size:13px}
+.divider{display:flex;align-items:center;gap:8px;margin:14px 0 4px;color:var(--signin-muted);font-size:12px}
 .divider:before,.divider:after{content:"";flex:1;border-top:1px solid var(--signin-border)}
-.message{min-height:1.4em;margin-top:12px;color:var(--signin-error)}.message.ok{color:var(--signin-muted)}
-code.secret{display:block;word-break:break-all;padding:8px;background:var(--signin-bg);border-radius:6px;margin:8px 0}
+.message{min-height:1.4em;margin-top:10px;font-size:13px;color:var(--signin-error)}.message.ok{color:var(--signin-muted)}
+code.secret{display:block;word-break:break-all;padding:6px;background:var(--signin-background);border-radius:6px;margin:6px 0}
 [hidden]{display:none!important}
 </style></head>
 <body><main>
-<h1 id="heading">__TITLE__</h1>
+__BRAND__<h1 id="heading">__TITLE__</h1>
 <p id="lead">Sign in with your email and password.</p>
 
 <form id="view-sign-in" novalidate>

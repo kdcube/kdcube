@@ -79,6 +79,7 @@ from kdcube_ai_app.auth.bundle.login_lane import (
 )
 from kdcube_ai_app.auth.bundle.sign_in_throttle import SignInThrottle, default_throttle
 from kdcube_ai_app.apps.chat.ingress.sign_in_page import content_security_policy, render_sign_in_page
+from kdcube_ai_app.auth.bundle.sign_in_look import BASE_CSS, SignInLook, brand_html
 from kdcube_ai_app.infra.redis.one_time_state import OneTimeStateUnavailable
 from kdcube_ai_app.auth.sessions import UserType
 from kdcube_ai_app.apps.middleware.gateway import STATE_SESSION
@@ -146,13 +147,15 @@ def _failure_page(
     status_code: int = 400,
 ) -> HTMLResponse:
     text = html.escape(detail or reason.replace("_", " "))
+    look = _default_page_look(None)
     body = (
-        "<!doctype html><meta charset='utf-8'><title>Sign-in did not complete</title>"
-        "<style>body{font-family:system-ui,sans-serif;max-width:32rem;margin:4rem auto;padding:0 1rem;color:#0D1E2C}"
-        "a{color:#009C92}code{background:#E6F1F0;padding:.1em .3em;border-radius:3px}</style>"
-        f"<h1>Sign-in did not complete</h1><p>{text}</p>"
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width, initial-scale=1'><title>Sign-in did not complete</title>"
+        f"<style>:root{{{look.css_variables()}}}{BASE_CSS}"
+        "code{background:var(--signin-background);padding:.1em .3em;border-radius:3px}</style></head>"
+        f"<body><main>{brand_html(look)}<h1>Sign-in did not complete</h1><p>{text}</p>"
         f"<p>Reason code: <code>{html.escape(reason)}</code></p>"
-        f"<p><a href='{html.escape(retry_url)}'>Try again</a></p>"
+        f"<a class='button' href='{html.escape(retry_url)}'>Try again</a></main></body></html>"
     )
     return HTMLResponse(body, status_code=status_code, headers=NO_STORE)
 
@@ -173,6 +176,11 @@ def _lane_config():
 def _default_page_title(_request: Request) -> str:
     config = _lane_config()
     return config.sign_in_title if config is not None else ""
+
+
+def _default_page_look(_request: Request | None) -> SignInLook:
+    config = _lane_config()
+    return config.look if config is not None else SignInLook()
 
 
 def _default_proxy_hops(_request: Request) -> int:
@@ -228,9 +236,11 @@ def create_platform_session_router(
     throttle: SignInThrottle | None = None,
     page_title: Callable[[Request], str] | None = None,
     proxy_hops: Callable[[Request], int] | None = None,
+    page_look: Callable[[Request], SignInLook] | None = None,
 ) -> APIRouter:
     provider = flow_provider or _default_flow_provider
     title_for = page_title or _default_page_title
+    look_for = page_look or _default_page_look
     hops_for = proxy_hops or _default_proxy_hops
 
     def address(request: Request) -> str:
@@ -282,6 +292,7 @@ def create_platform_session_router(
             next_path=safe_next_target(raw_next, allowed_origins=flow.policy.return_origins),
             title=title_for(request),
             identity_providers=flow.identity_providers,
+            look=look_for(request),
         )
         response = HTMLResponse(page, headers={
             **NO_STORE,
