@@ -9,6 +9,7 @@ from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.exact_route import (
 )
 
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.types import (
+    DATA_BUS_DELIVERY_MODES,
     DATA_BUS_IDEMPOTENCY_OPTIONAL,
     DATA_BUS_IDEMPOTENCY_REQUIRED,
     DATA_BUS_INGRESS_SCHEMA,
@@ -48,6 +49,7 @@ def data_bus_handler(*args, **kwargs):
     return _data_bus_handler(*args, **kwargs)
 
 __all__ = [
+    "DATA_BUS_DELIVERY_MODES",
     "DATA_BUS_IDEMPOTENCY_OPTIONAL",
     "DATA_BUS_IDEMPOTENCY_REQUIRED",
     "DATA_BUS_INGRESS_SCHEMA",

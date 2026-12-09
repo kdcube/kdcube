@@ -25,13 +25,23 @@ from kdcube_ai_app.apps.chat.sdk.application_operations import (
     application_operation_policy_enabled,
 )
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
+from kdcube_ai_app.apps.chat.sdk.data_bus_transient_config import (
+    TRANSIENT_DISABLED,
+    TRANSIENT_NO_SUBSCRIBER,
+    TRANSIENT_PUBLISH_FAILED,
+    TRANSIENT_SUBJECTS_INVALID,
+    TRANSIENT_TOO_LARGE,
+    transient_subjects,
+)
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_roles import (
     delegated_role_projection,
 )
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.stream import RedisDataBusStream
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.types import (
     DATA_BUS_INGRESS_SCHEMA,
+    DATA_BUS_PRESENCE_HEARD_SUBJECT,
     DataBusMessage,
+    data_bus_live_channel,
     ensure_json_object,
     ensure_json_serializable,
     normalize_optional_string,
@@ -398,6 +408,21 @@ class DataBusSocketIOIngress:
         props = await get_bundle_props(self._redis(), tenant=tenant, project=project, bundle_id=bundle_id)
         if not _bundle_enabled(props):
             return self._ack(status="rejected", rejected=[{"index": None, "error": "bundle is disabled"}])
+        try:
+            transient = transient_subjects(props)
+        except ValueError:
+            logger.warning(
+                "[data_bus.publish] rejected package: malformed transient_subjects tenant=%s project=%s bundle=%s sid=%s",
+                tenant,
+                project,
+                bundle_id,
+                sid,
+            )
+            return self._ack(status="rejected", rejected=[{
+                "index": None,
+                "error": "the application's data_bus.transient_subjects property is malformed",
+                "error_type": TRANSIENT_SUBJECTS_INVALID,
+            }])
         stream = RedisDataBusStream(
             self._redis(),
             tenant=tenant,
@@ -420,6 +445,16 @@ class DataBusSocketIOIngress:
                     reply_transport=reply_transport,
                     registration_id=(socket_session or {}).get("data_bus_registration_id"),
                 )
+                if message.subject == DATA_BUS_PRESENCE_HEARD_SUBJECT:
+                    # Presence batches come from ingress itself; a client never speaks for other principals.
+                    rejected.append({"index": index, "message_id": message.message_id,
+                                     "error": "subject is reserved for the platform",
+                                     "error_type": "subject_reserved"})
+                    continue
+                if message.subject in transient:
+                    outcome = await self._publish_transient(message, index=index, sid=sid)
+                    (accepted if "subscribers" in outcome else rejected).append(outcome)
+                    continue
                 result = await stream.publish(message)
                 # One DEBUG line per accepted message; idle clients publish
                 # several a second. Rejections are reported in the ack.
@@ -468,6 +503,46 @@ class DataBusSocketIOIngress:
                 })
         status = "accepted" if accepted and not rejected else "partial" if accepted else "rejected"
         return self._ack(status=status, accepted=accepted, rejected=rejected)
+
+    async def _publish_transient(self, message: DataBusMessage, *, index: int, sid: str) -> dict[str, Any]:
+        """PUBLISH one admitted message on the application's live channel; never XADD, never stored.
+
+        Returns the accepted item (``message_id``, ``subscribers``) or the rejected item. Zero receivers is a
+        refusal (``transient_no_subscriber``): the message is lost, and the sender is told so. Log lines carry the
+        message id and subject, never the payload.
+        """
+        gate = get_settings().PLATFORM.SERVICE.DATA_BUS_TRANSIENT
+
+        def refusal(error_type: str, error: str, **extra: Any) -> dict[str, Any]:
+            return {"index": index, "message_id": message.message_id, "error": error, "error_type": error_type,
+                    **extra}
+
+        if not gate.enabled:
+            return refusal(TRANSIENT_DISABLED, "the transient Data Bus lane is off on this service")
+        payload_bytes = len(json.dumps(message.payload, ensure_ascii=False).encode("utf-8"))
+        if payload_bytes > gate.max_bytes:
+            return refusal(TRANSIENT_TOO_LARGE, "transient payload is over the size limit",
+                           limit_value=gate.max_bytes, observed=payload_bytes)
+        channel = data_bus_live_channel(tenant=message.tenant, project=message.project, bundle_id=message.bundle_id)
+        try:
+            receivers = int(await self._redis().publish(channel, message.to_json()) or 0)
+        except Exception as exc:
+            logger.warning(
+                "[data_bus.publish] transient publish failed tenant=%s project=%s bundle=%s message_id=%s sid=%s "
+                "index=%s error=%s",
+                message.tenant, message.project, message.bundle_id, message.message_id, sid, index,
+                type(exc).__name__,
+            )
+            return refusal(TRANSIENT_PUBLISH_FAILED, "transient publish failed")
+        logger.debug(
+            "[data_bus.publish] transient tenant=%s project=%s bundle=%s subject=%s message_id=%s sid=%s index=%s "
+            "subscribers=%s",
+            message.tenant, message.project, message.bundle_id, message.subject, message.message_id, sid, index,
+            receivers,
+        )
+        if receivers <= 0:
+            return refusal(TRANSIENT_NO_SUBSCRIBER, "no proc replica is subscribed; the message was not delivered")
+        return {"message_id": message.message_id, "subscribers": receivers}
 
     async def _ensure_registered_bundle(
         self,

@@ -18,11 +18,16 @@ import json
 import logging
 import math
 import time
+import uuid
 from time import monotonic
 from typing import Any
 
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
-from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.types import data_bus_live_channel
+from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.types import (
+    DATA_BUS_PRESENCE_HEARD_SCHEMA,
+    DATA_BUS_PRESENCE_HEARD_SUBJECT,
+    data_bus_live_channel,
+)
 from kdcube_ai_app.infra.metrics.pool_stats import redis_pool_stats
 from kdcube_ai_app.infra.plugin.bundle_store import get_bundle_props, load_registry, resolve_dot_path
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.live_session_lease import (
@@ -35,8 +40,8 @@ from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.live_sessions import (
 
 logger = logging.getLogger(__name__)
 
-PRESENCE_HEARD_EVENT = "data_bus.presence.heard"
-PRESENCE_HEARD_SCHEMA = "kdcube.data_bus.presence_heard.v1"
+PRESENCE_HEARD_EVENT = DATA_BUS_PRESENCE_HEARD_SUBJECT
+PRESENCE_HEARD_SCHEMA = DATA_BUS_PRESENCE_HEARD_SCHEMA
 # App property that opts an app into presence batches.
 PRESENCE_HEARD_PROP = "data_bus.presence_heard"
 # A pong may arrive this long after the ping interval before renewal stops.
@@ -262,6 +267,8 @@ class DataBusSocketLeases:
                 continue
             message = {
                 "schema": PRESENCE_HEARD_SCHEMA,
+                # A fresh id per batch: the proc transient lane runs each batch once across replicas by this id.
+                "message_id": f"presence_{uuid.uuid4().hex}",
                 "subject": PRESENCE_HEARD_EVENT,
                 "tenant": tenant,
                 "project": project,

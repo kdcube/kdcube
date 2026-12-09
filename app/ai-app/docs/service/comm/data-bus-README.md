@@ -428,6 +428,7 @@ app on `kdcube:data-bus:{tenant}:{project}:{bundle}:live`:
 
 ```json
 {"schema": "kdcube.data_bus.presence_heard.v1",
+ "message_id": "presence_<uuid4 hex>",
  "subject": "data_bus.presence.heard",
  "tenant": "...", "project": "...", "bundle_id": "...",
  "payload": {"principals": ["card:..."], "at": 1765300000}}
@@ -444,7 +445,9 @@ dies simply falls silent, and there is no goodbye event and no sweep. Nothing
 is stored. Without the property, or with the gate off, nothing is published.
 The loop is `DataBusSocketLeases.run_heard(redis=...)`, one pass
 `publish_heard(redis=...)`; the ingress handler starts it on start and cancels
-it on stop.
+it on stop. Each batch carries a fresh `message_id`, so the proc transient lane
+runs it once across proc replicas; an app receives the batches through a
+transient handler for `data_bus.presence.heard` ("The Transient Lane" below).
 
 **Receiver counts.** `ServiceCommunicator.pub` / `_pub_async` and the
 `ChatRelayCommunicator` publish methods (`emit`, `emit_envelope`, `emit_step`
@@ -476,7 +479,8 @@ platform:
 All values are positive integers (`enabled` a boolean). The typed SDK values
 are `PLATFORM.SERVICE.SOCKETIO`, `DATA_BUS_PRESENCE` and `DATA_BUS_TRANSIENT`.
 The transient gate is read per service (`ingress` and `proc` each have their
-own block); today only the heard batches use it.
+own block); the heard batches and the transient lane ("The Transient Lane"
+below) use it.
 
 The client-side `app_foundation.data_bus.FederatedDataBusClient` uses the same
 socket for worker requests, correlated handler results, and unmatched
@@ -789,6 +793,112 @@ silently denying existing handlers whose Cards could not previously select a
 Data Bus-only operation. New delegated handlers should declare the operation
 explicitly. Do not reuse one explicit id for handlers that have different
 effects or authorization requirements.
+
+## The Transient Lane
+
+Some subjects are light signals that are worth nothing a moment later: a
+cursor move, a "still here" beat, a selection highlight. Storing each one in the
+stream, its result record, retries and DLQ costs more than the signal is
+worth. The transient lane carries such a subject on the application's Redis
+Pub/Sub channel instead: **at most once, stored nowhere**.
+
+**Which subjects go there.** Only the subjects the application declares, in two
+places that must agree:
+
+- the application property `data_bus.transient_subjects`, a list of subjects;
+- the handler, `@data_bus_handler(subject=..., delivery="transient")`.
+
+`delivery` is `"durable"` by default (the stream, as above). Its accepted values
+are `DATA_BUS_DELIVERY_MODES = ("durable", "transient")` in
+`kdcube_ai_app.infra.plugin.bundle_loader`, beside `data_bus_handler`; any other
+value (`"Transient"`, `""`, `None`) is refused when the app is loaded. An app
+that must also load on an older platform reads
+`getattr(bundle_loader, "DATA_BUS_DELIVERY_MODES", ())` before passing
+`delivery=`. A transient handler cannot use `ordering="serial_per_partition"`
+(a transient message is never retried, so it takes no partition lock).
+
+When proc loads the app, a mismatch is refused and **the app's Data Bus worker
+is not started**: a property listing a subject whose handler is durable or
+missing, a transient handler the property does not list, or a property that is
+not a list of subject strings. Every other subject of the app stays durable.
+
+```yaml
+# bundles.yaml, the app's props
+data_bus:
+  transient_subjects: [board.cursor, data_bus.presence.heard]
+```
+
+```python
+@data_bus_handler(subject="board.cursor", delivery="transient")
+async def on_cursor(self, ctx, message):
+    ...
+```
+
+**The gate.** `platform.services.<component>.service.data_bus_transient`
+(`enabled`, default `false`; `max_bytes`, default 65536), read separately by
+`ingress` and `proc` (`PLATFORM.SERVICE.DATA_BUS_TRANSIENT`, descriptor-only;
+see the settings under "Presence" above). With stock descriptors nothing
+changes: an app that declares no transient subject publishes exactly as before.
+
+**Ingress.** A client `data_bus.publish` runs the same admission as a durable
+publish (credential, rate limits, registration, app enabled). Then, for each
+message whose subject the app lists, ingress does not XADD: it PUBLISHes the
+message envelope (`kdcube.data_bus.message.v1`, the same shape the stream
+holds) on `kdcube:data-bus:{tenant}:{project}:{bundle}:live`
+(`data_bus_live_channel`). The accepted item is
+`{"message_id": ..., "subscribers": n}`, `n` being the proc replicas that
+received it. A durable subject in the same package is XADDed as today. The
+refusal codes (`rejected[].error_type`):
+
+| Code | Meaning |
+| --- | --- |
+| `transient_disabled` | the ingress gate is off; the listed subject is refused, never stored instead |
+| `transient_no_subscriber` | PUBLISH reached no proc replica: the message was lost |
+| `transient_too_large` | the message's JSON `payload` is over `max_bytes` (`limit_value`, `observed`) |
+| `transient_subjects_invalid` | the app's property is malformed; the whole package is refused |
+| `transient_publish_failed` | Redis did not take the PUBLISH |
+| `subject_reserved` | a client published `data_bus.presence.heard`, which only ingress itself sends |
+
+**Proc.** When the proc gate is on, the Data Bus worker of each app with a
+transient handler subscribes to the app's live channel; every proc replica
+receives every message. For each one, the replica that first sets
+`kdcube:data-bus:{tenant}:{project}:{bundle}:live-run:{message_id}`
+(`SET NX EX 60`, the value names the replica) runs it; the others skip it. The
+handler gets the same actor admission as on the durable lane (live delegated
+Card, application operation, app and handler visibility) and the same
+`DataBusContext`, with `stream_id=None`. Nothing goes to a stream, a result
+record, a retry or the DLQ. A refusal or a failing handler is logged without the
+payload and answered with one `kdcube.data_bus.error` reply when the message
+has a reply route; success sends no default reply. A replica holds at most
+1024 transient messages at once and drops beyond that; a lost subscription is
+re-made, and what was published meanwhile is lost. With the proc gate off the
+transient handlers stay idle, so ingress answers `transient_no_subscriber`.
+
+**Presence batches** ("Presence" above) travel on the same channel. The worker
+turns a `kdcube.data_bus.presence_heard.v1` envelope into a `DataBusMessage`
+with subject `data_bus.presence.heard`, the batch's `message_id` and its
+`payload` (`principals`, `at`), no actor and no reply route, and runs it, once
+across proc replicas, on the app's
+`@data_bus_handler(subject="data_bus.presence.heard", delivery="transient")`
+(listed in `data_bus.transient_subjects` like any transient subject). That
+subject is taken only from a presence envelope, never from a client message.
+
+**A heartbeat-like subject** (a beat every few seconds per client) follows three
+rules:
+
+- **Each message needs its own `message_id`.** The run marker lasts 60 s, so a
+  second message with the same id within 60 s is dropped as a duplicate. Omit
+  `message_id` (ingress then makes a fresh one) or make it unique per beat.
+- **A transient handler may answer with `publish_exact`**
+  (`DataBusLiveSessionPublisher.publish_exact`, "Exact Delivery" above). That
+  keeps its own gate (`data_bus_exact_delivery_enabled`) and its own 64 KiB
+  limit on the data; the transient gate does not open it.
+- **`transient_no_subscriber` means the message was lost.** A client must not
+  fall back to the durable lane for it: the next beat replaces it, and a
+  durable copy would store exactly what the app declared not to store.
+
+A server-side `DataBusPublisher.publish` still writes to the stream for any
+subject; the transient lane is the client `data_bus.publish` path.
 
 ## Producer APIs From Bundle Runtimes
 
@@ -1247,7 +1357,15 @@ Core tests should cover:
   `pong_stale`;
 - heard batches once per period per opted-in app, an empty list included,
   nothing without the property or the gate, nothing stored;
-- publishing to a session returning the receiver count.
+- publishing to a session returning the receiver count;
+- a transient subject PUBLISHed on the live channel and never XADDed, refused
+  with `transient_disabled`, `transient_no_subscriber` and
+  `transient_too_large`, and a durable subject in the same package unchanged;
+- a mismatch between `data_bus.transient_subjects` and the handlers'
+  `delivery` refused at load, and an unknown `delivery` refused at declaration;
+- each transient message run once across proc replicas with nothing stored
+  but the 60 s run marker, and each presence batch reaching the app's transient
+  handler once.
 
 Regression tests should prove:
 
