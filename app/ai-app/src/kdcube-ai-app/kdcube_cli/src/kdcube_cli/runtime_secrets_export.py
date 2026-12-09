@@ -19,9 +19,12 @@ from __future__ import annotations
 import json
 import os
 import stat
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote
+
+from kdcube_cli import secret_records
 
 EXPORT_FOLDER = "secrets"
 USERS_FOLDER = "users"
@@ -182,7 +185,8 @@ def _write_record(target: Path, data: bytes) -> None:
 
 
 def _flatten(prefix: str, node: object, output: dict[str, object]) -> None:
-    if isinstance(node, dict):
+    """Dotted keys to leaves; a secret record (``_secret: v1``) is one leaf, kept whole with its metadata."""
+    if isinstance(node, dict) and not secret_records.is_record(node):
         for key, value in node.items():
             _flatten(f"{prefix}.{key}" if prefix else str(key), value, output)
     else:
@@ -199,7 +203,7 @@ def nest_values(flat: dict[str, object], *, where: str) -> dict[str, object]:
         parts = key.split(".")
         for index, part in enumerate(parts[:-1]):
             child = node.setdefault(part, {})
-            if not isinstance(child, dict):
+            if not isinstance(child, dict) or secret_records.is_record(child):
                 _below_refusal(where, ".".join(parts[: index + 1]), key)
             node = child
         if parts[-1] in node:
@@ -214,6 +218,20 @@ def _below_refusal(where: str, upper: str, lower: str) -> None:
         f"The secrets {upper!r} and {lower!r} of {where} cannot both be written to the descriptor "
         "(one is below the other); rename one and export again."
     )
+
+
+def _merge_folder_values(flat: dict[str, object], values: dict[str, str]) -> None:
+    """The folder's values over the YAML's: a YAML secret record keeps its metadata and takes the new value."""
+    for key, value in values.items():
+        current = flat.get(key)
+        if secret_records.is_record(current) and isinstance(current, dict):
+            record = dict(current)
+            if record.get("value") != value:
+                record["value"] = value
+                record["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            flat[key] = record
+        else:
+            flat[key] = value
 
 
 def merge_app_secrets(bundles_secrets: dict, app_secrets: dict[str, dict[str, str]]) -> dict:
@@ -232,7 +250,7 @@ def merge_app_secrets(bundles_secrets: dict, app_secrets: dict[str, dict[str, st
         flat: dict[str, object] = {}
         if isinstance(item.get("secrets"), dict):
             _flatten("", item["secrets"], flat)
-        flat.update(app_secrets[bundle_id])
+        _merge_folder_values(flat, app_secrets[bundle_id])
         item["secrets"] = nest_values(flat, where=f"application {bundle_id}")
     bundles["items"] = items
     bundles.setdefault("version", "1")
@@ -254,13 +272,13 @@ def merge_user_secrets(global_secrets: dict, user_secrets: dict[tuple[str, str],
             flat: dict[str, object] = {}
             if isinstance(current, dict):
                 _flatten("", current, flat)
-            flat.update(values)
+            _merge_folder_values(flat, values)
             bundles[bundle_id] = {"secrets": nest_values(flat, where=f"a user of application {bundle_id}")}
         else:
             flat = {}
             if isinstance(entry.get("secrets"), dict):
                 _flatten("", entry["secrets"], flat)
-            flat.update(values)
+            _merge_folder_values(flat, values)
             entry["secrets"] = nest_values(flat, where="a user")
     if users:
         document["users"] = {user: users[user] for user in sorted(users)}

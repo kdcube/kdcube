@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from kdcube_cli import secret_records
 from kdcube_cli.export_live_bundles import aws_cli_env
 from kdcube_cli.management.models import ManagementSecretTarget
 from kdcube_cli.management.secret_descriptors import (
@@ -216,25 +217,21 @@ def _parts(path: str) -> list[str]:
 
 
 def set_nested(root: dict[str, Any], path: str, value: str) -> None:
-    """The provider's ``_set_nested_value``."""
-    parts = _parts(path)
-    cursor = root
-    for part in parts[:-1]:
-        existing = cursor.get(part)
-        if not isinstance(existing, dict):
-            existing = {}
-            cursor[part] = existing
-        cursor = existing
-    cursor[parts[-1]] = value
+    """The provider's ``_set_nested_value``: a secret record keeps its metadata; a write beneath one is refused."""
+    _parts(path)
+    try:
+        secret_records.set_value(root, path, value)
+    except secret_records.SecretRecordError as exc:
+        raise AwsSecretsError(f"Secret {path!r} cannot be written: {exc}.") from exc
 
 
 def get_nested(root: Mapping[str, Any], path: str) -> Any:
-    cursor: Any = root
-    for part in _parts(path):
-        if not isinstance(cursor, Mapping) or part not in cursor:
-            return None
-        cursor = cursor[part]
-    return cursor
+    """The value at ``path``: a secret record's value, never a member of it (None beneath a record)."""
+    _parts(path)
+    try:
+        return secret_records.resolve(root, path)
+    except secret_records.SecretRecordError as exc:
+        raise AwsSecretsError(f"Secret {path!r} is an invalid secret record.") from exc
 
 
 def serialize_inventory(keys: Iterable[str]) -> str:
@@ -407,13 +404,18 @@ def _status(document: Mapping[str, Any] | None, key: str, value: str) -> str:
     cursor: Any = document or {}
     parts = _parts(key_tail(key))
     for depth, part in enumerate(parts):
-        if not isinstance(cursor, Mapping):
+        if not isinstance(cursor, Mapping) or (depth and secret_records.is_record(cursor)):
             raise AwsSecretsError(
                 f"Secret {key!r} would nest under the value at {'.'.join(parts[:depth])!r}; refusing to replace it."
             )
         if part not in cursor or cursor[part] is None:
             return STATUS_NEW
         cursor = cursor[part]
+    if secret_records.is_record(cursor):
+        try:
+            cursor = secret_records.record_value(cursor)
+        except secret_records.SecretRecordError as exc:
+            raise AwsSecretsError(f"Secret {key!r} is an invalid secret record; refusing to replace it.") from exc
     if isinstance(cursor, (Mapping, list)):
         raise AwsSecretsError(f"Secret {key!r} would replace keys stored below it; refusing.")
     return STATUS_EQUAL if str(cursor) == value else STATUS_DIFFERENT
@@ -553,7 +555,9 @@ def apply_import(
 
 
 def _clean(value: Any) -> Any:
-    """sync_secrets.py's ``clean``: the aggregate carries no empty or null leaf."""
+    """sync_secrets.py's ``clean``: the aggregate carries no empty or null leaf. A secret record is one leaf."""
+    if secret_records.is_record(value):
+        return None if value.get("value") in (None, "") else value
     if isinstance(value, Mapping):
         cleaned = {key: _clean(child) for key, child in value.items()}
         return {key: child for key, child in cleaned.items() if child is not None}

@@ -449,3 +449,44 @@ async def test_real_host_vault_http_app_maps_conflict_to_409_and_reads_race_winn
     values.clear()
     assert await bootstrap.ensure_hub_signers(manager, bundles=descriptor()) == ()
     assert len(values) == 3 and set(values.values()) == {winner}
+
+
+@pytest.mark.asyncio
+async def test_a_seed_written_as_a_secret_record_is_used_as_its_value(backend):
+    """A descriptor seed may be a secret record; its value is the seed, never the mapping."""
+    _, manager, _ = backend
+    bundles = descriptor()
+    seed_value = "ab" * 32
+    seed = descriptor()
+    seed["bundles"]["items"][0]["secrets"] = {
+        "oauth_original": {"refresh_signing_secret": {"_secret": "v1", "value": seed_value, "description": "seed"}},
+    }
+    created = await bootstrap.ensure_hub_signers(manager, bundles=bundles, seed_bundles=seed)
+    stored = [await manager.get_secret_strict(key) for key in created]
+    assert seed_value in stored
+
+
+@pytest.mark.asyncio
+async def test_an_aws_create_beneath_a_secret_record_is_refused_before_any_write(backend):
+    """A create-only write under a record is refused, and neither the value nor the inventory moves."""
+    kind, manager, io = backend
+    if kind != "aws":
+        pytest.skip("grouped documents exist only in the AWS provider")
+    key = "bundles.app@1.secrets.group.token"
+    io.data[manager._secret_id(key)] = json.dumps({"group": {"_secret": "v1", "value": "kept"}})
+    with pytest.raises(providers.SecretsManagerWriteError, match="secret_key_beneath_record"):
+        await manager.create_bundle_secret(key, "new")
+    assert io.writes == []
+    assert json.loads(io.data[manager._secret_id(key)]) == {"group": {"_secret": "v1", "value": "kept"}}
+
+
+@pytest.mark.asyncio
+async def test_an_aws_create_over_a_secret_record_reports_it_present(backend):
+    kind, manager, io = backend
+    if kind != "aws":
+        pytest.skip("grouped documents exist only in the AWS provider")
+    key = "bundles.app@1.secrets.token"
+    io.data[manager._secret_id(key)] = json.dumps({"token": {"_secret": "v1", "value": "kept", "labels": ["a"]}})
+    assert await manager.create_bundle_secret(key, "new") is False
+    assert await manager.get_secret_strict(key) == "kept"
+    assert io.writes == []

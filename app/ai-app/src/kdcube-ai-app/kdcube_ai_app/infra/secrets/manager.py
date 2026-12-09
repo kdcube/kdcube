@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 from urllib.parse import quote, urlparse
 
+from kdcube_ai_app.infra.secrets import records as secret_records
 from kdcube_ai_app.storage.uri import local_file_uri_path
 
 logger = logging.getLogger("kdcube.secrets.manager")
@@ -705,31 +706,29 @@ def validate_secret_provider_key(
     )
 
 
-def _flatten_mapping(prefix: str, node: Any, out: dict[str, str]) -> None:
-    if node is None:
+def _flatten_mapping(prefix: str, node: Any, out: dict[str, str], *, invalid: list[str] | None = None) -> None:
+    """Flatten a nested secrets document; a secret record (``_secret: v1``) is one key (see ``records``).
+
+    With ``invalid``, a malformed record's key is collected there and logged by name (never a value or field), and
+    every other key still reads. Without it the document is refused, naming the key: a migration must not move
+    half a document.
+    """
+    if invalid is None:
+        try:
+            secret_records.flatten(prefix, node, out)
+        except secret_records.SecretRecordError as exc:
+            raise SecretsManagerError(f"Secrets document holds an invalid secret record: {exc}") from None
         return
-    if isinstance(node, dict):
-        for key, value in node.items():
-            if key is None:
-                continue
-            child = str(key).strip()
-            if not child:
-                continue
-            _flatten_mapping(f"{prefix}.{child}" if prefix else child, value, out)
-        return
-    if isinstance(node, list):
-        for idx, value in enumerate(node):
-            _flatten_mapping(f"{prefix}.{idx}" if prefix else str(idx), value, out)
-        return
-    if isinstance(node, str):
-        if node == "":
-            return
-        out[prefix] = node
-        return
-    out[prefix] = str(node)
+    found: list[str] = []
+    secret_records.flatten(prefix, node, out, invalid=found)
+    for key in found:
+        logger.warning("Secret record skipped: code=%s key=%s", secret_records.RECORD_INVALID, key)
+    invalid.extend(found)
 
 
-def _flatten_global_secrets_descriptor(data: Mapping[str, Any]) -> dict[str, str]:
+def _flatten_global_secrets_descriptor(
+    data: Mapping[str, Any], *, invalid: list[str] | None = None
+) -> dict[str, str]:
     root = data.get("secrets") if isinstance(data.get("secrets"), dict) else data
     invalid_roots = sorted(
         str(key)
@@ -742,11 +741,13 @@ def _flatten_global_secrets_descriptor(data: Mapping[str, Any]) -> dict[str, str
             "platform namespace migration"
         )
     flattened: dict[str, str] = {}
-    _flatten_mapping("", root, flattened)
+    _flatten_mapping("", root, flattened, invalid=invalid)
     return flattened
 
 
-def _flatten_bundle_secrets_descriptor(data: Mapping[str, Any]) -> dict[str, str]:
+def _flatten_bundle_secrets_descriptor(
+    data: Mapping[str, Any], *, invalid: list[str] | None = None
+) -> dict[str, str]:
     flattened: dict[str, str] = {}
     root = data.get("bundles") if isinstance(data.get("bundles"), dict) else data
     items = root.get("items") if isinstance(root, dict) else None
@@ -761,7 +762,7 @@ def _flatten_bundle_secrets_descriptor(data: Mapping[str, Any]) -> dict[str, str
         secrets_block = item.get("secrets")
         if secrets_block is None:
             continue
-        _flatten_mapping(f"bundles.{bundle_id}.secrets", secrets_block, flattened)
+        _flatten_mapping(f"bundles.{bundle_id}.secrets", secrets_block, flattened, invalid=invalid)
     return flattened
 
 
@@ -818,24 +819,11 @@ def _parse_secret_mapping_payload(raw: str | None) -> dict[str, Any] | None:
 
 
 def _resolve_nested_value(root: Any, path: str) -> Any:
-    parts = [part.strip() for part in str(path or "").split(".") if part.strip()]
-    if not parts:
-        return root
-    cursor: Any = root
-    for part in parts:
-        if isinstance(cursor, dict):
-            cursor = cursor.get(part)
-            if cursor is None:
-                return None
-            continue
-        if isinstance(cursor, list) and part.isdigit():
-            idx = int(part)
-            if idx < 0 or idx >= len(cursor):
-                return None
-            cursor = cursor[idx]
-            continue
-        return None
-    return cursor
+    """The leaf at ``path``: a record's value, never a member of it; None beneath a record or when absent."""
+    try:
+        return secret_records.resolve(root, path)
+    except secret_records.SecretRecordError as exc:
+        raise SecretsManagerError(f"Secret {path!r} is an invalid secret record") from exc
 
 
 def _storage_backend_and_key_from_uri(storage_uri: str) -> tuple[str, str]:
@@ -940,40 +928,21 @@ def _write_yaml_mapping_to_storage(storage_uri: str, payload: Mapping[str, Any])
 
 
 def _set_nested_value(root: dict[str, Any], path: str, value: str) -> None:
-    parts = [part.strip() for part in str(path or "").split(".") if part.strip()]
-    if not parts:
-        raise SecretsManagerWriteError("Secret key path is empty")
-    cursor = root
-    for part in parts[:-1]:
-        existing = cursor.get(part)
-        if not isinstance(existing, dict):
-            existing = {}
-            cursor[part] = existing
-        cursor = existing
-    cursor[parts[-1]] = value
+    """Set a leaf; a record keeps its metadata; a write beneath a record is refused (see ``records``)."""
+    try:
+        secret_records.set_value(root, path, value)
+    except secret_records.SecretRecordError as exc:
+        if str(exc) == "secret_key_path_empty":
+            raise SecretsManagerWriteError("Secret key path is empty") from exc
+        raise SecretsManagerWriteError(f"{exc}: {path!r}") from exc
 
 
 def _delete_nested_value(root: dict[str, Any], path: str) -> None:
-    parts = [part.strip() for part in str(path or "").split(".") if part.strip()]
-    if not parts:
-        return
-
-    def _walk(node: dict[str, Any], idx: int) -> bool:
-        key = parts[idx]
-        if key not in node:
-            return not node
-        if idx == len(parts) - 1:
-            node.pop(key, None)
-            return not node
-        child = node.get(key)
-        if not isinstance(child, dict):
-            return not node
-        should_prune_child = _walk(child, idx + 1)
-        if should_prune_child:
-            node.pop(key, None)
-        return not node
-
-    _walk(root, 0)
+    """Delete a leaf (a record whole) and prune emptied namespaces; a delete beneath a record is refused."""
+    try:
+        secret_records.delete(root, path)
+    except secret_records.SecretRecordError as exc:
+        raise SecretsManagerWriteError(f"{exc}: {path!r}") from exc
 
 
 def _global_descriptor_root(data: dict[str, Any]) -> dict[str, Any]:
@@ -1073,11 +1042,14 @@ class SecretsFileSecretsManager(ISecretsManager):
         )
         self._runtime_secret_namespaces = config.runtime_secret_namespaces
 
-    def _load_current_data(self) -> dict[str, str]:
+    def _load_current_data(self, invalid: list[str] | None = None) -> dict[str, str]:
+        """Every key of both descriptors. A malformed record is skipped (its key goes to ``invalid``), so one bad
+        record never takes down the other secrets."""
+        invalid = [] if invalid is None else invalid
         merged: dict[str, str] = {}
         if self._global_uri:
             global_flat = _flatten_global_secrets_descriptor(
-                _load_yaml_mapping_from_storage(self._global_uri, missing_ok=True)
+                _load_yaml_mapping_from_storage(self._global_uri, missing_ok=True), invalid=invalid
             )
             global_flat = {
                 key: value
@@ -1088,7 +1060,7 @@ class SecretsFileSecretsManager(ISecretsManager):
             merged.update(_secret_inventory_metadata(global_flat))
         if self._bundle_uri:
             bundle_flat = _flatten_bundle_secrets_descriptor(
-                _load_yaml_mapping_from_storage(self._bundle_uri, missing_ok=True)
+                _load_yaml_mapping_from_storage(self._bundle_uri, missing_ok=True), invalid=invalid
             )
             bundle_flat = {
                 key: value
@@ -1148,8 +1120,12 @@ class SecretsFileSecretsManager(ISecretsManager):
             return await asyncio.to_thread(self._read_user_secret, key)
 
         def read_value() -> Optional[str]:
+            invalid: list[str] = []
             with self._lock:
-                return self._load_current_data().get(key)
+                value = self._load_current_data(invalid).get(key)
+            if key in invalid:
+                raise SecretsManagerError(f"{secret_records.RECORD_INVALID}: {key}")
+            return value
 
         return await asyncio.to_thread(read_value)
 
@@ -2479,6 +2455,8 @@ class AwsSecretsManagerSecretsManager(ISecretsManager):
                         break
                     if not isinstance(parent[part], dict):
                         raise SecretsManagerWriteError("Bundle secret path conflicts with an existing value")
+                    if secret_records.is_record(parent[part]):
+                        raise SecretsManagerWriteError(f"{secret_records.BENEATH_RECORD}: {tail!r}")
                     parent = parent[part]
                 inventory = await self._inventory_for_mutation()
                 inventory.add(key)

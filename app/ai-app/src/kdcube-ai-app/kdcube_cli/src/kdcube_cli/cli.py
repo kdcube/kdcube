@@ -34,6 +34,7 @@ from kdcube_cli.authority_cutover import (
     run_authority_command,
 )
 from kdcube_cli.banner import print_cli_banner
+from kdcube_cli import secret_records
 from kdcube_cli import window_lock
 from kdcube_cli.bundle_delete_transaction import (
     advance_bundle_delete_transaction,
@@ -4765,9 +4766,10 @@ def _parse_yaml_scalar(raw: str) -> object:
 
 
 def _nested_key_exists(dct: dict, keys: list) -> bool:
+    """True when ``keys`` names a node; nothing lies beneath a secret record (``_secret: v1``)."""
     cur: object = dct
     for key in keys:
-        if not isinstance(cur, dict) or key not in cur:
+        if not isinstance(cur, dict) or secret_records.is_record(cur) or key not in cur:
             return False
         cur = cur[key]
     return True
@@ -7611,16 +7613,23 @@ def main() -> None:
                 if not isinstance(_sec, dict):
                     _sec = {}
                     _bs_item["secrets"] = _sec
-                for _key, _raw in _set_secret_ops:
-                    _val = _parse_yaml_scalar(_raw)
-                    installer_mod._set_nested(_sec, _key.split("."), _val)
-                    console.print(f"[dim]set secret[/dim] {_key}")
-                for _key in _del_secret_ops:
-                    _parts = _key.split(".")
-                    if not _nested_key_exists(_sec, _parts):
-                        raise SystemExit(f"Secret key '{_key}' not found in bundle '{_bundle_id}'")
-                    installer_mod._delete_nested(_sec, _parts)
-                    console.print(f"[dim]del secret[/dim] {_key}")
+                try:
+                    for _key, _raw in _set_secret_ops:
+                        _val = _parse_yaml_scalar(_raw)
+                        installer_mod._set_nested(_sec, _key.split("."), _val)
+                        console.print(f"[dim]set secret[/dim] {_key}")
+                    for _key in _del_secret_ops:
+                        _parts = _key.split(".")
+                        if not _nested_key_exists(_sec, _parts):
+                            raise SystemExit(f"Secret key '{_key}' not found in bundle '{_bundle_id}'")
+                        installer_mod._delete_nested(_sec, _parts)
+                        console.print(f"[dim]del secret[/dim] {_key}")
+                except secret_records.SecretRecordError as exc:
+                    # Nothing is saved: the descriptor is written only after every operation applied.
+                    raise SystemExit(
+                        f"Secret key '{_key}' in bundle '{_bundle_id}' cannot be changed: {exc} "
+                        "(a secret record is one text value; set it as a whole)."
+                    ) from None
                 installer_mod.save_release_descriptor(_bundles_secrets_path, _bs_data)
                 console.print(f"[green]Updated:[/green] {_bundles_secrets_path}")
 
@@ -9111,6 +9120,10 @@ def main() -> None:
                 pass
     except ManagementCliError as exc:
         raise SystemExit(f"error[{exc.code}]: {exc.message}") from exc
+    except secret_records.SecretRecordError as exc:
+        # A secret record in a staged descriptor that this command cannot use; the message names the key only.
+        raise SystemExit(f"error[{exc}]: fix that secret in the descriptor (a record is one text value) "
+                         "and run the command again.") from None
     except _AmbiguousWorkdirError as exc:
         tbl = Table(show_header=True, header_style="bold", box=None, padding=(0, 2))
         tbl.add_column("Tenant")

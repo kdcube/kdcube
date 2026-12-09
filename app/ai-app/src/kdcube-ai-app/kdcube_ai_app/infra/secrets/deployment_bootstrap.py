@@ -13,6 +13,7 @@ from pathlib import Path
 
 import yaml
 
+from kdcube_ai_app.infra.secrets import records as secret_records
 from kdcube_ai_app.infra.secrets.manager import (
     ISecretsManager, SecretsManagerError, SecretsManagerLeaseLost,
 )
@@ -102,7 +103,11 @@ async def ensure_hub_signers(
     for path, key in keys.items():
         if current[path] is not None:
             continue
-        value = _at(seed, path)
+        try:
+            # A seed may be a secret record (``_secret: v1``): its value is the seed, never the mapping.
+            value = secret_records.resolve(seed, path) if seed is not None else None
+        except secret_records.SecretRecordError:
+            raise DeploymentBootstrapError("invalid_signing_seed_length", key) from None
         if value is None or (isinstance(value, str) and (
             not value.strip() or (value.strip().startswith("<") and value.strip().endswith(">"))
         )):

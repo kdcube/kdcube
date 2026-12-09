@@ -10,6 +10,7 @@ from typing import Any
 
 import yaml
 
+from kdcube_cli import secret_records
 from kdcube_cli.management.errors import ManagementCliError
 from kdcube_cli.management.filesystem import apply_open_file_mode
 from kdcube_cli.management.models import ManagementSecretTarget
@@ -112,6 +113,15 @@ def _flatten_values(
 ) -> None:
     if node is None:
         return
+    if secret_records.is_record(node):
+        # A secret record is one leaf: its value is imported, never its fields.
+        try:
+            node = secret_records.record_value(node)
+        except secret_records.SecretRecordError:
+            raise ManagementCliError(
+                "secret_import_descriptor_invalid",
+                "A secret import descriptor contains an invalid secret record.",
+            ) from None
     if isinstance(node, Mapping):
         for raw_key, value in node.items():
             key = str(raw_key or "").strip()
