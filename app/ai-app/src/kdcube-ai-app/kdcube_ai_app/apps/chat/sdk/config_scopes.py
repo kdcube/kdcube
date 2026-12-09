@@ -1,3 +1,4 @@
+import logging
 import os
 import time
 from datetime import datetime
@@ -9,6 +10,7 @@ from urllib.parse import unquote, urlparse
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_settings import BaseSettings
+from kdcube_ai_app.infra.secrets import records
 from kdcube_ai_app.infra.redis.policy import DEFAULT_REDIS_MONITOR_PROBE_TIMEOUT_SEC
 
 def _descriptors_dir() -> Path | None:
@@ -64,13 +66,19 @@ def _load_plain_yaml_cached(path_str: str, _mtime_ns: int, _size: int) -> Any:
         return None
 
 
-def _resolve_dotted_value(data: Any, dotted_path: str) -> Any:
+def _resolve_dotted_value(data: Any, dotted_path: str, *, secret_records: bool = False) -> Any:
+    """The value at ``dotted_path`` (dotted keys and list ``id``s may contain dots).
+
+    With ``secret_records``, a secret record (``_secret: v1``) is one leaf: the path ends at it with its
+    value, and nothing lies beneath it."""
     if not dotted_path:
-        return data
+        return _secret_leaf(data) if secret_records else data
     cur: Any = data
     segments = [part for part in dotted_path.split(".") if part]
     idx = 0
     while idx < len(segments):
+        if secret_records and records.is_record(cur):
+            return None
         segment = segments[idx]
         if isinstance(cur, dict):
             if segment in cur:
@@ -116,7 +124,16 @@ def _resolve_dotted_value(data: Any, dotted_path: str) -> Any:
             idx = next_idx
             continue
         return None
-    return cur
+    return _secret_leaf(cur) if secret_records else cur
+
+
+def _secret_leaf(node: Any) -> Any:
+    """A secret record's value; a malformed record reads as absent (never as its mapping), and is logged."""
+    try:
+        return records.leaf_value(node)
+    except records.SecretRecordError:
+        logging.getLogger(__name__).warning("code=secret_record_invalid step=global_secrets_descriptor")
+        return None
 
 
 def _load_assembly_plain(dotted_path: str) -> Any:
@@ -209,7 +226,7 @@ def _load_global_secret_plain(dotted_path: str) -> Any:
     )
     if isinstance(data, dict) and isinstance(data.get("secrets"), dict):
         data = data.get("secrets")
-    return _resolve_dotted_value(data, dotted_path)
+    return _resolve_dotted_value(data, dotted_path, secret_records=True)
 
 
 def _parse_plain_key(key: str) -> tuple[Path, str]:

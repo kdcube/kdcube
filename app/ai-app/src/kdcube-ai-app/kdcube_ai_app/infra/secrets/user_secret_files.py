@@ -36,7 +36,9 @@ USERS_FOLDER = "users"
 _SAFE = frozenset("abcdefghijklmnopqrstuvwxyz0123456789._@-")
 _MAX_SEGMENT_CHARS = 200
 _MAX_VALUE_BYTES = 65536
-_MAX_FILE_BYTES = 6 * _MAX_VALUE_BYTES + 64
+# A record file holds the value and its metadata (records.METADATA_FIELDS); JSON may escape each byte to six.
+_MAX_METADATA_BYTES = 8192
+_MAX_FILE_BYTES = 6 * (_MAX_VALUE_BYTES + _MAX_METADATA_BYTES) + 64
 _SUFFIX = ".json"
 # The only refusal reasons the host command prints; anything else is reported as migration_unavailable.
 _MIGRATION_REASONS = frozenset({

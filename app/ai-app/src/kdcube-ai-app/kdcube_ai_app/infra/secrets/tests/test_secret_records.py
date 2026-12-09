@@ -109,3 +109,25 @@ def test_the_cli_copy_states_the_same_rules():
     for name in ("RECORD_MARKER", "RECORD_VERSION", "METADATA_FIELDS", "RECORD_FIELDS", "FILE_RECORD_FIELDS",
                  "BENEATH_RECORD", "RECORD_INVALID"):
         assert getattr(cli_records, name) == getattr(sdk_records, name), name
+
+
+def test_the_global_secrets_descriptor_reads_a_record_as_its_value(tmp_path, monkeypatch):
+    """W203: config's secret lookups (_load_global_secret_plain) treat a record as one leaf."""
+    from kdcube_ai_app.apps.chat.sdk import config_scopes
+
+    path = tmp_path / "secrets.yaml"
+    path.write_text(
+        "secrets:\n"
+        "  services:\n"
+        "    postgres:\n"
+        "      password: {_secret: v1, value: pg-value, description: db}\n"
+        "    redis:\n"
+        "      password: plain-value\n"
+        "    broken: {_secret: v2, value: x}\n"
+    )
+    monkeypatch.setenv("GLOBAL_SECRETS_YAML", str(path))
+    monkeypatch.setattr(config_scopes, "_descriptor_path", lambda **_: path)
+    assert config_scopes._load_global_secret_plain("services.postgres.password") == "pg-value"
+    assert config_scopes._load_global_secret_plain("services.postgres.password.value") is None
+    assert config_scopes._load_global_secret_plain("services.redis.password") == "plain-value"
+    assert config_scopes._load_global_secret_plain("services.broken") is None
