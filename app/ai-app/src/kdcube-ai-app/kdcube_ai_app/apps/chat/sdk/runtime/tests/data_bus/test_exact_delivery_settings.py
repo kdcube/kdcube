@@ -54,3 +54,34 @@ def test_component_gate_does_not_read_another_services_descriptor(monkeypatch, c
     settings = sdk_config.Settings(GATEWAY_COMPONENT=component, _env_file=None)
     monkeypatch.setattr(sdk_config, "get_settings", lambda: settings)
     assert exact_delivery_enabled() is (component == "ingress")
+
+
+@pytest.mark.parametrize("component", ["ingress", "proc"])
+@pytest.mark.parametrize("descriptor,expected", [(None, False), (False, False), ("true", False), (True, True)])
+def test_rooms_are_enabled_only_by_the_descriptor_never_by_the_environment(monkeypatch, component, descriptor,
+                                                                           expected):
+    from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.rooms import data_bus_rooms_enabled
+
+    key = f"platform.services.{component}.service.data_bus_rooms_enabled"
+    original = sdk_config._load_assembly_plain
+    monkeypatch.setattr(sdk_config, "_load_assembly_plain",
+                        lambda path: descriptor if path == key else original(path))
+    for name in ("KDCUBE_DATA_BUS_ROOMS_ENABLED", "DATA_BUS_ROOMS_ENABLED"):
+        monkeypatch.setenv(name, "true")
+    settings = sdk_config.Settings(GATEWAY_COMPONENT=component, _env_file=None)
+    monkeypatch.setattr(sdk_config, "get_settings", lambda: settings)
+    assert settings.PLATFORM.SERVICE.DATA_BUS_ROOMS_ENABLED is expected
+    assert data_bus_rooms_enabled() is expected
+
+
+@pytest.mark.parametrize("descriptor,expected", [
+    (None, ()), ("https://a.example", ()), (["*"], ()), (["https://*.example"], ()),
+    ([" https://a.example/ ", "", 7, "*"], ("https://a.example",)),
+])
+def test_room_origins_are_exact_values_and_never_a_wildcard(monkeypatch, descriptor, expected):
+    key = "platform.services.ingress.service.data_bus_room_allowed_origins"
+    original = sdk_config._load_assembly_plain
+    monkeypatch.setattr(sdk_config, "_load_assembly_plain",
+                        lambda path: descriptor if path == key else original(path))
+    settings = sdk_config.Settings(GATEWAY_COMPONENT="ingress", _env_file=None)
+    assert settings.PLATFORM.SERVICE.DATA_BUS_ROOM_ALLOWED_ORIGINS == expected
