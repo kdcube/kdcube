@@ -1,30 +1,48 @@
 platform:
   repo: "kdcube-ai-app"
-  ref: "2026.12.04.0234"
+  ref: "2026.12.09.2126"
   description: |
-    Platform and kdcube-cli 2026.12.04.0234 follow 2026.12.03.1314.
+    Platform and kdcube-cli 2026.12.09.2126 follow 2026.12.04.0234.
 
-    A git app whose descriptor entry names a subdirectory is fetched sparsely:
-    a shallow fetch of the exact ref (tags and branches at depth one, a bare
-    commit fetched directly where the server allows it) and a checkout of only
-    that path, so loading an app no longer clones its whole repository. An
-    entry can set sparse: false to keep a full checkout with history. Where the
-    server does not support filtered, sparse or direct-commit fetches, the
-    fetch falls back to a full clone. Sparse and full checkouts use separate
-    cache paths, and branch refreshes stay on the branch.
+    Sign-in. A platform sign-in page serves the server-held login lane:
+    password, challenges, reset and direct social sign-in, with the identity
+    providers taken only from the descriptor. It has one compact look that
+    takes the application's name, logo and colours from the descriptor.
 
-    Pin Board deletes hold. Deleting a board removes its documents as one
-    subtree; a failed purge reports the reason, and the next save of that name
-    starts fresh. Leftover documents for a board that is not listed are moved
-    aside to a verified orphaned/ copy instead of being continued, and a failed
-    move refuses the save. Manifest updates merge into the existing entry and
-    run under a per-user lock. A board name keeps one board-list entry: reads
-    and writes resolve to the listed key, delete and archive act on every entry
-    with the name, and existing duplicates are folded on the next save.
+    Application sites. A site catalog is never published when it would lose
+    sites the descriptor still declares, and a periodic repair on every
+    processor restores a lost catalog within a minute, independent of the
+    scheduler interval. A publication that drops every site of an app logs
+    those apps. Sites can opt in to a public discovery route.
 
-    The five platform image requirement files keep consuming the PB package set
-    from the 2026.12.03 family or later, below 2027. Installed package versions
-    and immutable image identities are recorded at publication.
+    Secrets and isolation. Every secret reader and writer treats a record as
+    one key; isolated runs receive only their own user's folder-stored secret
+    records; startup secret status reads presence through the selected
+    provider.
+
+    Host vault. One-command certificate renewal, with expiry shown in
+    kdcube info and the broker's /health and a warning before expiry.
+
+    Rendering. Mermaid and MathJax are bundled, so rendered pages make no
+    network request; rendered pages are limited in what they may load; the
+    rendering browser runs unprivileged with an empty environment.
+
+    Runtime. Redis clients queue at the pool cap with a separate health
+    pool; PubSub closes on every teardown path; Socket.IO and Data Bus
+    shutdown cleanup is hardened; context snapshots restore their values;
+    named services refuse a service switched off in Capabilities and never
+    let an uninstalled app's record shadow a live provider.
+
+    CLI. kdcube info --remote gives a read-only receipt of what a cloud
+    environment runs; start, refresh and reload hold a host watch's
+    runtime-window lock; the build cache is bounded at 8GB; a platform build
+    removes the superseded code-execution image; config apply preserves app
+    paths, mount roots and frontend bind sources.
+
+    The platform image requirement files keep consuming the PB package set
+    from the 2026.12.03 family or later, with connection-hub from
+    2026.12.09.0425, below 2027. Installed package versions and immutable
+    image identities are recorded at publication.
 
 config:
-  version: "2026.12.04.0234"
+  version: "2026.12.09.2126"
