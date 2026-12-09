@@ -110,6 +110,11 @@ def test_a_run_receives_only_its_own_users_records(tmp_path, monkeypatch):
     store.set(user_id=USER, bundle_id=HUB, key="token", value="synthetic-mine")
     store.set(user_id="user-2", bundle_id=HUB, key="token", value="synthetic-other-user")
     store.set(user_id=f"{USER}.x", bundle_id=HUB, key="token", value="synthetic-prefix-user")
+    # Ids whose provider keys read, as text, like USER's own: users.<USER>.secrets.x@y.bundles...,
+    # users.<USER>.bundles.b.bundles... (review F1). Only USER's own folders may be read.
+    store.set(user_id=f"{USER}.secrets.x@y", bundle_id=HUB, key="token", value="synthetic-ambiguous-secrets")
+    store.set(user_id=f"{USER}.bundles.b", bundle_id=HUB, key="token", value="synthetic-ambiguous-bundles")
+    store.set(user_id=USER, bundle_id=OTHER, key="pref", value="synthetic-mine-other-app")
     monkeypatch.setattr(manager_module, "get_secrets_manager", lambda *a, **k: host)
     exported = {"KDCUBE_RUNTIME_SECRETS_YAML_B64": "x", "KDCUBE_RUNTIME_BUNDLES_SECRETS_YAML_B64": "x"}
 
@@ -120,6 +125,9 @@ def test_a_run_receives_only_its_own_users_records(tmp_path, monkeypatch):
     for scope in ("active_bundle", None):
         mine = records(descriptor_payload_scope=scope, user_id=USER)
         assert mine[_key(key="token")] == "synthetic-mine"
+        assert mine[_key(bundle=OTHER, key="pref")] == "synthetic-mine-other-app"
+        user_values = {v for k, v in mine.items() if k.startswith("users.")}
+        assert user_values == {"synthetic-mine", "synthetic-mine-other-app"}
         assert _key(user="user-2", key="token") not in mine
         assert _key(user=f"{USER}.x", key="token") not in mine
         assert not any(k.startswith("users.") and not k.startswith(f"users.{USER}.") for k in mine)

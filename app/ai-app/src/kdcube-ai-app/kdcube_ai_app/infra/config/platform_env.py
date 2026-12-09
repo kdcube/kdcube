@@ -438,17 +438,6 @@ def _collect_descriptor_payload_env(
     return exported
 
 
-def _user_owns_secret_key(key: str, user_id: str) -> bool:
-    """True when ``key`` is one of ``user_id``'s own records: ``users.<user_id>.secrets.*`` or
-    ``users.<user_id>.bundles.*``. The segment after the id must be one of those two, so a user whose id
-    is a prefix of another's (``a`` and ``a.b``) never matches the other's records."""
-    prefix = f"users.{user_id}."
-    if not key.startswith(prefix):
-        return False
-    rest = key[len(prefix):]
-    return rest.startswith("secrets.") or rest.startswith("bundles.")
-
-
 def _secret_records_payload(
     exported: Mapping[str, str],
     *,
@@ -474,11 +463,19 @@ def _secret_records_payload(
         manager = get_secrets_manager(get_settings())
         if not isinstance(manager, SecretsFileSecretsManager):
             return None
+        from kdcube_ai_app.infra.secrets.user_secret_files import user_secret_key
+
         store = manager._user_store()
-        keys: list[str] = []
+        records = {}
         owner = str(user_id or "").strip()
         if want_users and owner:
-            keys.extend(key for key in store.list_keys() if _user_owns_secret_key(key, owner))
+            # The run's user is named by its own folders, and each value is read by (user, bundle, key):
+            # no key text is parsed, so no id, however it is spelled, selects another user's records.
+            for record_bundle_id, key in store.list_user_records(user_id=owner):
+                value = store.get(user_id=owner, bundle_id=record_bundle_id, key=key)
+                if value is not None:
+                    records[user_secret_key(owner, record_bundle_id, key)] = value
+        keys: list[str] = []
         if want_apps:
             active_only = _normalize_descriptor_payload_scope(descriptor_payload_scope) == "active_bundle"
             scoped = str(bundle_id or "").strip()
@@ -486,7 +483,6 @@ def _secret_records_payload(
                 keys.extend(store.list_app_keys())
             elif scoped:
                 keys.extend(store.list_app_keys(bundle_id=scoped))
-        records = {}
         for key in keys:
             value = manager._read_user_secret(key)
             if value is not None:
