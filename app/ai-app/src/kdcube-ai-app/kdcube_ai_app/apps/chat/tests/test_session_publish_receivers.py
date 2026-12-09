@@ -80,3 +80,30 @@ async def test_p9b_relay_emit_for_a_session_returns_the_receiver_count(bus):
     assert await emit() == 1
     await first.release_session_channel(SESSION, tenant=TENANT, project=PROJECT)
     assert await emit() == 0
+
+
+@pytest.mark.asyncio
+async def test_p9b_app_service_event_to_a_session_returns_the_receiver_count(bus):
+    """P9b: an app's ``comm.service_event`` to a page session returns the same count, so the app can drop a closed page."""
+    from kdcube_ai_app.apps.chat.emitters import ChatCommunicator
+
+    publisher, first, _ = bus
+    comm = ChatCommunicator(
+        emitter=publisher,
+        tenant=TENANT,
+        project=PROJECT,
+        user_id="person-a",
+        user_type="registered",
+        service={"request_id": "r1", "tenant": TENANT, "project": PROJECT, "user": "person-a"},
+        conversation={"session_id": SESSION, "conversation_id": "", "turn_id": ""},
+        room=SESSION,
+    )
+
+    async def service_event() -> int:
+        return _count(await comm.service_event(type="app.presence", step="app", status="completed", data={"n": 1}))
+
+    assert await service_event() == 0
+    await first.acquire_session_channel(SESSION, tenant=TENANT, project=PROJECT)
+    assert await service_event() == 1
+    await first.release_session_channel(SESSION, tenant=TENANT, project=PROJECT)
+    assert await service_event() == 0

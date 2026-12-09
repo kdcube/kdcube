@@ -1159,7 +1159,13 @@ class ChatCommunicator:
             broadcast=broadcast,
             route=d.get("route")
         )
-    async def emit(self, event: str, data: dict, broadcast: bool = False):
+    async def emit(self, event: str, data: dict, broadcast: bool = False) -> int | None:
+        """Emit one event through the relay.
+
+        Returns Redis PUBLISH's receiver count when the relay reports it (0 means
+        no ingress replica holds a connection for the target session), or None
+        when the event filter dropped the event or the count is unknown.
+        """
         if self.delivery_binding is not None and (broadcast or not self.target_sid):
             raise RuntimeError("exact_delivery_target_required")
         # Single choke point
@@ -1172,12 +1178,12 @@ class ChatCommunicator:
                     event=ev_in,
                     data=data,
                 ):
-                    return
+                    return None
         except Exception:
             # fail-open: don't break runtime if a custom filter crashes
             pass
 
-        await self.emitter.emit(
+        receivers = await self.emitter.emit(
             event=event,
             data=data,
             room=self.room,
@@ -1195,6 +1201,7 @@ class ChatCommunicator:
         _touch_current_task_activity(f"comm.emit:{typ or 'event'}")
         self._record_activity(event=event, data=data, broadcast=broadcast, filter_input=ev_in)
         await self._notify_activity_listeners(event=event, data=data, broadcast=broadcast)
+        return receivers if type(receivers) is int else None
 
     # ----- internal buffer helpers -----
     def _record_delta(self, *, text: str, index: int, agent: str, marker: str, format: str, artifact_name: str, title: Optional[str] = None, extra: Optional[dict] = None):
@@ -1541,13 +1548,16 @@ class ChatCommunicator:
             markdown: str | None = None,
             auto_markdown: bool = True,
             broadcast: bool = False,
-    ) -> None:
+    ) -> int | None:
         """
         Emit a service-level event over the `chat_service` socket route, using the
         communicator's own service / conversation context.
 
         This is intentionally minimal: you only provide semantic bits (type, step, status, etc.);
         tenant/project/user/session/turn are taken from `self`.
+
+        Returns the receiver count from :meth:`emit`: for a session-targeted
+        event, 0 means no ingress replica holds a connection for that session.
         """
         # base envelope with timestamp, ts, service, conversation, event
         env = self._base_env(type)
@@ -1571,7 +1581,7 @@ class ChatCommunicator:
         # let downstream know which socket route this came through
         env["route"] = "chat_service"
 
-        await self.emit(
+        return await self.emit(
             event="chat_service",   # actual Socket.IO / pubsub event name
             data=env,
             broadcast=broadcast,
