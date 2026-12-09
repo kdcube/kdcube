@@ -701,41 +701,53 @@ def log_secret_statuses(force: bool = False) -> None:
 async def log_secret_statuses_async(force: bool = False) -> dict[str, str]:
     """Log each platform key's presence from the environment, settings, then the selected provider.
 
-    Only presence is read and logged, never a value. A provider that fails or does
-    not answer in time is reported as unreadable, not as a missing key. Returns
-    ``{key: source}`` where source is ``env``, ``settings``, ``provider``, ``absent``
-    or ``unreadable``.
+    Only presence is read and logged, never a value. The provider reads run
+    together under one deadline, so a hung provider delays startup by at most
+    that deadline. A provider that fails or does not answer in time is reported
+    as unreadable, not as a missing key. Returns ``{key: source}`` where source is
+    ``env``, ``settings``, ``provider``, ``absent`` or ``unreadable``.
     """
     import asyncio
 
     if force:
         _SECRET_LOGGED.clear()
     settings = get_settings()
-    manager = None
     statuses: dict[str, str] = {}
+    pending: list[str] = []
     for key, env_name, attr in _STATUS_SECRETS:
         if os.getenv(env_name):
             statuses[key] = "env"
         elif getattr(settings, attr, None):
             statuses[key] = "settings"
         else:
-            try:
-                if manager is None:
-                    manager = get_secrets_manager(settings)
-                value = await asyncio.wait_for(manager.get_secret(_provider_secret_key(key)),
-                                               timeout=_STATUS_PROVIDER_TIMEOUT_SECONDS)
-                statuses[key] = "provider" if value else "absent"
-            except Exception as exc:  # noqa: BLE001 - a status line must never stop startup
+            pending.append(key)
+    errors: dict[str, str] = {}
+    if pending:
+        try:
+            manager = get_secrets_manager(settings)
+            answers = await asyncio.wait_for(
+                asyncio.gather(*(manager.get_secret(_provider_secret_key(key)) for key in pending),
+                               return_exceptions=True),
+                timeout=_STATUS_PROVIDER_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:  # noqa: BLE001 - a status line must never stop startup
+            answers = [exc] * len(pending)
+        for key, answer in zip(pending, answers):
+            if isinstance(answer, BaseException):
                 statuses[key] = "unreadable"
-                if key not in _SECRET_LOGGED:
-                    _SECRET_LOGGED.add(key)
-                    _SECRET_LOG.warning("Secret %s could not be read from the secrets provider (%s)",
-                                        key, type(exc).__name__)
-                continue
-        if statuses[key] in ("env", "settings", "provider"):
-            _log_secret_status(key, "present", statuses[key])
-        else:
+                errors[key] = type(answer).__name__
+            else:
+                statuses[key] = "provider" if answer else "absent"
+    for key, _env, _attr in _STATUS_SECRETS:
+        status = statuses[key]
+        if status == "unreadable":
+            if key not in _SECRET_LOGGED:
+                _SECRET_LOGGED.add(key)
+                _SECRET_LOG.warning("Secret %s could not be read from the secrets provider (%s)", key, errors[key])
+        elif status == "absent":
             _log_secret_status(key, None, None)
+        else:
+            _log_secret_status(key, "present", status)
     return statuses
 
 class CorsConfig(BaseModel):
@@ -1760,28 +1772,14 @@ class Settings(PLATFORM_CONFIG):
                 self.EMAIL_USE_TLS = val
 
         # 12. Secret-backed service credentials are resolved by await get_secret(...).
-        # Settings construction stays synchronous and only reflects env/plain config.
-        env_openai = os.getenv("OPENAI_API_KEY")
-        env_anthropic = os.getenv("ANTHROPIC_API_KEY")
-        env_gemini = os.getenv("GEMINI_API_KEY")
-        env_brave = os.getenv("BRAVE_API_KEY")
-        env_git_token = os.getenv("GIT_HTTP_TOKEN")
-        env_git_user = os.getenv("GIT_HTTP_USER")
-        env_openrouter = os.getenv("OPENROUTER_API_KEY")
-        git_http_user_source = "env" if env_git_user else "default"
-
+        # Settings construction stays synchronous and only reflects env/plain config,
+        # so it reports no secret status: a key the selected provider holds is not
+        # visible here. The services log the status at startup through the provider
+        # (log_secret_statuses_async).
         if not self.GIT_HTTP_USER and self.GIT_HTTP_TOKEN:
             self.GIT_HTTP_USER = "x-access-token"
         if not self.OPENROUTER_BASE_URL:
             self.OPENROUTER_BASE_URL = os.getenv("OPENROUTER_BASE_URL") or "https://openrouter.ai/api/v1"
-
-        _log_secret_status("platform.services.openai.api_key", self.OPENAI_API_KEY, "env" if env_openai else "settings")
-        _log_secret_status("platform.services.anthropic.api_key", self.ANTHROPIC_API_KEY, "env" if env_anthropic else "settings")
-        _log_secret_status("platform.services.google.api_key", self.GOOGLE_API_KEY, "env" if env_gemini else "settings")
-        _log_secret_status("platform.services.brave.api_key", self.BRAVE_API_KEY, "env" if env_brave else "settings")
-        _log_secret_status("platform.services.git.http_token", self.GIT_HTTP_TOKEN, "env" if env_git_token else "settings")
-        _log_secret_status("platform.services.git.http_user", self.GIT_HTTP_USER, git_http_user_source)
-        _log_secret_status("platform.services.openrouter.api_key", self.OPENROUTER_API_KEY, "env" if env_openrouter else "settings")
 
         # 13. Build AUTH config (env > Connection Hub authority registry > assembly.yaml > default).
         _cognito_region = (

@@ -103,3 +103,66 @@ def test_both_services_log_the_status_at_startup_through_the_provider() -> None:
         source = (root / app).read_text()
         assert "await log_secret_statuses_async(force=True)" in source, app
         assert "\nlog_secret_statuses(force=True)" not in source, app
+
+
+def test_building_settings_reports_no_secret_status(monkeypatch, caplog) -> None:
+    """Settings sees only the environment and plain config: it must not call a provider-held key "not set"."""
+    for _key, env_name, _attr in sdk_config._STATUS_SECRETS:
+        monkeypatch.delenv(env_name, raising=False)
+    sdk_config._SECRET_LOGGED.clear()
+    caplog.set_level(logging.INFO, logger="kdcube.settings.secrets")
+    sdk_config.get_settings.cache_clear()
+    try:
+        sdk_config.get_settings()
+    finally:
+        sdk_config.get_settings.cache_clear()
+    assert "not set" not in caplog.text
+
+
+class _HungProvider:
+    def __init__(self) -> None:
+        self.started = 0
+
+    async def get_secret(self, key: str):
+        import asyncio
+
+        self.started += 1
+        await asyncio.sleep(30)
+
+
+@pytest.mark.asyncio
+async def test_a_hung_provider_costs_one_deadline_for_all_keys(monkeypatch, caplog, no_env_or_settings) -> None:
+    import time
+
+    provider = _HungProvider()
+    monkeypatch.setattr(sdk_config, "get_secrets_manager", lambda _settings: provider)
+    monkeypatch.setattr(sdk_config, "_STATUS_PROVIDER_TIMEOUT_SECONDS", 0.2)
+    caplog.set_level(logging.INFO, logger="kdcube.settings.secrets")
+
+    began = time.monotonic()
+    statuses = await sdk_config.log_secret_statuses_async(force=True)
+    elapsed = time.monotonic() - began
+
+    assert elapsed < 1.0, f"seven keys share one deadline, took {elapsed:.2f}s"
+    assert provider.started == len(sdk_config._STATUS_SECRETS)
+    assert set(statuses.values()) == {"unreadable"}
+    assert "could not be read from the secrets provider (TimeoutError)" in caplog.text
+    assert "not set" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_provider_that_cannot_be_built_is_unreadable_once(monkeypatch, caplog, no_env_or_settings) -> None:
+    built = []
+
+    def _broken(_settings):
+        built.append(1)
+        raise RuntimeError("no provider")
+
+    monkeypatch.setattr(sdk_config, "get_secrets_manager", _broken)
+    caplog.set_level(logging.INFO, logger="kdcube.settings.secrets")
+
+    statuses = await sdk_config.log_secret_statuses_async(force=True)
+
+    assert built == [1]
+    assert set(statuses.values()) == {"unreadable"}
+    assert "(RuntimeError)" in caplog.text
