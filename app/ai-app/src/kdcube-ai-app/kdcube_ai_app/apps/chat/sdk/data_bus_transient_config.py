@@ -11,9 +11,11 @@ fallback. ``config_scopes`` re-exports the class for the service settings.
 
 An application declares its transient subjects with the application property
 ``data_bus.transient_subjects`` (a list of subjects) and marks each of their
-handlers ``@data_bus_handler(..., delivery="transient")``. The two must agree:
-``check_transient_declaration`` is what proc runs when it loads the
-application, and ingress reads the same property to route a client publish.
+handlers ``@data_bus_handler(..., delivery="transient")``. Proc runs
+``resolve_transient_declaration`` when it loads the application: only the
+subjects declared in both places are active on the transient lane, and a
+mismatch leaves just those subjects inactive (never the application's durable
+handlers). Ingress reads the same property to route a client publish.
 """
 
 from __future__ import annotations
@@ -35,8 +37,14 @@ TRANSIENT_DEDUPE_SECONDS = 60
 TRANSIENT_DISABLED = "transient_disabled"                  # the ingress gate is off
 TRANSIENT_NO_SUBSCRIBER = "transient_no_subscriber"        # PUBLISH reached no proc replica: the message is lost
 TRANSIENT_TOO_LARGE = "transient_too_large"                # the payload is over max_bytes
-TRANSIENT_SUBJECTS_INVALID = "transient_subjects_invalid"  # the application property is malformed
 TRANSIENT_PUBLISH_FAILED = "transient_publish_failed"      # Redis did not take the PUBLISH
+
+# The codes proc logs when it leaves a transient subject inactive at load (the durable handlers keep running).
+TRANSIENT_SUBJECTS_INVALID = "transient_subjects_invalid"            # the property is not a list of subjects
+TRANSIENT_SUBJECT_WITHOUT_HANDLER = "transient_subject_without_handler"  # listed, but no handler: ignored
+TRANSIENT_SUBJECT_HANDLER_DURABLE = "transient_subject_handler_durable"  # listed, but its handler is durable: ignored
+TRANSIENT_HANDLER_NOT_LISTED = "transient_handler_not_listed"        # transient handler the property omits: idle
+TRANSIENT_PROPS_UNAVAILABLE = "transient_props_unavailable"          # the props could not be read: all idle
 
 
 class DataBusTransientConfig(BaseModel):
@@ -80,21 +88,34 @@ def transient_subjects(props: Mapping[str, Any] | None) -> frozenset[str]:
     return frozenset(subjects)
 
 
-def check_transient_declaration(handler_specs: Iterable[Any], props: Mapping[str, Any] | None) -> frozenset[str]:
-    """Check that the property and the handlers' ``delivery`` agree; return the transient subjects.
+def resolve_transient_declaration(
+        handler_specs: Iterable[Any],
+        props: Mapping[str, Any] | None,
+) -> tuple[frozenset[str], tuple[tuple[str, str], ...]]:
+    """The subjects active on the transient lane, and why any other declared one is not.
 
-    Refused (``ValueError``): a malformed property, a listed subject whose handler is durable or missing, and a
-    transient handler the property does not list.
+    Active means listed in ``data_bus.transient_subjects`` **and** handled by a ``delivery="transient"`` handler.
+    Every other case is reported as ``(code, subject)`` and stays inactive: a listed subject whose handler is
+    missing or durable is ignored, a transient handler the property omits is not subscribed, a malformed property
+    or unreadable props (``props is None``) leave every transient handler idle. Nothing here stops a durable
+    handler.
     """
-    listed = transient_subjects(props)
-    by_subject = {str(getattr(spec, "subject", "")): spec for spec in handler_specs}
+    specs = list(handler_specs)
+    declared = sorted(str(getattr(spec, "subject", "")) for spec in specs
+                      if getattr(spec, "delivery", "durable") == "transient")
+    if props is None:
+        return frozenset(), tuple((TRANSIENT_PROPS_UNAVAILABLE, subject) for subject in declared)
+    try:
+        listed = transient_subjects(props)
+    except ValueError:
+        return frozenset(), ((TRANSIENT_SUBJECTS_INVALID, TRANSIENT_SUBJECTS_PROPERTY),)
+    by_subject = {str(getattr(spec, "subject", "")): spec for spec in specs}
+    problems: list[tuple[str, str]] = []
     for subject in sorted(listed):
         spec = by_subject.get(subject)
         if spec is None:
-            raise ValueError(f"{TRANSIENT_SUBJECTS_PROPERTY} lists {subject!r}, which has no Data Bus handler")
-        if getattr(spec, "delivery", "durable") != "transient":
-            raise ValueError(f"{TRANSIENT_SUBJECTS_PROPERTY} lists {subject!r}, whose handler is durable")
-    for subject, spec in sorted(by_subject.items()):
-        if getattr(spec, "delivery", "durable") == "transient" and subject not in listed:
-            raise ValueError(f"The transient handler for {subject!r} is not listed in {TRANSIENT_SUBJECTS_PROPERTY}")
-    return listed
+            problems.append((TRANSIENT_SUBJECT_WITHOUT_HANDLER, subject))
+        elif getattr(spec, "delivery", "durable") != "transient":
+            problems.append((TRANSIENT_SUBJECT_HANDLER_DURABLE, subject))
+    problems.extend((TRANSIENT_HANDLER_NOT_LISTED, subject) for subject in declared if subject not in listed)
+    return frozenset(subject for subject in declared if subject in listed), tuple(problems)

@@ -69,7 +69,7 @@ from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.stream import (
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.timing import CAPTURE, CURRENT, Phase, Outcome, observe, drain_worker_timings
 from kdcube_ai_app.apps.chat.sdk.data_bus_transient_config import (
     TRANSIENT_DEDUPE_SECONDS,
-    check_transient_declaration,
+    resolve_transient_declaration,
     transient_gate,
 )
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.types import (
@@ -131,6 +131,8 @@ DATA_BUS_DRAIN_SECONDS = max(0.0, float(os.getenv("DATA_BUS_DRAIN_SECONDS", "30"
 DATA_BUS_TRANSIENT_MAX_PENDING = 1024
 # How long one wait for a live-channel message lasts, so a stop is seen promptly.
 DATA_BUS_TRANSIENT_POLL_SECONDS = 1.0
+# The pauses before re-reading an application's props when the read fails and no earlier good read is kept.
+DATA_BUS_PROPS_RETRY_DELAYS_SECONDS = (0.2, 0.5)
 
 _USER_TYPE_VISIBILITY_ORDER: dict[str, int] = {
     "anonymous": 0,
@@ -534,6 +536,7 @@ class DataBusBundleWorker:
         bundle_allowed_roles: tuple[str, ...] = (),
         instance_id: str,
         handler_timeout_seconds: float | None = None,
+        transient_subjects: Any = None,
     ) -> None:
         self.redis = redis
         self.redis_url = redis_url
@@ -547,6 +550,8 @@ class DataBusBundleWorker:
         self.instance_id = instance_id
         # The application's handler time limit (property data_bus.handler_timeout_seconds), else the default.
         self.handler_timeout_seconds = handler_timeout_seconds
+        # The transient subjects proc resolved as active for this application (None: every transient handler).
+        self._active_transient = None if transient_subjects is None else frozenset(transient_subjects)
         self.consumer_name = f"{instance_id or os.getpid()}:{os.getpid()}:{bundle_id}"
         self.stream = RedisDataBusStream(
             redis,
@@ -568,11 +573,15 @@ class DataBusBundleWorker:
 
     @property
     def transient_subjects(self) -> frozenset[str]:
-        """Subjects whose handlers declared delivery="transient": consumed from the live channel."""
-        return frozenset(
+        """The active transient subjects: handlers that declared delivery="transient" and that proc resolved as
+        active (listed in the application's data_bus.transient_subjects). Only these are consumed from the live
+        channel."""
+        declared = frozenset(
             subject for subject, spec in (getattr(self, "handler_specs", None) or {}).items()
             if getattr(spec, "delivery", "durable") == DATA_BUS_DELIVERY_TRANSIENT
         )
+        active = getattr(self, "_active_transient", None)
+        return declared if active is None else declared & active
 
     @property
     def _transient_pending(self) -> set[asyncio.Task]:
@@ -941,6 +950,16 @@ class DataBusBundleWorker:
                 result,
                 dlq_reason="handler_not_found",
             )
+            return
+        if getattr(handler_spec, "delivery", "durable") == DATA_BUS_DELIVERY_TRANSIENT:
+            # A transient handler runs only from the live channel. A stream entry for it (a property that omits
+            # the subject, or a server-side publish) is acknowledged without running it, and nothing more is stored.
+            _log.warning("[data_bus] Stream message for a transient handler not run: bundle=%s subject=%s message=%s "
+                         "code=transient_handler_on_stream", message.bundle_id, message.subject, message.message_id)
+            await self._send_default_reply(message, DataBusResult.error_result(
+                message, code="transient_handler_on_stream",
+                message_text="This subject is delivered on the transient lane only", status="rejected"))
+            await self.stream.ack(claim)
             return
         message, rejection, dlq_reason = await self._admit_message(message, handler_spec)
         if message is not claim.message:
@@ -1398,6 +1417,8 @@ class DataBusRuntimeManager:
         self._project = project
         self._instance_id = instance_id
         self._workers: Dict[_DataBusWorkerKey, Tuple[asyncio.Task, str, DataBusBundleWorker]] = {}
+        # Each application's last props read that succeeded, used when a later read fails.
+        self._last_good_props: Dict[str, Dict[str, Any]] = {}
         _log.info(
             "[data_bus] Manager initialised: tenant=%s project=%s instance=%s",
             tenant,
@@ -1455,27 +1476,22 @@ class DataBusRuntimeManager:
                 continue
             if not manifest.data_bus_handlers:
                 continue
-            try:
-                props = await get_bundle_props(
-                    self._redis,
-                    tenant=self._tenant,
-                    project=self._project,
-                    bundle_id=bundle_id,
-                )
-            except Exception:
-                _log.warning("[data_bus] Failed to load props for bundle=%s; using empty props", bundle_id, exc_info=True)
-                props = {}
+            props, props_known = await self._read_props(get_bundle_props, bundle_id)
             if not is_bundle_enabled(props):
                 _log.info("[data_bus] Bundle disabled via enabled.bundle: bundle=%s", bundle_id)
                 continue
             effective_manifest = apply_bundle_overrides(manifest, dict(props or {}))
             handler_specs = {handler.subject: handler for handler in effective_manifest.data_bus_handlers}
-            try:
-                check_transient_declaration(handler_specs.values(), props)
-            except ValueError as exc:
-                # A misdeclared application starts no worker rather than storing what it meant not to store.
-                _log.warning("[data_bus] Transient declaration refused; handlers remain inactive: bundle=%s reason=%s",
-                             bundle_id, exc)
+            # A mismatch leaves only the mismatched transient subjects inactive; durable handlers always run.
+            active_transient, problems = resolve_transient_declaration(
+                handler_specs.values(), props if props_known else None)
+            for code, subject in problems:
+                _log.warning("[data_bus] Transient subject inactive: bundle=%s subject=%s code=%s",
+                             bundle_id, subject, code)
+            if not active_transient and all(
+                    getattr(item, "delivery", "durable") == DATA_BUS_DELIVERY_TRANSIENT
+                    for item in handler_specs.values()):
+                _log.info("[data_bus] No active Data Bus handler; no worker: bundle=%s", bundle_id)
                 continue
             bundle_allowed_roles = tuple(effective_manifest.allowed_roles or ())
             signature = "|".join(
@@ -1485,6 +1501,8 @@ class DataBusRuntimeManager:
             )
             if bundle_allowed_roles:
                 signature = f"{signature}|bundle_roles={','.join(bundle_allowed_roles)}"
+            # A change in the active transient subjects (a props read recovering, a fixed property) restarts it.
+            signature = f"{signature}|transient={','.join(sorted(active_transient))}"
             handler_timeout = _application_handler_timeout(bundle_id, props)
             if handler_timeout is not None:
                 # A changed timeout restarts this application's worker with it.
@@ -1506,6 +1524,7 @@ class DataBusRuntimeManager:
                 handler_specs,
                 bundle_allowed_roles,
                 handler_timeout,
+                active_transient,
             )
 
         for key in list(self._workers.keys()):
@@ -1521,7 +1540,8 @@ class DataBusRuntimeManager:
                 task.cancel()
                 del self._workers[key]
 
-        for key, (signature, spec, bundle_config, handler_specs, bundle_allowed_roles, handler_timeout) in desired.items():
+        for key, (signature, spec, bundle_config, handler_specs, bundle_allowed_roles, handler_timeout,
+                  active_transient) in desired.items():
             if key in self._workers:
                 continue
             worker = DataBusBundleWorker(
@@ -1536,10 +1556,42 @@ class DataBusRuntimeManager:
                 bundle_allowed_roles=bundle_allowed_roles,
                 instance_id=self._instance_id,
                 handler_timeout_seconds=handler_timeout,
+                transient_subjects=active_transient,
             )
             task = asyncio.create_task(worker.run(), name=f"data-bus:{key.bundle_id}")
             self._workers[key] = (task, signature, worker)
             _log.info("[data_bus] Worker scheduled: bundle=%s subjects=%s", key.bundle_id, sorted(handler_specs.keys()))
+
+    async def _read_props(self, get_bundle_props: Any, bundle_id: str) -> tuple[Dict[str, Any], bool]:
+        """The application's props and whether they are known.
+
+        A failed read never stands for empty props: the last good read for this application is used when there is
+        one, else the read is retried after each of DATA_BUS_PROPS_RETRY_DELAYS_SECONDS. When every attempt fails
+        the props are unknown: the caller runs the durable handlers on ``{}`` (as before) and leaves every
+        transient handler inactive until a later reconcile reads them.
+        """
+        last_good = self.__dict__.setdefault("_last_good_props", {})
+        attempts = (0.0,) + tuple(DATA_BUS_PROPS_RETRY_DELAYS_SECONDS)
+        for attempt, delay in enumerate(attempts):
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                props = await get_bundle_props(self._redis, tenant=self._tenant, project=self._project,
+                                               bundle_id=bundle_id)
+            except Exception as exc:
+                if bundle_id in last_good:
+                    _log.warning("[data_bus] Failed to load props; using the last good read: bundle=%s error=%s",
+                                 bundle_id, type(exc).__name__)
+                    return dict(last_good[bundle_id]), True
+                if attempt == len(attempts) - 1:
+                    _log.warning("[data_bus] Failed to load props; durable handlers only, transient handlers "
+                                 "inactive: bundle=%s error=%s code=transient_props_unavailable",
+                                 bundle_id, type(exc).__name__)
+                continue
+            props = dict(props or {})
+            last_good[bundle_id] = props
+            return props, True
+        return {}, False
 
     async def remove_bundle(self, bundle_id: str) -> None:
         """Stop one bundle's Data Bus worker and retain all other workers."""

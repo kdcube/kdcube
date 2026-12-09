@@ -29,7 +29,6 @@ from kdcube_ai_app.apps.chat.sdk.data_bus_transient_config import (
     TRANSIENT_DISABLED,
     TRANSIENT_NO_SUBSCRIBER,
     TRANSIENT_PUBLISH_FAILED,
-    TRANSIENT_SUBJECTS_INVALID,
     TRANSIENT_TOO_LARGE,
     transient_subjects,
 )
@@ -59,6 +58,8 @@ from kdcube_ai_app.infra.plugin.bundle_store import get_bundle_props, load_regis
 logger = logging.getLogger("kdcube.data_bus.socketio")
 
 _DISABLED_VALUES = frozenset({"false", "disable", "disabled", "off", "0"})
+# When each application's malformed transient_subjects was last reported (one warning a minute per application).
+_MALFORMED_TRANSIENT_WARNED: dict[tuple[str, str, str], float] = {}
 
 
 def _is_truthy_enabled(value: Any) -> bool:
@@ -411,18 +412,19 @@ class DataBusSocketIOIngress:
         try:
             transient = transient_subjects(props)
         except ValueError:
-            logger.warning(
-                "[data_bus.publish] rejected package: malformed transient_subjects tenant=%s project=%s bundle=%s sid=%s",
-                tenant,
-                project,
-                bundle_id,
-                sid,
-            )
-            return self._ack(status="rejected", rejected=[{
-                "index": None,
-                "error": "the application's data_bus.transient_subjects property is malformed",
-                "error_type": TRANSIENT_SUBJECTS_INVALID,
-            }])
+            # A malformed declaration activates no transient subject (proc does the same), and never stops the
+            # application's durable subjects.
+            scope, now = (tenant, project, bundle_id), time.monotonic()
+            if now - _MALFORMED_TRANSIENT_WARNED.get(scope, -60.0) >= 60.0:
+                _MALFORMED_TRANSIENT_WARNED[scope] = now
+                logger.warning(
+                    "[data_bus.publish] malformed transient_subjects; no subject is transient "
+                    "code=transient_subjects_invalid tenant=%s project=%s bundle=%s",
+                    tenant,
+                    project,
+                    bundle_id,
+                )
+            transient = frozenset()
         stream = RedisDataBusStream(
             self._redis(),
             tenant=tenant,

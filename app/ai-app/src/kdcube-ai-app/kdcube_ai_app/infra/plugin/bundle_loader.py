@@ -1388,8 +1388,8 @@ def data_bus_handler(
     ``delivery`` is one of ``DATA_BUS_DELIVERY_MODES``: ``"durable"`` (default, the stream above) or
     ``"transient"``: the message travels on the application's live Pub/Sub channel, runs at most once across proc
     replicas and is stored nowhere (no stream entry, result record, retry or DLQ). A transient subject must also be
-    listed in the application's ``data_bus.transient_subjects`` property; a mismatch is refused when proc loads the
-    application. Any other value is refused here.
+    listed in the application's ``data_bus.transient_subjects`` property; on a mismatch proc leaves that subject
+    inactive on the transient lane (the durable handlers keep running). Any other value is refused here.
     """
     resolved_max_concurrency = validate_handler_runtime_values(max_concurrency=max_concurrency)
     resolved_subject, resolved_partition_by, resolved_ordering, resolved_idempotency = (

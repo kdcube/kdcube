@@ -817,10 +817,32 @@ that must also load on an older platform reads
 `delivery=`. A transient handler cannot use `ordering="serial_per_partition"`
 (a transient message is never retried, so it takes no partition lock).
 
-When proc loads the app, a mismatch is refused and **the app's Data Bus worker
-is not started**: a property listing a subject whose handler is durable or
-missing, a transient handler the property does not list, or a property that is
-not a list of subject strings. Every other subject of the app stays durable.
+When proc loads the app, only the subjects declared in both places are active
+on the transient lane. **A mismatch never stops the app's durable handlers**
+(a rollback of the code or of the descriptor can leave the two apart); it
+leaves only the mismatched subject inactive, with a warning that names its
+code:
+
+| Code | Case | What happens |
+| --- | --- | --- |
+| `transient_subject_handler_durable` | listed, but its handler is durable | ignored as transient: ingress still PUBLISHes it, no replica runs it |
+| `transient_subject_without_handler` | listed, but no handler | ignored |
+| `transient_handler_not_listed` | a transient handler the property omits | not subscribed; ingress treats the subject as durable |
+| `transient_subjects_invalid` | the property is not a list of subject strings | no subject of the app is transient (ingress and proc alike) |
+| `transient_props_unavailable` | the app's props could not be read | every transient handler idle until a read succeeds |
+
+A transient handler runs only from the live channel: a stream entry for its
+subject (from an omitted property, or a server-side
+`DataBusPublisher.publish`) is acknowledged without running it, with a
+`transient_handler_on_stream` warning and error reply, and nothing more is
+recorded (no result, no DLQ). An app whose handlers are all transient and all
+inactive gets no worker.
+
+A props read that fails is never read as empty props. Proc keeps the last good
+read for that app; without one it retries the read twice (after 0.2 s and
+0.5 s) and, if that fails too, runs only the durable handlers until a later
+reconcile reads the props. A change in the active transient subjects restarts
+the app's worker with them.
 
 ```yaml
 # bundles.yaml, the app's props
@@ -855,7 +877,6 @@ refusal codes (`rejected[].error_type`):
 | `transient_disabled` | the ingress gate is off; the listed subject is refused, never stored instead |
 | `transient_no_subscriber` | PUBLISH reached no proc replica: the message was lost |
 | `transient_too_large` | the message's JSON `payload` is over `max_bytes` (`limit_value`, `observed`) |
-| `transient_subjects_invalid` | the app's property is malformed; the whole package is refused |
 | `transient_publish_failed` | Redis did not take the PUBLISH |
 | `subject_reserved` | a client published `data_bus.presence.heard`, which only ingress itself sends |
 
@@ -897,8 +918,9 @@ rules:
   fall back to the durable lane for it: the next beat replaces it, and a
   durable copy would store exactly what the app declared not to store.
 
-A server-side `DataBusPublisher.publish` still writes to the stream for any
-subject; the transient lane is the client `data_bus.publish` path.
+The transient lane is the client `data_bus.publish` path. A server-side
+`DataBusPublisher.publish` writes to the stream for any subject, and a
+transient handler does not run from there (above).
 
 ## Producer APIs From Bundle Runtimes
 
@@ -1362,7 +1384,9 @@ Core tests should cover:
   with `transient_disabled`, `transient_no_subscriber` and
   `transient_too_large`, and a durable subject in the same package unchanged;
 - a mismatch between `data_bus.transient_subjects` and the handlers'
-  `delivery` refused at load, and an unknown `delivery` refused at declaration;
+  `delivery` leaving only that subject inactive while the app's durable
+  handlers run, a props read failure at load keeping the durable lane, and an
+  unknown `delivery` refused at declaration;
 - each transient message run once across proc replicas with nothing stored
   but the 60 s run marker, and each presence batch reaching the app's transient
   handler once.

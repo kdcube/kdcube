@@ -4,8 +4,9 @@ A transient subject is a light signal that is never stored: the app lists it
 in its ``data_bus.transient_subjects`` property and declares its handler with
 ``@data_bus_handler(..., delivery="transient")``. Every other handler stays
 ``durable`` (today's stream, result record, retry and DLQ). A property naming
-a durable handler, or a transient handler the property does not list, is
-refused when proc loads the app: its Data Bus worker is not started.
+a durable handler, or a transient handler the property does not list, leaves
+that subject inactive on the transient lane when proc loads the app; the app's
+durable handlers keep running.
 """
 
 from __future__ import annotations
@@ -63,10 +64,12 @@ def _reconcile_world(monkeypatch, *, specs, props):
     from kdcube_ai_app.infra.plugin import app_readiness
 
     started = []
+    active = []
 
     class _Worker:
         def __init__(self, **kwargs):
             started.append(kwargs["bundle_id"])
+            active.append(kwargs.get("transient_subjects"))
 
         async def run(self):
             return None
@@ -86,6 +89,7 @@ def _reconcile_world(monkeypatch, *, specs, props):
                                                                 singleton=False)})
     manager = workers.DataBusRuntimeManager(redis=object(), redis_url=None, tenant="t", project="p",
                                             instance_id="i")
+    manager.active_transient = active
     return manager, registry, started
 
 
@@ -97,7 +101,11 @@ def _spec(subject, delivery="durable"):
 @pytest.mark.parametrize("case", ["property_names_a_durable_handler", "transient_handler_not_listed"])
 async def test_p7_a_mismatch_between_property_and_handler_is_refused_when_proc_loads_the_app(
         monkeypatch, descriptor, case):
-    """P7: a misdeclared app starts no Data Bus worker, rather than storing what it meant not to store."""
+    """P7: a mismatched subject is never transient, and the app's durable handlers are never stopped for it.
+
+    A listed subject whose handler is durable stays durable (the worker runs, with no transient subject); a
+    transient handler the property omits is not subscribed (here it is the app's only handler, so no worker).
+    """
     descriptor(services(proc={"data_bus_transient": {"enabled": True}}), component="proc")
     if case == "property_names_a_durable_handler":
         specs, props = [_spec("signals.cursor")], {"data_bus": {"transient_subjects": ["signals.cursor"]}}
@@ -105,7 +113,10 @@ async def test_p7_a_mismatch_between_property_and_handler_is_refused_when_proc_l
         specs, props = [_spec("signals.cursor", "transient")], {}
     manager, registry, started = _reconcile_world(monkeypatch, specs=specs, props=props)
     await manager.reconcile(registry)
-    assert started == []
+    if case == "property_names_a_durable_handler":
+        assert started == [BUNDLE] and manager.active_transient == [frozenset()]
+    else:
+        assert started == []
     await manager.shutdown()
 
 
@@ -119,4 +130,5 @@ async def test_p7_a_matching_declaration_starts_the_worker(monkeypatch, descript
     )
     await manager.reconcile(registry)
     assert started == [BUNDLE]
+    assert manager.active_transient == [frozenset({"signals.cursor"})]
     await manager.shutdown()
