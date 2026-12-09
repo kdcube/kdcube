@@ -4,6 +4,8 @@ import { test } from 'node:test'
 import {
   CAPABILITIES_SURFACE,
   ackCapabilitiesOpen,
+  createCapabilitiesOpenInbox,
+  followCapabilitiesOpen,
   openCapabilitiesOnHost,
   openConnectionsOnHost,
   parseCapabilitiesOpen,
@@ -506,4 +508,75 @@ test('the served picker listens from module load and shows loading until its sco
   ), 'utf8')
   const spec = scene.slice(scene.indexOf("alias: 'capabilities'"), scene.indexOf("alias: 'capabilities'") + 1200)
   assert.match(spec, /ready: \{\s*type: 'message',\s*messageType: 'kdcube\.surface\.ready'/)
+})
+
+function openCommand(id, conversation) {
+  return {
+    type: 'kdcube.surface.command',
+    target_surface: CAPABILITIES_SURFACE,
+    action: 'open',
+    command_id: id,
+    ui_event: { agent_id: 'main', conversation_id: conversation },
+  }
+}
+
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+test('a command posted after mount is applied once, as the first', async () => {
+  const win = fakeWindow()
+  const inbox = createCapabilitiesOpenInbox(win)
+  const firsts = []
+  const laters = []
+  const stop = followCapabilitiesOpen(inbox, 1000, {
+    onFirst: (command) => firsts.push(command?.commandId ?? null),
+    onLater: (command) => laters.push(command.commandId),
+  })
+  win.receive(openCommand('caps_1', 'c1'))
+  await tick()
+  assert.deepEqual(firsts, ['caps_1'])
+  assert.deepEqual(laters, [])
+  win.receive(openCommand('caps_2', 'c2'))
+  await tick()
+  assert.deepEqual(laters, ['caps_2'])
+  stop()
+  win.receive(openCommand('caps_3', 'c3'))
+  await tick()
+  assert.deepEqual(laters, ['caps_2'])
+})
+
+test('a command already received before mount is the first, and nothing repeats it', async () => {
+  const win = fakeWindow()
+  const inbox = createCapabilitiesOpenInbox(win)
+  win.receive(openCommand('caps_1', 'c1'))
+  const seen = []
+  followCapabilitiesOpen(inbox, 1000, {
+    onFirst: (command) => seen.push(['first', command?.commandId ?? null]),
+    onLater: (command) => seen.push(['later', command.commandId]),
+  })
+  await tick()
+  assert.deepEqual(seen, [['first', 'caps_1']])
+})
+
+test('with no command in time the first is null, and a later command still applies once', async () => {
+  const win = fakeWindow()
+  const inbox = createCapabilitiesOpenInbox(win)
+  const seen = []
+  followCapabilitiesOpen(inbox, 5, {
+    onFirst: (command) => seen.push(['first', command?.commandId ?? null]),
+    onLater: (command) => seen.push(['later', command.commandId]),
+  })
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  win.receive(openCommand('caps_9', 'c9'))
+  await tick()
+  assert.deepEqual(seen, [['first', null], ['later', 'caps_9']])
+})
+
+test('the served picker follows the inbox through followCapabilitiesOpen', () => {
+  const source = readFileSync(
+    new URL('../../../../kdcube_ai_app/apps/chat/sdk/solutions/chat/ui/widget-capabilities/src/App.tsx', import.meta.url),
+    'utf8',
+  )
+  assert.match(source, /return followCapabilitiesOpen\(openInbox, SCOPE_WAIT_MS, \{/)
+  assert.doesNotMatch(source, /openInbox\.subscribe\(/)
+  assert.doesNotMatch(source, /openInbox\.first\(/)
 })

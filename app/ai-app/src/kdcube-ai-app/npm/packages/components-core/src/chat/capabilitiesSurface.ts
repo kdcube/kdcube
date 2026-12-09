@@ -282,3 +282,43 @@ export function createCapabilitiesOpenInbox(win: WindowLike | null = defaultWind
     },
   }
 }
+
+/** Follow an inbox for a surface's lifetime: `onFirst` once, with the command
+ *  the surface opened with (or `null` when none came within `timeoutMs`), then
+ *  `onLater` for each command after it. Each command reaches exactly one of
+ *  them, once: a command that arrives after the surface mounted is both the
+ *  inbox's first and a subscriber event, and it is applied as the first only.
+ *  Commands that arrive before the first is settled are applied, in order,
+ *  right after it. Returns the stop. */
+export function followCapabilitiesOpen(
+  inbox: CapabilitiesOpenInbox,
+  timeoutMs: number,
+  handlers: {
+    onFirst: (command: CapabilitiesOpenCommand | null) => void
+    onLater: (command: CapabilitiesOpenCommand) => void
+  },
+): () => void {
+  let active = true
+  let settled = false
+  const early: CapabilitiesOpenCommand[] = []
+  const unsubscribe = inbox.subscribe((command) => {
+    if (!active) return
+    if (!settled) {
+      early.push(command)
+      return
+    }
+    handlers.onLater(command)
+  })
+  void inbox.first(timeoutMs).then((first) => {
+    if (!active) return
+    settled = true
+    handlers.onFirst(first)
+    for (const command of early.splice(0)) {
+      if (command !== first) handlers.onLater(command)
+    }
+  })
+  return () => {
+    active = false
+    unsubscribe()
+  }
+}

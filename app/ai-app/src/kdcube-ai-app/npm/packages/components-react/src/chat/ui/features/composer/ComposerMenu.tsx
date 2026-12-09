@@ -47,6 +47,7 @@ import {
   namespaceState,
   namespaceTogglePatch,
   preferredMenuPresentation,
+  serviceCardSpotlit,
   serviceSpotlightTargets,
   mcpServerState,
   mcpServerTogglePatch,
@@ -1150,7 +1151,7 @@ function ServicesSection({ inventory, disabled, baseDisabled, editable, selectio
               expandable
               expanded={isOpen}
               onExpand={() => setExpanded((current) => ({ ...current, [entry.namespace]: !isOpen }))}
-              spotlight={targets.services.has(entry.namespace) || Boolean(entry.alias && targets.services.has(entry.alias))}
+              spotlight={serviceCardSpotlit(targets, entry, entryKeys)}
               aside={(
                 <ConsentAside
                   consent={entry.consent}

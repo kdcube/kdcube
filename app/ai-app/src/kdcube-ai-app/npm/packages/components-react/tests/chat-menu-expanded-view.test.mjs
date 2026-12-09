@@ -162,10 +162,23 @@ test('an operation target opens the readable form and highlights the operation, 
   assert.equal(targets.entries.has('x'), false)
 })
 
+test('a service card is spotlit when it is named, or when its operation target matches none of its rows', async () => {
+  const { serviceCardSpotlit, serviceSpotlightTargets } = await import('../../components-core/dist/chat/index.js')
+  const targets = serviceSpotlightTargets(['slack', 'mail/object.upsert', 'bare/object.get'])
+  assert.equal(serviceCardSpotlit(targets, { namespace: 'slack' }, []), true)
+  assert.equal(serviceCardSpotlit(targets, { namespace: 'chat', alias: 'slack' }, []), true)
+  // The operation has its own row: that row is spotlit, not the card.
+  assert.equal(serviceCardSpotlit(targets, { namespace: 'mail' }, ['object.get', 'object.upsert']), false)
+  // A service with no realm has no rows: the card is the only thing to show.
+  assert.equal(serviceCardSpotlit(targets, { namespace: 'bare' }, []), true)
+  assert.equal(serviceCardSpotlit(targets, { namespace: 'other' }, ['object.get']), false)
+})
+
 test('the services section opens the service and group of a spotlighted operation', () => {
   const menu = readFileSync(new URL('../src/chat/ui/features/composer/ComposerMenu.tsx', import.meta.url), 'utf8')
   const services = menu.slice(menu.indexOf('function ServicesSection'), menu.indexOf('function HelperAgentsSection'))
   assert.match(services, /serviceSpotlightTargets\(spotlight\)/)
+  assert.match(services, /spotlight=\{serviceCardSpotlit\(targets, entry, entryKeys\)\}/)
   assert.match(services, /if \(entrySpotlight\(entry\)\) next\[entry\.namespace\] = true/)
   assert.match(services, /spotlightKeys=\{entrySpotlight\(entry\)\}/)
   const group = menu.slice(menu.indexOf('function RealmGroupRow'), menu.indexOf('function ServicesSection'))

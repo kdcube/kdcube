@@ -1050,3 +1050,17 @@ export function serviceSpotlightTargets(
   entries.forEach((_keys, namespace) => services.delete(namespace))
   return { services, entries }
 }
+
+/** Whether a service's card is spotlit: a bare target names it, or an
+ *  operation target names it but matches none of its rows (a service with no
+ *  realm has none), so the card is the only thing to highlight. */
+export function serviceCardSpotlit(
+  targets: { services: Set<string>; entries: Map<string, Set<string>> },
+  entry: { namespace: string; alias?: string },
+  entryKeys: string[],
+): boolean {
+  const names = [entry.namespace, entry.alias].filter((name): name is string => Boolean(name))
+  if (names.some((name) => targets.services.has(name))) return true
+  const keys = names.map((name) => targets.entries.get(name)).find(Boolean)
+  return Boolean(keys && ![...keys].some((key) => entryKeys.includes(key)))
+}

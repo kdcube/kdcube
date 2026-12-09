@@ -17,6 +17,7 @@ import {
   ackCapabilitiesOpen,
   announceCapabilitiesReady,
   createCapabilitiesOpenInbox,
+  followCapabilitiesOpen,
   openConnectionsOnHost,
 } from '@kdcube/components-core/chat'
 import type {
@@ -145,7 +146,6 @@ function PickerApp() {
   const loadRef = useRef(vm.capabilities.load)
   loadRef.current = vm.capabilities.load
   useEffect(() => {
-    let active = true
     // Apply one command's scope; the returned flag says the scope changed.
     const applyScope = (command: CapabilitiesOpenCommand): boolean => {
       const payload = command.payload
@@ -173,23 +173,18 @@ function PickerApp() {
       ackCapabilitiesOpen(command, 'applied')
       return changed
     }
-    let first: CapabilitiesOpenCommand | null = null
-    const unsubscribe = openInbox.subscribe((command) => {
-      if (!active || command === first) return
-      // A later open (a second Open Capabilities, another conversation):
-      // reload under the new scope; loading shows until it answers.
-      if (applyScope(command)) window.setTimeout(() => void loadRef.current({ force: true }), 0)
+    // Each command is applied once: the first sets the scope the initial load
+    // uses; a later open (a second Open Capabilities, another conversation)
+    // reloads under the new scope, and loading shows until it answers.
+    return followCapabilitiesOpen(openInbox, SCOPE_WAIT_MS, {
+      onFirst: (command) => {
+        if (command) applyScope(command)
+        setScopeKnown(true)
+      },
+      onLater: (command) => {
+        if (applyScope(command)) window.setTimeout(() => void loadRef.current({ force: true }), 0)
+      },
     })
-    void openInbox.first(SCOPE_WAIT_MS).then((command) => {
-      if (!active) return
-      first = command
-      if (command) applyScope(command)
-      setScopeKnown(true)
-    })
-    return () => {
-      active = false
-      unsubscribe()
-    }
   }, [])
 
   return (
