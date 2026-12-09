@@ -8,6 +8,7 @@ from typing import Any, Mapping, Optional
 
 from kdcube_ai_app.apps.chat.sdk.solutions.sites.registry import (
     ApplicationSiteCatalog,
+    application_site_from_props,
     build_application_site_catalog,
 )
 from kdcube_ai_app.infra.namespaces import CONFIG
@@ -112,6 +113,39 @@ async def publish_application_site_catalog(
     return ApplicationSiteCatalog.from_dict(_decode_json_object(projected_raw))
 
 
+async def _sites_still_declared(
+    *,
+    tenant: str,
+    project: str,
+    application_ids: list[str],
+) -> list[str]:
+    """Of ``application_ids``, those whose site the descriptor authority still declares, read fresh.
+
+    The authority is read directly (its registry and each app's props), not through this process's
+    in-memory registry, which can lag a concurrent reload. Without a descriptor authority nothing can be
+    checked, so nothing is reported."""
+    from kdcube_ai_app.infra.plugin.bundle_store import (
+        get_bundle_props_from_authority,
+        load_registry_from_authority_readonly,
+    )
+
+    registry = await load_registry_from_authority_readonly(tenant, project)
+    if registry is None:
+        return []
+    declared: list[str] = []
+    for application_id in application_ids:
+        if application_id not in (registry.bundles or {}):
+            continue
+        props = await get_bundle_props_from_authority(
+            tenant=tenant, project=project, bundle_id=application_id,
+        )
+        if props is None:
+            continue
+        if application_site_from_props(application_id=application_id, props=props) is not None:
+            declared.append(application_id)
+    return declared
+
+
 async def refresh_application_site_catalog(
     redis: Any,
     *,
@@ -125,7 +159,12 @@ async def refresh_application_site_catalog(
 
     Publishing is skipped, and the stored catalog kept, when this process's
     allowed_bundle_ids predate the assembly descriptor: its registry and props
-    reads omit apps the deployment now allows. A catalog whose revision equals
+    reads omit apps the deployment now allows. It is skipped the same way when
+    the new catalog would drop a stored site that the descriptor authority,
+    read fresh, still declares: this process's view lags a concurrent reload,
+    and publishing it would replace every peer's catalog with one that lost
+    sites (pb, 4 Dec 2026: a second worker published 0 sites during a reload of
+    every app). A catalog whose revision equals
     the stored one is not published again, so periodic refreshes add no
     generations.
     """
@@ -192,6 +231,27 @@ async def refresh_application_site_catalog(
         if runtime is not None:
             runtime.replace(stored)
         return stored
+    if stored is not None:
+        kept = {site.application_id for site in catalog.sites}
+        dropped = sorted({site.application_id for site in stored.sites} - kept)
+        if dropped:
+            still_declared = await _sites_still_declared(
+                tenant=tenant, project=project, application_ids=dropped,
+            )
+            if still_declared:
+                logger.warning(
+                    "Application site catalog not published: it would drop the sites of %s, which the "
+                    "descriptor authority still declares; this process's view lags a concurrent change. "
+                    "tenant=%s project=%s kept_revision=%s stale_sites=%s",
+                    ",".join(still_declared),
+                    tenant,
+                    project,
+                    stored.revision,
+                    len(catalog.sites),
+                )
+                if runtime is not None:
+                    runtime.replace(stored)
+                return stored
     projected = await publish_application_site_catalog(redis, catalog)
     if runtime is not None:
         runtime.replace(projected)

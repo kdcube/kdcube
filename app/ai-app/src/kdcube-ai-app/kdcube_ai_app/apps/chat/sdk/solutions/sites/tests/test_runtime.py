@@ -204,3 +204,84 @@ async def test_rejected_route_prefix_conflict_preserves_last_valid_runtime(monke
         )
 
     assert runtime.snapshot() == last_valid
+
+
+SITE_PROPS = {"ui": {"main_view": {"site": {"enabled": True, "alias": "site", "default": True}}}}
+SITE_APP = {
+    "site@1": SimpleNamespace(
+        model_dump=lambda: {"id": "site@1", "path": "/managed/site@1", "module": "entrypoint", "singleton": True},
+    ),
+}
+
+
+async def _publish_one_site(monkeypatch, redis):
+    from kdcube_ai_app.infra.plugin import bundle_store
+
+    async def _props(_redis, *, tenant, project, bundle_id):
+        return SITE_PROPS
+    monkeypatch.setattr(bundle_store, "get_bundle_props", _props)
+    return await refresh_application_site_catalog(
+        redis, tenant="tenant-a", project="project-a", applications=SITE_APP,
+    )
+
+
+def _authority(monkeypatch, *, declared: bool):
+    from kdcube_ai_app.infra.plugin import bundle_store
+
+    async def _registry(tenant=None, project=None):
+        return SimpleNamespace(bundles={"site@1": object()} if declared else {})
+
+    async def _props(*, tenant, project, bundle_id):
+        return SITE_PROPS if declared else {}
+    monkeypatch.setattr(bundle_store, "load_registry_from_authority_readonly", _registry)
+    monkeypatch.setattr(bundle_store, "get_bundle_props_from_authority", _props)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale_view", ["registry lags", "props lag"])
+async def test_a_worker_with_a_stale_view_keeps_the_stored_sites(monkeypatch, stale_view) -> None:
+    """pb, 4 Dec 2026: during a reload of every app, a second worker published 0 sites over the 2 a peer had
+    just published. A catalog that drops a site the descriptor authority still declares is not published."""
+    from kdcube_ai_app.infra.plugin import bundle_store
+
+    redis = FakeRedis()
+    published = await _publish_one_site(monkeypatch, redis)
+    assert len(published.sites) == 1
+    _authority(monkeypatch, declared=True)
+
+    async def _no_props(_redis, *, tenant, project, bundle_id):
+        return {}
+    monkeypatch.setattr(bundle_store, "get_bundle_props", _no_props)
+    runtime = ApplicationSiteCatalogRuntime()
+    kept = await refresh_application_site_catalog(
+        redis,
+        tenant="tenant-a",
+        project="project-a",
+        applications={} if stale_view == "registry lags" else SITE_APP,
+        runtime=runtime,
+    )
+
+    assert kept.revision == published.revision and len(kept.sites) == 1
+    assert runtime.snapshot() == kept
+    stored = await load_application_site_catalog(redis, tenant="tenant-a", project="project-a")
+    assert stored.revision == published.revision and stored.generation == published.generation
+    assert len(redis.messages) == 1  # nothing published after the first catalog
+
+
+@pytest.mark.asyncio
+async def test_a_site_the_authority_no_longer_declares_is_removed(monkeypatch) -> None:
+    from kdcube_ai_app.infra.plugin import bundle_store
+
+    redis = FakeRedis()
+    await _publish_one_site(monkeypatch, redis)
+    _authority(monkeypatch, declared=False)
+
+    async def _no_props(_redis, *, tenant, project, bundle_id):
+        return {}
+    monkeypatch.setattr(bundle_store, "get_bundle_props", _no_props)
+    catalog = await refresh_application_site_catalog(
+        redis, tenant="tenant-a", project="project-a", applications=SITE_APP,
+    )
+
+    assert catalog.sites == () or list(catalog.sites) == []
+    assert catalog.generation == 2

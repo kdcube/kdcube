@@ -169,6 +169,13 @@ The descriptor is authority. Redis distributes the derived catalog; website
 requests do not read Redis or parse descriptors. OpenResty owns only stable
 route families and does not contain an application list.
 
+Every proc process may publish the catalog, and the last publication wins. A
+process therefore does not publish a catalog that drops a stored site while
+the descriptor, read fresh, still declares it: its own view lags a concurrent
+change, such as a reload of every app. It keeps the stored catalog and logs
+`Application site catalog not published: it would drop the sites of …`. A site
+the descriptor no longer declares is removed as before.
+
 ## Browser And Trust Boundary
 
 The website shell may be public while its data and operations remain protected.
