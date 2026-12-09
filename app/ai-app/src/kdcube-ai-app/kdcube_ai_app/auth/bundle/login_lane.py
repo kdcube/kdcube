@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Mapping
 
 from connection_hub.server_side_login.cookies import StandardCookiePolicy
@@ -52,6 +52,7 @@ from connection_hub.one_time_state import (
     SecretBackedOneTimeStateStore,
 )
 
+from kdcube_ai_app.auth.bundle.sign_in_look import SignInLook, sign_in_look
 from kdcube_ai_app.auth.bundle.sessions import (
     BundleSessionAuthority,
     BundleSessionError,
@@ -379,6 +380,9 @@ class BundleLoginConfig:
     # The sign-in throttle counts the address that many entries left of the one
     # nginx appended; 0 takes nginx's own entry, which no client can forge.
     trusted_proxy_hops: int = 0
+    # issuer.sign_in.name, .logo and .colors: the application's name, logo and
+    # colours on the own sign-in page and the signed-out page (auth/bundle/sign_in_look.py).
+    look: SignInLook = field(default_factory=SignInLook)
 
     @property
     def authenticator_kind(self) -> str:
@@ -495,6 +499,7 @@ def bundle_login_config(settings: Any | None = None) -> BundleLoginConfig | None
         user_pool_id=_str(authenticator.get("user_pool_id") or authenticator.get("pool_id")),
         sign_in_title=_str(sign_in_cfg.get("title")),
         trusted_proxy_hops=hops,
+        look=sign_in_look(sign_in_cfg),
     )
 
 

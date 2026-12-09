@@ -608,7 +608,7 @@ same session cookie, the same platform user for the same person. The default is
 | Route | What it does |
 |---|---|
 | `GET /api/platform/session/login?idp=<name>&next=` | With a name listed in `input.identity_providers` (the pool's exact provider name, for example `Google`), the authorize redirect carries `identity_provider=<name>`: the browser goes straight to that provider and back to the callback, and the authenticator's page never shows. An unlisted name is refused. |
-| `GET /api/platform/session/sign-in?next=` | The page: email and password, the steps Cognito may ask for, the forgotten-password reset, one button per listed provider. Starts a fresh attempt and sets its cookie. Served with a nonce-only Content-Security-Policy, `X-Frame-Options: DENY` and `no-store`. A site themes it with CSS custom properties (`--signin-*`); it cannot add script. |
+| `GET /api/platform/session/sign-in?next=` | The page: email and password, the steps Cognito may ask for, the forgotten-password reset, one button per listed provider. Starts a fresh attempt and sets its cookie. Served with a nonce-only Content-Security-Policy, `X-Frame-Options: DENY` and `no-store`. Its name, logo and colours come from the descriptor (below); nothing else can style it or add script. |
 | `POST /api/platform/session/password` | `{state, email, password}`: Cognito `InitiateAuth` (`USER_PASSWORD_AUTH`) from the server. Answers `{"status": "signed_in", "redirect"}` with the session cookie set, `{"status": "challenge", "state", "challenge", "public"}`, or `{"status": "error", "reason", "state"}`. |
 | `POST /api/platform/session/challenge` | `{state, answers}`: a new password (an invited person's first sign-in), an authenticator, text or email code, choosing a way, or enrolling an authenticator (the page shows the key and an `otpauth://` link, then the first code verifies it). |
 | `POST /api/platform/session/reset` | `{email}`: sends a reset code. Always `{"status": "sent"}`, whether or not the account exists. |
@@ -658,8 +658,43 @@ same session cookie, the same platform user for the same person. The default is
   creates users, a federated sign-in still creates a user unless a pre-sign-up
   trigger refuses or links it: decide that before listing a provider.
 
+#### How the pages look
+
+The sign-in page, the signed-out page ("You are signed out." with one Sign in
+button) and the "Sign-in did not complete" page share one compact look. Each
+deployment sets it in the lane's descriptor, next to `issuer.login_page`:
+
+```yaml
+issuer:
+  login_page: own
+  sign_in:
+    title: Sign in                 # the sign-in page's heading (default "Sign in")
+    name: Example App            # the application's name, beside its logo, on every page
+    logo: /sites/example/logo.svg    # a path on this origin, or a data:image/...;base64 URL
+    colors:                        # each optional; #rgb or #rrggbb
+      background: "#f4f6f8"
+      surface: "#ffffff"           # the card
+      text: "#17212b"
+      muted: "#738195"
+      accent: "#3f6fc4"            # buttons, links, focus
+      accent_text: "#ffffff"
+      border: "#d8e0e8"
+      error: "#b42318"
+```
+
+- **Without these keys** the pages have a neutral look that names no product.
+- **A value that isn't valid is left out**, its default stays, and the platform
+  logs `code=sign_in_look_logo_refused`, `sign_in_look_color_refused` or
+  `sign_in_look_color_unknown`. A wrong colour never fails a sign-in.
+- **The logo** must be a path on this origin or an inline image (at most
+  64 KiB), the only images the pages' Content-Security-Policy loads.
+- **Where it applies:** the signed-out page is served to a signed-out browser
+  by a protected application site or widget (`browser_navigation_auth.py`), so
+  a deployment's look follows the person from sign-out to sign-in.
+
 `kdcube_ai_app/apps/chat/ingress/tests/test_platform_sign_in_page.py` covers the
-page and the steps against a scripted Cognito.
+page and the steps against a scripted Cognito, and
+`kdcube_ai_app/auth/tests/test_sign_in_look.py` the look.
 
 The proxy route matrix carries `/api/platform/` to the chat ingress and asks
 `/api/platform/require-session` before serving a control-plane page

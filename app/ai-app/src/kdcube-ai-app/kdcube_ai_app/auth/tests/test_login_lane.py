@@ -615,6 +615,18 @@ def test_the_login_page_is_the_authenticators_unless_the_lane_says_own():
     assert behind.trusted_proxy_hops == 1
 
 
+def test_the_lane_carries_the_pages_look_from_issuer_sign_in():
+    from kdcube_ai_app.auth.bundle.sign_in_look import DEFAULT_COLORS, SignInLook
+
+    assert bundle_login_config(_settings(_platform_auth())).look == SignInLook()
+    looked = bundle_login_config(_settings(_with_issuer(_platform_auth(), login_page="own", sign_in={
+        "title": "Sign in", "name": "Example App", "logo": "/sites/example/logo.svg", "colors": {"accent": "#3f6fc4"},
+    })))
+    assert looked.sign_in_title == "Sign in"
+    assert looked.look.name == "Example App" and looked.look.logo == "/sites/example/logo.svg"
+    assert looked.look.colors == {**DEFAULT_COLORS, "accent": "#3f6fc4"}
+
+
 @pytest.mark.parametrize("issuer, input_cfg, message", [
     ({"login_page": "custom"}, {}, "issuer.login_page must be 'hosted' or 'own'"),
     ({}, {"identity_providers": "Google"}, "input.identity_providers must be a list"),
