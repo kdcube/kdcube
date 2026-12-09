@@ -453,7 +453,7 @@ async def test_real_host_vault_http_app_maps_conflict_to_409_and_reads_race_winn
 
 @pytest.mark.asyncio
 async def test_a_seed_written_as_a_secret_record_is_used_as_its_value(backend):
-    """W203: a descriptor seed may be a secret record; its value is the seed, never the mapping."""
+    """A descriptor seed may be a secret record; its value is the seed, never the mapping."""
     _, manager, _ = backend
     bundles = descriptor()
     seed_value = "ab" * 32
@@ -468,7 +468,7 @@ async def test_a_seed_written_as_a_secret_record_is_used_as_its_value(backend):
 
 @pytest.mark.asyncio
 async def test_an_aws_create_beneath_a_secret_record_is_refused_before_any_write(backend):
-    """W203: a create-only write under a record is refused, and neither the value nor the inventory moves."""
+    """A create-only write under a record is refused, and neither the value nor the inventory moves."""
     kind, manager, io = backend
     if kind != "aws":
         pytest.skip("grouped documents exist only in the AWS provider")

@@ -112,7 +112,7 @@ def test_the_cli_copy_states_the_same_rules():
 
 
 def test_the_global_secrets_descriptor_reads_a_record_as_its_value(tmp_path, monkeypatch):
-    """W203: config's secret lookups (_load_global_secret_plain) treat a record as one leaf."""
+    """Config's secret lookups (_load_global_secret_plain) treat a record as one leaf."""
     from kdcube_ai_app.apps.chat.sdk import config_scopes
 
     path = tmp_path / "secrets.yaml"
