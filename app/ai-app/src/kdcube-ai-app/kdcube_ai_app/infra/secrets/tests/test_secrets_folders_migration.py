@@ -133,7 +133,7 @@ def test_D_rerun_is_idempotent(tmp_path):
     assert asyncio.run(manager.get_secret(next(iter(EXPECTED_APP)))) == next(iter(EXPECTED_APP.values()))
 
 
-def _payload(monkeypatch, config, exported, bundle_id, scope):
+def _payload(monkeypatch, config, exported, bundle_id, scope, user_id=USER_A):
     from kdcube_ai_app.infra.config import platform_env
     from kdcube_ai_app.infra.secrets import manager as manager_module
     host = _manager(config)
@@ -143,31 +143,37 @@ def _payload(monkeypatch, config, exported, bundle_id, scope):
         calls.append(bool(args or kwargs))
         return host
     monkeypatch.setattr(manager_module, "get_secrets_manager", configured)
-    raw = platform_env._secret_records_payload(exported, bundle_id=bundle_id, descriptor_payload_scope=scope)
+    raw = platform_env._secret_records_payload(
+        exported, bundle_id=bundle_id, descriptor_payload_scope=scope, user_id=user_id)
     assert all(calls), "host asked for the manager without settings"  # no call at all when nothing is exported
     return None if raw is None else json.loads(base64.b64decode(raw))["records"]
 
 
 BOTH = {"KDCUBE_RUNTIME_SECRETS_YAML_B64": "x", "KDCUBE_RUNTIME_BUNDLES_SECRETS_YAML_B64": "x"}
+# A run belongs to one user: its payload carries that user's records only (USER_A here), never USER_B's.
+USER_A_ONLY = {k: v for k, v in EXPECTED_USER.items() if k.startswith(f"users.{USER_A}.")}
 
 
-def test_E1_unscoped_payload_carries_all_users_and_all_apps(tmp_path, monkeypatch):
+def test_E1_unscoped_payload_carries_the_runs_user_and_all_apps(tmp_path, monkeypatch):
     config = _config(tmp_path)
     assert _cli(config)[0] == 0
-    assert _payload(monkeypatch, config, BOTH, None, None) == {**EXPECTED_USER, **EXPECTED_APP}
+    assert USER_A_ONLY and len(USER_A_ONLY) < len(EXPECTED_USER)
+    assert _payload(monkeypatch, config, BOTH, None, None) == {**USER_A_ONLY, **EXPECTED_APP}
+    assert _payload(monkeypatch, config, BOTH, None, None, user_id=None) == EXPECTED_APP
 
 
-def test_E2_active_bundle_payload_carries_all_users_and_only_that_bundles_app_secrets(tmp_path, monkeypatch):
+def test_E2_active_bundle_payload_carries_the_runs_user_and_only_that_bundles_app_secrets(tmp_path, monkeypatch):
     config = _config(tmp_path)
     assert _cli(config)[0] == 0
     records = _payload(monkeypatch, config, BOTH, PB, "active_bundle")
-    assert records == {**EXPECTED_USER, **{k: v for k, v in EXPECTED_APP.items() if k.startswith(f"bundles.{PB}.")}}
+    assert records == {**USER_A_ONLY, **{k: v for k, v in EXPECTED_APP.items() if k.startswith(f"bundles.{PB}.")}}
 
 
 def test_E3_payload_follows_which_yaml_copies_go(tmp_path, monkeypatch):
     config = _config(tmp_path)
     assert _cli(config)[0] == 0
-    assert _payload(monkeypatch, config, {"KDCUBE_RUNTIME_SECRETS_YAML_B64": "x"}, None, None) == EXPECTED_USER
+    assert _payload(monkeypatch, config, {"KDCUBE_RUNTIME_SECRETS_YAML_B64": "x"}, None, None) == USER_A_ONLY
+    assert _payload(monkeypatch, config, {"KDCUBE_RUNTIME_SECRETS_YAML_B64": "x"}, None, None, user_id=None) is None
     assert _payload(monkeypatch, config, {"KDCUBE_RUNTIME_BUNDLES_SECRETS_YAML_B64": "x"}, None, None) == EXPECTED_APP
     assert _payload(monkeypatch, config, {}, None, None) is None
 
@@ -178,7 +184,8 @@ def test_E4_sandbox_round_trip_reads_the_same_values(tmp_path, monkeypatch):
     config = _config(tmp_path)
     assert _cli(config)[0] == 0
     _payload(monkeypatch, config, BOTH, PB, "active_bundle")
-    raw = platform_env._secret_records_payload(BOTH, bundle_id=PB, descriptor_payload_scope="active_bundle")
+    raw = platform_env._secret_records_payload(
+        BOTH, bundle_id=PB, descriptor_payload_scope="active_bundle", user_id=USER_A)
     runtime_dir = tmp_path / "sandbox"
     runtime_dir.mkdir(mode=0o700)
     (runtime_dir / "secrets.yaml").write_text(yaml.safe_dump({"platform": GLOBAL["platform"]}))
@@ -187,9 +194,11 @@ def test_E4_sandbox_round_trip_reads_the_same_values(tmp_path, monkeypatch):
     logged = []
     py_code_exec_entry._materialize_secret_records(runtime_dir, type("L", (), {"log": lambda self, *a: logged.append(a)})())
     sandbox = _manager(runtime_dir)  # default root: <folder of the materialized yaml>/secrets
-    expected = {**EXPECTED_USER, **{k: v for k, v in EXPECTED_APP.items() if k.startswith(f"bundles.{PB}.")}}
+    expected = {**USER_A_ONLY, **{k: v for k, v in EXPECTED_APP.items() if k.startswith(f"bundles.{PB}.")}}
     for key, value in expected.items():
         assert asyncio.run(sandbox.get_secret(key)) == value, key
+    for key in set(EXPECTED_USER) - set(USER_A_ONLY):
+        assert asyncio.run(sandbox.get_secret(key)) is None, key  # another user's record never arrives
     assert asyncio.run(sandbox.get_secret(f"bundles.{HUB}.secrets.connections.oauth_state_secret")) is None
     assert "KDCUBE_RUNTIME_SECRET_RECORDS_B64" not in os.environ
     assert "synthetic-" not in str(logged)

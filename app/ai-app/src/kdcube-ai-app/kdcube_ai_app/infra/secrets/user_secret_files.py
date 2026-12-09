@@ -349,6 +349,34 @@ class UserSecretFileStore:
             keys.append(user_secret_key(user_id, bundle_id, decode_segment(entry.name[:-len(_SUFFIX)])))
         return keys
 
+    def list_user_records(self, *, user_id: str) -> list[tuple[str, str]]:
+        """``(bundle id, key)`` of one user's own records, across every bundle folder.
+
+        The user is named by its own folder (``<bundle>/users/<encoded user id>``), never matched against key
+        text: a provider key ``users.<id>.bundles.<bundle>.secrets.<key>`` is ambiguous when an id contains
+        ``.secrets.`` or ``.bundles.``, so a text match could select another user's records."""
+        try:
+            if not self._verify(self._root):
+                return []
+            records: list[tuple[str, str]] = []
+            for owner in sorted(os.scandir(self._root), key=lambda entry: entry.name):
+                if owner.is_file(follow_symlinks=False):
+                    continue
+                try:
+                    chain = self._chain(owner.name, user_id)
+                except UserSecretFileError:
+                    continue  # not a bundle folder (e.g. platform/)
+                if not self._existing(chain):
+                    continue
+                for entry in sorted(os.scandir(chain[-1]), key=lambda item: item.name):
+                    if entry.name.startswith(".") or not entry.name.endswith(_SUFFIX):
+                        continue
+                    self._check_record(chain[-1] / entry.name)
+                    records.append((owner.name, decode_segment(entry.name[:-len(_SUFFIX)])))
+            return records
+        except (OSError, UnicodeError, ValueError):
+            raise UserSecretFileError("user_secret_storage_unavailable") from None
+
     def list_keys(self, *, user_id: str | None = None, bundle_id: str | None = None) -> list[str]:
         """Provider keys from the folder listing: one user and bundle, or every user secret (``users.__keys``)."""
         try:
