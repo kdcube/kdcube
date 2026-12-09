@@ -239,6 +239,19 @@ and changes only that conversation. Every open fetches its own scope; while
 that request is pending, the picker shows loading rather than presenting a
 cached Agent Card or another conversation as current.
 
+The served picker (the scene window `sdk.agent.capabilities`) learns its scope
+from the `capabilities.open` command:
+
+- It listens for the command from the moment its module loads, before its
+  config handshake (`createCapabilitiesOpenInbox`), and announces
+  `kdcube.surface.ready` (`announceCapabilitiesReady`). A scene that declares
+  message readiness for the window holds the command until then.
+- Until it knows the scope it shows loading and loads nothing. A window opened
+  without a command (from the dock) shows the Agent Card defaults after a
+  short wait.
+- A later open (another conversation, or Open Capabilities again) reloads under
+  the new scope, with loading shown meanwhile.
+
 The first materialized conversation snapshot stores both its finite positive
 starting value and the exact Agent Card revision that supplied it. The picker
 displays that revision as provenance. Later Agent Card edits change defaults
@@ -274,7 +287,20 @@ and every call on it, reads included, is refused before provider dispatch with
 `named_service_tool_not_allowed_for_client`. A denied operation or action is
 refused the same way. The refusal's `fix` names the user (`actor: user`) and the
 Capabilities services row (`surface: {kind: capabilities, section: services,
-entries: [<namespace>]}`); the chat raises its Open Capabilities banner from it.
+entries: [<namespace>, <namespace>/<entry key>]}`); the chat raises its Open
+Capabilities banner from it.
+
+- **Which row opens.** The second entry names the refused operation or action
+  (for example `mem/object.upsert` or `task/object.action.close`). The picker
+  opens that service and the group holding it, and highlights the operation's
+  row. A bare `<namespace>` still highlights the service card; older pickers
+  read only that.
+- **Which words.** The summary says "You have turned off …" only when this
+  conversation changed the value. When the conversation started without it (its
+  **Starting value**, from the Agent Card defaults) and nobody changed it, the
+  summary says it "is not enabled … in this conversation: it started without
+  it, from your Agent Card defaults". The turn records that inherited part
+  beside the deny-set; it changes only the wording, never what is denied.
 The deny is per turn, in ContextVars of `named_services_providers.client_tools`.
 The tool and event subsystems load their modules from their file paths, so an
 SDK tool or event-source module imports its siblings absolutely: a relative import would load a second

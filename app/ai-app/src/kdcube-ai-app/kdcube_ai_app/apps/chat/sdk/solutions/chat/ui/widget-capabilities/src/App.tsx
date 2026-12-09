@@ -15,13 +15,31 @@ import {
 } from '@kdcube/components-react/chat'
 import {
   ackCapabilitiesOpen,
+  announceCapabilitiesReady,
+  createCapabilitiesOpenInbox,
   openConnectionsOnHost,
-  parseCapabilitiesOpen,
 } from '@kdcube/components-core/chat'
-import type { AgentSelectionPatch, ConnectionsConsentOpen } from '@kdcube/components-core/chat'
+import type {
+  AgentSelectionPatch,
+  CapabilitiesOpenCommand,
+  ConnectionsConsentOpen,
+} from '@kdcube/components-core/chat'
 import { settings } from './settings.ts'
 
 const CONNECTION_HUB_BUNDLE_ID = 'connection-hub@1-0'
+
+/* Listen for the scene's `capabilities.open` from the moment this module
+ * loads, before the config handshake and the first render. The scene delivers
+ * the command once the frame has loaded (or once this widget says it is
+ * ready); a listener installed later missed it, and the window then showed the
+ * Agent Card defaults instead of the conversation that asked. */
+const openInbox = createCapabilitiesOpenInbox()
+announceCapabilitiesReady()
+
+/* A window opened from the dock carries no command: after this long without
+ * one, the page shows the Agent Card defaults. A window a chat opened has its
+ * command by then (the scene sends it as soon as the frame can receive it). */
+const SCOPE_WAIT_MS = 1500
 
 function operationUrl(alias: string): string {
   return (
@@ -87,9 +105,11 @@ function openConnections(consent?: ConnectionsConsentOpen): void {
 function PickerApp() {
   // Scene hosts summon this widget with a `capabilities.open` surface
   // command. Composer expansion carries its conversation id; direct opens
-  // without one edit the Agent Card defaults.
+  // without one edit the Agent Card defaults. Until the scope is known the
+  // page shows loading, never the defaults as if they were the conversation.
   const [agentId, setAgentId] = useState(settings.getAgentId())
   const [conversationId, setConversationId] = useState('')
+  const [scopeKnown, setScopeKnown] = useState(!openInbox.embedded)
   const [spotlight, setSpotlight] = useState<{ tools: string[]; nonce: number } | null>(null)
   const agentRef = useRef(agentId)
   const conversationRef = useRef(conversationId)
@@ -125,21 +145,21 @@ function PickerApp() {
   const loadRef = useRef(vm.capabilities.load)
   loadRef.current = vm.capabilities.load
   useEffect(() => {
-    const onSurfaceCommand = (event: MessageEvent) => {
-      const command = parseCapabilitiesOpen(event.data)
-      if (!command) return
+    let active = true
+    // Apply one command's scope; the returned flag says the scope changed.
+    const applyScope = (command: CapabilitiesOpenCommand): boolean => {
       const payload = command.payload
-      let reload = false
+      let changed = false
       if (payload.agent_id && payload.agent_id !== agentRef.current) {
         agentRef.current = payload.agent_id
         setAgentId(payload.agent_id)
-        reload = true
+        changed = true
       }
       const nextConversation = payload.conversation_id || ''
       if (nextConversation !== conversationRef.current) {
         conversationRef.current = nextConversation
         setConversationId(nextConversation)
-        reload = true
+        changed = true
       }
       if (payload.spotlight_tools?.length) {
         setSpotlight({ tools: payload.spotlight_tools, nonce: Date.now() })
@@ -150,20 +170,38 @@ function PickerApp() {
           document.querySelector(anchor)?.scrollIntoView({ block: 'start', behavior: 'smooth' })
         }, 120)
       }
-      if (reload) window.setTimeout(() => void loadRef.current({ force: true }), 0)
       ackCapabilitiesOpen(command, 'applied')
+      return changed
     }
-    window.addEventListener('message', onSurfaceCommand)
-    return () => window.removeEventListener('message', onSurfaceCommand)
+    let first: CapabilitiesOpenCommand | null = null
+    const unsubscribe = openInbox.subscribe((command) => {
+      if (!active || command === first) return
+      // A later open (a second Open Capabilities, another conversation):
+      // reload under the new scope; loading shows until it answers.
+      if (applyScope(command)) window.setTimeout(() => void loadRef.current({ force: true }), 0)
+    })
+    void openInbox.first(SCOPE_WAIT_MS).then((command) => {
+      if (!active) return
+      first = command
+      if (command) applyScope(command)
+      setScopeKnown(true)
+    })
+    return () => {
+      active = false
+      unsubscribe()
+    }
   }, [])
 
   return (
     <CapabilityPickerPage
       vm={vm}
       title="Capabilities"
-      subtitle={conversationId
-        ? `Choose what the ${agentId} agent may use in this conversation.`
-        : `Choose the defaults new conversations with the ${agentId} agent start from.`}
+      scopePending={!scopeKnown}
+      subtitle={!scopeKnown
+        ? undefined
+        : conversationId
+          ? `Choose what the ${agentId} agent may use in this conversation.`
+          : `Choose the defaults new conversations with the ${agentId} agent start from.`}
     />
   )
 }

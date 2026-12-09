@@ -1017,5 +1017,36 @@ export function preferredMenuPresentation(
   const namespaceTokens = new Set(
     (inventory?.named_services ?? []).flatMap((entry) => [entry.namespace, entry.alias]).filter(Boolean),
   )
-  return targets.some((target) => namespaceTokens.has(target)) ? 'modal' : 'popover'
+  // `<namespace>/<operation>` names one operation of a service: still a
+  // service card, so the readable form.
+  return targets.some((target) => namespaceTokens.has(target.split('/')[0])) ? 'modal' : 'popover'
+}
+
+/** Service spotlight targets, as a refusal's fix names them: a bare
+ *  `<namespace>` highlights the service card; `<namespace>/<entry key>`
+ *  (for example `mem/object.upsert` or `task/object.action.close`) opens that
+ *  service and highlights the operation's own row. A service with an
+ *  operation target highlights the operation, not the card. */
+export function serviceSpotlightTargets(
+  spotlightTargets: string[] | undefined,
+): { services: Set<string>; entries: Map<string, Set<string>> } {
+  const services = new Set<string>()
+  const entries = new Map<string, Set<string>>()
+  for (const raw of spotlightTargets ?? []) {
+    const target = String(raw || '').trim()
+    if (!target) continue
+    const slash = target.indexOf('/')
+    if (slash < 0) {
+      services.add(target)
+      continue
+    }
+    const namespace = target.slice(0, slash).trim()
+    const key = target.slice(slash + 1).trim()
+    if (!namespace || !key) continue
+    const keys = entries.get(namespace) ?? new Set<string>()
+    keys.add(key)
+    entries.set(namespace, keys)
+  }
+  entries.forEach((_keys, namespace) => services.delete(namespace))
+  return { services, entries }
 }

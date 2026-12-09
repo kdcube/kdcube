@@ -47,6 +47,7 @@ import {
   namespaceState,
   namespaceTogglePatch,
   preferredMenuPresentation,
+  serviceSpotlightTargets,
   mcpServerState,
   mcpServerTogglePatch,
   mcpToolTogglePatch,
@@ -799,6 +800,7 @@ function RealmEntryRow({
   consent,
   onConsent,
   parentAuthorityState,
+  spotlight = false,
 }: {
   namespace: string
   entryKeys: string[]
@@ -819,6 +821,7 @@ function RealmEntryRow({
   consent?: AgentCapabilityConsent
   onConsent?: (open: ConnectionsConsentOpen) => void
   parentAuthorityState?: AgentCapabilityAuthorityValue
+  spotlight?: boolean
 }) {
   const claims = (entry.claims ?? []).filter(Boolean)
   let aside: ReactNode = null
@@ -851,6 +854,7 @@ function RealmEntryRow({
       onToggle={() => toggle(namespaceEntryTogglePatch(namespace, entryKeys, disabled, entryKey))}
       aside={aside}
       authorityState={nestedAuthorityState(parentAuthorityState, entry.authority_state)}
+      spotlight={spotlight}
     />
   )
 }
@@ -989,6 +993,7 @@ function RealmGroupRow({
   consent,
   onConsent,
   parentAuthorityState,
+  spotlightKeys,
 }: {
   namespace: string
   entryKeys: string[]
@@ -1001,8 +1006,14 @@ function RealmGroupRow({
   consent?: AgentCapabilityConsent
   onConsent?: (open: ConnectionsConsentOpen) => void
   parentAuthorityState?: AgentCapabilityAuthorityValue
+  /** Entry keys to highlight: the group opens to show them. */
+  spotlightKeys?: Set<string>
 }) {
-  const [open, setOpen] = useState(false)
+  const spotlit = group.keys.some((key) => spotlightKeys?.has(key))
+  const [open, setOpen] = useState(spotlit)
+  useEffect(() => {
+    if (spotlit) setOpen(true)
+  }, [spotlit])
   const authorityState = parentAuthorityState === 'not_allowed'
     || group.entries.every(({ item }) => item.authority_state === 'not_allowed')
     ? 'not_allowed'
@@ -1039,6 +1050,7 @@ function RealmGroupRow({
               consent={consent}
               onConsent={onConsent}
               parentAuthorityState={parentAuthorityState}
+              spotlight={Boolean(spotlightKeys?.has(key))}
             />
           ))
         : null}
@@ -1085,12 +1097,36 @@ function ExcludedSummary({ namespace, excluded }: { namespace: string; excluded:
 
 function ServicesSection({ inventory, disabled, baseDisabled, editable, selectionScope, toggle, namespaceStyles, spotlight, onConsent }: CapabilityRowsProps) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
+  const containerRef = useRef<HTMLDivElement | null>(null)
+  // A bare namespace highlights the service card (the consent banner's "turn
+  // off the tools"); `<namespace>/<entry key>` (a refusal's Open Capabilities)
+  // opens the service and highlights that operation's row.
+  const spotlightKey = (spotlight ?? []).join('|')
+  const targets = useMemo(
+    () => serviceSpotlightTargets(spotlight),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [spotlightKey],
+  )
+  const entrySpotlight = (entry: { namespace: string; alias?: string }) =>
+    targets.entries.get(entry.namespace) ?? (entry.alias ? targets.entries.get(entry.alias) : undefined)
+  useEffect(() => {
+    if (!targets.entries.size) return
+    setExpanded((current) => {
+      const next = { ...current }
+      for (const entry of inventory.named_services) {
+        if (entrySpotlight(entry)) next[entry.namespace] = true
+      }
+      return next
+    })
+    const timer = window.setTimeout(() => {
+      containerRef.current?.querySelector('.k-menu-row-spotlight')?.scrollIntoView({ block: 'nearest' })
+    }, 60)
+    return () => window.clearTimeout(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [targets, inventory.named_services])
   if (!inventory.named_services.length) return null
-  // The consent banner's "turn off the tools" for a named-service tool names
-  // the NAMESPACE — the entry the user sees here.
-  const spotlit = new Set((spotlight ?? []).map((item) => String(item || '').trim()).filter(Boolean))
   return (
-    <div>
+    <div ref={containerRef}>
       <SectionTitle>Services</SectionTitle>
       {inventory.named_services.map((entry) => {
         const realm = entry.realm
@@ -1114,7 +1150,7 @@ function ServicesSection({ inventory, disabled, baseDisabled, editable, selectio
               expandable
               expanded={isOpen}
               onExpand={() => setExpanded((current) => ({ ...current, [entry.namespace]: !isOpen }))}
-              spotlight={spotlit.has(entry.namespace) || spotlit.has(entry.alias)}
+              spotlight={targets.services.has(entry.namespace) || Boolean(entry.alias && targets.services.has(entry.alias))}
               aside={(
                 <ConsentAside
                   consent={entry.consent}
@@ -1156,6 +1192,7 @@ function ServicesSection({ inventory, disabled, baseDisabled, editable, selectio
                     consent={entry.consent}
                     onConsent={onConsent}
                     parentAuthorityState={entry.authority_state}
+                    spotlightKeys={entrySpotlight(entry)}
                   />
                 ))
               : null}
@@ -1688,19 +1725,23 @@ export function CapabilityPickerPage({
   extraSections = [],
   title = 'Capabilities',
   subtitle,
+  scopePending = false,
 }: {
   vm: ChatViewModel
   namespaceStyles?: NamespaceStyleMap
   extraSections?: ComposerMenuSectionDescriptor[]
   title?: string
   subtitle?: string
+  /** The page does not know yet whose selection it shows (a conversation's
+   *  or the Agent Card defaults): it shows loading and loads nothing. */
+  scopePending?: boolean
 }) {
   const body = useCapabilityPickerBody({
     vm,
     namespaceStyles,
     extraSections,
     close: () => {},
-    active: true,
+    active: !scopePending,
     presentation: 'page',
   })
   return (
@@ -1710,7 +1751,7 @@ export function CapabilityPickerPage({
         {subtitle ? <div className="k-menu-page-sub">{subtitle}</div> : null}
       </div>
       <div className="k-menu-expanded" role="menu" aria-label="Tools and skills">
-        {body}
+        {scopePending ? <div className="k-menu-status" data-scope-pending="true">Loading…</div> : body}
       </div>
     </div>
   )

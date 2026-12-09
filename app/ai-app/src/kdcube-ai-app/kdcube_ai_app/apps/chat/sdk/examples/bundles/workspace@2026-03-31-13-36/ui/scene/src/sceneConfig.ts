@@ -226,6 +226,13 @@ export function defaultComponentSpecs(): SceneComponentSpec[] {
       size: { w: 720, h: 640 },
       full: { w: 1040, h: 760 },
       targetSurfaces: ['sdk.agent.capabilities'],
+      // The picker says when its open-command listener is installed, so the
+      // scene holds a chat's open (with its conversation) until then.
+      ready: {
+        type: 'message',
+        messageType: 'kdcube.surface.ready',
+        fallbackDelayMs: 6000,
+      },
       placement: 'floating',
       // No rail chip: this Agent Card defaults window is summoned through
       // `capabilities.open` by an agent-scoped affordance carrying agent_id.

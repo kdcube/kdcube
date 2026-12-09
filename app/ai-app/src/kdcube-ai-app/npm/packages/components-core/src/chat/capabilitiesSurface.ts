@@ -20,6 +20,9 @@ export const CONNECTION_HUB_CONNECTIONS_SURFACE = 'connection_hub.connections'
 export const CONNECTION_HUB_SETTINGS_SURFACE = 'connection_hub.settings'
 export const SURFACE_COMMAND_MESSAGE_TYPE = 'kdcube.surface.command'
 export const SURFACE_COMMAND_ACK_MESSAGE_TYPE = 'kdcube.surface.command.ack'
+/** A widget tells its scene host that its command listener is installed; the
+ *  host then delivers the command it queued for the window. */
+export const SURFACE_READY_MESSAGE_TYPE = 'kdcube.surface.ready'
 const CAPABILITIES_ACK_TIMEOUT_MS = 600
 
 /** Runtime payload of one `capabilities.open` (the command's `ui_event`). */
@@ -206,5 +209,76 @@ export function ackCapabilitiesOpen(
     win.parent.postMessage(ack, '*')
   } catch {
     /* host diagnostics are best-effort only */
+  }
+}
+
+/** Tell the scene host that this widget's `capabilities.open` listener is
+ *  installed. A scene that declares message readiness for the window holds
+ *  the open command until this arrives (an iframe's load does not prove the
+ *  listener exists). Standalone: a no-op. Never throws. */
+export function announceCapabilitiesReady(win: WindowLike | null = defaultWindow()): void {
+  try {
+    if (!win || !win.parent || win.parent === win || !win.parent.postMessage) return
+    win.parent.postMessage({ type: SURFACE_READY_MESSAGE_TYPE, target_surfaces: [CAPABILITIES_SURFACE] }, '*')
+  } catch {
+    /* a standalone page has no scene queue to release */
+  }
+}
+
+export interface CapabilitiesOpenInbox {
+  /** Whether this page runs inside a host that may send an open command. */
+  readonly embedded: boolean
+  /** The latest command received so far, if any. */
+  latest(): CapabilitiesOpenCommand | null
+  /** Receive every later command; returns the unsubscribe. */
+  subscribe(listener: (command: CapabilitiesOpenCommand) => void): () => void
+  /** Wait for the first command: the latest one if it already arrived, else
+   *  the next one, else null after `timeoutMs` (a direct open from the dock
+   *  carries none). */
+  first(timeoutMs: number): Promise<CapabilitiesOpenCommand | null>
+}
+
+/** Start listening for `capabilities.open` at once, before the widget's
+ *  config handshake and first render, and keep the latest command. The scene
+ *  delivers the open command when the window's frame has loaded (or when the
+ *  widget announces readiness); a listener installed only after the handshake
+ *  missed it, and the window then showed the Agent Card defaults instead of
+ *  the conversation that asked. */
+export function createCapabilitiesOpenInbox(win: WindowLike | null = defaultWindow()): CapabilitiesOpenInbox {
+  let latest: CapabilitiesOpenCommand | null = null
+  const listeners = new Set<(command: CapabilitiesOpenCommand) => void>()
+  const embedded = Boolean(win && win.parent && win.parent !== win)
+  if (win) {
+    win.addEventListener('message', (event: MessageEvent) => {
+      const command = parseCapabilitiesOpen(event.data)
+      if (!command) return
+      latest = command
+      listeners.forEach((listener) => listener(command))
+    })
+  }
+  return {
+    embedded,
+    latest: () => latest,
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    first(timeoutMs: number) {
+      if (latest) return Promise.resolve(latest)
+      if (!win || !embedded) return Promise.resolve(null)
+      return new Promise((resolve) => {
+        let done = false
+        const finish = (command: CapabilitiesOpenCommand | null) => {
+          if (done) return
+          done = true
+          listeners.delete(onCommand)
+          win.clearTimeout(timer)
+          resolve(command)
+        }
+        const onCommand = (command: CapabilitiesOpenCommand) => finish(command)
+        listeners.add(onCommand)
+        const timer = win.setTimeout(() => finish(latest), Math.max(0, timeoutMs))
+      })
+    },
   }
 }

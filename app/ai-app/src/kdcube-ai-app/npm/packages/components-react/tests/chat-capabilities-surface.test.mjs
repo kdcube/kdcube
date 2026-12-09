@@ -412,3 +412,98 @@ test('scene hosts never clamp the hub frame to a reported content height', () =>
   const frameBlock = sceneCss.slice(sceneCss.indexOf('.kdc-frame {'), sceneCss.indexOf('}', sceneCss.indexOf('.kdc-frame {')))
   assert.match(frameBlock, /height: 100% !important/)
 })
+
+// A chat's Open Capabilities opened the Agent Card defaults instead of the
+// conversation: the scene posted the open command once the frame loaded, but
+// the picker installed its listener only after its config handshake, so the
+// command was lost. The inbox listens from module load and keeps the command.
+
+test('the open inbox keeps a command that arrived before anyone asked for it', async () => {
+  const { createCapabilitiesOpenInbox } = await import('../../components-core/dist/chat/index.js')
+  const win = fakeWindow()
+  const inbox = createCapabilitiesOpenInbox(win)
+  // The scene delivers the command right after the frame loads, before the
+  // widget has rendered anything.
+  win.receive({
+    type: 'kdcube.surface.command',
+    target_surface: CAPABILITIES_SURFACE,
+    action: 'open',
+    command_id: 'caps_1',
+    ui_event: { agent_id: 'main', conversation_id: 'conv-late', spotlight_tools: ['mem', 'mem/object.upsert'] },
+  })
+  const first = await inbox.first(5000)
+  assert.equal(first?.payload.conversation_id, 'conv-late')
+  assert.deepEqual(first?.payload.spotlight_tools, ['mem', 'mem/object.upsert'])
+  assert.equal(inbox.latest()?.commandId, 'caps_1')
+})
+
+test('the open inbox waits for a late command, and reports none for a direct open', async () => {
+  const { createCapabilitiesOpenInbox } = await import('../../components-core/dist/chat/index.js')
+  const win = fakeWindow()
+  const inbox = createCapabilitiesOpenInbox(win)
+  const pending = inbox.first(5000)
+  setTimeout(() => win.receive({
+    type: 'kdcube.surface.command',
+    target_surface: CAPABILITIES_SURFACE,
+    action: 'open',
+    command_id: 'caps_2',
+    ui_event: { conversation_id: 'conv-2' },
+  }), 10)
+  assert.equal((await pending)?.payload.conversation_id, 'conv-2')
+
+  const direct = createCapabilitiesOpenInbox(fakeWindow())
+  assert.equal(await direct.first(20), null)
+  // Standalone (not in a scene): no command can come, so no wait.
+  const standalone = createCapabilitiesOpenInbox(fakeWindow({ embedded: false }))
+  assert.equal(standalone.embedded, false)
+  assert.equal(await standalone.first(60_000), null)
+})
+
+test('a later open reaches subscribers, and other messages are ignored', async () => {
+  const { createCapabilitiesOpenInbox } = await import('../../components-core/dist/chat/index.js')
+  const win = fakeWindow()
+  const inbox = createCapabilitiesOpenInbox(win)
+  const seen = []
+  const unsubscribe = inbox.subscribe((command) => seen.push(command.payload.conversation_id || ''))
+  win.receive({ type: 'kdcube.surface.command', target_surface: 'connection_hub.settings', action: 'open' })
+  win.receive({ type: 'CONFIG_RESPONSE' })
+  win.receive({
+    type: 'kdcube.surface.command', target_surface: CAPABILITIES_SURFACE, action: 'open',
+    ui_event: { conversation_id: 'conv-b' },
+  })
+  unsubscribe()
+  win.receive({
+    type: 'kdcube.surface.command', target_surface: CAPABILITIES_SURFACE, action: 'open',
+    ui_event: { conversation_id: 'conv-c' },
+  })
+  assert.deepEqual(seen, ['conv-b'])
+  assert.equal(inbox.latest()?.payload.conversation_id, 'conv-c')
+})
+
+test('the picker announces readiness so the scene releases the queued open', async () => {
+  const { announceCapabilitiesReady } = await import('../../components-core/dist/chat/index.js')
+  const win = fakeWindow()
+  announceCapabilitiesReady(win)
+  assert.deepEqual(win.posted, [{ type: 'kdcube.surface.ready', target_surfaces: [CAPABILITIES_SURFACE] }])
+  const standalone = fakeWindow({ embedded: false })
+  announceCapabilitiesReady(standalone)
+  assert.equal(standalone.posted.length, 0)
+})
+
+test('the served picker listens from module load and shows loading until its scope is known', () => {
+  const app = readFileSync(new URL(
+    '../../../../kdcube_ai_app/apps/chat/sdk/solutions/chat/ui/widget-capabilities/src/App.tsx',
+    import.meta.url,
+  ), 'utf8')
+  const moduleScope = app.slice(0, app.indexOf('function PickerApp'))
+  assert.match(moduleScope, /const openInbox = createCapabilitiesOpenInbox\(\)/)
+  assert.match(moduleScope, /announceCapabilitiesReady\(\)/)
+  assert.match(app, /scopePending=\{!scopeKnown\}/)
+  assert.doesNotMatch(app, /window\.addEventListener\('message'/)
+  const scene = readFileSync(new URL(
+    '../../../../kdcube_ai_app/apps/chat/sdk/examples/bundles/workspace@2026-03-31-13-36/ui/scene/src/sceneConfig.ts',
+    import.meta.url,
+  ), 'utf8')
+  const spec = scene.slice(scene.indexOf("alias: 'capabilities'"), scene.indexOf("alias: 'capabilities'") + 1200)
+  assert.match(spec, /ready: \{\s*type: 'message',\s*messageType: 'kdcube\.surface\.ready'/)
+})
