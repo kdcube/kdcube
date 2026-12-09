@@ -661,27 +661,82 @@ async def delete_user_prop(
 
 
 
+# The platform keys the startup status names, with the environment variable and
+# settings attribute each may also come from. KDCube is configured by descriptors,
+# so in a deployment these are normally empty and the selected provider holds the key.
+_STATUS_SECRETS: tuple[tuple[str, str, str], ...] = (
+    ("platform.services.openai.api_key", "OPENAI_API_KEY", "OPENAI_API_KEY"),
+    ("platform.services.anthropic.api_key", "ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY"),
+    ("platform.services.google.api_key", "GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    ("platform.services.brave.api_key", "BRAVE_API_KEY", "BRAVE_API_KEY"),
+    ("platform.services.git.http_token", "GIT_HTTP_TOKEN", "GIT_HTTP_TOKEN"),
+    ("platform.services.git.http_user", "GIT_HTTP_USER", "GIT_HTTP_USER"),
+    ("platform.services.openrouter.api_key", "OPENROUTER_API_KEY", "OPENROUTER_API_KEY"),
+)
+_STATUS_PROVIDER_TIMEOUT_SECONDS = 5.0
+
+
 def log_secret_statuses(force: bool = False) -> None:
+    """Log which platform keys the environment or settings supply.
+
+    This synchronous check cannot read the selected secrets provider, so a key it
+    does not find is reported as left to the provider, never as "not set". The
+    services call :func:`log_secret_statuses_async` at startup, which reads the
+    provider too.
+    """
     if force:
         _SECRET_LOGGED.clear()
     settings = get_settings()
-    env_openai = os.getenv("OPENAI_API_KEY")
-    env_anthropic = os.getenv("ANTHROPIC_API_KEY")
-    env_gemini = os.getenv("GEMINI_API_KEY")
-    env_brave = os.getenv("BRAVE_API_KEY")
-    env_git_token = os.getenv("GIT_HTTP_TOKEN")
-    env_git_user = os.getenv("GIT_HTTP_USER")
-    env_openrouter = os.getenv("OPENROUTER_API_KEY")
-    git_user_source = "env" if env_git_user else "settings"
-    if not env_git_user and settings.GIT_HTTP_USER == "x-access-token" and settings.GIT_HTTP_TOKEN:
-        git_user_source = "default"
-    _log_secret_status("platform.services.openai.api_key", settings.OPENAI_API_KEY, "env" if env_openai else "settings")
-    _log_secret_status("platform.services.anthropic.api_key", settings.ANTHROPIC_API_KEY, "env" if env_anthropic else "settings")
-    _log_secret_status("platform.services.google.api_key", settings.GOOGLE_API_KEY, "env" if env_gemini else "settings")
-    _log_secret_status("platform.services.brave.api_key", settings.BRAVE_API_KEY, "env" if env_brave else "settings")
-    _log_secret_status("platform.services.git.http_token", settings.GIT_HTTP_TOKEN, "env" if env_git_token else "settings")
-    _log_secret_status("platform.services.git.http_user", settings.GIT_HTTP_USER, git_user_source)
-    _log_secret_status("platform.services.openrouter.api_key", settings.OPENROUTER_API_KEY, "env" if env_openrouter else "settings")
+    for key, env_name, attr in _STATUS_SECRETS:
+        if key in _SECRET_LOGGED:
+            continue
+        if os.getenv(env_name):
+            _log_secret_status(key, "present", "env")
+        elif getattr(settings, attr, None):
+            _log_secret_status(key, "present", "settings")
+        else:
+            _SECRET_LOG.info("Secret %s: not in the environment or settings; the secrets provider is read on use", key)
+
+
+async def log_secret_statuses_async(force: bool = False) -> dict[str, str]:
+    """Log each platform key's presence from the environment, settings, then the selected provider.
+
+    Only presence is read and logged, never a value. A provider that fails or does
+    not answer in time is reported as unreadable, not as a missing key. Returns
+    ``{key: source}`` where source is ``env``, ``settings``, ``provider``, ``absent``
+    or ``unreadable``.
+    """
+    import asyncio
+
+    if force:
+        _SECRET_LOGGED.clear()
+    settings = get_settings()
+    manager = None
+    statuses: dict[str, str] = {}
+    for key, env_name, attr in _STATUS_SECRETS:
+        if os.getenv(env_name):
+            statuses[key] = "env"
+        elif getattr(settings, attr, None):
+            statuses[key] = "settings"
+        else:
+            try:
+                if manager is None:
+                    manager = get_secrets_manager(settings)
+                value = await asyncio.wait_for(manager.get_secret(_provider_secret_key(key)),
+                                               timeout=_STATUS_PROVIDER_TIMEOUT_SECONDS)
+                statuses[key] = "provider" if value else "absent"
+            except Exception as exc:  # noqa: BLE001 - a status line must never stop startup
+                statuses[key] = "unreadable"
+                if key not in _SECRET_LOGGED:
+                    _SECRET_LOGGED.add(key)
+                    _SECRET_LOG.warning("Secret %s could not be read from the secrets provider (%s)",
+                                        key, type(exc).__name__)
+                continue
+        if statuses[key] in ("env", "settings", "provider"):
+            _log_secret_status(key, "present", statuses[key])
+        else:
+            _log_secret_status(key, None, None)
+    return statuses
 
 class CorsConfig(BaseModel):
     allow_origins: list[str] = Field(default_factory=lambda: ["*"])
