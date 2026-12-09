@@ -103,15 +103,15 @@ async def test_on_a_real_redis_two_live_registrations_come_back_newest_lease_fir
     tag = f"exact-routes-{uuid.uuid4().hex}"
     tags.append(tag)
     registry = DataBusLiveSessionRegistry(redis)
-    scope = dict(SCOPE, principal=f"card:{tag}")
+    # the authority double vouches only for SCOPE's principal: keep it, and keep the keys apart by the fixture's tag in
+    # the socket ids (the fixture's cleanup removes every key carrying it) and in the bundle id, which every key names
+    scope = dict(SCOPE, bundle_id=f"{tag}@1-0")
+    route_scope = {name: scope[name] for name in ROUTE_SCOPE}
     made = []
     for socket_id in (f"{tag}-a", f"{tag}-b"):
         made.append(await registry.register(**scope, session_id=f"runtime-{socket_id}", socket_id=socket_id,
                                             expires_at=now + 1200, authorization_scope=AUTH))
         authority.clock[0] += 10
-    try:
-        routes = await registry.exact_routes(**{name: scope[name] for name in ROUTE_SCOPE})
-        assert [route.registration_id for route in routes] == [made[1].registration_id, made[0].registration_id]
-        assert await registry.exact_routes(**dict(ROUTE_SCOPE, principal=f"card:{tag}-other")) == ()
-    finally:
-        await redis.delete(registry._index_key(**{name: scope[name] for name in ROUTE_SCOPE}))
+    routes = await registry.exact_routes(**route_scope)
+    assert [route.registration_id for route in routes] == [made[1].registration_id, made[0].registration_id]
+    assert await registry.exact_routes(**dict(route_scope, principal="card:access-other")) == ()
