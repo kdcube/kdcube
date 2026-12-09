@@ -89,7 +89,7 @@ from kdcube_ai_app.apps.chat.ingress.resolvers import (
     get_external_request_processor,
     service_health_checker,
 )
-from kdcube_ai_app.apps.chat.sdk.config import get_settings, log_secret_statuses
+from kdcube_ai_app.apps.chat.sdk.config import get_settings, log_secret_statuses_async
 from kdcube_ai_app.apps.chat.sdk.infra.economics.policy import EconomicsLimitException
 from kdcube_ai_app.apps.chat.sdk.runtime.local_sidecars import shutdown_all_local_sidecars
 from kdcube_ai_app.apps.chat.proc.app_lifecycle import ProcApplicationLifecycle
@@ -113,7 +113,6 @@ os.environ.setdefault("INSTANCE_ID", f"proc-{uuid.uuid4().hex[:8]}")
 import kdcube_ai_app.apps.utils.logging_config as logging_config
 logging_config.configure_logging()
 get_settings.cache_clear()
-log_secret_statuses(force=True)
 logger = logging.getLogger("ChatProc.WebApp")
 
 
@@ -266,6 +265,9 @@ async def lifespan(app: FastAPI):
     )
     app.state.shutting_down = False
     app.state.draining = False
+
+    # Platform key presence, read through the selected secrets provider (never a value).
+    await log_secret_statuses_async(force=True)
 
     try:
         # Gateway adapter (used by integrations auth)
