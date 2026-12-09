@@ -33,7 +33,7 @@ from kdcube_ai_app.apps.chat.sdk.runtime.tests.data_bus.test_live_sessions_many_
     redis_db,
 )
 
-PRESENCE_EVENT = "data_bus.presence.changed"
+PRESENCE_EVENT = "data_bus.presence.heard"
 _counter = itertools.count()
 
 
@@ -103,7 +103,7 @@ def decode(value: Any) -> Any:
 
 
 def presence_events(published: Iterable[tuple[str, Any]], channel: str) -> list[dict]:
-    """The ``data_bus.presence.changed`` bodies published on ``channel``.
+    """The ``data_bus.presence.heard`` batch bodies published on ``channel``, in order.
 
     The envelope shape is the implementer's: the event name may be its
     ``subject``, ``event`` or ``type``, and the body its ``payload``, ``data``

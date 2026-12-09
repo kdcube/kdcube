@@ -1,4 +1,4 @@
-"""Two-lanes stack runs (P1, P3b, P6, P10, P12, P13): what needs a running KDCube with two ingress replicas.
+"""Two-lanes stack runs (P1, P3b, P6, P10, P12, P13, P14): what needs a running KDCube with two ingress replicas.
 
 Skipped unless the test runner sets ``KDCUBE_E2E_STACK_URL`` (only this file
 reads it; product code never does). The stack is a disposable deployment on a
@@ -8,13 +8,13 @@ test host, never a shared development runtime, with the descriptor values
 ``data_bus_transient.enabled: true`` (ingress and proc),
 ``socketio.ping_interval_seconds: 10`` and ``ping_timeout_seconds: 10``, at
 least two ingress replicas behind the load balancer, and the test app with a
-room-opening operation and ``data_bus.presence_events: true``. Each run also
+room-opening operation and ``data_bus.presence_heard: true``. Each run also
 records Redis and ingress CPU, for the load decision on separate Data Bus
 instances.
 
 The unit-level halves of these checks run without a stack in
 ``test_data_bus_rooms.py``, ``test_data_bus_rooms_redis.py``,
-``test_socketio_ping_settings.py`` and ``test_data_bus_presence_events.py``.
+``test_socketio_ping_settings.py`` and ``test_data_bus_presence_heard.py``.
 Each placeholder fails if the stack is present but the run is not automated
 yet, so a stack run never passes by doing nothing.
 """
@@ -82,12 +82,21 @@ def test_p12_stack_the_room_survives_an_ingress_restart():
         "4. Messages flow both ways within 10 s of the re-grant.")
 
 
-def test_p13_stack_presence_changes_arrive_within_1_s():
-    """P13 on the stack: a relay connecting and disconnecting is announced once each, within 1 s."""
+def test_p13_stack_healthy_relays_are_heard_every_batch():
+    """P13 on the stack: each replica names its healthy relays every 5 s, and a cut relay leaves within 12 s."""
     _not_automated(
         "1. Subscribe to kdcube:data-bus:{t}:{p}:{bundle}:live.\n"
-        "2. Connect a Card socket: exactly one data_bus.presence.changed {principal, state: registered, at}\n"
-        "   within 1 s.\n"
-        "3. Disconnect it cleanly, then again by a refused renewal: exactly one state: unregistered each,\n"
-        "   within 1 s.\n"
-        "4. No stream entry or key holds the event; with the property absent, nothing is published.")
+        "2. Connect Card sockets to both ingress replicas: each replica publishes one data_bus.presence.heard\n"
+        "   {principals, at} every 5 s naming exactly the relays it holds.\n"
+        "3. Cut one relay's network without closing TCP: it leaves the batches within 12 s of its last pong,\n"
+        "   and its lease is no longer renewed (pong_stale).\n"
+        "4. No stream entry or key holds a batch; with the property absent, nothing is published.")
+
+
+def test_p14_stack_a_replica_killed_hard_falls_silent():
+    """P14 on the stack: kill an ingress replica hard; its relays stop being heard at once, and a relay that
+    reconnects elsewhere is heard within 5 s of reconnecting."""
+    _not_automated(
+        "1. Relays connected to both replicas; batches flowing from both.\n"
+        "2. SIGKILL one ingress replica (no shutdown): no further batch names its relays.\n"
+        "3. A relay reconnects to the surviving replica: it is in that replica's next batch, within 5 s.")
