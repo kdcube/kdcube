@@ -106,3 +106,22 @@ def test_the_export_keeps_a_yaml_record_and_takes_the_folder_value() -> None:
 def test_the_export_refuses_a_key_beneath_a_record() -> None:
     with pytest.raises(runtime_secrets_export.RuntimeSecretsExportError):
         runtime_secrets_export.nest_values({"token": _record("v"), "token.inner": "x"}, where="application app")
+
+
+def test_the_installer_refusals_name_the_key_and_what_is_wrong() -> None:
+    with pytest.raises(secret_records.SecretRecordError, match=r"secret_key_beneath_record: token\.inner"):
+        installer._set_nested({"token": _record("v")}, ["token", "inner"], "x")
+    with pytest.raises(secret_records.SecretRecordError, match=r"secret_record_value_not_text: token"):
+        installer._set_nested({"token": _record("v")}, ["token"], {"a": "b"})
+    with pytest.raises(secret_records.SecretRecordError, match=r"secret_record_invalid: token"):
+        installer._set_nested({"token": {"_secret": "v1", "value": "v", "typo": "x"}}, ["token"], "new")
+
+
+def test_one_malformed_record_does_not_hide_the_rest_of_the_document() -> None:
+    out: dict[str, str] = {}
+    invalid: list[str] = []
+    document = {"a": _record("ok"), "b": {"_secret": "v1", "value": "x", "descripton": "typo"}, "c": "plain"}
+    secret_records.flatten("", document, out, invalid=invalid)
+    assert out == {"a": "ok", "c": "plain"} and invalid == ["b"]
+    with pytest.raises(secret_records.SecretRecordError, match=r"secret_record_invalid: b"):
+        secret_records.flatten("", document, {})

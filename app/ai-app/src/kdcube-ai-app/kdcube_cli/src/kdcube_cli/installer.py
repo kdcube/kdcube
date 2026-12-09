@@ -597,19 +597,24 @@ def _set_nested(dct: Dict[str, object], keys: List[str], value: object) -> None:
     for key in keys[:-1]:
         nxt = cur.get(key)
         if secret_records.is_record(nxt):
-            raise secret_records.SecretRecordError(secret_records.BENEATH_RECORD)
+            raise secret_records.SecretRecordError(f"{secret_records.BENEATH_RECORD}: {'.'.join(keys)}")
         if not isinstance(nxt, dict):
             nxt = {}
             cur[key] = nxt
         cur = nxt
     current = cur.get(keys[-1])
+    path = ".".join(keys)
     if secret_records.is_record(current) and isinstance(value, (str, int, float)) and not isinstance(value, bool):
-        secret_records.record_value(current)  # a malformed record is refused, never overwritten blind
+        try:
+            secret_records.record_value(current)  # a malformed record is refused, never overwritten blind
+        except secret_records.SecretRecordError:
+            raise secret_records.SecretRecordError(f"{secret_records.RECORD_INVALID}: {path}") from None
         current["value"] = str(value)  # type: ignore[index]
         current["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())  # type: ignore[index]
         return
     if secret_records.is_record(current):
-        raise secret_records.SecretRecordError(secret_records.RECORD_INVALID)
+        # A record holds one text value: a mapping, list or boolean cannot replace it.
+        raise secret_records.SecretRecordError(f"secret_record_value_not_text: {path}")
     cur[keys[-1]] = value
 
 
@@ -619,7 +624,7 @@ def _delete_nested(dct: Dict[str, object], keys: List[str]) -> None:
     parents: List[Tuple[Dict[str, object], str]] = []
     for key in keys:
         if secret_records.is_record(cur):
-            raise secret_records.SecretRecordError(secret_records.BENEATH_RECORD)
+            raise secret_records.SecretRecordError(f"{secret_records.BENEATH_RECORD}: {'.'.join(keys)}")
         if not isinstance(cur, dict) or key not in cur:
             return
         parents.append((cur, key))

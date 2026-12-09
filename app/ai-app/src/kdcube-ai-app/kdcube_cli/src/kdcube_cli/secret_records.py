@@ -147,12 +147,22 @@ def delete(root: dict[str, Any], path: str) -> None:
     _walk(root, 0)
 
 
-def flatten(prefix: str, node: Any, out: dict[str, str]) -> None:
-    """Flatten a nested document into dotted keys; a record is one key with its value (empty values skipped)."""
+def flatten(prefix: str, node: Any, out: dict[str, str], *, invalid: list[str] | None = None) -> None:
+    """Flatten a nested document into dotted keys; a record is one key with its value (empty values skipped).
+
+    A malformed record is never read as text. With ``invalid`` its key is appended there and skipped, so the rest
+    of the document still reads; without it the walk is refused, naming the key (``secret_record_invalid: <key>``).
+    """
     if node is None:
         return
     if is_record(node):
-        value = record_value(node)
+        try:
+            value = record_value(node)
+        except SecretRecordError:
+            if invalid is None:
+                raise SecretRecordError(f"{RECORD_INVALID}: {prefix}") from None
+            invalid.append(prefix)
+            return
         if value != "" and prefix:
             out[prefix] = value
         return
@@ -163,11 +173,11 @@ def flatten(prefix: str, node: Any, out: dict[str, str]) -> None:
             child = str(key).strip()
             if not child:
                 continue
-            flatten(f"{prefix}.{child}" if prefix else child, value, out)
+            flatten(f"{prefix}.{child}" if prefix else child, value, out, invalid=invalid)
         return
     if isinstance(node, list):
         for idx, value in enumerate(node):
-            flatten(f"{prefix}.{idx}" if prefix else str(idx), value, out)
+            flatten(f"{prefix}.{idx}" if prefix else str(idx), value, out, invalid=invalid)
         return
     if isinstance(node, str):
         if node == "":

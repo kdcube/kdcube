@@ -239,7 +239,13 @@ fields are `value`, `description`, `labels`, `content_type`, `created_at` and
   them with `secret_key_beneath_record`, and nothing is written.
 - **A malformed record is refused, never read as text.** A wrong marker
   version, a missing `value` or an unknown field all count as malformed. The
-  error is `secret_record_invalid`, and it names the key, never a value.
+  error is `secret_record_invalid: <key>`, and it names the key, never a value.
+  Only that key is refused. Every other secret in the same file still reads,
+  and the provider logs the key once per read. A migration refuses the whole
+  file instead, because it must not move half of it.
+- **`set` repairs a per-user file it cannot read.** If a per-user secret file
+  holds corrupt JSON or a malformed record, `set` replaces it. A file with
+  unsafe ownership or mode is still refused.
 - **Moves keep a record whole.** Import, export and the namespace and
   host-vault migrations move a record's value as the key's value.
 

@@ -249,8 +249,14 @@ class UserSecretFileStore:
             self._create(chain)
             folder = chain[-1]
             self._check_record(folder / name)  # an unsafe existing record is refused, not replaced
-            # A value-only write keeps the record's metadata (a description set beside the value).
-            existing = None if if_absent else self._read_record(folder / name)
+            # A value-only write keeps the record's metadata (a description set beside the value). A safe file whose
+            # content is unreadable (corrupt JSON, a malformed record) is replaced, as before records: set repairs it.
+            existing = None
+            if not if_absent:
+                try:
+                    existing = self._read_record(folder / name)
+                except (ValueError, UnicodeError):
+                    existing = None
             encoded = json.dumps(secret_records.file_record_for_write(value, existing),
                                  ensure_ascii=True).encode("ascii")
             descriptor, temporary = tempfile.mkstemp(prefix=".write-", dir=folder)

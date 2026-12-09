@@ -7628,7 +7628,7 @@ def main() -> None:
                     # Nothing is saved: the descriptor is written only after every operation applied.
                     raise SystemExit(
                         f"Secret key '{_key}' in bundle '{_bundle_id}' cannot be changed: {exc} "
-                        "(a secret record is one value; set it as a whole, as text)."
+                        "(a secret record is one text value; set it as a whole)."
                     ) from None
                 installer_mod.save_release_descriptor(_bundles_secrets_path, _bs_data)
                 console.print(f"[green]Updated:[/green] {_bundles_secrets_path}")
@@ -9120,6 +9120,10 @@ def main() -> None:
                 pass
     except ManagementCliError as exc:
         raise SystemExit(f"error[{exc.code}]: {exc.message}") from exc
+    except secret_records.SecretRecordError as exc:
+        # A secret record in a staged descriptor that this command cannot use; the message names the key only.
+        raise SystemExit(f"error[{exc}]: fix that secret in the descriptor (a record is one text value) "
+                         "and run the command again.") from None
     except _AmbiguousWorkdirError as exc:
         tbl = Table(show_header=True, header_style="bold", box=None, padding=(0, 2))
         tbl.add_column("Tenant")

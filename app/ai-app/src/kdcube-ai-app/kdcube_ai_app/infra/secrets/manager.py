@@ -706,15 +706,29 @@ def validate_secret_provider_key(
     )
 
 
-def _flatten_mapping(prefix: str, node: Any, out: dict[str, str]) -> None:
-    """Flatten a nested secrets document; a secret record (``_secret: v1``) is one key (see ``records``)."""
-    try:
-        secret_records.flatten(prefix, node, out)
-    except secret_records.SecretRecordError as exc:
-        raise SecretsManagerError(f"Secrets document holds an invalid secret record under {prefix!r}") from exc
+def _flatten_mapping(prefix: str, node: Any, out: dict[str, str], *, invalid: list[str] | None = None) -> None:
+    """Flatten a nested secrets document; a secret record (``_secret: v1``) is one key (see ``records``).
+
+    With ``invalid``, a malformed record's key is collected there and logged by name (never a value or field), and
+    every other key still reads. Without it the document is refused, naming the key: a migration must not move
+    half a document.
+    """
+    if invalid is None:
+        try:
+            secret_records.flatten(prefix, node, out)
+        except secret_records.SecretRecordError as exc:
+            raise SecretsManagerError(f"Secrets document holds an invalid secret record: {exc}") from None
+        return
+    found: list[str] = []
+    secret_records.flatten(prefix, node, out, invalid=found)
+    for key in found:
+        logger.warning("Secret record skipped: code=%s key=%s", secret_records.RECORD_INVALID, key)
+    invalid.extend(found)
 
 
-def _flatten_global_secrets_descriptor(data: Mapping[str, Any]) -> dict[str, str]:
+def _flatten_global_secrets_descriptor(
+    data: Mapping[str, Any], *, invalid: list[str] | None = None
+) -> dict[str, str]:
     root = data.get("secrets") if isinstance(data.get("secrets"), dict) else data
     invalid_roots = sorted(
         str(key)
@@ -727,11 +741,13 @@ def _flatten_global_secrets_descriptor(data: Mapping[str, Any]) -> dict[str, str
             "platform namespace migration"
         )
     flattened: dict[str, str] = {}
-    _flatten_mapping("", root, flattened)
+    _flatten_mapping("", root, flattened, invalid=invalid)
     return flattened
 
 
-def _flatten_bundle_secrets_descriptor(data: Mapping[str, Any]) -> dict[str, str]:
+def _flatten_bundle_secrets_descriptor(
+    data: Mapping[str, Any], *, invalid: list[str] | None = None
+) -> dict[str, str]:
     flattened: dict[str, str] = {}
     root = data.get("bundles") if isinstance(data.get("bundles"), dict) else data
     items = root.get("items") if isinstance(root, dict) else None
@@ -746,7 +762,7 @@ def _flatten_bundle_secrets_descriptor(data: Mapping[str, Any]) -> dict[str, str
         secrets_block = item.get("secrets")
         if secrets_block is None:
             continue
-        _flatten_mapping(f"bundles.{bundle_id}.secrets", secrets_block, flattened)
+        _flatten_mapping(f"bundles.{bundle_id}.secrets", secrets_block, flattened, invalid=invalid)
     return flattened
 
 
@@ -1026,11 +1042,14 @@ class SecretsFileSecretsManager(ISecretsManager):
         )
         self._runtime_secret_namespaces = config.runtime_secret_namespaces
 
-    def _load_current_data(self) -> dict[str, str]:
+    def _load_current_data(self, invalid: list[str] | None = None) -> dict[str, str]:
+        """Every key of both descriptors. A malformed record is skipped (its key goes to ``invalid``), so one bad
+        record never takes down the other secrets."""
+        invalid = [] if invalid is None else invalid
         merged: dict[str, str] = {}
         if self._global_uri:
             global_flat = _flatten_global_secrets_descriptor(
-                _load_yaml_mapping_from_storage(self._global_uri, missing_ok=True)
+                _load_yaml_mapping_from_storage(self._global_uri, missing_ok=True), invalid=invalid
             )
             global_flat = {
                 key: value
@@ -1041,7 +1060,7 @@ class SecretsFileSecretsManager(ISecretsManager):
             merged.update(_secret_inventory_metadata(global_flat))
         if self._bundle_uri:
             bundle_flat = _flatten_bundle_secrets_descriptor(
-                _load_yaml_mapping_from_storage(self._bundle_uri, missing_ok=True)
+                _load_yaml_mapping_from_storage(self._bundle_uri, missing_ok=True), invalid=invalid
             )
             bundle_flat = {
                 key: value
@@ -1101,8 +1120,12 @@ class SecretsFileSecretsManager(ISecretsManager):
             return await asyncio.to_thread(self._read_user_secret, key)
 
         def read_value() -> Optional[str]:
+            invalid: list[str] = []
             with self._lock:
-                return self._load_current_data().get(key)
+                value = self._load_current_data(invalid).get(key)
+            if key in invalid:
+                raise SecretsManagerError(f"{secret_records.RECORD_INVALID}: {key}")
+            return value
 
         return await asyncio.to_thread(read_value)
 

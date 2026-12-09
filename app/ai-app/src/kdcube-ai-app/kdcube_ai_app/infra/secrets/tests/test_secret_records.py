@@ -131,3 +131,51 @@ def test_the_global_secrets_descriptor_reads_a_record_as_its_value(tmp_path, mon
     assert config_scopes._load_global_secret_plain("services.postgres.password.value") is None
     assert config_scopes._load_global_secret_plain("services.redis.password") == "plain-value"
     assert config_scopes._load_global_secret_plain("services.broken") is None
+
+
+def test_one_malformed_record_never_takes_down_the_other_secrets(tmp_path, caplog):
+    """A typo'd field in one hand-written record refuses that key only; every other secret still reads."""
+    import asyncio
+
+    import yaml
+
+    from kdcube_ai_app.infra.secrets.manager import SecretsFileSecretsManager, SecretsManagerConfig, SecretsManagerError
+
+    config = tmp_path / "config"
+    config.mkdir()
+    services = {"openai": {"api_key": "synthetic-plain"},
+                "anthropic": {"api_key": {"_secret": "v1", "value": "synthetic-hidden", "descripton": "typo"}}}
+    (config / "secrets.yaml").write_text(yaml.safe_dump({"platform": {"services": services}}), encoding="utf-8")
+    bundles = {"bundles": {"version": "1", "items": [
+        {"id": "app@1", "secrets": {"bad": {"_secret": "v2", "value": "synthetic-hidden"}, "good": "synthetic-app"}}]}}
+    (config / "bundles.secrets.yaml").write_text(yaml.safe_dump(bundles), encoding="utf-8")
+    manager = SecretsFileSecretsManager(SecretsManagerConfig(
+        provider="secrets-file", component="proc",
+        global_secrets_yaml=(config / "secrets.yaml").as_uri(),
+        bundle_secrets_yaml=(config / "bundles.secrets.yaml").as_uri()))
+
+    # App keys read from the per-secret folder here; bundles.secrets.yaml is still flattened on every read, so its
+    # malformed record must not stop the platform keys either.
+    assert asyncio.run(manager.get_secret("platform.services.openai.api_key")) == "synthetic-plain"
+    with pytest.raises(SecretsManagerError, match="secret_record_invalid: platform.services.anthropic.api_key"):
+        asyncio.run(manager.get_secret("platform.services.anthropic.api_key"))
+    assert "synthetic-hidden" not in caplog.text and "typo" not in caplog.text
+    assert "key=platform.services.anthropic.api_key" in caplog.text
+    assert "key=bundles.app@1.secrets.bad" in caplog.text
+
+
+def test_set_repairs_a_per_user_file_whose_content_is_unreadable(tmp_path):
+    """A safe file holding corrupt JSON or a malformed record is replaced by set, as before records."""
+    import os
+
+    from kdcube_ai_app.infra.secrets.user_secret_files import _SUFFIX, UserSecretFileStore
+
+    store = UserSecretFileStore(root=tmp_path / "secrets")
+    store.set(user_id="u1", bundle_id="app@1", key="token", value="synthetic-old")
+    [path] = [p for p in (tmp_path / "secrets").rglob("*" + _SUFFIX)]
+    for corrupt in (b"{not json", b'{"value": "x", "typo": "y"}'):
+        with open(path, "wb") as stream:  # keeps the file, its owner and its 0600 mode
+            stream.write(corrupt)
+        assert oct(os.stat(path).st_mode & 0o777) == "0o600"
+        store.set(user_id="u1", bundle_id="app@1", key="token", value="synthetic-new")
+        assert store.get(user_id="u1", bundle_id="app@1", key="token") == "synthetic-new"
