@@ -25,6 +25,17 @@ from kdcube_ai_app.infra.redis.pubsub import close_pubsub
 # Logging
 logger = logging.getLogger("ServiceCommunicator")
 
+
+def _receiver_count(value) -> int:
+    """PUBLISH's reply as an int (clients and doubles may return other int-like values)."""
+    if isinstance(value, bool) or value is None:
+        return int(bool(value))
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
 # Queue prefix to match web server expectations
 KDCUBE_ORCHESTRATOR_QUEUES_PREFIX = "kdcube_orch_"
 
@@ -135,7 +146,13 @@ class ServiceCommunicator:
             channel: str = "kb.process_resource_out",
             session_id: str | None = None,
             delivery_binding: dict | None = None,
-    ):
+    ) -> int:
+        """Publish one event; return how many subscribers Redis delivered it to.
+
+        0 means nobody is subscribed to the channel (or, without an exact
+        delivery binding, that the publish failed and was logged). With a
+        binding, a failure or zero receivers raises instead.
+        """
         message = {
             "target_sid": target_sid,
             "session_id": session_id,
@@ -173,9 +190,10 @@ class ServiceCommunicator:
                 full_channel,
                 e,
             )
-            return
+            return 0
         if delivery_binding is not None and not receivers:
             raise NoExactDeliverySubscribers()
+        return _receiver_count(receivers)
 
     async def pub(
             self,
@@ -185,9 +203,10 @@ class ServiceCommunicator:
             channel: str = "kb.process_resource_out",
             session_id: str | None = None,
             delivery_binding: dict | None = None,
-    ):
+    ) -> int:
+        """Publish one event; return Redis PUBLISH's receiver count (see ``_pub_async``)."""
         options = {"delivery_binding": delivery_binding} if delivery_binding is not None else {}
-        await self._pub_async(event, target_sid, data, channel=channel, session_id=session_id, **options)
+        return await self._pub_async(event, target_sid, data, channel=channel, session_id=session_id, **options)
 
     # ---------- subscriber API (async) ----------
 

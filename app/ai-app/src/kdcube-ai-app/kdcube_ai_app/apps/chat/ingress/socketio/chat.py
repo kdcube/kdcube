@@ -9,6 +9,7 @@ uses a standardized ExternalEventPayload schema (chat/sdk/protocol.py).
 """
 
 from __future__ import annotations
+import asyncio
 import os
 import uuid
 import logging
@@ -174,6 +175,9 @@ class SocketIOChatHandler:
         try:
             mgr = socketio.AsyncRedisManager(self.redis_url)
             max_bytes = MESSAGE_MAX_BYTES + (1024 * 1024)
+            # The heartbeat is descriptor-owned (service.socketio); its defaults
+            # are Engine.IO's, and it bounds the Data Bus routing lease.
+            heartbeat = get_settings().PLATFORM.SERVICE.SOCKETIO
 
             sio = socketio.AsyncServer(
                 cors_allowed_origins=self.allowed_origins,
@@ -182,7 +186,9 @@ class SocketIOChatHandler:
                 logger=True,
                 # Engine.IO packet logging includes full transient payloads.
                 engineio_logger=False,
-                max_http_buffer_size=max_bytes
+                max_http_buffer_size=max_bytes,
+                ping_interval=heartbeat.ping_interval_seconds,
+                ping_timeout=heartbeat.ping_timeout_seconds,
             )
             return sio
         except Exception as e:
@@ -279,6 +285,13 @@ class SocketIOChatHandler:
         # Nothing to subscribe yet; just mark initialized.
         self._exact_delivery_stopped = False
         self._listener_started = True
+        # This replica's Data Bus presence batches; each pass checks the
+        # transient gate and the app property, so a stock deployment publishes nothing.
+        redis = getattr(getattr(getattr(self, "app", None), "state", None), "redis_async", None)
+        run_heard = getattr(getattr(self, "_live_leases", None), "run_heard", None)
+        running = getattr(self, "_presence_heard_task", None)
+        if redis is not None and callable(run_heard) and (running is None or running.done()):
+            self._presence_heard_task = asyncio.create_task(run_heard(redis=redis))
         logger.info("Socket.IO chat handler initialized (dynamic session subscriptions enabled).")
 
     async def stop(self):
@@ -296,6 +309,10 @@ class SocketIOChatHandler:
             if exact is not None:
                 await exact.close()
                 self._exact_live_delivery = None
+            heard, self._presence_heard_task = getattr(self, "_presence_heard_task", None), None
+            if heard is not None:
+                heard.cancel()
+                await asyncio.gather(heard, return_exceptions=True)
             if getattr(self, "_live_leases", None) is not None:
                 await self._live_leases.stop_all()
         finally:

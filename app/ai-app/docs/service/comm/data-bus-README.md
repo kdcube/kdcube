@@ -313,7 +313,8 @@ The routing registration has a short transport lease, capped at the admitted
 credential's expiry. Ingress renews it while its own Engine.IO socket is healthy,
 including an idle connection whose ping/pong exchange continues. The lease spans
 three times the larger configured ping interval or timeout (75 seconds with
-the default 25/20-second heartbeat). A crashed ingress stops renewing; both the
+the default 25/20-second heartbeat; the heartbeat is a descriptor setting, see
+"Presence" below). A crashed ingress stops renewing; both the
 socket TTL and the principal-index score expire. Missing socket records are
 pruned from their exact index, and readers reject older registrations that lack
 a bounded lease. After an upgrade or a lost registration, successful reconnect
@@ -329,7 +330,11 @@ Controls and resource grants. Unknown authority fails closed for that delivery.
 Ingress reports a refused renewal as `reason=registration_refused`; the registry
 returns a boolean, so that label does not distinguish expiry, removal, or a
 generation mismatch. Transport stops name `namespace_disconnected`,
-`socket_missing`, `socket_closed`, `ping_timeout`, or `liveness_unavailable`.
+`socket_missing`, `socket_closed`, `pong_stale`, `ping_timeout`, or
+`liveness_unavailable`. `pong_stale` means a ping is still unanswered more than
+the ping interval plus one second after it was sent (Engine.IO sets the
+socket's `last_ping` when it sends a ping and clears it when the pong arrives),
+so a half-open socket stops renewing before Engine.IO's own timeout closes it.
 The diagnostic `lag_ms` measures wake-up delay beyond the scheduled check and
 is capped at one day; `lease_seconds` is the configured maximum window, not a
 measurement of the remaining Redis TTL. Delays of at least one check interval
@@ -395,6 +400,83 @@ single-principal contract and only takes fewer sequential round trips:
   Cancelling the call cancels and drains its workers.
 - Nothing is kept after the call. Publishing and action admission still call
   `sessions()` and read authority fresh.
+
+### Presence: Last Seen, Heard Batches And Receiver Counts
+
+Three signals let a display show who is online without Postgres. None of them
+grants anything; delivery still resolves current authority.
+
+**Last seen.** Every live-session registration and every successful renewal
+writes, in the same Redis round trip (the lease script itself),
+`kdcube:data-bus-live:{tenant}:{project}:{bundle}:seen:{sha256(principal)}`
+with the current unix seconds and a TTL of `seen_ttl_seconds` (default 3600).
+A refused renewal leaves it untouched. `DataBusLiveSessionPublisher.last_seen_many(principals)`
+returns `{principal: int | None}` (None: nothing kept), one `MGET` per 64
+principals and no call for an empty list. It says when a principal was last
+heard, not that it is connected now; `connected_many` says that.
+
+**Heartbeat.** The ingress Socket.IO server takes its Engine.IO ping interval
+and timeout from the descriptor (defaults 25 s and 20 s, Engine.IO's own). The
+routing lease follows them (three cycles), so with 10 s and 10 s a half-open
+socket's lease lapses within 30 s, and renewal already stops at `pong_stale`
+about 11 s after the last unanswered ping.
+
+**Heard batches.** When the ingress service's transient gate is on and an app
+sets the app property `data_bus.presence_heard: true`, each ingress replica
+publishes, every `heard_seconds` (default 5), one Pub/Sub message per opted-in
+app on `kdcube:data-bus:{tenant}:{project}:{bundle}:live`:
+
+```json
+{"schema": "kdcube.data_bus.presence_heard.v1",
+ "subject": "data_bus.presence.heard",
+ "tenant": "...", "project": "...", "bundle_id": "...",
+ "payload": {"principals": ["card:..."], "at": 1765300000}}
+```
+
+`principals` lists the delegated principals whose socket on that replica is
+healthy now: its lease task runs and the transport check passes (no stale
+pong). A replica publishes for every opted-in app of its tenant and project
+(the app registry) and of the leases it holds, **with an empty list when none
+of its sockets for that app is healthy**: each batch is also the listener's
+clock, so the last relay leaving shows as an empty batch. A listener unions
+the batches of all replicas over a window of about two periods; a replica that
+dies simply falls silent, and there is no goodbye event and no sweep. Nothing
+is stored. Without the property, or with the gate off, nothing is published.
+The loop is `DataBusSocketLeases.run_heard(redis=...)`, one pass
+`publish_heard(redis=...)`; the ingress handler starts it on start and cancels
+it on stop.
+
+**Receiver counts.** `ServiceCommunicator.pub` / `_pub_async` and the
+`ChatRelayCommunicator` publish methods (`emit`, `emit_envelope`, `emit_step`
+and the rest) return Redis `PUBLISH`'s receiver count as an int: 0 when no
+ingress replica is subscribed to that session's channel (nobody has the page
+open), otherwise the number of subscribed replicas. A failed publish without an
+exact-delivery binding is logged and returns 0; with a binding, failure and
+zero receivers still raise.
+
+The descriptor settings (all descriptor-only; no environment variable reads
+them, and a malformed value is refused at startup):
+
+```yaml
+platform:
+  services:
+    ingress:
+      service:
+        socketio:
+          ping_interval_seconds: 25   # Engine.IO default
+          ping_timeout_seconds: 20    # Engine.IO default
+        data_bus_presence:
+          seen_ttl_seconds: 3600      # life of the last-seen key
+          heard_seconds: 5            # period of the heard batches
+        data_bus_transient:
+          enabled: false              # transient lane gate, per service
+          max_bytes: 65536
+```
+
+All values are positive integers (`enabled` a boolean). The typed SDK values
+are `PLATFORM.SERVICE.SOCKETIO`, `DATA_BUS_PRESENCE` and `DATA_BUS_TRANSIENT`.
+The transient gate is read per service (`ingress` and `proc` each have their
+own block); today only the heard batches use it.
 
 The client-side `app_foundation.data_bus.FederatedDataBusClient` uses the same
 socket for worker requests, correlated handler results, and unmatched
@@ -1157,7 +1239,15 @@ Core tests should cover:
 - a message running past the autoclaim idle time not being taken by a second
   worker, and a late refresh never taking back a message another worker took;
 - stale `base_revision` returning conflict;
-- federated token/session rejection at ingress.
+- federated token/session rejection at ingress;
+- the last-seen key written in the registration's and renewal's own round
+  trip, untouched by a refused renewal, expiring after `seen_ttl_seconds`, and
+  read by `last_seen_many` in one `MGET` per 64 principals;
+- the descriptor ping settings reaching Socket.IO, and renewal refused with
+  `pong_stale`;
+- heard batches once per period per opted-in app, an empty list included,
+  nothing without the property or the gate, nothing stored;
+- publishing to a session returning the receiver count.
 
 Regression tests should prove:
 

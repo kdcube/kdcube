@@ -17,7 +17,8 @@ from kdcube_ai_app.apps.chat.sdk.config_scopes import (
     PLATFORM_CONFIG, RUNTIME_CONFIG,
     _load_assembly_plain, _load_bundles_plain, _load_global_secret_plain, _parse_plain_key, _load_plain_yaml, _resolve_dotted_value,
     _descriptor_cache_token,
-    LOGConfig, ServiceConfig, DataBusTimingConfig, AVConfig, HostedServicesConfig, MonitoringConfig,
+    LOGConfig, ServiceConfig, DataBusTimingConfig, DataBusTransientConfig, DataBusPresenceConfig,
+    SocketIOConfig, AVConfig, HostedServicesConfig, MonitoringConfig,
     MetricsConfig, MetricsRuntimeConfig, MetricsProxyConfig, MetricsExportConfig,
     MetricsCloudWatchConfig, MetricsPrometheusConfig,
     PyExecConfig, ExecConfig, ReactDebugConfig, AccountingConfig, GitBundlesConfig, ApplicationsConfig,
@@ -1381,6 +1382,9 @@ class Settings(PLATFORM_CONFIG):
             ),
             SERVICE=ServiceConfig(
                 DATA_BUS_TIMING=DataBusTimingConfig.from_descriptor(f"{svc_p}.data_bus_timing"),
+                DATA_BUS_TRANSIENT=DataBusTransientConfig.from_descriptor(f"{svc_p}.data_bus_transient"),
+                DATA_BUS_PRESENCE=DataBusPresenceConfig.from_descriptor(f"{svc_p}.data_bus_presence"),
+                SOCKETIO=SocketIOConfig.from_descriptor(f"{svc_p}.socketio"),
                 DATA_BUS_EXACT_DELIVERY_ENABLED=self._resolve_bool(
                     "KDCUBE_DATA_BUS_EXACT_DELIVERY_ENABLED",
                     f"{svc_p}.data_bus_exact_delivery_enabled", False),

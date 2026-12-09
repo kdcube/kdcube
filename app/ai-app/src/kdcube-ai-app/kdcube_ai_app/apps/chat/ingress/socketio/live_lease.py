@@ -1,16 +1,30 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Elena Viter
 
-"""Renew routing leases from the owning Socket.IO transport's liveness."""
+"""Renew routing leases from the owning Socket.IO transport's liveness.
+
+The same process-local view feeds Data Bus presence: every ``heard_seconds``
+each ingress replica publishes, per opted-in app, one
+``data_bus.presence.heard`` batch naming the principals whose socket on this
+replica is healthy now, an empty list included: each batch is also the
+listener's clock, so the last relay leaving shows as an empty batch.
+Batches are Pub/Sub only; nothing is stored.
+"""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import math
+import time
 from time import monotonic
 from typing import Any
 
+from kdcube_ai_app.apps.chat.sdk.config import get_settings
+from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.types import data_bus_live_channel
 from kdcube_ai_app.infra.metrics.pool_stats import redis_pool_stats
+from kdcube_ai_app.infra.plugin.bundle_store import get_bundle_props, load_registry, resolve_dot_path
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.live_session_lease import (
     transport_lease_seconds,
 )
@@ -21,6 +35,13 @@ from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.live_sessions import (
 
 logger = logging.getLogger(__name__)
 
+PRESENCE_HEARD_EVENT = "data_bus.presence.heard"
+PRESENCE_HEARD_SCHEMA = "kdcube.data_bus.presence_heard.v1"
+# App property that opts an app into presence batches.
+PRESENCE_HEARD_PROP = "data_bus.presence_heard"
+# A pong may arrive this long after the ping interval before renewal stops.
+PONG_GRACE_SECONDS = 1.0
+
 
 class DataBusSocketLeases:
     """Process-local transport tasks; Redis carries cluster-visible routing."""
@@ -29,6 +50,9 @@ class DataBusSocketLeases:
         self.sio = sio
         self._tasks: dict[str, asyncio.Task] = {}
         self._sessions: dict[str, DataBusLiveSession] = {}
+        # sid -> (tenant, project, bundle_id) of the lease, for presence batches.
+        self._scopes: dict[str, tuple[str, str, str]] = {}
+        self._next_heard_warning = float("-inf")
 
     def registration_id(self, sid: str) -> str | None:
         session = self._sessions.get(sid)
@@ -47,6 +71,7 @@ class DataBusSocketLeases:
     ) -> None:
         await self.stop(session.socket_id)
         self._sessions[session.socket_id] = session
+        self._scopes[session.socket_id] = (str(tenant), str(project), str(bundle_id))
         task = asyncio.create_task(self._renew(
             registry=registry, session=session, tenant=tenant,
             project=project, bundle_id=bundle_id,
@@ -77,6 +102,8 @@ class DataBusSocketLeases:
             return "socket_missing"
         if not socket.connected or socket.closed or socket.closing:
             return "socket_closed"
+        if self._pong_stale(socket):
+            return "pong_stale"
         # Engine.IO's own timeout test covers missing pong even when business
         # traffic is idle, and closes half-open transports through its handler.
         try:
@@ -84,6 +111,26 @@ class DataBusSocketLeases:
         except Exception as exc:
             logger.warning("Data Bus transport liveness unavailable: %s", type(exc).__name__[:64])
             return "liveness_unavailable"
+
+    def _pong_stale(self, socket: Any) -> bool:
+        """A ping still unanswered past the ping interval plus a grace second.
+
+        Engine.IO records no pong time: it sets ``last_ping`` when it sends a
+        ping and clears it when the pong arrives. An outstanding ping older
+        than the interval means the peer stopped answering, so the socket is
+        no longer evidence of a live relay, even before Engine.IO's own
+        timeout closes it.
+        """
+        last_ping = getattr(socket, "last_ping", None)
+        if isinstance(last_ping, bool) or not isinstance(last_ping, (int, float)) or not last_ping:
+            return False
+        try:
+            limit = float(self.sio.eio.ping_interval) + PONG_GRACE_SECONDS
+        except (TypeError, ValueError, AttributeError):
+            return False
+        if not math.isfinite(limit):
+            return False
+        return time.time() - float(last_ping) > limit
 
     async def _healthy(self, sid: str) -> bool:
         return await self._transport_refusal_reason(sid) is None
@@ -137,6 +184,7 @@ class DataBusSocketLeases:
             if self._tasks.get(sid) is current:
                 self._tasks.pop(sid, None)
                 self._sessions.pop(sid, None)
+                self._scopes.pop(sid, None)
             try:
                 await registry.unregister(socket_id=sid, registration_id=session.registration_id)
             except Exception as exc:
@@ -150,6 +198,7 @@ class DataBusSocketLeases:
     async def stop(self, sid: str) -> None:
         task = self._tasks.pop(sid, None)
         self._sessions.pop(sid, None)
+        self._scopes.pop(sid, None)
         if task is not None and task is not asyncio.current_task():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
@@ -157,3 +206,93 @@ class DataBusSocketLeases:
     async def stop_all(self) -> None:
         for sid in tuple(self._tasks):
             await self.stop(sid)
+
+    # ---------- presence batches ----------
+
+    async def _heard_principals(self) -> dict[tuple[str, str, str], set[str]]:
+        """Principals whose lease this replica holds and whose socket is healthy now, per app scope."""
+        heard: dict[tuple[str, str, str], set[str]] = {}
+        for sid, session in tuple(self._sessions.items()):
+            task, scope = self._tasks.get(sid), self._scopes.get(sid)
+            if task is None or task.done() or scope is None:
+                continue
+            if await self._transport_refusal_reason(sid) is not None:
+                continue
+            heard.setdefault(scope, set()).add(session.principal)
+        return heard
+
+    async def _presence_scopes(self, redis: Any, heard: dict) -> list[tuple[str, str, str]]:
+        """Every app this replica reports on: its tenant/project's registered apps and its leases' apps."""
+        # A held lease counts even when its socket is not healthy now: its app hears an empty batch.
+        scopes = set(heard) | set(self._scopes.values())
+        settings = get_settings()
+        tenant, project = str(settings.TENANT or "").strip(), str(settings.PROJECT or "").strip()
+        if tenant and project:
+            try:
+                registry = await load_registry(redis, tenant, project)
+            except Exception as exc:
+                self._warn_heard("registry_unavailable", exc)
+            else:
+                for bundle_id in (getattr(registry, "bundles", None) or {}):
+                    scopes.add((tenant, project, str(bundle_id)))
+        return sorted(scopes)
+
+    async def publish_heard(self, *, redis: Any) -> int:
+        """One presence pass: publish one batch per opted-in app, healthy principals here or none.
+
+        Returns the number of batches published. Each opted-in app gets a
+        batch every pass even when no socket for it is healthy on this replica
+        (``principals: []``). Nothing is published while this service's
+        transient gate (``data_bus_transient.enabled``) is off, nor for an app
+        without the ``data_bus.presence_heard: true`` property.
+        """
+        if redis is None or not get_settings().PLATFORM.SERVICE.DATA_BUS_TRANSIENT.enabled:
+            return 0
+        published = 0
+        at = int(time.time())
+        heard = await self._heard_principals()
+        for tenant, project, bundle_id in await self._presence_scopes(redis, heard):
+            principals = heard.get((tenant, project, bundle_id), set())
+            try:
+                props = await get_bundle_props(redis, tenant=tenant, project=project, bundle_id=bundle_id)
+            except Exception as exc:
+                self._warn_heard("props_unavailable", exc)
+                continue
+            if resolve_dot_path(props or {}, PRESENCE_HEARD_PROP) is not True:
+                continue
+            message = {
+                "schema": PRESENCE_HEARD_SCHEMA,
+                "subject": PRESENCE_HEARD_EVENT,
+                "tenant": tenant,
+                "project": project,
+                "bundle_id": bundle_id,
+                "payload": {"principals": sorted(principals), "at": at},
+            }
+            channel = data_bus_live_channel(tenant=tenant, project=project, bundle_id=bundle_id)
+            try:
+                await redis.publish(channel, json.dumps(message, ensure_ascii=False, separators=(",", ":")))
+            except Exception as exc:
+                self._warn_heard("publish_unavailable", exc)
+                continue
+            published += 1
+        return published
+
+    async def run_heard(self, *, redis: Any) -> None:
+        """Publish presence batches every ``data_bus_presence.heard_seconds`` until cancelled."""
+        next_at = monotonic()
+        while True:
+            try:
+                await self.publish_heard(redis=redis)
+            except Exception as exc:
+                self._warn_heard("pass_failed", exc)
+            period = get_settings().PLATFORM.SERVICE.DATA_BUS_PRESENCE.heard_seconds
+            # A fixed schedule: a slow pass does not stretch later periods.
+            next_at = max(next_at + period, monotonic())
+            await asyncio.sleep(max(0.0, next_at - monotonic()))
+
+    def _warn_heard(self, reason: str, exc: BaseException) -> None:
+        now = monotonic()
+        if now >= self._next_heard_warning:
+            logger.warning("Data Bus presence batch skipped: reason=%s error_type=%s",
+                           reason, type(exc).__name__[:64])
+            self._next_heard_warning = now + 60
