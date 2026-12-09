@@ -242,10 +242,18 @@ operation with the resource whose Card grant would cover it:
   that row, and `agent_card_client_id` on the inventory.
 - A not-permitted row never carries the mark: only an administrator can enable
   it.
-- A Save that turned one of these operations on opens the Agent Card consent
-  for it once the save lands (`cardApprovalsTurnedOn`,
-  `cardApprovalConsentOpen`). The consent names one operation; the others keep
+- A Save that turned one of these rows on opens the Agent Card consent for it
+  once the save lands (`cardApprovalsTurnedOn`, `cardApprovalConsentOpen`):
+  - a named-service operation or action opens as its `namespace` and
+    `operation`;
+  - an MCP tool of a delegated server opens as that server resource's
+    `outer_operation`, which the approval adds to the operations the Card holds
+    on it.
+
+  The consent names one row, named-service operations first; the others keep
   their mark until they are approved.
+- The read also marks resource operations (`resource_operations`), but the
+  picker shows no row for them, so it promises no consent for them.
 - Until it is approved, a call on the operation raises the chat's grant banner,
   as before.
 

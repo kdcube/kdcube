@@ -765,24 +765,26 @@ export function isNamespaceEntryDisabled(
   return Array.isArray(entry) && entry.includes(entryKey)
 }
 
-/** One named-service operation the user turned on that the Agent Card does not
- *  hold yet. */
-export interface AgentCardApproval {
-  namespace: string
-  /** The entry key: `object.get`, or `object.action.<name>`. */
-  operation: string
-  resource: string
-}
+/** One operation the user turned on that the Agent Card does not hold yet: a
+ *  named-service operation (`namespace` and `operation`), or an MCP tool of a
+ *  delegated server (`toolOperation`, the tool's name). `resource` is the
+ *  resource whose Card grant covers it. */
+export type AgentCardApproval =
+  | { namespace: string; /** `object.get`, or `object.action.<name>`. */ operation: string; resource: string }
+  | { toolOperation: string; resource: string }
 
-/** The named-service entries marked `needs_card_approval` that are on in
- *  `after` and were off in `before`: what a Save turned on that the Agent Card
- *  must approve before a call can use it. */
+/** The picker entries marked `needs_card_approval` that are on in `after` and
+ *  were off in `before`: what a Save turned on that the Agent Card must approve
+ *  before a call can use it. Named-service operations come first, then MCP
+ *  tools. */
 export function cardApprovalsTurnedOn(
   inventory: AgentCapabilitiesInventory | null | undefined,
   before: AgentSelectionDisabled,
   after: AgentSelectionDisabled,
 ): AgentCardApproval[] {
   const out: AgentCardApproval[] = []
+  const needsApproval = (entry: AgentCardApprovalMark & { authority_state?: AgentCapabilityAuthorityValue }) =>
+    Boolean(entry.needs_card_approval && entry.card_resource && entry.authority_state !== 'not_allowed')
   for (const row of inventory?.named_services ?? []) {
     const namespace = row.namespace
     const entries: Array<[AgentCapabilityRealmEntry, string]> = [
@@ -790,10 +792,18 @@ export function cardApprovalsTurnedOn(
       ...(row.realm?.actions ?? []).map((item): [AgentCapabilityRealmEntry, string] => [item, namespaceEntryKey('action', item.name)]),
     ]
     for (const [entry, key] of entries) {
-      if (!entry.needs_card_approval || !entry.card_resource || entry.authority_state === 'not_allowed') continue
+      if (!needsApproval(entry)) continue
       if (isNamespaceEntryDisabled(after, namespace, key)) continue
       if (!isNamespaceEntryDisabled(before, namespace, key)) continue
-      out.push({ namespace, operation: key, resource: entry.card_resource })
+      out.push({ namespace, operation: key, resource: entry.card_resource as string })
+    }
+  }
+  for (const server of inventory?.mcp ?? []) {
+    for (const tool of server.tool_entries ?? []) {
+      if (!needsApproval(tool)) continue
+      if (isMcpToolDisabled(after, server.server_id, tool.name)) continue
+      if (!isMcpToolDisabled(before, server.server_id, tool.name)) continue
+      out.push({ toolOperation: tool.name, resource: tool.card_resource as string })
     }
   }
   return out

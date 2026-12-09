@@ -191,10 +191,16 @@ export function connectionsConsentOpen(args: {
 
 /** The Agent Card consent for operations a Save turned on that the Card does
  *  not hold yet. The panel seeds its picker from one operation, so this names
- *  the first; the others keep their "Needs approval" mark until approved. */
+ *  the first; the others keep their "Needs approval" mark until approved. A
+ *  named-service operation goes as `namespace` and `operation`; an MCP tool as
+ *  the resource's `outer_operation`, which the approval adds to the operations
+ *  the Card holds on that resource. */
 export function cardApprovalConsentOpen(args: {
   agentClientId: string
-  approvals: Array<{ namespace: string; operation: string; resource: string }>
+  approvals: Array<
+    | { namespace: string; operation: string; resource: string }
+    | { toolOperation: string; resource: string }
+  >
   conversationId?: string
 }): ConnectionsConsentOpen | null {
   const client = String(args.agentClientId || '').trim()
@@ -204,8 +210,9 @@ export function cardApprovalConsentOpen(args: {
     agentClientId: client,
     resource: first.resource,
     claims: [],
-    namespace: first.namespace,
-    operation: first.operation,
+    ...('toolOperation' in first
+      ? { outerOperation: first.toolOperation }
+      : { namespace: first.namespace, operation: first.operation }),
     conversationId: args.conversationId,
   })
 }
