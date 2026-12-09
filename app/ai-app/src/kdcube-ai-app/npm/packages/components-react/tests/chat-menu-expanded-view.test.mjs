@@ -185,3 +185,28 @@ test('the services section opens the service and group of a spotlighted operatio
   assert.match(group, /const spotlit = group\.keys\.some\(\(key\) => spotlightKeys\?\.has\(key\)\)/)
   assert.match(group, /spotlight=\{Boolean\(spotlightKeys\?\.has\(key\)\)\}/)
 })
+
+// An operation the Agent Card does not hold yet is marked "Needs approval",
+// and a Save that turned one on opens the Card consent once the save lands.
+
+test('rows the Card does not hold carry the needs-approval tag', () => {
+  const menu = readFileSync(new URL('../src/chat/ui/features/composer/ComposerMenu.tsx', import.meta.url), 'utf8')
+  const start = menu.indexOf('function MenuRow')
+  const row = menu.slice(start, menu.indexOf('\nfunction ', start + 1))
+  assert.match(row, /needsApproval \? \(\s*<span\s+className="k-menu-tag k-menu-tag-consent"\s+data-needs-card-approval="true"/)
+  // The tag sits in the unlocked branch: a not-permitted row is the administrator's.
+  assert.ok(row.indexOf('data-needs-card-approval') > row.indexOf('{locked ? ('))
+  const entry = menu.slice(menu.indexOf('function RealmEntryRow'), menu.indexOf('function ServiceCardLine'))
+  assert.match(entry, /needsApproval=\{Boolean\(entry\.needs_card_approval\)\}/)
+  assert.match(menu, /needsApproval=\{Boolean\(tool\.needs_card_approval\)\}/)
+})
+
+test('a Save that turned on an operation the Card lacks opens the Card consent after it lands', () => {
+  const menu = readFileSync(new URL('../src/chat/ui/features/composer/ComposerMenu.tsx', import.meta.url), 'utf8')
+  const body = menu.slice(menu.indexOf('export function useCapabilityPickerBody'))
+  assert.match(body, /if \(!capabilities\.dirty && !capabilities\.saving\) savedDisabledRef\.current = capabilities\.disabled/)
+  assert.match(body, /approvalsRef\.current = cardApprovalsTurnedOn\(capabilities\.inventory, savedDisabledRef\.current, capabilities\.disabled\)/)
+  assert.match(body, /if \(capabilities\.saveError \|\| !approvals\.length \|\| !vm\.connections\.available\(\)\) return/)
+  assert.match(body, /vm\.connections\.open\('capabilities-save', consent\)/)
+  assert.match(body, /onClick=\{save\}/)
+})

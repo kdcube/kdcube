@@ -1095,10 +1095,20 @@ class BaseEntrypoint:
             catalog = annotate_capability_states(
                 catalog,
                 capability_control.get("states"),
+                capability_control.get("card_uncovered"),
             )
             catalog["missing_capabilities"] = missing_control_capabilities(
                 capability_control
             )
+            if capability_control.get("card_uncovered"):
+                # The Agent Card the picker opens a consent for (rows marked needs_card_approval).
+                from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_mcp import (
+                    delegated_client_id_for_agent,
+                )
+
+                catalog["agent_card_client_id"] = delegated_client_id_for_agent(
+                    str(identity.get("bundle_id") or ""), agent_id
+                )
             card_projection = capability_control["projection"]
             card_revision = agent_card_revision(capability_control)
             card_disabled = disabled_from_projection(catalog, card_projection)

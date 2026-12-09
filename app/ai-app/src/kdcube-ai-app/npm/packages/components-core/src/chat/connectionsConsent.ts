@@ -188,3 +188,24 @@ export function connectionsConsentOpen(args: {
   if (accountId) params.account_id = accountId
   return { tab: 'provider_connections', params, url }
 }
+
+/** The Agent Card consent for operations a Save turned on that the Card does
+ *  not hold yet. The panel seeds its picker from one operation, so this names
+ *  the first; the others keep their "Needs approval" mark until approved. */
+export function cardApprovalConsentOpen(args: {
+  agentClientId: string
+  approvals: Array<{ namespace: string; operation: string; resource: string }>
+  conversationId?: string
+}): ConnectionsConsentOpen | null {
+  const client = String(args.agentClientId || '').trim()
+  const first = args.approvals[0]
+  if (!client || !first) return null
+  return agentGrantConsentOpen({
+    agentClientId: client,
+    resource: first.resource,
+    claims: [],
+    namespace: first.namespace,
+    operation: first.operation,
+    conversationId: args.conversationId,
+  })
+}

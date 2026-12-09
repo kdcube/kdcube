@@ -435,6 +435,39 @@ async def test_capability_read_surfaces_saved_values_missing_from_control(
 
 
 @pytest.mark.asyncio
+async def test_capability_read_names_the_agent_card_when_a_row_needs_its_approval(
+    monkeypatch,
+) -> None:
+    authority = _authority()
+    uncovered: dict[str, Any] = {}
+
+    async def _sync(_entrypoint: Any, **_kwargs: Any):
+        return {
+            "authority": authority,
+            "projection": authority,
+            "selection": authority,
+            "states": {},
+            "card_uncovered": uncovered,
+            "card": {"access_id": "agent-main", "card_revision": 7},
+        }
+
+    monkeypatch.setattr(capability_control, "sync_agent_capability_projection", _sync)
+    plain = await BaseEntrypoint.agent_capabilities(
+        _owner(pg_pool=None), data={"data": {"agent": "main"}},
+    )
+    assert plain["ok"] is True
+    assert "agent_card_client_id" not in plain["capabilities"]
+
+    uncovered["named_service_operations"] = {"task/object.upsert": "https://hub.example/named_services"}
+    marked = await BaseEntrypoint.agent_capabilities(
+        _owner(pg_pool=None), data={"data": {"agent": "main"}},
+    )
+    assert marked["ok"] is True
+    assert marked["capabilities"]["agent_card_client_id"].startswith("kdcube-agent:")
+    assert marked["capabilities"]["agent_card_client_id"].endswith(":main")
+
+
+@pytest.mark.asyncio
 async def test_capability_read_logs_caller_surface_and_resolved_scope(
     monkeypatch,
 ) -> None:

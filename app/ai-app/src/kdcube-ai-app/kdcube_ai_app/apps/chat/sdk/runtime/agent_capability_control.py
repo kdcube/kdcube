@@ -1156,11 +1156,27 @@ def unavailable_capability_states(
 def annotate_capability_states(
     catalog: Mapping[str, Any],
     states: Mapping[str, Any] | None,
+    uncovered: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Attach the three-state Card decision to the existing picker rows."""
+    """Attach the three-state Card decision to the existing picker rows.
+
+    ``uncovered`` is Connection Hub's ``card_uncovered``: permitted operations the
+    Agent Card's own grants do not cover yet, each with the resource whose grant
+    would cover it. Their rows carry ``needs_card_approval: true`` and
+    ``card_resource``, so the picker can say that turning one on asks the user to
+    approve it on the Agent Card, and open that approval after a Save.
+    ``allowed_unselected`` alone does not say this: the Card may hold a grant its
+    selection leaves out.
+    """
 
     result = copy.deepcopy(dict(catalog or {}))
     states = states if isinstance(states, Mapping) else {}
+    uncovered = uncovered if isinstance(uncovered, Mapping) else {}
+    uncovered_maps = {
+        category: {_text(key): _text(value) for key, value in values.items()}
+        for category, values in uncovered.items()
+        if isinstance(values, Mapping)
+    }
 
     def state(category: str, capability: str) -> str:
         category_states = states.get(category)
@@ -1169,6 +1185,12 @@ def annotate_capability_states(
             if isinstance(category_states, Mapping)
             else ""
         )
+
+    def mark(row: dict[str, Any], category: str, capability: str) -> None:
+        resource = uncovered_maps.get(category, {}).get(capability)
+        if resource and row.get("authority_state") != CAPABILITY_NOT_ALLOWED:
+            row["needs_card_approval"] = True
+            row["card_resource"] = resource
 
     for row in result.get("tools") or ():
         if not isinstance(row, dict) or row.get("system"):
@@ -1187,9 +1209,9 @@ def annotate_capability_states(
         row["authority_state"] = state(MCP_SERVERS, server_id)
         for tool in row.get("tool_entries") or ():
             if isinstance(tool, dict):
-                tool["authority_state"] = state(
-                    MCP_TOOLS, _member(server_id, _text(tool.get("name")))
-                )
+                capability = _member(server_id, _text(tool.get("name")))
+                tool["authority_state"] = state(MCP_TOOLS, capability)
+                mark(tool, MCP_TOOLS, capability)
     for row in result.get("named_services") or ():
         if not isinstance(row, dict):
             continue
@@ -1212,6 +1234,7 @@ def annotate_capability_states(
                     NAMED_SERVICE_OPERATIONS,
                     _member(namespace, name),
                 )
+                mark(operation, NAMED_SERVICE_OPERATIONS, _member(namespace, name))
                 if name:
                     operation_states[name] = operation["authority_state"]
             for action in realm.get("actions") or ():
@@ -1223,6 +1246,7 @@ def annotate_capability_states(
                     NAMED_SERVICE_OPERATIONS,
                     _member(namespace, operation),
                 )
+                mark(action, NAMED_SERVICE_OPERATIONS, _member(namespace, operation))
                 if operation:
                     operation_states[operation] = action["authority_state"]
         row["operation_authority_states"] = operation_states
@@ -1239,6 +1263,7 @@ def annotate_capability_states(
                 RESOURCE_OPERATIONS,
                 _member(resource_id, operation),
             )
+            mark(tool, RESOURCE_OPERATIONS, _member(resource_id, operation))
     for row in result.get("skills") or ():
         if isinstance(row, dict):
             row["authority_state"] = state(SKILLS, _text(row.get("id")))

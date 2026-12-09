@@ -83,7 +83,15 @@ export interface AgentMissingCapability {
   reason: 'missing_from_control_card'
 }
 
-export interface AgentCapabilityToolEntry {
+/** Set by the server on a permitted operation the Agent Card's own grants do
+ *  not cover yet: turning it on asks the user to approve it on the Agent Card.
+ *  `card_resource` is the resource whose Card grant would cover it. */
+export interface AgentCardApprovalMark {
+  needs_card_approval?: boolean
+  card_resource?: string
+}
+
+export interface AgentCapabilityToolEntry extends AgentCardApprovalMark {
   name: string
   description: string
   authority_state?: AgentCapabilityAuthorityValue
@@ -147,7 +155,7 @@ export interface AgentCapabilityMcpServer {
 }
 
 /** One operation or named action inside a namespace's realm view. */
-export interface AgentCapabilityRealmEntry {
+export interface AgentCapabilityRealmEntry extends AgentCardApprovalMark {
   name: string
   /** Human title from the realm's own presentation ("Send email"); the
    *  grammar token (`name`) demotes to a hint when this is present. */
@@ -368,6 +376,9 @@ export interface AgentCapabilitiesInventory {
   /** Saved defaults retained on the Agent Card but unavailable under the
    *  current descriptor-derived Control Card. */
   missing_capabilities?: AgentMissingCapability[]
+  /** The agent's Agent Card client (`kdcube-agent:<app>:<agent>`), present when
+   *  some row needs Card approval: the picker opens that Card's consent. */
+  agent_card_client_id?: string
   /** Delegated resource families the descriptor allows: a
    *  class of user-owned resources, such as the user's own MCP connectors.
    *  A conversation may turn a family off; absent = not offered. */
@@ -752,6 +763,40 @@ export function isNamespaceEntryDisabled(
   const entry = disabled.named_services?.[namespace]
   if (entry === true) return true
   return Array.isArray(entry) && entry.includes(entryKey)
+}
+
+/** One named-service operation the user turned on that the Agent Card does not
+ *  hold yet. */
+export interface AgentCardApproval {
+  namespace: string
+  /** The entry key: `object.get`, or `object.action.<name>`. */
+  operation: string
+  resource: string
+}
+
+/** The named-service entries marked `needs_card_approval` that are on in
+ *  `after` and were off in `before`: what a Save turned on that the Agent Card
+ *  must approve before a call can use it. */
+export function cardApprovalsTurnedOn(
+  inventory: AgentCapabilitiesInventory | null | undefined,
+  before: AgentSelectionDisabled,
+  after: AgentSelectionDisabled,
+): AgentCardApproval[] {
+  const out: AgentCardApproval[] = []
+  for (const row of inventory?.named_services ?? []) {
+    const namespace = row.namespace
+    const entries: Array<[AgentCapabilityRealmEntry, string]> = [
+      ...(row.realm?.operations ?? []).map((item): [AgentCapabilityRealmEntry, string] => [item, namespaceEntryKey('operation', item.name)]),
+      ...(row.realm?.actions ?? []).map((item): [AgentCapabilityRealmEntry, string] => [item, namespaceEntryKey('action', item.name)]),
+    ]
+    for (const [entry, key] of entries) {
+      if (!entry.needs_card_approval || !entry.card_resource || entry.authority_state === 'not_allowed') continue
+      if (isNamespaceEntryDisabled(after, namespace, key)) continue
+      if (!isNamespaceEntryDisabled(before, namespace, key)) continue
+      out.push({ namespace, operation: key, resource: entry.card_resource })
+    }
+  }
+  return out
 }
 
 /** Namespace row state over its internals: `off` when the whole realm is

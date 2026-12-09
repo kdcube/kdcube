@@ -232,6 +232,23 @@ The picker names that provenance in user terms:
 These labels explain where a value came from. They do not make a permitted
 row read-only.
 
+**Needs approval** marks a permitted operation the Agent Card does not hold
+yet. `allowed_unselected` says only that the selection leaves an operation out,
+and the Card may still hold its grant (a defaults Save never removes grants).
+So the mark comes from Connection Hub's `card_uncovered`, which names each such
+operation with the resource whose Card grant would cover it:
+
+- The capabilities read sets `needs_card_approval: true` and `card_resource` on
+  that row, and `agent_card_client_id` on the inventory.
+- A not-permitted row never carries the mark: only an administrator can enable
+  it.
+- A Save that turned one of these operations on opens the Agent Card consent
+  for it once the save lands (`cardApprovalsTurnedOn`,
+  `cardApprovalConsentOpen`). The consent names one operation; the others keep
+  their mark until they are approved.
+- Until it is approved, a call on the operation raises the chat's grant banner,
+  as before.
+
 The unscoped served picker edits Agent Card defaults and names that state in
 the surface. Saving replaces the positive Agent Card selection within the
 Control ceiling. A picker opened from chat carries the current conversation id

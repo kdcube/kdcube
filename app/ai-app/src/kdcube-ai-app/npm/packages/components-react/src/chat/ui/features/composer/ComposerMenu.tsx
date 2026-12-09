@@ -16,6 +16,8 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import {
   agentGrantConsentOpen,
+  cardApprovalConsentOpen,
+  cardApprovalsTurnedOn,
   chatActions,
   consentOpenForClaims,
   openCapabilitiesOnHost,
@@ -129,6 +131,7 @@ function MenuRow({
   selectionScope,
   lockLabelOverride,
   scopeLocked = false,
+  needsApproval = false,
 }: {
   label: ReactNode
   sub?: string
@@ -153,6 +156,9 @@ function MenuRow({
   selectionScope?: 'agent_base' | 'conversation'
   lockLabelOverride?: string
   scopeLocked?: boolean
+  /** The Agent Card does not hold this operation yet: turning it on asks the
+   *  user to approve it on the Agent Card. */
+  needsApproval?: boolean
 }) {
   const notAllowed = authorityState === 'not_allowed'
   const editingAgentBase = selectionScope === 'agent_base'
@@ -201,6 +207,15 @@ function MenuRow({
               {editingAgentBase
                 ? inherited ? 'Current default' : 'New default'
                 : inherited ? 'Starting value' : 'This conversation'}
+            </span>
+          ) : null}
+          {needsApproval ? (
+            <span
+              className="k-menu-tag k-menu-tag-consent"
+              data-needs-card-approval="true"
+              title="Your Agent Card doesn’t allow this yet. After you save, you’ll be asked to approve it on the Agent Card."
+            >
+              Needs approval
             </span>
           ) : null}
           {aside}
@@ -773,6 +788,7 @@ function McpSection({ inventory, disabled, baseDisabled, editable, selectionScop
                     scopeLocked={!editable}
                     onToggle={() => toggle(mcpToolTogglePatch(server, disabled, tool.name))}
                     authorityState={nestedAuthorityState(server.authority_state, tool.authority_state)}
+                    needsApproval={Boolean(tool.needs_card_approval)}
                   />
                 ))
               : null}
@@ -813,6 +829,7 @@ function RealmEntryRow({
     via?: string
     claims?: string[]
     authority_state?: AgentCapabilityAuthorityValue
+    needs_card_approval?: boolean
   }
   disabled: AgentSelectionDisabled
   baseDisabled: AgentSelectionDisabled
@@ -856,6 +873,7 @@ function RealmEntryRow({
       aside={aside}
       authorityState={nestedAuthorityState(parentAuthorityState, entry.authority_state)}
       spotlight={spotlight}
+      needsApproval={Boolean(entry.needs_card_approval)}
     />
   )
 }
@@ -1514,6 +1532,32 @@ export function useCapabilityPickerBody({
 
   const capabilitiesRef = useRef(capabilities)
   capabilitiesRef.current = capabilities
+
+  /* Operations the Agent Card does not hold yet ask for its approval: a Save
+   * that turned one on opens the Card consent once the save lands. The saved
+   * selection is the draft whenever nothing is unsaved. */
+  const savedDisabledRef = useRef(capabilities.disabled)
+  if (!capabilities.dirty && !capabilities.saving) savedDisabledRef.current = capabilities.disabled
+  const approvalsRef = useRef<ReturnType<typeof cardApprovalsTurnedOn>>([])
+  const wasSavingRef = useRef(false)
+  const save = () => {
+    approvalsRef.current = cardApprovalsTurnedOn(capabilities.inventory, savedDisabledRef.current, capabilities.disabled)
+    capabilities.save()
+  }
+  useEffect(() => {
+    const finished = wasSavingRef.current && !capabilities.saving
+    wasSavingRef.current = capabilities.saving
+    if (!finished) return
+    const approvals = approvalsRef.current
+    approvalsRef.current = []
+    if (capabilities.saveError || !approvals.length || !vm.connections.available()) return
+    const consent = cardApprovalConsentOpen({
+      agentClientId: capabilities.inventory?.agent_card_client_id || '',
+      approvals,
+      conversationId: capabilities.scope?.conversation_id || undefined,
+    })
+    if (consent) vm.connections.open('capabilities-save', consent)
+  }, [capabilities.saving, capabilities.saveError, capabilities.inventory, capabilities.scope, vm.connections])
   useEffect(() => {
     if (active && loadOnActivate) {
       // Opening the menu is the moment fresh consent/grant state matters — a
@@ -1663,7 +1707,7 @@ export function useCapabilityPickerBody({
         type="button"
         className="k-btn k-sm k-primary"
         disabled={!capabilities.dirty || capabilities.saving || Boolean(confirmState)}
-        onClick={() => capabilities.save()}
+        onClick={save}
       >
         {capabilities.saving ? 'Saving…' : 'Save changes'}
       </button>
