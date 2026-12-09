@@ -632,15 +632,26 @@ same session cookie, the same platform user for the same person. The default is
   or a tunnel, and the address is taken that many entries further left. Set it
   to the real chain. Too low counts the proxy's address for every visitor, so
   the address limit then binds everyone together. Too high trusts an entry the
-  client wrote.
+  client wrote. A worked chain: a tunnel, then a host reverse proxy, then the
+  platform's nginx gives `[..., client (added by the tunnel edge), 127.0.0.1
+  (added by the host proxy), <docker gateway> (added by nginx)]`, which is
+  `trusted_proxy_hops: 2`; a cloud load balancer straight to nginx is 1. A burst
+  of requests with forged `X-Forwarded-For` that is refused at the 31st does
+  not prove the value, because a value too low gives the same answer. The proof
+  is that a request from a different real address is counted separately: fill
+  the limit from outside, then send one request from inside (to the host proxy
+  directly); it must not be refused.
 - **Reasons, never account facts.** A wrong password and an unknown email both
   answer `credentials_rejected`; only Cognito's password-policy text is passed on.
   The reset answers `sent` for an unknown email, a sent code, and a refusal only
   a real account gets (Cognito's rate limit, a failed delivery).
 - **The pool's client** must allow `ALLOW_USER_PASSWORD_AUTH`. A client with a
   secret (`input.client_secret_ref`) sends `SECRET_HASH` on every call. MFA is
-  whatever the pool asks for: with MFA off no code step appears; with TOTP
-  optional or required the page asks for, or enrols, an authenticator.
+  whatever the pool asks for: with MFA off no code step appears. With TOTP
+  optional, Cognito challenges only a user who already has an authenticator and
+  never sends `MFA_SETUP`, so the page asks those users for a code but enrols
+  nobody; such a user enrols elsewhere. Only with MFA required does the page
+  enrol an authenticator, on the user's first sign-in.
 - **Social providers** need the provider on the pool and on the app client
   (`supported_identity_providers`), with the provider's redirect set to the
   pool domain's `/oauth2/idpresponse`. On a pool where only an administrator

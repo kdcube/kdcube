@@ -48,7 +48,7 @@ psycopg2-binary==2.9.10
 # shared pool); only these framework stores need psycopg v3.
 psycopg[binary]>=3.1
 # Delegated-access authority shared with the Connection Hub application.
-connection-hub>=2026.12.03.0000,<2027
+connection-hub>=2026.12.09.0425,<2027
 # Project Board contracts and the packaged worker client used by its built-in app.
 project-board>=2026.12.03.0000,<2027
 # Host-neutral MCP client construction and result normalization.
