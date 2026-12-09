@@ -32,7 +32,7 @@ class WindowLockTest(unittest.TestCase):
 
     def test_an_existing_lock_is_never_overwritten_or_removed(self):
         self.home.mkdir()
-        theirs = "kdcube-maintenance W187 2026-12-09T13:00:00Z 2026-12-09T15:00:00Z\n"
+        theirs = "example-project item-1 2026-12-09T13:00:00Z 2026-12-09T15:00:00Z\n"
         (self.home / "WINDOW").write_text(theirs)
         self.assertIsNone(window_lock.hold("reload", self.workdir, watch_home=self.home, now=NOW, pid=7))
         self.assertEqual((self.home / "WINDOW").read_text(), theirs)
@@ -40,9 +40,23 @@ class WindowLockTest(unittest.TestCase):
     def test_release_leaves_a_lock_replaced_by_someone_else(self):
         self.home.mkdir()
         held = window_lock.hold("start", self.workdir, watch_home=self.home, now=NOW, pid=7)
-        (self.home / "WINDOW").write_text("quickstart W1 2026-12-09T14:05:00Z 2026-12-09T15:00:00Z\n")
+        (self.home / "WINDOW").write_text("other-project item-2 2026-12-09T14:05:00Z 2026-12-09T15:00:00Z\n")
         self.assertFalse(held.release())
         self.assertTrue((self.home / "WINDOW").exists())
+
+    def test_a_failed_write_leaves_no_lock_and_does_not_raise(self):
+        self.home.mkdir()
+        real_write = window_lock.os.write
+
+        def failing_write(fd, data):
+            raise OSError(28, "No space left on device")
+
+        window_lock.os.write = failing_write
+        try:
+            self.assertIsNone(window_lock.hold("start", self.workdir, watch_home=self.home, now=NOW, pid=7))
+        finally:
+            window_lock.os.write = real_write
+        self.assertFalse((self.home / "WINDOW").exists())
 
     def test_release_after_the_lock_is_gone_is_harmless(self):
         self.home.mkdir()

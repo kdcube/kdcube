@@ -646,7 +646,7 @@ def test_refresh_leaves_an_installers_lock_alone(monkeypatch, tmp_path):
 
     home = tmp_path / "devmain-watch"
     home.mkdir()
-    theirs = "kdcube-maintenance W1 2026-12-09T13:00:00Z 2026-12-09T15:00:00Z\n"
+    theirs = "example-project item-1 2026-12-09T13:00:00Z 2026-12-09T15:00:00Z\n"
     (home / "WINDOW").write_text(theirs)
     monkeypatch.setattr(window_lock, "WATCH_HOME", home)
     repo = tmp_path / "selected"

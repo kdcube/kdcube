@@ -84,6 +84,13 @@ def hold(command: str, workdir: Path, *, watch_home: Optional[Path] = None,
         return None
     try:
         os.write(fd, line.encode("utf-8"))
-    finally:
+    except OSError:
+        # A partial or empty lock would hold the watch for hours as malformed: take back what this call created.
         os.close(fd)
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return None
+    os.close(fd)
     return WindowLock(path=path, line=line)
