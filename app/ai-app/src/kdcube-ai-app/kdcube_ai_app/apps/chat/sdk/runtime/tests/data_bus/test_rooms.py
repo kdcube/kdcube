@@ -316,3 +316,41 @@ def test_room_envelopes_reach_only_the_guarded_socket_listener():
     relay._callbacks = [ordinary, guarded]
     asyncio.run(relay._dispatch({"room_binding": {"target_sid": "s"}, "data": {"keys": MARKER}}))
     assert seen == ["guarded"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("store_state, code", [
+    ("no_store", "room_page_authority_unavailable"),
+    ("signed_out", "room_page_session_inactive"),
+    ("user_disabled", "room_page_session_inactive"),
+    ("active", None),
+])
+async def test_a_page_whose_session_names_its_sign_in_is_checked_against_the_authority(monkeypatch, store_state, code):
+    import kdcube_ai_app.auth.session_authority_runtime as authority
+
+    now = int(time.time())
+
+    class Store:
+        async def get_validation_state(self, session_id):
+            return SimpleNamespace(
+                session={"active": store_state != "signed_out", "session_id": session_id},
+                session_state="active" if store_state != "signed_out" else "revoked",
+                user={"disabled": False}, user_state="active", user_disabled=store_state == "user_disabled",
+                idle_expires_at=now + 600, hard_expires_at=now + 3600)
+
+    monkeypatch.setattr(authority, "bundle_session_store_for",
+                        lambda **_: None if store_state == "no_store" else Store())
+
+    class Sessions:
+        async def get_session_by_id(self, session_id):
+            return SimpleNamespace(session_id=session_id, user_id="person-a", platform_session_id="bsn-page")
+
+    page = rooms.DataBusRoomPage(session_id="page-session", user_id="person-a")
+    if code is None:
+        assert await rooms.require_current_page_session(gateway_session_manager=Sessions(), tenant=TENANT,
+                                                        project=PROJECT, page=page) == now + 600
+    else:
+        with pytest.raises(rooms.DataBusRoomError) as refused:
+            await rooms.require_current_page_session(gateway_session_manager=Sessions(), tenant=TENANT,
+                                                     project=PROJECT, page=page)
+        assert refused.value.code == code
