@@ -2967,13 +2967,16 @@ class BaseWorkflow():
                 set_control_denied_named_service_entries,
                 set_denied_named_service_entries,
                 set_denied_named_service_namespaces,
+                set_inherited_named_service_denials,
             )
 
             # Reset any deny-sets left over from a previous turn on this task.
             set_denied_named_service_namespaces(None)
             set_denied_named_service_entries(None)
             set_control_denied_named_service_entries(None)
+            set_inherited_named_service_denials(None, None)
             control_disabled: Mapping[str, Any] = {}
+            inherited_disabled: Mapping[str, Any] = {}
 
             runtime_ctx = getattr(self, "runtime_ctx", None)
             user_id = str(getattr(runtime_ctx, "user_id", "") or "").strip()
@@ -3156,7 +3159,7 @@ class BaseWorkflow():
                         base_card_revision=card_revision,
                         materialize=True,
                     )
-                _live_base, effective_projection = conversation_capability_projections(
+                live_base, effective_projection = conversation_capability_projections(
                     capability_control["authority"],
                     card_projection,
                     conversation_selection,
@@ -3165,6 +3168,13 @@ class BaseWorkflow():
                     capability_catalog,
                     effective_projection,
                 )
+                # What this conversation started without (its starting value, the
+                # Agent Card defaults when it began). Only the refusal's wording
+                # depends on it, never what is denied.
+                try:
+                    inherited_disabled = disabled_from_projection(capability_catalog, live_base)
+                except Exception:
+                    inherited_disabled = {}
                 # What the Control alone excludes: those denials are the administrator's to fix.
                 # Only the fix hint depends on it, so it never changes what is denied. An agent's
                 # descriptor Control always composes with AND (Connection Hub refuses any other
@@ -3187,6 +3197,7 @@ class BaseWorkflow():
                 )
                 # Unknown current authority is not a choice the user can undo in the picker.
                 control_disabled = disabled
+                inherited_disabled = {}
                 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.capability_errors import (
                     capability_failure_from_exception, capability_failure_log,
                 )
@@ -3214,6 +3225,8 @@ class BaseWorkflow():
             set_denied_named_service_namespaces(denied_namespaces or None)
             set_denied_named_service_entries(denied_entries or None)
             set_control_denied_named_service_entries(disabled_namespace_maps(control_disabled)[1] or None)
+            inherited_namespaces, inherited_entries = disabled_namespace_maps(inherited_disabled)
+            set_inherited_named_service_denials(inherited_namespaces, inherited_entries)
             if runtime_ctx is not None and "mem" in denied_namespaces:
                 runtime_ctx.memory_hotset = []
                 runtime_ctx.memory_hotset_error = None

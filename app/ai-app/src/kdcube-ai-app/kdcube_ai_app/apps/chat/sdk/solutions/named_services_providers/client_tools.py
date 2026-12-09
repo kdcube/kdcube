@@ -122,6 +122,46 @@ def control_denied_named_service_entries(namespace: str) -> frozenset[str]:
     return entries.get(str(namespace or "").strip().lower().rstrip(":")) or frozenset()
 
 
+# The part of that deny-set the conversation inherited: what its starting
+# value (the Agent Card defaults when it began) already left off, and the
+# conversation has not changed since. Only the refusal's wording depends on it
+# ("not enabled in this conversation" rather than "you have turned off"); it
+# never changes what is denied. Set beside the deny-set in
+# apply_user_agent_selection.
+_NAMED_SERVICE_INHERITED_DENY_CV: ContextVar[Mapping[str, Any] | None] = ContextVar(
+    "kdcube_named_service_inherited_deny", default=None
+)
+
+
+def set_inherited_named_service_denials(
+    namespaces: Iterable[str] | None,
+    entries: Mapping[str, Iterable[str]] | None,
+) -> None:
+    normalized: dict[str, frozenset[str]] = {}
+    for namespace, keys in dict(entries or {}).items():
+        ns = str(namespace or "").strip().lower().rstrip(":")
+        clean = frozenset(str(key or "").strip() for key in (keys or ()) if str(key or "").strip())
+        if ns and clean:
+            normalized[ns] = clean
+    names = frozenset(
+        str(ns or "").strip().lower().rstrip(":") for ns in (namespaces or ()) if str(ns or "").strip()
+    )
+    _NAMED_SERVICE_INHERITED_DENY_CV.set(
+        {"namespaces": names, "entries": normalized} if (names or normalized) else None
+    )
+
+
+def inherited_denied_named_service_entries(namespace: str) -> frozenset[str]:
+    state = _NAMED_SERVICE_INHERITED_DENY_CV.get() or {}
+    entries = state.get("entries") or {}
+    return entries.get(str(namespace or "").strip().lower().rstrip(":")) or frozenset()
+
+
+def inherited_named_service_namespace_denied(namespace: str) -> bool:
+    state = _NAMED_SERVICE_INHERITED_DENY_CV.get() or {}
+    return str(namespace or "").strip().lower().rstrip(":") in (state.get("namespaces") or frozenset())
+
+
 def _get_path(data: Mapping[str, Any] | None, path: str, default: Any = None) -> Any:
     cur: Any = data
     for part in path.split("."):
