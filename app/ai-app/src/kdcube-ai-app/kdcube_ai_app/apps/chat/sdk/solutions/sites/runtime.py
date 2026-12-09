@@ -163,7 +163,7 @@ async def refresh_application_site_catalog(
     the new catalog would drop a stored site that the descriptor authority,
     read fresh, still declares: this process's view lags a concurrent reload,
     and publishing it would replace every peer's catalog with one that lost
-    sites (pb, 4 Dec 2026: a second worker published 0 sites during a reload of
+    sites (on one cloud deployment a second worker published 0 sites during a reload of
     every app). A catalog whose revision equals
     the stored one is not published again, so periodic refreshes add no
     generations.

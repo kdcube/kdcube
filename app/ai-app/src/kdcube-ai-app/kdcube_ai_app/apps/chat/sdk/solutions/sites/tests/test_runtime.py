@@ -240,7 +240,7 @@ def _authority(monkeypatch, *, declared: bool):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stale_view", ["registry lags", "props lag"])
 async def test_a_worker_with_a_stale_view_keeps_the_stored_sites(monkeypatch, stale_view) -> None:
-    """pb, 4 Dec 2026: during a reload of every app, a second worker published 0 sites over the 2 a peer had
+    """During a reload of every app, a second worker published 0 sites over the 2 a peer had
     just published. A catalog that drops a site the descriptor authority still declares is not published."""
     from kdcube_ai_app.infra.plugin import bundle_store
 

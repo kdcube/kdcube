@@ -80,7 +80,7 @@ async def test_periodic_reconcile_refreshes_the_site_catalog(monkeypatch, catalo
 
 @pytest.mark.asyncio
 async def test_the_site_catalog_repair_runs_when_the_scheduler_catch_up_is_off(catalog_refreshes) -> None:
-    """pb, 4 Dec 2026: bundle_scheduler_reconcile_interval_seconds is 0 there (and in the default install), which
+    """bundle_scheduler_reconcile_interval_seconds is 0 in the default install, which
     stopped the only periodic catalog refresh, so a catalog a lagging peer published with no sites stayed for days."""
     processor = _processor()
     processor._bundle_scheduler_reconcile_interval_sec = 0.0

@@ -594,7 +594,7 @@ class EnhancedChatRequestProcessor:
 
         The site catalog repair does not depend on the scheduler interval: a deployment that turns the
         scheduler catch-up off (``bundle_scheduler_reconcile_interval_seconds: 0``) must still restore a
-        catalog a peer with an older view published last (pb, 4 Dec 2026: lost sites stayed lost for days).
+        catalog a peer with an older view published last (on one cloud deployment, lost sites stayed lost for days).
         """
         if (
             self._bundle_scheduler_reconcile_interval_sec > 0
