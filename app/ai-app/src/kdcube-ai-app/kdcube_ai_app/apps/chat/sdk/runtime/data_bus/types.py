@@ -17,6 +17,10 @@ from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.timing import Phase, Outcome, 
 DATA_BUS_INGRESS_SCHEMA = "kdcube.data_bus.ingress.v1"
 DATA_BUS_MESSAGE_SCHEMA = "kdcube.data_bus.message.v1"
 DATA_BUS_RESULT_SCHEMA = "kdcube.data_bus.result.v1"
+# The presence batch each ingress replica publishes on an opted-in app's live channel; the proc transient lane
+# hands it to the app's transient handler for this subject.
+DATA_BUS_PRESENCE_HEARD_SCHEMA = "kdcube.data_bus.presence_heard.v1"
+DATA_BUS_PRESENCE_HEARD_SUBJECT = "data_bus.presence.heard"
 
 DATA_BUS_ORDERING_PARALLEL = "parallel"
 DATA_BUS_ORDERING_SERIAL_PER_PARTITION = "serial_per_partition"
@@ -38,6 +42,13 @@ DATA_BUS_IDEMPOTENCY = frozenset({
     DATA_BUS_IDEMPOTENCY_OPTIONAL,
     DATA_BUS_IDEMPOTENCY_REQUIRED,
 })
+
+# How a handler's messages travel. "durable" is the stream (result record, retry, DLQ); "transient" is the
+# app's live Pub/Sub channel: at most once, stored nowhere. Only subjects the app lists in its
+# data_bus.transient_subjects property may be transient (see data_bus_transient_config).
+DATA_BUS_DELIVERY_DURABLE = "durable"
+DATA_BUS_DELIVERY_TRANSIENT = "transient"
+DATA_BUS_DELIVERY_MODES = (DATA_BUS_DELIVERY_DURABLE, DATA_BUS_DELIVERY_TRANSIENT)
 
 
 def utc_now_iso() -> str:
@@ -92,8 +103,13 @@ def data_bus_stream_key(*, tenant: str, project: str, bundle_id: str, kind: str 
 
 
 def data_bus_live_channel(*, tenant: str, project: str, bundle_id: str) -> str:
-    """The app's Pub/Sub channel for signals that are not stored (presence batches)."""
+    """The app's Pub/Sub channel for signals that are not stored (transient messages, presence batches)."""
     return f"kdcube:data-bus:{tenant}:{project}:{bundle_id}:live"
+
+
+def data_bus_live_run_key(*, tenant: str, project: str, bundle_id: str, message_id: str) -> str:
+    """The short-lived marker that lets exactly one proc replica run a transient message (SET NX EX)."""
+    return f"kdcube:data-bus:{tenant}:{project}:{bundle_id}:live-run:{message_id}"
 
 
 def data_bus_group_name(*, tenant: str, project: str, bundle_id: str) -> str:
@@ -113,6 +129,8 @@ class DataBusHandlerSpec:
     roles: tuple[str, ...] = ()
     # How many of this handler's messages one application worker runs at once (opt-in; 1 keeps the serial loop).
     max_concurrency: int = 1
+    # "durable" (the stream) or "transient" (the live channel, at most once, stored nowhere).
+    delivery: str = DATA_BUS_DELIVERY_DURABLE
 
 
 DATA_BUS_MAX_CONCURRENCY_LIMIT = 64
@@ -409,6 +427,24 @@ def coerce_data_bus_result(result: Any, message: DataBusMessage) -> DataBusResul
             processed_at=str(result.get("processed_at") or utc_now_iso()),
         )
     return DataBusResult.ok(message, {"result": ensure_json_serializable(result, field_name="handler result")})
+
+
+def validate_handler_delivery(delivery: Any) -> str:
+    """A handler's delivery, checked exactly: "durable" or "transient". A typo is refused, never a fallback."""
+
+    if not isinstance(delivery, str) or delivery not in DATA_BUS_DELIVERY_MODES:
+        raise ValueError(f"Unsupported Data Bus delivery: {delivery!r}; expected one of {DATA_BUS_DELIVERY_MODES}")
+    return delivery
+
+
+def validate_handler_delivery_values(*, delivery: Any, ordering: str) -> str:
+    """The delivery, checked against the ordering: a transient message is never retried, so it takes no partition
+    lock; serial_per_partition stays a durable handler's option."""
+
+    resolved = validate_handler_delivery(delivery)
+    if resolved == DATA_BUS_DELIVERY_TRANSIENT and ordering == DATA_BUS_ORDERING_SERIAL_PER_PARTITION:
+        raise ValueError("A transient Data Bus handler cannot use ordering='serial_per_partition'")
+    return resolved
 
 
 def validate_handler_spec_values(

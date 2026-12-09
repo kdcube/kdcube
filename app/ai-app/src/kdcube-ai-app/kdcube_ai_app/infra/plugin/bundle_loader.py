@@ -39,7 +39,9 @@ from kdcube_ai_app.apps.chat.sdk.protocol import (
     ExternalEventUser,
 )
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.types import (
+    DATA_BUS_DELIVERY_MODES as _DATA_BUS_DELIVERY_MODES,
     DataBusHandlerSpec,
+    validate_handler_delivery_values,
     validate_handler_runtime_values,
     validate_handler_spec_values,
 )
@@ -1353,6 +1355,11 @@ def cron(
     return _wrap
 
 
+# The values data_bus_handler(delivery=...) accepts. An application that must also load on an older platform reads
+# it with getattr(bundle_loader, "DATA_BUS_DELIVERY_MODES", ()) before passing delivery=.
+DATA_BUS_DELIVERY_MODES = _DATA_BUS_DELIVERY_MODES
+
+
 def data_bus_handler(
         *,
         subject: str,
@@ -1363,6 +1370,7 @@ def data_bus_handler(
         user_types: List[str] | Tuple[str, ...] | None = None,
         roles: List[str] | Tuple[str, ...] | None = None,
         max_concurrency: int = 1,
+        delivery: str = "durable",
 ):
     """
     Mark a bundle method as a Data Bus subject handler.
@@ -1376,6 +1384,12 @@ def data_bus_handler(
     ``max_concurrency`` (default 1) lets one application worker run up to that many of this handler's messages at
     once; partition locks still keep same-partition messages serial. The handlers' time limit is the application's
     ``data_bus.handler_timeout_seconds`` property (default ``DATA_BUS_HANDLER_TIMEOUT_SECONDS``).
+
+    ``delivery`` is one of ``DATA_BUS_DELIVERY_MODES``: ``"durable"`` (default, the stream above) or
+    ``"transient"``: the message travels on the application's live Pub/Sub channel, runs at most once across proc
+    replicas and is stored nowhere (no stream entry, result record, retry or DLQ). A transient subject must also be
+    listed in the application's ``data_bus.transient_subjects`` property; on a mismatch proc leaves that subject
+    inactive on the transient lane (the durable handlers keep running). Any other value is refused here.
     """
     resolved_max_concurrency = validate_handler_runtime_values(max_concurrency=max_concurrency)
     resolved_subject, resolved_partition_by, resolved_ordering, resolved_idempotency = (
@@ -1386,6 +1400,7 @@ def data_bus_handler(
             idempotency=idempotency,
         )
     )
+    resolved_delivery = validate_handler_delivery_values(delivery=delivery, ordering=resolved_ordering)
     resolved_user_types, resolved_roles = _normalize_visibility_selectors(
         user_types=user_types,
         roles=roles,
@@ -1411,6 +1426,7 @@ def data_bus_handler(
                 user_types=resolved_user_types,
                 roles=resolved_roles,
                 max_concurrency=resolved_max_concurrency,
+                delivery=resolved_delivery,
             ),
         )
         return fn
@@ -2920,6 +2936,10 @@ def discover_bundle_interface_manifest(target: Any, *, bundle_id: str | None = N
                 user_types=tuple(getattr(data_bus_spec, "user_types", ()) or ()),
                 roles=tuple(getattr(data_bus_spec, "roles", ()) or ()),
                 max_concurrency=int(getattr(data_bus_spec, "max_concurrency", 1) or 1),
+                delivery=validate_handler_delivery_values(
+                    delivery=getattr(data_bus_spec, "delivery", "durable"),
+                    ordering=ordering,
+                ),
             ))
 
         authority_spec = getattr(fn, AUTHORITY_PROVIDER_ATTR, None)
