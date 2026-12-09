@@ -210,6 +210,39 @@ kdcube secrets metadata provider.refresh_token \
 Platform keys always begin with `platform.`. Bundle and user keys are relative
 to their explicit scope. Unqualified legacy platform names are rejected.
 
+### Secret records
+
+A key's value may be stored as a **secret record**: the value together with
+metadata about it. In a nested store (`secrets.yaml`, `bundles.secrets.yaml`,
+the `aws-sm` grouped documents) a record is a mapping marked `_secret: v1`:
+
+```yaml
+platform:
+  services:
+    brave:
+      api_key:
+        _secret: v1
+        value: "..."
+        description: "Search API key for the research agents"
+        labels: ["search"]
+```
+
+A per-user secret file holds the same fields without the marker. The allowed
+fields are `value`, `description`, `labels`, `content_type`, `created_at` and
+`updated_at`.
+
+- **A record is one key.** Every reader returns its `value`; nothing lies
+  beneath it, so `platform.services.brave.api_key.value` is not a key.
+- **Writes keep the metadata.** `set`, the CLI's `--set-secret`, and the export
+  replace `value` and `updated_at` only.
+- **Writes beneath a record are refused.** Every provider and the CLI refuse
+  them with `secret_key_beneath_record`, and nothing is written.
+- **A malformed record is refused, never read as text.** A wrong marker
+  version, a missing `value` or an unknown field all count as malformed. The
+  error is `secret_record_invalid`, and it names the key, never a value.
+- **Moves keep a record whole.** Import, export and the namespace and
+  host-vault migrations move a record's value as the key's value.
+
 ## Demand-Driven Consent
 
 A request whose grant is absent returns a structured denial with a
