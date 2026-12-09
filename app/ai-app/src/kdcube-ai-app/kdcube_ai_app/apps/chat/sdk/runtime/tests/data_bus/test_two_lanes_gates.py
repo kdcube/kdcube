@@ -3,6 +3,7 @@
 A platform release changes nothing until a descriptor turns a behaviour on.
 With a stock (empty) descriptor:
 
+- rooms are off (``data_bus_rooms_enabled``, the rooms draft's flat key);
 - the transient lane is off (``platform.services.{ingress,proc}.service.data_bus_transient.enabled``);
 - the seen key keeps 3600 s (``...ingress.service.data_bus_presence.seen_ttl_seconds``);
 - Socket.IO keeps Engine.IO's 25 s / 20 s (``...ingress.service.socketio.ping_interval_seconds`` and
@@ -24,9 +25,10 @@ from kdcube_ai_app.apps.chat.sdk.runtime.tests.data_bus.two_lanes_support import
 
 @pytest.mark.parametrize("component", ["ingress", "proc"])
 def test_p8_stock_descriptor_turns_every_new_behaviour_off(descriptor, component):
-    """P8: with stock descriptors, the transient lane is off and the ping and seen TTL are today's."""
+    """P8: with stock descriptors, rooms and the transient lane are off and the ping and seen TTL are today's."""
     settings = descriptor({}, component=component)
     service = settings.PLATFORM.SERVICE
+    assert service.DATA_BUS_ROOMS_ENABLED is False
     assert service.DATA_BUS_TRANSIENT.enabled is False
     assert type(service.DATA_BUS_TRANSIENT.max_bytes) is int and service.DATA_BUS_TRANSIENT.max_bytes > 0
     if component == "ingress":
@@ -64,6 +66,7 @@ def test_p8_hidden_environment_turns_nothing_on(descriptor, monkeypatch):
         monkeypatch.setenv(name, value)
     service = descriptor({}, component="ingress").PLATFORM.SERVICE
     assert service.DATA_BUS_TRANSIENT.enabled is False
+    assert service.DATA_BUS_ROOMS_ENABLED is False
     assert service.DATA_BUS_PRESENCE.seen_ttl_seconds == 3600
     assert service.SOCKETIO.ping_interval_seconds == 25
 

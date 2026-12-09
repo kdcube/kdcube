@@ -1,0 +1,359 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Elena Viter
+
+"""Data Bus rooms: grants, membership (Card and page), forwarding, revocation, limits.
+
+Transport and authority doubles hold synthetic state; the envelopes cross the
+real ingress join/send/submit code and the shared relay dispatch filter.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from types import SimpleNamespace
+
+import pytest
+
+import kdcube_ai_app.apps.chat.ingress.socketio.rooms as ingress_rooms
+import kdcube_ai_app.apps.chat.sdk.runtime.data_bus.rooms as rooms
+from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.exact_route import DataBusExactRoute, DataBusExactRouteError
+
+TENANT, PROJECT, BUNDLE = "tenant-a", "project-a", "example@1-0"
+ORIGIN = "https://app.example"
+MARKER = "private-room-marker"
+
+
+def _route(**overrides) -> DataBusExactRoute:
+    values = dict(tenant=TENANT, project=PROJECT, bundle_id=BUNDLE, principal="card:access-a",
+                  session_id="card-session", socket_id="card-sid", registration_id="reg-1",
+                  credential_session_id="bsn-1", access_id="access-a", client_id="client-a",
+                  resource="https://example.test/mcp", grantor_user_id="owner-a",
+                  delegate_identity="integration:delegate-a",
+                  expires_at=int(time.time()) + 3600, lease_expires_at=int(time.time()) + 75)
+    values.update(overrides)
+    return DataBusExactRoute(**values)
+
+
+PAGE = rooms.DataBusRoomPage(session_id="page-session", user_id="person-a")
+
+
+class FakeRedis:
+    def __init__(self) -> None:
+        self.values: dict[str, tuple[str, float]] = {}
+        self.published: list[tuple[str, dict]] = []
+
+    async def get(self, key):
+        value = self.values.get(key)
+        if value is None or value[1] <= time.time():
+            return None
+        return value[0]
+
+    async def set(self, key, value, px=None, nx=False, xx=False):
+        exists = await self.get(key) is not None
+        if (nx and exists) or (xx and not exists):
+            return None
+        self.values[key] = (value, time.time() + (px or 10**9) / 1000)
+        return True
+
+    async def delete(self, key):
+        return 1 if self.values.pop(key, None) is not None else 0
+
+
+class FakeLive:
+    def __init__(self) -> None:
+        self.refuse: str | None = None
+        self.calls = 0
+
+    async def validate_exact(self, route, **_):
+        self.calls += 1
+        if self.refuse:
+            raise DataBusExactRouteError(self.refuse)
+        return route
+
+    async def exact_registered(self, route):
+        return True
+
+
+class FakeSessions:
+    def __init__(self) -> None:
+        self.active = True
+
+    async def get_session_by_id(self, session_id):
+        if not self.active:
+            return None
+        return SimpleNamespace(session_id=session_id, user_id="person-a", platform_session_id=None)
+
+
+class FakeSio:
+    def __init__(self) -> None:
+        self.emitted: list[tuple[str, dict, str]] = []
+
+    async def emit(self, event, data, room=None, ignore_queue=False):
+        assert ignore_queue is True
+        self.emitted.append((event, data, room))
+
+
+class Relay:
+    """The shared relay: a guarded envelope reaches only the ingress holding the target socket."""
+
+    def __init__(self) -> None:
+        self.ingresses: list = []
+
+    async def publish_guarded(self, *, session_id, tenant, project, message):
+        json.dumps(message)  # it crosses Redis as JSON
+        count = 0
+        for ingress in self.ingresses:
+            count += 1
+            ingress.submit(message)
+        return count
+
+
+@pytest.fixture
+def world(monkeypatch):
+    monkeypatch.setattr(rooms, "data_bus_rooms_enabled", lambda: True)
+    monkeypatch.setattr(ingress_rooms, "data_bus_rooms_enabled", lambda: True)
+    redis, live, sessions, relay = FakeRedis(), FakeLive(), FakeSessions(), Relay()
+
+    def ingress(**kwargs):
+        handler = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(redis_async=redis)),
+                                  gateway_adapter=SimpleNamespace(gateway=SimpleNamespace(session_manager=sessions)),
+                                  sio=FakeSio(), _comm=relay)
+        made = ingress_rooms.DataBusRoomIngress(handler, allowed_origins=(ORIGIN,), live_registry=live, **kwargs)
+        relay.ingresses.append(made)
+        return made
+
+    registry = rooms.DataBusRoomRegistry(redis, live_registry=live, session_manager=sessions)
+    return SimpleNamespace(redis=redis, live=live, sessions=sessions, relay=relay, ingress=ingress, registry=registry)
+
+
+def _card_session():
+    return {"tenant": TENANT, "project": PROJECT, "bundle_id": BUNDLE, "data_bus_registration_id": "reg-1",
+            "data_bus_scope": {"credential_kind": "delegated_card"}, "user_session": {"session_id": "card-session"}}
+
+
+def _page_session(origin=ORIGIN, session_id="page-session"):
+    return {"tenant": TENANT, "project": PROJECT, "bundle_id": BUNDLE, "origin": origin, "data_bus_scope": None,
+            "user_session": {"session_id": session_id, "user_id": "person-a"}}
+
+
+async def _opened(world, **kwargs):
+    opened = await world.registry.open(card=_route(**kwargs), page=PAGE)
+    return opened.grant, opened.page_token
+
+
+@pytest.mark.asyncio
+async def test_a_grant_names_two_members_stores_only_the_token_hash_and_never_outlives_either(world):
+    grant, token = await _opened(world, expires_at=int(time.time()) + 20)
+    stored = json.loads(await world.redis.get(rooms.room_key(TENANT, PROJECT, grant.room_id)))
+    assert token not in json.dumps(stored) and stored["token_sha256"] == rooms.token_digest(token)
+    assert grant.expires_at <= int(time.time()) + 20          # capped by the Card's credential
+    grant2, _ = await _opened(world)
+    assert grant2.expires_at <= int(time.time()) + rooms.ROOM_TTL_SECONDS
+    world.live.refuse = "exact_credential_session_inactive"
+    with pytest.raises(rooms.DataBusRoomError) as refused:
+        await world.registry.open(card=_route(), page=PAGE)
+    assert refused.value.code == "room_card_exact_credential_session_inactive"
+    world.live.refuse = None
+    world.sessions.active = False
+    with pytest.raises(rooms.DataBusRoomError) as refused:
+        await world.registry.open(card=_route(), page=PAGE)
+    assert refused.value.code == "room_page_session_inactive"
+
+
+@pytest.mark.asyncio
+async def test_rooms_are_refused_while_the_descriptor_key_is_off(world, monkeypatch):
+    monkeypatch.setattr(rooms, "data_bus_rooms_enabled", lambda: False)
+    monkeypatch.setattr(ingress_rooms, "data_bus_rooms_enabled", lambda: False)
+    with pytest.raises(rooms.DataBusRoomError) as refused:
+        await world.registry.open(card=_route(), page=PAGE)
+    assert refused.value.code == "room_disabled"
+    joined = await world.ingress().join(sid="card-sid", socket_session=_card_session(), data={"room_id": "x"})
+    assert joined == {"ok": False, "error": "room_disabled"}
+
+
+@pytest.mark.asyncio
+async def test_the_two_members_exchange_messages_and_nothing_else_receives_them(world):
+    grant, token = await _opened(world)
+    card_ingress, page_ingress = world.ingress(), world.ingress()
+    assert (await card_ingress.join(sid="card-sid", socket_session=_card_session(),
+                                    data={"room_id": grant.room_id}))["role"] == "card"
+    assert (await page_ingress.join(sid="page-sid", socket_session=_page_session(),
+                                    data={"room_id": grant.room_id, "token": token}))["role"] == "page"
+    assert await page_ingress.send(sid="page-sid", data={"room_id": grant.room_id, "n": 1,
+                                                          "data": {"keys": MARKER}}) == {"ok": True}
+    assert await card_ingress.send(sid="card-sid", data={"room_id": grant.room_id, "n": 7,
+                                                          "data": {"screen": "x"}}) == {"ok": True}
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert card_ingress.handler.sio.emitted == [(ingress_rooms.ROOM_MESSAGE_EVENT, {
+        "room_id": grant.room_id, "generation": 1, "from": "page", "n": 1, "data": {"keys": MARKER}}, "card-sid")]
+    assert page_ingress.handler.sio.emitted == [(ingress_rooms.ROOM_MESSAGE_EVENT, {
+        "room_id": grant.room_id, "generation": 1, "from": "card", "n": 7, "data": {"screen": "x"}}, "page-sid")]
+    # A non-member socket on the same replica is never a target, and nothing was written to the store but the grant
+    # and the page's socket.
+    assert set(world.redis.values) == {rooms.room_key(TENANT, PROJECT, grant.room_id),
+                                       rooms.page_socket_key(TENANT, PROJECT, grant.room_id)}
+    assert MARKER not in json.dumps({k: v[0] for k, v in world.redis.values.items()})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session, data, code", [
+    (_page_session(origin=""), {"token": "T"}, "room_origin_missing"),
+    (_page_session(origin="https://other.example"), {"token": "T"}, "room_origin_not_allowed"),
+    (_page_session(), {}, "room_token_invalid"),
+    (_page_session(), {"token": "wrong"}, "room_token_invalid"),
+    (_page_session(session_id="another-session"), {"token": "T"}, "room_member_mismatch"),
+])
+async def test_a_page_joins_only_with_its_token_from_an_allowed_origin(world, session, data, code):
+    grant, token = await _opened(world)
+    data = {"room_id": grant.room_id, **({"token": token if data["token"] == "T" else data["token"]}
+                                         if "token" in data else {})}
+    assert await world.ingress().join(sid="page-sid", socket_session=session, data=data) == {"ok": False,
+                                                                                              "error": code}
+
+
+@pytest.mark.asyncio
+async def test_a_star_or_empty_origin_allowlist_admits_no_page(world):
+    grant, token = await _opened(world)
+    for allowed in ((), ("*",)):
+        ingress = world.ingress()
+        ingress._allowed_origins = allowed
+        joined = await ingress.join(sid="page-sid", socket_session=_page_session(),
+                                    data={"room_id": grant.room_id, "token": token})
+        assert joined == {"ok": False, "error": "room_origin_not_allowed"}
+
+
+@pytest.mark.asyncio
+async def test_a_card_joins_only_as_the_registration_the_grant_names(world):
+    grant, _ = await _opened(world)
+    for change in ({"data_bus_registration_id": "reg-2"}, {"user_session": {"session_id": "other"}},
+                   {"bundle_id": "other@1-0"}):
+        joined = await world.ingress().join(sid="card-sid", socket_session={**_card_session(), **change},
+                                            data={"room_id": grant.room_id})
+        assert joined == {"ok": False, "error": "room_member_mismatch"}
+    joined = await world.ingress().join(sid="another-sid", socket_session=_card_session(),
+                                        data={"room_id": grant.room_id})
+    assert joined == {"ok": False, "error": "room_member_mismatch"}
+
+
+@pytest.mark.asyncio
+async def test_closing_the_room_stops_both_members_at_once(world):
+    grant, token = await _opened(world)
+    card_ingress, page_ingress = world.ingress(), world.ingress()
+    await card_ingress.join(sid="card-sid", socket_session=_card_session(), data={"room_id": grant.room_id})
+    await page_ingress.join(sid="page-sid", socket_session=_page_session(), data={"room_id": grant.room_id,
+                                                                                    "token": token})
+    await world.registry.close(tenant=TENANT, project=PROJECT, room_id=grant.room_id, code="room_revoked",
+                               relay=world.relay)
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert (ingress_rooms.ROOM_CLOSED_EVENT, {"room_id": grant.room_id, "code": "room_revoked"},
+            "card-sid") in card_ingress.handler.sio.emitted
+    assert (ingress_rooms.ROOM_CLOSED_EVENT, {"room_id": grant.room_id, "code": "room_revoked"},
+            "page-sid") in page_ingress.handler.sio.emitted
+    assert await page_ingress.send(sid="page-sid", data={"room_id": grant.room_id, "data": {}}) == {
+        "ok": False, "error": "room_not_joined"}
+
+
+@pytest.mark.asyncio
+async def test_a_card_revoked_elsewhere_ends_the_room_within_the_recheck_bound(world):
+    grant, token = await _opened(world)
+    card_ingress, page_ingress = world.ingress(recheck_seconds=0.05), world.ingress(recheck_seconds=0.05)
+    await card_ingress.join(sid="card-sid", socket_session=_card_session(), data={"room_id": grant.room_id})
+    await page_ingress.join(sid="page-sid", socket_session=_page_session(), data={"room_id": grant.room_id,
+                                                                                    "token": token})
+    world.live.refuse = "exact_credential_session_inactive"   # the Card is revoked in Connection Hub
+    assert (await card_ingress.send(sid="card-sid", data={"room_id": grant.room_id, "data": {}}))["ok"] is True
+    await asyncio.sleep(0.06)                                  # the bound passes
+    refused = await card_ingress.send(sid="card-sid", data={"room_id": grant.room_id, "data": {}})
+    assert refused == {"ok": False, "error": "room_card_exact_credential_session_inactive"}
+    # the receiving side applies the same bound before it emits to the Card
+    await page_ingress.send(sid="page-sid", data={"room_id": grant.room_id, "data": {"keys": MARKER}})
+    await asyncio.sleep(0.01)
+    assert not any(event == ingress_rooms.ROOM_MESSAGE_EVENT for event, _, _ in card_ingress.handler.sio.emitted)
+
+
+@pytest.mark.asyncio
+async def test_a_sign_out_ends_the_page_member_within_the_recheck_bound(world):
+    grant, token = await _opened(world)
+    page_ingress = world.ingress(recheck_seconds=0.05)
+    await page_ingress.join(sid="page-sid", socket_session=_page_session(), data={"room_id": grant.room_id,
+                                                                                    "token": token})
+    world.sessions.active = False
+    await asyncio.sleep(0.06)
+    assert await page_ingress.send(sid="page-sid", data={"room_id": grant.room_id, "data": {}}) == {
+        "ok": False, "error": "room_page_session_inactive"}
+
+
+@pytest.mark.asyncio
+async def test_size_and_rate_are_capped_per_member(world):
+    grant, token = await _opened(world)
+    page_ingress = world.ingress(rate_per_second=0.0001, burst=2)
+    world.ingress()
+    await page_ingress.join(sid="page-sid", socket_session=_page_session(), data={"room_id": grant.room_id,
+                                                                                    "token": token})
+    page_ingress.members["page-sid"].tokens = 2
+    too_big = {"room_id": grant.room_id, "data": "x" * (rooms.ROOM_MESSAGE_MAX_BYTES + 1)}
+    assert await page_ingress.send(sid="page-sid", data=too_big) == {"ok": False, "error": "room_message_too_large"}
+    # the refused oversize message spent one token; the second goes through; the third is over the burst
+    assert await page_ingress.send(sid="page-sid", data={"room_id": grant.room_id, "data": 1}) == {"ok": True}
+    assert await page_ingress.send(sid="page-sid", data={"room_id": grant.room_id, "data": 1}) == {
+        "ok": False, "error": "room_rate_limited"}
+
+
+def test_room_envelopes_reach_only_the_guarded_socket_listener():
+    from kdcube_ai_app.apps.chat.emitters import ChatRelayCommunicator, exact_live_delivery_listener
+
+    seen: list[str] = []
+
+    async def ordinary(message):
+        seen.append("ordinary")
+
+    @exact_live_delivery_listener
+    async def guarded(message):
+        seen.append("guarded")
+
+    relay = ChatRelayCommunicator.__new__(ChatRelayCommunicator)
+    relay._callbacks = [ordinary, guarded]
+    asyncio.run(relay._dispatch({"room_binding": {"target_sid": "s"}, "data": {"keys": MARKER}}))
+    assert seen == ["guarded"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("store_state, code", [
+    ("no_store", "room_page_authority_unavailable"),
+    ("signed_out", "room_page_session_inactive"),
+    ("user_disabled", "room_page_session_inactive"),
+    ("active", None),
+])
+async def test_a_page_whose_session_names_its_sign_in_is_checked_against_the_authority(monkeypatch, store_state, code):
+    import kdcube_ai_app.auth.session_authority_runtime as authority
+
+    now = int(time.time())
+
+    class Store:
+        async def get_validation_state(self, session_id):
+            return SimpleNamespace(
+                session={"active": store_state != "signed_out", "session_id": session_id},
+                session_state="active" if store_state != "signed_out" else "revoked",
+                user={"disabled": False}, user_state="active", user_disabled=store_state == "user_disabled",
+                idle_expires_at=now + 600, hard_expires_at=now + 3600)
+
+    monkeypatch.setattr(authority, "bundle_session_store_for",
+                        lambda **_: None if store_state == "no_store" else Store())
+
+    class Sessions:
+        async def get_session_by_id(self, session_id):
+            return SimpleNamespace(session_id=session_id, user_id="person-a", platform_session_id="bsn-page")
+
+    page = rooms.DataBusRoomPage(session_id="page-session", user_id="person-a")
+    if code is None:
+        assert await rooms.require_current_page_session(gateway_session_manager=Sessions(), tenant=TENANT,
+                                                        project=PROJECT, page=page) == now + 600
+    else:
+        with pytest.raises(rooms.DataBusRoomError) as refused:
+            await rooms.require_current_page_session(gateway_session_manager=Sessions(), tenant=TENANT,
+                                                     project=PROJECT, page=page)
+        assert refused.value.code == code

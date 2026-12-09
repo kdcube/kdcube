@@ -80,6 +80,14 @@ _LEGACY_SECRET_TO_CANON: dict[str, str] = {
 _PG_SSL_MODES = {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
 
 
+def _room_origins(value: Any) -> tuple[str, ...]:
+    """Data Bus room Origins from the descriptor: exact non-empty strings; "*" and patterns are dropped."""
+    if not isinstance(value, (list, tuple)):
+        return ()
+    return tuple(item.strip().rstrip("/") for item in value
+                 if isinstance(item, str) and item.strip() and "*" not in item)
+
+
 def _settings_secret_scope(settings: Any) -> tuple[str, str]:
     return (
         str(getattr(settings, "TENANT", "") or "").strip(),
@@ -1388,6 +1396,8 @@ class Settings(PLATFORM_CONFIG):
                 DATA_BUS_EXACT_DELIVERY_ENABLED=self._resolve_bool(
                     "KDCUBE_DATA_BUS_EXACT_DELIVERY_ENABLED",
                     f"{svc_p}.data_bus_exact_delivery_enabled", False),
+                DATA_BUS_ROOMS_ENABLED=_load_assembly_plain(f"{svc_p}.data_bus_rooms_enabled") is True,
+                DATA_BUS_ROOM_ALLOWED_ORIGINS=_room_origins(_load_assembly_plain(f"{svc_p}.data_bus_room_allowed_origins")),
                 **redis_pool_policy,
                 UVICORN_RELOAD=self._resolve_bool("UVICORN_RELOAD", f"{svc_p}.uvicorn_reload", False),
                 HEARTBEAT_INTERVAL=self._resolve_int("HEARTBEAT_INTERVAL", f"{svc_p}.heartbeat_interval", 5),

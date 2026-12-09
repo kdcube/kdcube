@@ -436,6 +436,8 @@ platform:
         uvicorn_reload: false                      # UVICORN_RELOAD
         heartbeat_interval: 5                      # HEARTBEAT_INTERVAL
         data_bus_exact_delivery_enabled: false     # Enable after all ingress/proc replicas support exact delivery
+        data_bus_rooms_enabled: false              # Descriptor only; enable after all ingress/proc replicas support rooms
+        data_bus_room_allowed_origins: []          # Exact page Origins allowed to join a room; never "*"
         cb_relay_identity: "kdcube.relay.chatbot"  # CB_RELAY_IDENTITY
 
       av:
@@ -465,6 +467,7 @@ platform:
         uvicorn_reload: false                      # UVICORN_RELOAD
         heartbeat_interval: 5                      # HEARTBEAT_INTERVAL
         data_bus_exact_delivery_enabled: false     # Enable after all ingress/proc replicas support exact delivery
+        data_bus_rooms_enabled: false              # Descriptor only; enable after all ingress/proc replicas support rooms
         cb_relay_identity: "kdcube.relay.chatbot"  # CB_RELAY_IDENTITY
         gateway_config_force_env_on_startup: true  # GATEWAY_CONFIG_FORCE_ENV_ON_STARTUP; re-read gateway.yaml on startup over the cached Redis config
         chat_scheduler_backend: "legacy_lists"     # CHAT_SCHEDULER_BACKEND: legacy_lists | kafka
