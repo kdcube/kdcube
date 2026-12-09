@@ -13,6 +13,7 @@ from typing import Protocol
 
 import yaml
 
+from kdcube_cli import secret_records
 from kdcube_cli.compose_project import compose_command
 
 
@@ -97,6 +98,12 @@ def _flatten(
 ) -> int:
     if node is None:
         return 0
+    if secret_records.is_record(node):
+        # A secret record is one leaf: its value moves, never its fields; a malformed one is refused.
+        try:
+            node = secret_records.record_value(node)
+        except secret_records.SecretRecordError:
+            raise HostVaultStageError(f"The secret {prefix!r} is an invalid secret record.") from None
     if isinstance(node, dict):
         skipped = 0
         for key, value in node.items():

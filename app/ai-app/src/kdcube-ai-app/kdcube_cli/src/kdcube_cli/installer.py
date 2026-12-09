@@ -27,6 +27,7 @@ from rich.prompt import Prompt
 from rich.table import Table
 from rich.text import Text
 
+from kdcube_cli import secret_records
 from kdcube_cli.bundle_paths import normalize_local_bundle_paths
 from kdcube_cli.compose_project import compose_command, compose_project, image_tag
 from kdcube_cli.compose_profiles import (
@@ -563,30 +564,62 @@ def _iter_bundle_specs(payload: Dict[str, object] | None) -> list[Dict[str, obje
     return specs
 
 
+def _secret_leaf(node: object) -> object:
+    """A secret record's value; anything else (a malformed record included) unchanged."""
+    if secret_records.is_record(node):
+        try:
+            return secret_records.record_value(node)  # type: ignore[arg-type]
+        except secret_records.SecretRecordError:
+            return node
+    return node
+
+
 def _get_nested(dct: Dict[str, object], *keys: str) -> Optional[object]:
+    """The value at ``keys``. A secret record (``_secret: v1``) is one leaf: the path ending at it gives its
+    value, a path beneath it gives None. A malformed record is returned as it is, never read as text."""
     cur: object = dct
     for key in keys:
-        if not isinstance(cur, dict):
+        if not isinstance(cur, dict) or secret_records.is_record(cur):
             return None
         cur = cur.get(key)
+    if secret_records.is_record(cur):
+        try:
+            return secret_records.record_value(cur)  # type: ignore[arg-type]
+        except secret_records.SecretRecordError:
+            return cur
     return cur
 
 
 def _set_nested(dct: Dict[str, object], keys: List[str], value: object) -> None:
+    """Set ``keys`` to ``value``. A secret record there keeps its metadata and takes the new text value; a
+    write beneath a record, or over a malformed one, is refused (``SecretRecordError``)."""
     cur: Dict[str, object] = dct
     for key in keys[:-1]:
         nxt = cur.get(key)
+        if secret_records.is_record(nxt):
+            raise secret_records.SecretRecordError(secret_records.BENEATH_RECORD)
         if not isinstance(nxt, dict):
             nxt = {}
             cur[key] = nxt
         cur = nxt
+    current = cur.get(keys[-1])
+    if secret_records.is_record(current) and isinstance(value, (str, int, float)) and not isinstance(value, bool):
+        secret_records.record_value(current)  # a malformed record is refused, never overwritten blind
+        current["value"] = str(value)  # type: ignore[index]
+        current["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())  # type: ignore[index]
+        return
+    if secret_records.is_record(current):
+        raise secret_records.SecretRecordError(secret_records.RECORD_INVALID)
     cur[keys[-1]] = value
 
 
 def _delete_nested(dct: Dict[str, object], keys: List[str]) -> None:
+    """Delete ``keys`` (a secret record whole); a delete beneath a record is refused."""
     cur: object = dct
     parents: List[Tuple[Dict[str, object], str]] = []
     for key in keys:
+        if secret_records.is_record(cur):
+            raise secret_records.SecretRecordError(secret_records.BENEATH_RECORD)
         if not isinstance(cur, dict) or key not in cur:
             return
         parents.append((cur, key))
@@ -1665,9 +1698,10 @@ def ensure_generated_runtime_secrets(config_dir: Path) -> Dict[str, str]:
 
 
 def _has_nested(dct: Dict[str, object], *keys: str) -> bool:
+    """True when ``keys`` names a node; nothing lies beneath a secret record."""
     cur: object = dct
     for key in keys:
-        if not isinstance(cur, dict) or key not in cur:
+        if not isinstance(cur, dict) or secret_records.is_record(cur) or key not in cur:
             return False
         cur = cur.get(key)
     return True
@@ -3474,7 +3508,7 @@ def gather_configuration(
     def _secret_pick(*paths: object) -> Optional[str]:
         for path in paths:
             if isinstance(path, str):
-                val = platform_secrets_data.get(path)
+                val = _secret_leaf(platform_secrets_data.get(path))
             elif isinstance(path, (list, tuple)):
                 val = _get_nested(platform_secrets_data, *path)
             else:
@@ -3489,7 +3523,7 @@ def gather_configuration(
         for path in paths:
             if isinstance(path, str):
                 if path in platform_secrets_data:
-                    return True, platform_secrets_data.get(path)
+                    return True, _secret_leaf(platform_secrets_data.get(path))
             elif isinstance(path, (list, tuple)):
                 if _has_nested(platform_secrets_data, *path):
                     return True, _get_nested(platform_secrets_data, *path)
@@ -3501,6 +3535,9 @@ def gather_configuration(
         def _walk(prefix: str, node: object) -> None:
             if node is None:
                 return
+            node = _secret_leaf(node)
+            if secret_records.is_record(node):
+                raise ValueError(f"The secret {prefix.lstrip('.')!r} is an invalid secret record.")
             if isinstance(node, dict):
                 for key, value in node.items():
                     if key is None:

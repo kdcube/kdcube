@@ -26,6 +26,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from pydantic import BaseModel
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
+from kdcube_ai_app.infra.secrets import records as secret_records
 from kdcube_ai_app.apps.utils.request_trace import request_id_or_new
 from kdcube_ai_app.apps.chat.emitters import build_comm_from_comm_context
 from kdcube_ai_app.apps.chat.ingress.resolvers import (
@@ -1670,8 +1671,15 @@ def _bundle_props_key(*, tenant: str, project: str, bundle_id: str) -> str:
 
 
 def _flatten_secrets(prefix: str, node: Any, out: Dict[str, str]) -> None:
+    """Dotted keys to values; a secret record (``_secret: v1``) is one key with its value."""
     if node is None:
         return
+    if secret_records.is_record(node):
+        try:
+            node = secret_records.record_value(node)
+        except secret_records.SecretRecordError:
+            # Never a malformed record's fields as values: the request is refused, naming only the key.
+            raise HTTPException(status_code=400, detail=f"{secret_records.RECORD_INVALID}: {prefix}") from None
     if isinstance(node, dict):
         for key, value in node.items():
             if key is None:
@@ -1689,9 +1697,13 @@ def _flatten_secrets(prefix: str, node: Any, out: Dict[str, str]) -> None:
 
 
 def _flatten_secret_keys(prefix: str, node: Any, out: Set[str]) -> None:
+    """Dotted key names; a secret record is one key."""
     if node is None:
         if prefix:
             out.add(prefix)
+        return
+    if secret_records.is_record(node):
+        out.add(prefix)
         return
     if isinstance(node, dict):
         for key, value in node.items():
