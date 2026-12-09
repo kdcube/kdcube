@@ -128,16 +128,14 @@ def render_signed_out_page(
     look: SignInLook,
     target_top: bool = False,
     script: str = "",
-    nonce: str = "",
 ) -> str:
     """The page a signed-out person sees: the brand, one line, and one Sign in button."""
     target = ' target="_top"' if target_top else ""
-    nonce_attr = f' nonce="{html.escape(nonce, quote=True)}"' if nonce else ""
     title = html.escape(look.name) if look.name else "Signed out"
     return (
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-        f"<title>{title}</title><style{nonce_attr}>:root{{{look.css_variables()}}}{BASE_CSS}</style></head>"
+        f"<title>{title}</title><style>:root{{{look.css_variables()}}}{BASE_CSS}</style></head>"
         f"<body><main>{brand_html(look)}<h1>{html.escape(heading)}</h1>"
         f"<a id=\"kdcube-sign-in\" class=\"button\" href=\"{html.escape(sign_in, quote=True)}\"{target}>Sign in</a>"
         f"</main>{script}</body></html>"

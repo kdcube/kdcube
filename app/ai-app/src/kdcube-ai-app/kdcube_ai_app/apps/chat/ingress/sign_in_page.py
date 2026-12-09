@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import html
 import json
+import re
 import secrets
 from typing import Iterable
 
@@ -75,12 +76,22 @@ def render_sign_in_page(
     }
     # JSON in a script element: escape what could end the element or start markup.
     config_json = json.dumps(config).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
-    page = (_TEMPLATE.replace("__NONCE__", nonce)
-            .replace("__PAGE_TITLE__", html.escape(f"{heading} · {look.name}" if look.name else heading))
-            .replace("__VARS__", look.css_variables()).replace("__BASE_CSS__", BASE_CSS)
-            .replace("__BRAND__", brand_html(look)).replace("__TITLE__", html.escape(heading))
-            .replace("__CONFIG__", config_json))
+    values = {
+        "NONCE": nonce,
+        "PAGE_TITLE": html.escape(f"{heading} · {look.name}" if look.name else heading),
+        "VARS": look.css_variables(),
+        "BASE_CSS": BASE_CSS,
+        "BRAND": brand_html(look),
+        "TITLE": html.escape(heading),
+        "CONFIG": config_json,
+    }
+    # One pass over the template: a substituted value is never scanned again, so a
+    # descriptor value that contains a placeholder name stays literal text.
+    page = _PLACEHOLDER.sub(lambda m: values[m.group(1)], _TEMPLATE)
     return page, nonce
+
+
+_PLACEHOLDER = re.compile(r"__(NONCE|PAGE_TITLE|VARS|BASE_CSS|BRAND|TITLE|CONFIG)__")
 
 
 _TEMPLATE = """<!doctype html>

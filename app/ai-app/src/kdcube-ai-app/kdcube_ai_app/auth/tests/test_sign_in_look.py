@@ -64,6 +64,14 @@ def test_the_sign_in_page_shows_the_name_and_logo_in_its_colours_with_compact_co
     assert "input{width:100%;padding:6px 9px" in page and "padding:6px 10px" in page
 
 
+def test_a_descriptor_value_that_names_a_placeholder_stays_literal_text() -> None:
+    page, _ = render_sign_in_page(
+        state="s", next_path="/a", look=sign_in_look({"name": "__CONFIG__", "logo": "/__CONFIG__"}),
+    )
+    assert '<div class="brand"><img src="/__CONFIG__" alt=""><span>__CONFIG__</span></div>' in page
+    assert page.count('"next": "/a"') == 1
+
+
 def test_the_signed_out_page_is_one_line_and_one_sign_in_button_in_the_same_look() -> None:
     body = render_signed_out_page("/signin/?next=%2F", heading="You are signed out.", look=sign_in_look(EXAMPLE))
     assert "<h1>You are signed out.</h1>" in body
