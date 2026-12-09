@@ -465,6 +465,7 @@ class EnhancedChatRequestProcessor:
         self._config_task: Optional[asyncio.Task] = None
         self._reaper_task: Optional[asyncio.Task] = None
         self._scheduler_reconcile_task: Optional[asyncio.Task] = None
+        self._site_catalog_reconcile_task: Optional[asyncio.Task] = None
         self._scheduler: Optional[Any] = None
         self._data_bus_manager: Optional[Any] = None
         self._active_tasks: set[asyncio.Task] = set()
@@ -586,6 +587,15 @@ class EnhancedChatRequestProcessor:
                 await self._reconcile_bundle_scheduler_from_authority("data-bus-startup")
             except Exception:
                 logger.warning("Initial Data Bus reconcile failed; will retry from listener or periodic reconcile", exc_info=True)
+        self._start_periodic_reconcile_tasks()
+
+    def _start_periodic_reconcile_tasks(self) -> None:
+        """Start the scheduler catch-up (when its interval is positive) and the site catalog repair (always).
+
+        The site catalog repair does not depend on the scheduler interval: a deployment that turns the
+        scheduler catch-up off (``bundle_scheduler_reconcile_interval_seconds: 0``) must still restore a
+        catalog a peer with an older view published last (on one cloud deployment, lost sites stayed lost for days).
+        """
         if (
             self._bundle_scheduler_reconcile_interval_sec > 0
             and (not self._scheduler_reconcile_task or self._scheduler_reconcile_task.done())
@@ -593,6 +603,11 @@ class EnhancedChatRequestProcessor:
             self._scheduler_reconcile_task = asyncio.create_task(
                 self._bundle_scheduler_reconcile_loop(),
                 name="bundle-scheduler-periodic-reconcile-loop",
+            )
+        if not self._site_catalog_reconcile_task or self._site_catalog_reconcile_task.done():
+            self._site_catalog_reconcile_task = asyncio.create_task(
+                self._site_catalog_reconcile_loop(),
+                name="application-site-catalog-reconcile-loop",
             )
 
     async def _await_background_task_exit(
@@ -674,6 +689,11 @@ class EnhancedChatRequestProcessor:
             name="bundle-scheduler-periodic-reconcile-loop",
         )
         self._scheduler_reconcile_task = None
+        await self._await_background_task_exit(
+            self._site_catalog_reconcile_task,
+            name="application-site-catalog-reconcile-loop",
+        )
+        self._site_catalog_reconcile_task = None
         if self._scheduler is not None:
             await self._scheduler.shutdown()
             self._scheduler = None
@@ -1034,6 +1054,26 @@ class EnhancedChatRequestProcessor:
             await asyncio.gather(*active, return_exceptions=True)
         return {"active_tasks_drained": len(active)}
 
+    # The site catalog repair interval. Not a setting: it is a correctness mechanism (a catalog a lagging
+    # peer published last is restored within it), and one pass costs a cached descriptor read and one Redis read.
+    _SITE_CATALOG_RECONCILE_INTERVAL_SEC = 60.0
+
+    async def _site_catalog_reconcile_loop(self) -> None:
+        """Republish this process's site catalog periodically when it differs from the stored one."""
+        interval = self._SITE_CATALOG_RECONCILE_INTERVAL_SEC
+        logger.info("Application site catalog periodic reconcile enabled: interval_sec=%s", interval)
+        while not self._stop_event.is_set():
+            try:
+                jitter = random.uniform(0.0, min(interval * 0.1, 5.0)) if interval > 0 else 0.0
+                await asyncio.sleep(interval + jitter)
+                if self._stop_event.is_set():
+                    break
+                await self._reconcile_site_catalog("periodic")
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                logger.warning("Periodic application site catalog reconcile failed", exc_info=True)
+
     async def _bundle_scheduler_reconcile_loop(self) -> None:
         interval = self._bundle_scheduler_reconcile_interval_sec
         logger.info(
@@ -1052,8 +1092,6 @@ class EnhancedChatRequestProcessor:
                     raise
                 except Exception:
                     logger.warning("Periodic bundle scheduler reconcile failed", exc_info=True)
-                # Independent of the adapters: their failure must not keep an older peer's catalog.
-                await self._reconcile_site_catalog("periodic")
             except asyncio.CancelledError:
                 break
             except Exception:
