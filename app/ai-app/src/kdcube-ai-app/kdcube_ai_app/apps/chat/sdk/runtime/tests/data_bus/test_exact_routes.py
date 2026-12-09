@@ -89,10 +89,17 @@ async def test_it_writes_nothing(authority):
 
 @pytest.mark.asyncio
 async def test_on_a_real_redis_two_live_registrations_come_back_newest_lease_first(redis_db, authority):
-    """The same as the first test on a disposable Redis (the read script runs for real); skipped without one."""
+    """The same as the first test on a disposable Redis (the read script runs for real); skipped without one.
+
+    Real times: Redis expires the records by their absolute deadline, so the fixture's clock is set to now (read from
+    datetime, since the fixture patches time.time) and moved 10 s between the two registrations, which makes the
+    second lease end later, deterministically."""
     import uuid
+    from datetime import datetime, timezone
 
     redis, tags = redis_db
+    now = int(datetime.now(timezone.utc).timestamp())
+    authority.clock[0] = now
     tag = f"exact-routes-{uuid.uuid4().hex}"
     tags.append(tag)
     registry = DataBusLiveSessionRegistry(redis)
@@ -100,7 +107,7 @@ async def test_on_a_real_redis_two_live_registrations_come_back_newest_lease_fir
     made = []
     for socket_id in (f"{tag}-a", f"{tag}-b"):
         made.append(await registry.register(**scope, session_id=f"runtime-{socket_id}", socket_id=socket_id,
-                                            expires_at=1200, authorization_scope=AUTH))
+                                            expires_at=now + 1200, authorization_scope=AUTH))
         authority.clock[0] += 10
     try:
         routes = await registry.exact_routes(**{name: scope[name] for name in ROUTE_SCOPE})
