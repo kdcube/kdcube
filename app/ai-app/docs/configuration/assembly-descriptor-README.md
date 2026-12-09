@@ -851,7 +851,7 @@ platform:
 | `application_preparation_concurrency` | `get_settings().PLATFORM.APPLICATIONS.APPLICATION_PREPARATION_CONCURRENCY` | maximum process-local application preparation tasks running concurrently; minimum `1` |
 | `application_preparation_retry_initial_seconds` | `get_settings().PLATFORM.APPLICATIONS.APPLICATION_PREPARATION_RETRY_INITIAL_SECONDS` | initial retry delay after an app preparation attempt fails |
 | `application_preparation_retry_max_seconds` | `get_settings().PLATFORM.APPLICATIONS.APPLICATION_PREPARATION_RETRY_MAX_SECONDS` | maximum delay for per-app exponential retry backoff |
-| `bundle_scheduler_reconcile_interval_seconds` | `get_settings().PLATFORM.APPLICATIONS.BUNDLE_SCHEDULER_RECONCILE_INTERVAL_SECONDS` | periodic scheduler reconciliation interval in seconds; `0` disables the periodic loop |
+| `bundle_scheduler_reconcile_interval_seconds` | `get_settings().PLATFORM.APPLICATIONS.BUNDLE_SCHEDULER_RECONCILE_INTERVAL_SECONDS` | periodic scheduler reconciliation interval in seconds; `0` disables the periodic scheduler catch-up. It does not affect the application site catalog, which every proc process re-checks every minute regardless |
 
 The scheduler still reconciles on proc startup and on bundle update
 notifications. The periodic loop is only the catch-up path for environments

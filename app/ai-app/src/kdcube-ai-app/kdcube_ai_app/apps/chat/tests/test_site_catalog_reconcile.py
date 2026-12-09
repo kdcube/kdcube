@@ -59,22 +59,49 @@ async def test_application_ready_refreshes_the_site_catalog(catalog_refreshes) -
 
 
 @pytest.mark.asyncio
-async def test_periodic_reconcile_refreshes_the_site_catalog(catalog_refreshes) -> None:
+async def test_periodic_reconcile_refreshes_the_site_catalog(monkeypatch, catalog_refreshes) -> None:
     processor = _processor()
-    processor._bundle_scheduler_reconcile_interval_sec = 0.0
+    processor._SITE_CATALOG_RECONCILE_INTERVAL_SEC = 0.0
     processor._stop_event = asyncio.Event()
+    reasons: list[str] = []
 
-    async def _scheduler_reconcile(reason):
-        processor.scheduler_reasons.append(reason)
-        if len(processor.scheduler_reasons) >= 2:
+    async def _refresh(reason):
+        reasons.append(reason)
+        if len(reasons) >= 2:
             processor._stop_event.set()
 
-    processor._reconcile_bundle_scheduler_from_authority = _scheduler_reconcile
+    processor._reconcile_site_catalog = _refresh
 
-    await asyncio.wait_for(processor._bundle_scheduler_reconcile_loop(), timeout=5)
+    await asyncio.wait_for(processor._site_catalog_reconcile_loop(), timeout=5)
 
-    assert processor.scheduler_reasons == ["periodic", "periodic"]
-    assert len(catalog_refreshes) == 2
+    assert reasons == ["periodic", "periodic"]
+    assert processor.scheduler_reasons == []  # the scheduler catch-up is a separate loop
+
+
+@pytest.mark.asyncio
+async def test_the_site_catalog_repair_runs_when_the_scheduler_catch_up_is_off(catalog_refreshes) -> None:
+    """pb, 4 Dec 2026: bundle_scheduler_reconcile_interval_seconds is 0 there (and in the default install), which
+    stopped the only periodic catalog refresh, so a catalog a lagging peer published with no sites stayed for days."""
+    processor = _processor()
+    processor._bundle_scheduler_reconcile_interval_sec = 0.0
+    processor._scheduler_reconcile_task = None
+    processor._site_catalog_reconcile_task = None
+    processor._stop_event = asyncio.Event()
+    started = asyncio.Event()
+
+    async def _loop():
+        started.set()
+        await processor._stop_event.wait()
+
+    processor._site_catalog_reconcile_loop = _loop
+
+    processor._start_periodic_reconcile_tasks()
+
+    assert processor._scheduler_reconcile_task is None
+    assert processor._site_catalog_reconcile_task is not None
+    await asyncio.wait_for(started.wait(), timeout=5)
+    processor._stop_event.set()
+    await asyncio.wait_for(processor._site_catalog_reconcile_task, timeout=5)
 
 
 @pytest.mark.asyncio
@@ -121,7 +148,7 @@ async def test_application_ready_cancellation_skips_the_catalog_refresh(catalog_
 
 
 @pytest.mark.asyncio
-async def test_periodic_reconcile_refreshes_the_catalog_when_the_scheduler_fails(catalog_refreshes) -> None:
+async def test_the_scheduler_catch_up_survives_its_own_failure(catalog_refreshes) -> None:
     processor = _processor()
     processor._bundle_scheduler_reconcile_interval_sec = 0.0
     processor._stop_event = asyncio.Event()
@@ -138,4 +165,23 @@ async def test_periodic_reconcile_refreshes_the_catalog_when_the_scheduler_fails
     await asyncio.wait_for(processor._bundle_scheduler_reconcile_loop(), timeout=5)
 
     assert attempts == ["periodic", "periodic"]
-    assert len(catalog_refreshes) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_failed_periodic_catalog_refresh_keeps_the_loop_running() -> None:
+    processor = _processor()
+    processor._SITE_CATALOG_RECONCILE_INTERVAL_SEC = 0.0
+    processor._stop_event = asyncio.Event()
+    attempts: list[str] = []
+
+    async def _fails(reason):
+        attempts.append(reason)
+        if len(attempts) >= 2:
+            processor._stop_event.set()
+        raise RuntimeError("redis unavailable")
+
+    processor._reconcile_site_catalog = _fails
+
+    await asyncio.wait_for(processor._site_catalog_reconcile_loop(), timeout=5)
+
+    assert attempts == ["periodic", "periodic"]

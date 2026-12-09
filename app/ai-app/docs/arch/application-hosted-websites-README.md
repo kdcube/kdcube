@@ -174,7 +174,10 @@ process therefore does not publish a catalog that drops a stored site while
 the descriptor, read fresh, still declares it: its own view lags a concurrent
 change, such as a reload of every app. It keeps the stored catalog and logs
 `Application site catalog not published: it would drop the sites of …`. A site
-the descriptor no longer declares is removed as before.
+the descriptor no longer declares is removed as before. Every proc process
+also re-checks the catalog every minute and republishes it when its own differs,
+so a catalog a lagging process published last is restored. That check does not
+depend on `bundle_scheduler_reconcile_interval_seconds`.
 
 ## Browser And Trust Boundary
 
