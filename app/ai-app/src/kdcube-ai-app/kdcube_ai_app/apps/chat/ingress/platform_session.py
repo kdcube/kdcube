@@ -161,20 +161,40 @@ async def _default_flow_provider(request: Request) -> BrowserSessionFlow | None:
     return await platform_login_flow(origin=public_origin(request))
 
 
-def _default_page_title(_request: Request) -> str:
+def _lane_config():
     from kdcube_ai_app.auth.bundle.login_lane import bundle_login_config
 
     try:
-        config = bundle_login_config()
-    except Exception:  # noqa: BLE001 - a title is never worth a failed page
-        return ""
+        return bundle_login_config()
+    except Exception:  # noqa: BLE001 - page settings are never worth a failed page
+        return None
+
+
+def _default_page_title(_request: Request) -> str:
+    config = _lane_config()
     return config.sign_in_title if config is not None else ""
 
 
-def client_address(request: Request) -> str:
-    """The browser's address behind the platform's proxy: the first forwarded hop, else the peer."""
-    forwarded = str(request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-    return forwarded or str(request.headers.get("x-real-ip") or "").strip() or (request.client.host if request.client else "")
+def _default_proxy_hops(_request: Request) -> int:
+    config = _lane_config()
+    return config.trusted_proxy_hops if config is not None else 0
+
+
+def client_address(request: Request, trusted_proxy_hops: int = 0) -> str:
+    """The browser's address for the sign-in throttle.
+
+    The platform's nginx appends its own peer to X-Forwarded-For, so the
+    rightmost entry is the one no client can forge; every entry left of it may
+    be the client's own invention. With ``trusted_proxy_hops`` proxies in front
+    of nginx (``issuer.sign_in.trusted_proxy_hops``, each appending its peer),
+    the browser is that many entries further left. A header shorter than that
+    falls back to the leftmost entry the trusted chain could have written, never
+    further left. Without the header: the peer.
+    """
+    entries = [e.strip() for e in str(request.headers.get("x-forwarded-for") or "").split(",") if e.strip()]
+    if entries:
+        return entries[max(0, len(entries) - 1 - max(0, int(trusted_proxy_hops)))]
+    return request.client.host if request.client else ""
 
 
 def _same_origin(request: Request) -> bool:
@@ -207,9 +227,14 @@ def create_platform_session_router(
     flow_provider: FlowProvider | None = None,
     throttle: SignInThrottle | None = None,
     page_title: Callable[[Request], str] | None = None,
+    proxy_hops: Callable[[Request], int] | None = None,
 ) -> APIRouter:
     provider = flow_provider or _default_flow_provider
     title_for = page_title or _default_page_title
+    hops_for = proxy_hops or _default_proxy_hops
+
+    def address(request: Request) -> str:
+        return client_address(request, hops_for(request))
     router = APIRouter(tags=["platform-session"])
 
     def limiter() -> SignInThrottle:
@@ -312,7 +337,7 @@ def create_platform_session_router(
         body = await _json_body(request)
         state = str(body.get("state") or "")
         email = str(body.get("email") or "").strip()
-        if not await limiter().allow(address=client_address(request), email=email):
+        if not await limiter().allow(address=address(request), email=email):
             # Refused before the attempt is touched: the same state stays usable.
             return _error("try_later", state=state, status_code=429)
         binding = request.cookies.get(flow.cookies.clear_attempt_cookie().name)
@@ -328,7 +353,7 @@ def create_platform_session_router(
         body = await _json_body(request)
         state = str(body.get("state") or "")
         answers = body.get("answers") if isinstance(body.get("answers"), dict) else {}
-        if not await limiter().allow(address=client_address(request)):
+        if not await limiter().allow(address=address(request)):
             return _error("try_later", state=state, status_code=429)
         binding = request.cookies.get(flow.cookies.clear_attempt_cookie().name)
         return await _password_result(flow, lambda: flow.password_answer(state, answers, attempt_binding=binding))
@@ -342,7 +367,7 @@ def create_platform_session_router(
         email = str(body.get("email") or "").strip()
         if not email:
             return _error("email_missing")
-        if not await limiter().allow(address=client_address(request), email=email, reset=True):
+        if not await limiter().allow(address=address(request), email=email, reset=True):
             return _error("try_later", status_code=429)
         try:
             await flow.request_password_reset(email)
@@ -360,7 +385,7 @@ def create_platform_session_router(
             return flow
         body = await _json_body(request)
         email = str(body.get("email") or "").strip()
-        if not await limiter().allow(address=client_address(request), email=email, reset=True):
+        if not await limiter().allow(address=address(request), email=email, reset=True):
             return _error("try_later", status_code=429)
         try:
             await flow.confirm_password_reset(email, str(body.get("code") or ""), str(body.get("new_password") or ""))

@@ -604,17 +604,22 @@ def test_the_login_page_is_the_authenticators_unless_the_lane_says_own():
     hosted = bundle_login_config(_settings(_platform_auth()))
     assert hosted.login_page == "hosted" and hosted.identity_providers == ()
     own = bundle_login_config(_settings(_with_issuer(
-        _platform_auth(input={"identity_providers": ["Google", "LinkedIn"]}), login_page="own", sign_in={"title": "Sign in to the board"},
+        _platform_auth(input={"identity_providers": ["Google", "LinkedIn"]}), login_page="own", sign_in={"title": "Sign in to the workspace"},
     )))
     assert own.login_page == "own"
     assert own.identity_providers == ("Google", "LinkedIn")
     assert own.region == "eu-west-1" and own.user_pool_id == "eu-west-1_POOL"
-    assert own.sign_in_title == "Sign in to the board"
+    assert own.sign_in_title == "Sign in to the workspace"
+    assert own.trusted_proxy_hops == 0
+    behind = bundle_login_config(_settings(_with_issuer(_platform_auth(), sign_in={"trusted_proxy_hops": 1})))
+    assert behind.trusted_proxy_hops == 1
 
 
 @pytest.mark.parametrize("issuer, input_cfg, message", [
     ({"login_page": "custom"}, {}, "issuer.login_page must be 'hosted' or 'own'"),
     ({}, {"identity_providers": "Google"}, "input.identity_providers must be a list"),
+    ({"sign_in": {"trusted_proxy_hops": "1"}}, {}, "trusted_proxy_hops must be a whole number"),
+    ({"sign_in": {"trusted_proxy_hops": -1}}, {}, "trusted_proxy_hops must be a whole number"),
 ])
 def test_the_sign_in_settings_are_checked(issuer, input_cfg, message):
     with pytest.raises(ValueError, match=message):

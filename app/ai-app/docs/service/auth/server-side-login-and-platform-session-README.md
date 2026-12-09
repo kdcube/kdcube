@@ -624,9 +624,19 @@ same session cookie, the same platform user for the same person. The default is
   throttling: per client address (30 in 10 minutes), per account (10 in 15
   minutes, counted by a hash of the email) and per account for the reset (5 an
   hour), in Redis when configured, else in memory. Past a limit the step answers
-  `try_later` without asking Cognito and keeps its `state`.
+  `try_later` without asking Cognito and keeps its `state`. The client address
+  is read from the right of `X-Forwarded-For`: the platform's nginx appends the
+  peer it saw, which no client can forge, and every entry left of it may be
+  invented. `issuer.sign_in.trusted_proxy_hops` (default 0) says how many
+  proxies in front of nginx append their peer too, such as a cloud load balancer
+  or a tunnel, and the address is taken that many entries further left. Set it
+  to the real chain. Too low counts the proxy's address for every visitor, so
+  the address limit then binds everyone together. Too high trusts an entry the
+  client wrote.
 - **Reasons, never account facts.** A wrong password and an unknown email both
   answer `credentials_rejected`; only Cognito's password-policy text is passed on.
+  The reset answers `sent` for an unknown email, a sent code, and a refusal only
+  a real account gets (Cognito's rate limit, a failed delivery).
 - **The pool's client** must allow `ALLOW_USER_PASSWORD_AUTH`. A client with a
   secret (`input.client_secret_ref`) sends `SECRET_HASH` on every call. MFA is
   whatever the pool asks for: with MFA off no code step appears; with TOTP

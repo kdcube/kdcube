@@ -25,7 +25,7 @@ from connection_hub.server_side_login.memory import MemoryLoginAttemptStore, Mem
 from connection_hub.server_side_login.model import SessionPolicy
 from connection_hub.server_side_login.oidc import OidcClientConfig, OidcCodeFlow, OidcEndpoints
 
-from kdcube_ai_app.apps.chat.ingress.platform_session import create_platform_session_router
+from kdcube_ai_app.apps.chat.ingress.platform_session import client_address, create_platform_session_router
 from kdcube_ai_app.auth.bundle.sign_in_throttle import MemoryCounters, SignInThrottle, ThrottleRule
 
 ORIGIN = "https://app.example.test"
@@ -64,7 +64,7 @@ def _cookies(response) -> dict:
     return jar
 
 
-def _harness(*, password=True, providers=("Google",), rules=None):
+def _harness(*, password=True, providers=("Google",), rules=None, hops=0):
     cognito = ScriptedCognito()
     upstream = OidcCodeFlow(
         OidcClientConfig.cognito(issuer=ISSUER, client_id="client-id", redirect_uri=f"{ORIGIN}/api/platform/session/callback",
@@ -90,7 +90,8 @@ def _harness(*, password=True, providers=("Google",), rules=None):
 
     throttle = SignInThrottle(MemoryCounters(), rules=rules or {})
     app = FastAPI()
-    app.include_router(create_platform_session_router(flow_provider=provide, throttle=throttle, page_title=lambda _r: "Sign in to the board"))
+    app.include_router(create_platform_session_router(flow_provider=provide, throttle=throttle, page_title=lambda _r: "Sign in to the workspace",
+                                                  proxy_hops=lambda _r: hops))
     client = TestClient(app, base_url=ORIGIN)
     return client, cognito
 
@@ -102,8 +103,10 @@ def _open_page(client, next_path="/sites/demo/"):
     return page, state
 
 
-def _post(client, route, body, *, origin=ORIGIN):
+def _post(client, route, body, *, origin=ORIGIN, forwarded=None):
     headers = {"origin": origin} if origin else {}
+    if forwarded:
+        headers["x-forwarded-for"] = forwarded
     return client.post(route, json=body, headers=headers)
 
 
@@ -134,7 +137,7 @@ def test_the_page_carries_a_fresh_attempt_under_a_strict_policy():
     assert f'nonce="{nonce}"' in page.text and "unsafe-inline" not in csp
     assert page.headers["x-frame-options"] == "DENY" and page.headers["cache-control"] == "no-store"
     assert "__Host-kdcube-login" in _cookies(page) and state
-    assert "Sign in to the board" in page.text and '"name": "Google"' in page.text
+    assert "Sign in to the workspace" in page.text and '"name": "Google"' in page.text
 
 
 def test_a_hosted_lane_has_no_own_page():
@@ -234,3 +237,34 @@ def test_the_status_names_the_page_and_the_providers():
     status = client.get("/api/platform/session/status").json()
     assert status["loginPage"] == "own" and status["signInUrl"] == "/api/platform/session/sign-in"
     assert status["identityProviders"] == ["Google"]
+
+
+@pytest.mark.parametrize("hops, chain", [
+    # nginx straight on the internet: it appends the peer it saw.
+    (0, lambda n: f"198.51.100.{n}, 203.0.113.7"),
+    # a load balancer in front: it appends the browser, nginx appends the balancer.
+    (1, lambda n: f"198.51.100.{n}, 203.0.113.7, 10.0.0.2"),
+])
+def test_a_forged_forwarded_address_does_not_escape_the_address_limit(hops, chain):
+    client, cognito = _harness(rules={"address": ThrottleRule(limit=2, window_seconds=600)}, hops=hops)
+    _page, state = _open_page(client)
+    answers = [
+        _post(client, "/api/platform/session/challenge", {"state": state, "answers": {"code": "1"}}, forwarded=chain(n))
+        for n in range(3)
+    ]
+    # The forged left-hand entry changes on every request; the counted address does not.
+    assert [a.status_code for a in answers][-1] == 429
+    assert answers[-1].json()["reason"] == "try_later"
+
+
+def test_the_counted_address_is_the_one_the_trusted_chain_wrote():
+    from starlette.requests import Request
+
+    def request(forwarded=None):
+        headers = [(b"x-forwarded-for", forwarded.encode())] if forwarded else []
+        return Request({"type": "http", "headers": headers, "client": ("192.0.2.1", 1234)})
+
+    assert client_address(request("evil, 203.0.113.7")) == "203.0.113.7"
+    assert client_address(request("evil, 203.0.113.7, 10.0.0.2"), 1) == "203.0.113.7"
+    assert client_address(request("203.0.113.7"), 3) == "203.0.113.7"
+    assert client_address(request()) == "192.0.2.1"

@@ -374,6 +374,11 @@ class BundleLoginConfig:
     # issuer.sign_in.*: what the own page shows (its title and the name an
     # authenticator app gives the account).
     sign_in_title: str = ""
+    # issuer.sign_in.trusted_proxy_hops: how many proxies in front of the
+    # platform's nginx append to X-Forwarded-For (a load balancer, a tunnel).
+    # The sign-in throttle counts the address that many entries left of the one
+    # nginx appended; 0 takes nginx's own entry, which no client can forge.
+    trusted_proxy_hops: int = 0
 
     @property
     def authenticator_kind(self) -> str:
@@ -449,6 +454,9 @@ def bundle_login_config(settings: Any | None = None) -> BundleLoginConfig | None
     if login_page == "own" and "cognito" not in authenticator_type:
         raise ValueError("issuer.login_page 'own' needs a Cognito authenticator")
     sign_in_cfg = _dict(issuer_cfg.get("sign_in"))
+    hops = sign_in_cfg.get("trusted_proxy_hops", 0)
+    if isinstance(hops, bool) or not isinstance(hops, int) or not 0 <= hops <= 10:
+        raise ValueError("issuer.sign_in.trusted_proxy_hops must be a whole number from 0 to 10")
     cookie_cfg = _dict(issuer_cfg.get("cookie"))
     scopes = tuple(_str(s) for s in (input_cfg.get("scopes") or ("openid", "email", "profile")) if _str(s))
     return_origins = tuple(_str(o) for o in (issuer_cfg.get("return_origins") or ()) if _str(o))
@@ -486,6 +494,7 @@ def bundle_login_config(settings: Any | None = None) -> BundleLoginConfig | None
         region=_str(authenticator.get("region")),
         user_pool_id=_str(authenticator.get("user_pool_id") or authenticator.get("pool_id")),
         sign_in_title=_str(sign_in_cfg.get("title")),
+        trusted_proxy_hops=hops,
     )
 
 

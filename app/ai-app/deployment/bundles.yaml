@@ -2735,6 +2735,8 @@ bundles:
               #     login_page: hosted   # hosted: the authenticator's page; own: the platform's sign-in page (Cognito only)
               #     sign_in:
               #       title: Sign in     # the own page's heading and the account name in an authenticator app
+              #       trusted_proxy_hops: 0  # proxies in front of nginx that append to X-Forwarded-For
+              #                              # (a load balancer, a tunnel); the sign-in throttle's address
               #     ttl_seconds: 43200
               #     max_ttl_seconds: 604800
               #     touch_interval_seconds: 60
