@@ -77,6 +77,13 @@ CALLBACK_ROUTE = "/api/platform/session/callback"
 # comes back here after the upstream sign-out and continues to the
 # destination the logout carried in the return cookie.
 SIGNED_OUT_ROUTE = "/api/platform/session/signed-out"
+# The website's own sign-in page and its steps (issuer.login_page: own).
+SIGN_IN_PAGE_ROUTE = "/api/platform/session/sign-in"
+PASSWORD_ROUTE = "/api/platform/session/password"
+CHALLENGE_ROUTE = "/api/platform/session/challenge"
+RESET_ROUTE = "/api/platform/session/reset"
+RESET_CONFIRM_ROUTE = "/api/platform/session/reset/confirm"
+LOGIN_PAGES = ("hosted", "own")
 RETURN_COOKIE_TTL_SECONDS = 300
 LOGOUT_ROUTE = "/api/platform/logout"
 PROFILE_ROUTE = "/profile"
@@ -355,6 +362,18 @@ class BundleLoginConfig:
     cookie_domain: str
     session_cookie_name: str
     select_account: bool = False
+    # issuer.login_page: "hosted" (the authenticator's own page, the default) or
+    # "own" (the platform's sign-in page: password, challenges, reset; Cognito only).
+    login_page: str = "hosted"
+    # input.identity_providers: the authenticator's federated providers a sign-in
+    # may go straight to, by the exact name the authenticator knows (Cognito:
+    # "Google", or an OIDC provider's name such as "LinkedIn"). Empty: none.
+    identity_providers: tuple[str, ...] = ()
+    region: str = ""
+    user_pool_id: str = ""
+    # issuer.sign_in.*: what the own page shows (its title and the name an
+    # authenticator app gives the account).
+    sign_in_title: str = ""
 
     @property
     def authenticator_kind(self) -> str:
@@ -419,7 +438,17 @@ def bundle_login_config(settings: Any | None = None) -> BundleLoginConfig | None
     select_account = input_cfg.get("select_account", False)
     if not isinstance(select_account, bool):
         raise ValueError("input.select_account must be a boolean")
+    raw_providers = input_cfg.get("identity_providers") or ()
+    if not isinstance(raw_providers, (list, tuple)):
+        raise ValueError("input.identity_providers must be a list of provider names")
+    identity_providers = tuple(_str(name) for name in raw_providers if _str(name))
     issuer_cfg = _dict(provider.get("issuer"))
+    login_page = (_str(issuer_cfg.get("login_page")) or "hosted").lower()
+    if login_page not in LOGIN_PAGES:
+        raise ValueError("issuer.login_page must be 'hosted' or 'own'")
+    if login_page == "own" and "cognito" not in authenticator_type:
+        raise ValueError("issuer.login_page 'own' needs a Cognito authenticator")
+    sign_in_cfg = _dict(issuer_cfg.get("sign_in"))
     cookie_cfg = _dict(issuer_cfg.get("cookie"))
     scopes = tuple(_str(s) for s in (input_cfg.get("scopes") or ("openid", "email", "profile")) if _str(s))
     return_origins = tuple(_str(o) for o in (issuer_cfg.get("return_origins") or ()) if _str(o))
@@ -452,6 +481,11 @@ def bundle_login_config(settings: Any | None = None) -> BundleLoginConfig | None
         cookie_domain=_str(cookie_cfg.get("domain")),
         session_cookie_name=_str(getattr(auth_cfg, "AUTH_TOKEN_COOKIE_NAME", "")) or "__Secure-LATC",
         select_account=select_account,
+        login_page=login_page,
+        identity_providers=identity_providers,
+        region=_str(authenticator.get("region")),
+        user_pool_id=_str(authenticator.get("user_pool_id") or authenticator.get("pool_id")),
+        sign_in_title=_str(sign_in_cfg.get("title")),
     )
 
 
@@ -572,14 +606,17 @@ def grants_resolver(config: BundleLoginConfig) -> GrantsResolver:
 _ENDPOINTS: dict[str, OidcEndpoints] = {}
 
 
-async def _upstream(config: BundleLoginConfig, *, redirect_uri: str) -> UpstreamIdentity:
+async def _client_secret(config: BundleLoginConfig) -> str:
     from kdcube_ai_app.apps.chat.sdk.config import get_secret
 
-    from connection_hub.server_side_login.oidc_jwt import PyJwtVerifier
+    if not config.client_secret_ref:
+        return ""
+    return _str(await get_secret(config.client_secret_ref, default=None))
 
-    client_secret = ""
-    if config.client_secret_ref:
-        client_secret = _str(await get_secret(config.client_secret_ref, default=None))
+
+async def _upstream(config: BundleLoginConfig, *, redirect_uri: str, client_secret: str | None = None) -> UpstreamIdentity:
+    if client_secret is None:
+        client_secret = await _client_secret(config)
     extra_authorize_params = {"prompt": "select_account"} if config.select_account else {}
     if config.authenticator_kind == "cognito":
         client = OidcClientConfig.cognito(
@@ -590,6 +627,7 @@ async def _upstream(config: BundleLoginConfig, *, redirect_uri: str) -> Upstream
             hosted_ui_domain=config.hosted_ui_domain,
             scopes=config.scopes,
             extra_authorize_params=extra_authorize_params,
+            identity_providers=config.identity_providers,
         )
     else:
         client = OidcClientConfig(
@@ -600,6 +638,7 @@ async def _upstream(config: BundleLoginConfig, *, redirect_uri: str) -> Upstream
             scopes=config.scopes,
             provider=config.identity_provider,
             extra_authorize_params=extra_authorize_params,
+            identity_providers=config.identity_providers,
         )
     flow = OidcCodeFlow(client, verifier=_verifier_for(config), discover=None)
     cached = _ENDPOINTS.get(config.issuer_url)
@@ -651,7 +690,8 @@ async def platform_login_flow(*, origin: str, settings: Any | None = None) -> Br
         authority=authority,
     )
     redirect_uri = config.redirect_uri or f"{origin.rstrip('/')}{CALLBACK_ROUTE}"
-    upstream = await _upstream(config, redirect_uri=redirect_uri)
+    client_secret = await _client_secret(config)
+    upstream = await _upstream(config, redirect_uri=redirect_uri, client_secret=client_secret)
     cookies = StandardCookiePolicy(
         session_name=config.session_cookie_name,
         secure=config.cookie_secure,
@@ -664,13 +704,36 @@ async def platform_login_flow(*, origin: str, settings: Any | None = None) -> Br
         principal_resolver=principal_resolver.resolve,
         policy=config.policy,
     )
+    password = None
+    if config.login_page == "own":
+        from connection_hub.server_side_login.cognito_password import CognitoPasswordAuth, CognitoPasswordConfig
+
+        # The same pool, client (and secret, sent as SECRET_HASH) and ID-token
+        # verifier as the redirect lane: the same person is the same platform user.
+        password = CognitoPasswordAuth(
+            CognitoPasswordConfig(
+                region=config.region,
+                user_pool_id=config.user_pool_id,
+                client_id=config.client_id,
+                client_secret=client_secret,
+                totp_issuer=config.sign_in_title or origin_host(origin),
+            ),
+            verifier=_verifier_for(config),
+        )
     return BrowserSessionFlow(
         backend=backend,
         attempts=RedisLoginAttemptStore(authority),
         upstream=upstream,
         cookies=cookies,
         policy=config.policy,
+        password=password,
     )
+
+
+def origin_host(origin: str) -> str:
+    from urllib.parse import urlsplit
+
+    return urlsplit(origin).hostname or ""
 
 
 __all__ = [
@@ -681,6 +744,11 @@ __all__ = [
     "PROFILE_ROUTE",
     "RETURN_COOKIE_TTL_SECONDS",
     "SIGNED_OUT_ROUTE",
+    "SIGN_IN_PAGE_ROUTE",
+    "PASSWORD_ROUTE",
+    "CHALLENGE_ROUTE",
+    "RESET_ROUTE",
+    "RESET_CONFIRM_ROUTE",
     "BUNDLE_LOGIN_TYPES",
     "BundleLoginConfig",
     "PlatformSessionBackend",

@@ -597,6 +597,49 @@ and as a procedure, [Register KDCube On Your Identity Provider](../../recipes/co
 | `GET /api/platform/session/status` | Whether the lane is configured, its routes and lifetimes. |
 | `POST /api/platform/logout?next=` | Ends the session and clears the cookies as before, stores the validated `next` in the return cookie, and answers `upstreamLogoutUrl`: the stable response field carrying the identity provider's sign-out URL. A client navigates there to end that provider session too. |
 
+### The platform's own sign-in page
+
+With `issuer.login_page: own` (a Cognito authenticator only), the login route
+sends the browser to the platform's own sign-in page instead of the
+authenticator's. Everything else stays as above: the same attempt cookie, the
+same session cookie, the same platform user for the same person. The default is
+`hosted`, which changes nothing.
+
+| Route | What it does |
+|---|---|
+| `GET /api/platform/session/login?idp=<name>&next=` | With a name listed in `input.identity_providers` (the pool's exact provider name, for example `Google`), the authorize redirect carries `identity_provider=<name>`: the browser goes straight to that provider and back to the callback, and the authenticator's page never shows. An unlisted name is refused. |
+| `GET /api/platform/session/sign-in?next=` | The page: email and password, the steps Cognito may ask for, the forgotten-password reset, one button per listed provider. Starts a fresh attempt and sets its cookie. Served with a nonce-only Content-Security-Policy, `X-Frame-Options: DENY` and `no-store`. A site themes it with CSS custom properties (`--signin-*`); it cannot add script. |
+| `POST /api/platform/session/password` | `{state, email, password}`: Cognito `InitiateAuth` (`USER_PASSWORD_AUTH`) from the server. Answers `{"status": "signed_in", "redirect"}` with the session cookie set, `{"status": "challenge", "state", "challenge", "public"}`, or `{"status": "error", "reason", "state"}`. |
+| `POST /api/platform/session/challenge` | `{state, answers}`: a new password (an invited person's first sign-in), an authenticator, text or email code, choosing a way, or enrolling an authenticator (the page shows the key and an `otpauth://` link, then the first code verifies it). |
+| `POST /api/platform/session/reset` | `{email}`: sends a reset code. Always `{"status": "sent"}`, whether or not the account exists. |
+| `POST /api/platform/session/reset/confirm` | `{email, code, new_password}`: sets the new password. |
+
+- **Nothing of Cognito reaches the browser.** The challenge `Session` stays in
+  the attempt record on the server; each step re-keys the attempt under a fresh
+  `state` with the same browser binding, so a replayed step finds nothing and
+  another browser's cookie is refused before the password is sent. Only the ID
+  token is used, verified like the callback's.
+- **Same origin only.** Every POST must carry this origin's `Origin` header.
+- **Throttled at ingress**, because `/api/platform/session/` skips the gateway's
+  throttling: per client address (30 in 10 minutes), per account (10 in 15
+  minutes, counted by a hash of the email) and per account for the reset (5 an
+  hour), in Redis when configured, else in memory. Past a limit the step answers
+  `try_later` without asking Cognito and keeps its `state`.
+- **Reasons, never account facts.** A wrong password and an unknown email both
+  answer `credentials_rejected`; only Cognito's password-policy text is passed on.
+- **The pool's client** must allow `ALLOW_USER_PASSWORD_AUTH`. A client with a
+  secret (`input.client_secret_ref`) sends `SECRET_HASH` on every call. MFA is
+  whatever the pool asks for: with MFA off no code step appears; with TOTP
+  optional or required the page asks for, or enrols, an authenticator.
+- **Social providers** need the provider on the pool and on the app client
+  (`supported_identity_providers`), with the provider's redirect set to the
+  pool domain's `/oauth2/idpresponse`. On a pool where only an administrator
+  creates users, a federated sign-in still creates a user unless a pre-sign-up
+  trigger refuses or links it: decide that before listing a provider.
+
+`kdcube_ai_app/apps/chat/ingress/tests/test_platform_sign_in_page.py` covers the
+page and the steps against a scripted Cognito.
+
 The proxy route matrix carries `/api/platform/` to the chat ingress and asks
 `/api/platform/require-session` before serving a control-plane page
 (`deployment/nginx/generate_application_site_routes.py`). A signed-out browser

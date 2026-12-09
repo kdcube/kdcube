@@ -2728,8 +2728,13 @@ bundles:
               #     - profile
               #     groups_claim: cognito:groups
               #     select_account: true  # interactive chooser; omitted/false keeps provider defaults
+              #     identity_providers: []  # federated providers a sign-in may go straight to, by the pool's exact names
+              #                             # (for example [Google, LinkedIn]); the own page shows one button each
               #   issuer:
               #     type: kdcube_session_token
+              #     login_page: hosted   # hosted: the authenticator's page; own: the platform's sign-in page (Cognito only)
+              #     sign_in:
+              #       title: Sign in     # the own page's heading and the account name in an authenticator app
               #     ttl_seconds: 43200
               #     max_ttl_seconds: 604800
               #     touch_interval_seconds: 60
