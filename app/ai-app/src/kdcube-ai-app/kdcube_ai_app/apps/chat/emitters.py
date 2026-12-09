@@ -247,7 +247,7 @@ class ChatRelayCommunicator:
         # Always publish TYPE-MAPPED event so the relay only emits
         event = _EVENT_MAP[env.type]
         sid = self._derive_session_id(env, session_id)
-        await self._comm.pub(
+        return await self._comm.pub(
             event=event,
             data=env.dump_model(),
             target_sid=target_sid,
@@ -259,7 +259,7 @@ class ChatRelayCommunicator:
         )
     async def emit_envelope(self, env: ChatEnvelope, *, target_sid: Optional[str] = None, session_id: Optional[str] = None):
         """Low-level: publish a prebuilt envelope."""
-        await self._pub(env, target_sid=target_sid, session_id=session_id)
+        return await self._pub(env, target_sid=target_sid, session_id=session_id)
 
     async def emit_project(
             self,
@@ -268,7 +268,7 @@ class ChatRelayCommunicator:
             data: dict,
             tenant: str,
             project: str,
-    ) -> None:
+    ) -> int:
         channel = self._project_channel(tenant=tenant, project=project)
         # Publish trace pairs with the SSEHub project-event delivery log: the
         # two lines together show a broadcast's channel on both sides of the
@@ -279,7 +279,7 @@ class ChatRelayCommunicator:
             (data or {}).get("type"),
             channel,
         )
-        await self._comm.pub(
+        return await self._comm.pub(
             event=event,
             data=data,
             target_sid=None,
@@ -288,19 +288,19 @@ class ChatRelayCommunicator:
         )
 
     async def emit_start(self, service: ServiceCtx, conv: ConversationCtx, *, message: str, queue_stats: Dict[str, Any] | None = None, target_sid: Optional[str] = None, session_id: Optional[str] = None):
-        await self._pub(ChatEnvelope.start(service, conv, message=message, queue_stats=queue_stats), target_sid=target_sid, session_id=session_id)
+        return await self._pub(ChatEnvelope.start(service, conv, message=message, queue_stats=queue_stats), target_sid=target_sid, session_id=session_id)
 
     async def emit_step(self, service: ServiceCtx, conv: ConversationCtx, *, step: str, status: str, title: Optional[str] = None, data: Any = None, agent: Optional[str] = None, target_sid: Optional[str] = None, session_id: Optional[str] = None):
-        await self._pub(ChatEnvelope.step(service, conv, step=step, status=status, title=title, data=data, agent=agent), target_sid=target_sid, session_id=session_id)
+        return await self._pub(ChatEnvelope.step(service, conv, step=step, status=status, title=title, data=data, agent=agent), target_sid=target_sid, session_id=session_id)
 
     async def emit_delta(self, service: ServiceCtx, conv: ConversationCtx, *, text: str, index: int, marker: str = "answer", target_sid: Optional[str] = None, session_id: Optional[str] = None):
-        await self._pub(ChatEnvelope.delta(service, conv, text=text, index=index, marker=marker), target_sid=target_sid, session_id=session_id)
+        return await self._pub(ChatEnvelope.delta(service, conv, text=text, index=index, marker=marker), target_sid=target_sid, session_id=session_id)
 
     async def emit_complete(self, service: ServiceCtx, conv: ConversationCtx, *, data: Any = None, target_sid: Optional[str] = None, session_id: Optional[str] = None):
-        await self._pub(ChatEnvelope.complete(service, conv, data=data), target_sid=target_sid, session_id=session_id)
+        return await self._pub(ChatEnvelope.complete(service, conv, data=data), target_sid=target_sid, session_id=session_id)
 
     async def emit_error(self, service: ServiceCtx, conv: ConversationCtx, *, error: str, title: Optional[str] = "Workflow Error", step: str = "workflow", target_sid: Optional[str] = None, session_id: Optional[str] = None):
-        await self._pub(ChatEnvelope.error(service, conv, error=error, title=title, step=step), target_sid=target_sid, session_id=session_id)
+        return await self._pub(ChatEnvelope.error(service, conv, error=error, title=title, step=step), target_sid=target_sid, session_id=session_id)
 
     async def emit_conv_status(
             self,
@@ -340,7 +340,7 @@ class ChatRelayCommunicator:
         }
         session_id = routing.session_id
 
-        await self._comm.pub(
+        return await self._comm.pub(
             event="conv_status",
             data=payload,
             target_sid=target_sid,
@@ -625,7 +625,7 @@ class ChatRelayCommunicator:
         }
         session_id = session_id
 
-        await self._comm.pub(
+        return await self._comm.pub(
             event="conv_status",
             data=payload,
             target_sid=target_sid,
@@ -658,11 +658,11 @@ class ChatRelayCommunicator:
         def session_id(self) -> Optional[str]:
             return self._room
 
-        async def emit_start(self, message: str, queue_stats: Dict[str, Any] | None = None): await self._p.emit_start(self._svc, self._conv, message=message, queue_stats=queue_stats, target_sid=self._sid, session_id=self._room)
-        async def emit_step(self, step: str, status: str, *, title: Optional[str] = None, data: Any = None, agent: Optional[str] = None): await self._p.emit_step(self._svc, self._conv, step=step, status=status, title=title, data=data, agent=agent, target_sid=self._sid, session_id=self._room)
-        async def emit_delta(self, text: str, index: int, *, marker: str = "answer"): await self._p.emit_delta(self._svc, self._conv, text=text, index=index, marker=marker, target_sid=self._sid, session_id=self._room)
-        async def emit_complete(self, data: Any | None = None): await self._p.emit_complete(self._svc, self._conv, data=data or {}, target_sid=self._sid, session_id=self._room)
-        async def emit_error(self, error: str, *, title: Optional[str] = "Workflow Error", step: str = "workflow"): await self._p.emit_error(self._svc, self._conv, error=error, title=title, step=step, target_sid=self._sid, session_id=self._room)
+        async def emit_start(self, message: str, queue_stats: Dict[str, Any] | None = None): return await self._p.emit_start(self._svc, self._conv, message=message, queue_stats=queue_stats, target_sid=self._sid, session_id=self._room)
+        async def emit_step(self, step: str, status: str, *, title: Optional[str] = None, data: Any = None, agent: Optional[str] = None): return await self._p.emit_step(self._svc, self._conv, step=step, status=status, title=title, data=data, agent=agent, target_sid=self._sid, session_id=self._room)
+        async def emit_delta(self, text: str, index: int, *, marker: str = "answer"): return await self._p.emit_delta(self._svc, self._conv, text=text, index=index, marker=marker, target_sid=self._sid, session_id=self._room)
+        async def emit_complete(self, data: Any | None = None): return await self._p.emit_complete(self._svc, self._conv, data=data or {}, target_sid=self._sid, session_id=self._room)
+        async def emit_error(self, error: str, *, title: Optional[str] = "Workflow Error", step: str = "workflow"): return await self._p.emit_error(self._svc, self._conv, error=error, title=title, step=step, target_sid=self._sid, session_id=self._room)
 
     def bind(self, *, service: ServiceCtx, conversation: ConversationCtx, target_sid: Optional[str] = None, session_id: Optional[str] = None) -> "_Bound":
         return ChatRelayCommunicator._Bound(self, service, conversation, target_sid=target_sid, session_id=session_id)
@@ -678,7 +678,8 @@ class ChatRelayCommunicator:
             target_sid: Optional[str] = None,
             session_id: Optional[str] = None,
             delivery_binding: Optional[dict] = None,
-    ):
+    ) -> int:
+        """Publish to the session's channel; return how many ingress replicas received it (0: none)."""
         sid = session_id or room
         if not sid:
             # best-effort fallback; your system seems to expect session sharding
@@ -687,7 +688,7 @@ class ChatRelayCommunicator:
             except Exception:
                 sid = None
 
-        await self._comm.pub(
+        return await self._comm.pub(
             event=event,
             data=data,
             target_sid=target_sid,

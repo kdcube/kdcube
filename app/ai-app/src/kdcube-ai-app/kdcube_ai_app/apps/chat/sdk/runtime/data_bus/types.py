@@ -91,6 +91,11 @@ def data_bus_stream_key(*, tenant: str, project: str, bundle_id: str, kind: str 
     return f"kdcube:data-bus:{tenant}:{project}:{bundle_id}:{kind}"
 
 
+def data_bus_live_channel(*, tenant: str, project: str, bundle_id: str) -> str:
+    """The app's Pub/Sub channel for signals that are not stored (presence batches)."""
+    return f"kdcube:data-bus:{tenant}:{project}:{bundle_id}:live"
+
+
 def data_bus_group_name(*, tenant: str, project: str, bundle_id: str) -> str:
     return f"kdcube:data-bus:{tenant}:{project}:{bundle_id}:handlers"
 

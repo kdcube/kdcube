@@ -43,6 +43,8 @@ LIVE_SESSION_INDEX_TTL_SECONDS = 3600
 # principals or socket records per Redis pipeline.
 LIVE_SESSION_BATCH_CONCURRENCY = 16
 LIVE_SESSION_BATCH_CHUNK = 64
+# Principals per MGET when reading "last seen" keys.
+LAST_SEEN_BATCH_CHUNK = 64
 
 
 def _principal_digest(principal: str) -> str:
@@ -51,6 +53,31 @@ def _principal_digest(principal: str) -> str:
 
 def _scope_prefix(*, tenant: str, project: str, bundle_id: str) -> str:
     return f"kdcube:data-bus-live:{tenant}:{project}:{bundle_id}"
+
+
+def seen_key(*, tenant: str, project: str, bundle_id: str, principal: str) -> str:
+    """The principal's "last seen" key: unix seconds of its latest registration or renewal."""
+    return (
+        f"{_scope_prefix(tenant=tenant, project=project, bundle_id=bundle_id)}:"
+        f"seen:{_principal_digest(principal)}"
+    )
+
+
+def _seen_seconds(raw: Any) -> int | None:
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", "replace")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        return int(str(raw).strip())
+    except ValueError:
+        return None
+
+
+def _configured_seen_ttl() -> int:
+    from kdcube_ai_app.apps.chat.sdk.config import get_settings
+
+    return get_settings().PLATFORM.SERVICE.DATA_BUS_PRESENCE.seen_ttl_seconds
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,13 +92,26 @@ class DataBusLiveSession:
 class DataBusLiveSessionRegistry:
     """Redis-backed routing index for currently connected federated sockets."""
 
-    def __init__(self, redis: Any, *, lease_seconds: int = DEFAULT_TRANSPORT_LEASE_SECONDS) -> None:
+    def __init__(
+        self, redis: Any, *, lease_seconds: int = DEFAULT_TRANSPORT_LEASE_SECONDS,
+        seen_ttl_seconds: int | None = None,
+    ) -> None:
         if redis is None:
             raise ValueError("A Redis client is required for live Data Bus sessions.")
         self.redis = redis
         if lease_seconds <= 0:
             raise ValueError("A live transport lease must have a positive duration.")
         self.lease_seconds = int(lease_seconds)
+        if seen_ttl_seconds is not None and (type(seen_ttl_seconds) is not int or seen_ttl_seconds <= 0):
+            raise ValueError("A last-seen TTL must be a positive integer.")
+        # None: read the descriptor (data_bus_presence.seen_ttl_seconds) at each write.
+        self._seen_ttl_seconds = seen_ttl_seconds
+
+    @property
+    def seen_ttl_seconds(self) -> int:
+        if self._seen_ttl_seconds is not None:
+            return self._seen_ttl_seconds
+        return _configured_seen_ttl()
 
     @staticmethod
     def _index_key(*, tenant: str, project: str, bundle_id: str, principal: str) -> str:
@@ -135,6 +175,8 @@ class DataBusLiveSessionRegistry:
             self.redis, socket_key=self._socket_key(socket_id), index_key=index_key,
             member=member, record=record, now=now, lease_seconds=self.lease_seconds,
             index_ttl=LIVE_SESSION_INDEX_TTL_SECONDS,
+            seen_key=seen_key(tenant=tenant, project=project, bundle_id=bundle_id, principal=principal),
+            seen_ttl=self.seen_ttl_seconds,
         )
         return DataBusLiveSession(
             principal=str(principal),
@@ -154,6 +196,9 @@ class DataBusLiveSessionRegistry:
             member=routing_member(session_id=session.session_id, socket_id=session.socket_id),
             registration_id=session.registration_id, now=int(time.time()),
             lease_seconds=self.lease_seconds, index_ttl=LIVE_SESSION_INDEX_TTL_SECONDS,
+            seen_key=seen_key(tenant=tenant, project=project, bundle_id=bundle_id,
+                              principal=session.principal),
+            seen_ttl=self.seen_ttl_seconds,
         )
 
     async def unregister(self, *, socket_id: str, registration_id: str | None = None) -> None:
@@ -639,6 +684,33 @@ class DataBusLiveSessionPublisher:
             principals=principals,
         )
         return {principal: bool(found) for principal, found in sessions.items()}
+
+    async def last_seen_many(self, principals: Any, *, chunk: int = LAST_SEEN_BATCH_CHUNK) -> dict[str, int | None]:
+        """Each principal's "last seen" unix seconds, or None when none is kept.
+
+        The live-session registry writes the seen key with every registration
+        and successful renewal; it expires ``data_bus_presence.seen_ttl_seconds``
+        after the latest one. Reads take one MGET per ``chunk`` principals and
+        no call at all for an empty list. This says when a principal was last
+        heard, not that it is connected now (``connected_many`` says that).
+        """
+
+        if type(chunk) is not int or chunk <= 0:
+            raise ValueError("chunk must be a positive integer")
+        unique = list(dict.fromkeys(str(principal) for principal in principals))
+        seen: dict[str, int | None] = {}
+        for start in range(0, len(unique), chunk):
+            group = unique[start:start + chunk]
+            keys = [
+                seen_key(tenant=self.tenant, project=self.project, bundle_id=self.bundle_id, principal=principal)
+                for principal in group
+            ]
+            values = await self.registry.redis.mget(keys)
+            for principal, raw in zip(group, values or ()):
+                seen[principal] = _seen_seconds(raw)
+            for principal in group:
+                seen.setdefault(principal, None)
+        return seen
 
     async def publish(
         self,
