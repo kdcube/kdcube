@@ -103,18 +103,27 @@ class DataBusRoomIngress:
         return self.handler.gateway_adapter.gateway.session_manager
 
     async def _check_member(self, socket_id: str, member: RoomMember, grant: DataBusRoomGrant) -> None:
-        """The member's own authority, fresh: the Card and its session, or the page's sign-in."""
-        if member.role == "card":
-            try:
-                await self._registry().live.validate_exact(
-                    grant.card, tenant=grant.tenant, project=grant.project,
-                    bundle_id=grant.bundle_id, principal=grant.card.principal)
-            except DataBusExactRouteError as exc:
-                raise DataBusRoomError(f"room_card_{exc.code}") from None
-        else:
+        """The room's authority, fresh: the Card's (its registration, session and authority) on either member's
+        check, since a revoked Card ends the room for both; for a page member also the person's sign-in."""
+        try:
+            await self._registry().live.validate_exact(
+                grant.card, tenant=grant.tenant, project=grant.project,
+                bundle_id=grant.bundle_id, principal=grant.card.principal)
+        except DataBusExactRouteError as exc:
+            raise DataBusRoomError(f"room_card_{exc.code}") from None
+        if member.role == "page":
             await require_current_page_session(gateway_session_manager=self._session_manager(),
                                                tenant=grant.tenant, project=grant.project, page=grant.page)
         member.checked_at = time.monotonic()
+
+    async def _close_room(self, socket_id: str, member: RoomMember, code: str) -> None:
+        """End the room for both members: this socket now, the grant removed, and the other member told."""
+        await self._close_local(socket_id, code)
+        try:
+            await self._registry().close(tenant=member.tenant, project=member.project, room_id=member.room_id,
+                                         code=code, relay=self.handler._comm)
+        except Exception:  # noqa: BLE001 - the other member then stops at its next send or authority re-check
+            LOGGER.warning("Data Bus room close not relayed reason=%s", code)
 
     async def _close_local(self, socket_id: str, code: str) -> None:
         member = self.members.pop(socket_id, None)
@@ -206,6 +215,10 @@ class DataBusRoomIngress:
                 await self._close_local(sid, "room_closed")
                 return _refuse("room_closed")
             member.expires_at = grant.expires_at
+            if member.role == "page" and not await self._registry().live.exact_registered(grant.card):
+                # The relay's socket is gone (its ingress restarted, or it disconnected): the page is told, never
+                # answered ok for a message nobody holds. The room stays until the app closes or re-grants it.
+                return _refuse("room_peer_absent")
             if time.monotonic() - member.checked_at >= self.recheck_seconds:
                 await self._check_member(sid, member, grant)
             if member.role == "page":
@@ -226,7 +239,10 @@ class DataBusRoomIngress:
             receivers = await self.handler._comm.publish_guarded(
                 session_id=session_id, tenant=member.tenant, project=member.project, message=envelope)
         except DataBusRoomError as exc:
-            await self._close_local(sid, exc.code)
+            if exc.code.startswith("room_card_") or exc.code.startswith("room_page_"):
+                await self._close_room(sid, member, exc.code)
+            else:
+                await self._close_local(sid, exc.code)
             return _refuse(exc.code)
         except Exception:
             return _refuse("room_unavailable")
@@ -263,7 +279,11 @@ class DataBusRoomIngress:
                 except asyncio.CancelledError:
                     raise
                 except DataBusRoomError as exc:
-                    await self._close_local(sid, exc.code)
+                    member = self.members.get(sid)
+                    if member is not None and (exc.code.startswith("room_card_") or exc.code.startswith("room_page_")):
+                        await self._close_room(sid, member, exc.code)
+                    else:
+                        await self._close_local(sid, exc.code)
                 except Exception:
                     LOGGER.warning("Data Bus room refused reason=room_delivery_unavailable")
         finally:

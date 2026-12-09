@@ -612,6 +612,23 @@ class DataBusLiveSessionRegistry:
         except Exception:
             raise DataBusExactRouteError("exact_route_store_unavailable") from None
 
+    async def exact_registered(self, route: DataBusExactRoute) -> bool:
+        """Whether the registration a route names is still live: its socket connected and its lease current.
+
+        Reads only the registration, never the Card's authority (``validate_exact`` does both). False when the
+        socket disconnected or its lease ran out; a store failure still raises.
+        """
+        if type(route) is not DataBusExactRoute:
+            raise DataBusExactRouteError("exact_route_invalid")
+        try:
+            current = await self._exact_record(**{name: getattr(route, name) for name in (
+                "tenant", "project", "bundle_id", "principal", "session_id", "socket_id", "registration_id")})
+        except DataBusExactRouteError as exc:
+            if exc.code in {"exact_registration_mismatch", "exact_transport_lease_expired"}:
+                return False
+            raise
+        return route.same_binding(current)
+
     async def validate_exact(
         self, route: DataBusExactRoute, *, tenant: str, project: str,
         bundle_id: str, principal: str,

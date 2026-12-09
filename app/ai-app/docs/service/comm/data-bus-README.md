@@ -651,7 +651,14 @@ Each send re-reads the grant, so a closed or lapsed room stops at the next
 message. Each member's authority (Card revocation, Control narrowing, sign-out)
 is re-read at least every 5 seconds while the room is used, on the sending side
 and on the receiving replica before it emits: that is the bound within which a
-revocation ends a room without an explicit `close()`. Each member may send 64
+revocation ends a room without an explicit `close()`. The Card's authority is
+re-read on either member's check, and a refused one (or a page's sign-out) ends
+the room for both: the grant is removed and the other member receives
+`data_bus.room.closed` at once. A page's send also checks that the Card's
+registration is still live, so after the relay's socket disconnects (its ingress
+replica restarted, for example) the page gets `room_peer_absent`, never `ok`
+for a message nobody holds; a replica that dies without disconnecting is
+noticed when the registration's lease runs out. Each member may send 64
 messages a second with a burst of 256; each receiving socket queues at most 256
 messages in order. Envelopes carry an internal `room_binding`, cross the
 member's existing session Pub/Sub channel, are handled only by the Socket.IO

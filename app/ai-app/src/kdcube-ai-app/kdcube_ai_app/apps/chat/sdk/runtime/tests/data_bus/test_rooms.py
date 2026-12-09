@@ -72,6 +72,9 @@ class FakeLive:
             raise DataBusExactRouteError(self.refuse)
         return route
 
+    async def exact_registered(self, route):
+        return True
+
 
 class FakeSessions:
     def __init__(self) -> None:
