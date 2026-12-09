@@ -169,15 +169,23 @@ The descriptor is authority. Redis distributes the derived catalog; website
 requests do not read Redis or parse descriptors. OpenResty owns only stable
 route families and does not contain an application list.
 
-Every proc process may publish the catalog, and the last publication wins. A
-process therefore does not publish a catalog that drops a stored site while
-the descriptor, read fresh, still declares it: its own view lags a concurrent
-change, such as a reload of every app. It keeps the stored catalog and logs
-`Application site catalog not published: it would drop the sites of …`. A site
-the descriptor no longer declares is removed as before. Every proc process
-also re-checks the catalog every minute and republishes it when its own differs,
-so a catalog a lagging process published last is restored. That check does not
-depend on `bundle_scheduler_reconcile_interval_seconds`.
+Every proc process may publish the catalog, and the last publication wins.
+Two safeguards keep one lagging process from removing sites for everyone:
+
+- **Prevented:** a process does not publish a catalog that drops a stored site
+  while the descriptor, read fresh, still declares it. That happens when the
+  process's own app list lags the descriptor (a concurrent reload of every
+  app), or the descriptor changes between its two reads. It keeps the stored
+  catalog and logs `Application site catalog not published: it would drop the
+  sites of …`. A site the descriptor no longer declares is removed as before.
+- **Repaired:** a props read that yields no site for an app the process does
+  list is not detected by that check, because both reads go through the same
+  descriptor read. Every proc process re-checks the catalog every minute and
+  republishes it when its own differs, so a wrong catalog is restored within a
+  minute. That check does not depend on
+  `bundle_scheduler_reconcile_interval_seconds`. A pass that publishes fewer
+  sites than the stored catalog held logs `Application site catalog drops the
+  sites of …`, naming the apps.
 
 ## Browser And Trust Boundary
 

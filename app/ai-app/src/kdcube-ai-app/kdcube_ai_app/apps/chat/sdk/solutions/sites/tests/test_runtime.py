@@ -238,10 +238,11 @@ def _authority(monkeypatch, *, declared: bool):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stale_view", ["registry lags", "props lag"])
+@pytest.mark.parametrize("stale_view", ["registry lags", "descriptor rewritten between reads"])
 async def test_a_worker_with_a_stale_view_keeps_the_stored_sites(monkeypatch, stale_view) -> None:
-    """During a reload of every app, a second worker published 0 sites over the 2 a peer had
-    just published. A catalog that drops a site the descriptor authority still declares is not published."""
+    """A catalog that drops a site the descriptor authority, read fresh, still declares is not
+    published: this process's app list lags the descriptor, or the descriptor was rewritten between
+    the build's read (no site) and the authority's read (the site)."""
     from kdcube_ai_app.infra.plugin import bundle_store
 
     redis = FakeRedis()
@@ -269,7 +270,7 @@ async def test_a_worker_with_a_stale_view_keeps_the_stored_sites(monkeypatch, st
 
 
 @pytest.mark.asyncio
-async def test_a_site_the_authority_no_longer_declares_is_removed(monkeypatch) -> None:
+async def test_a_site_the_authority_no_longer_declares_is_removed(monkeypatch, caplog) -> None:
     from kdcube_ai_app.infra.plugin import bundle_store
 
     redis = FakeRedis()
@@ -285,3 +286,5 @@ async def test_a_site_the_authority_no_longer_declares_is_removed(monkeypatch) -
 
     assert catalog.sites == () or list(catalog.sites) == []
     assert catalog.generation == 2
+    # A publication that drops sites names them, so a process that keeps computing fewer sites shows in the log.
+    assert any("drops the sites of site@1" in record.getMessage() for record in caplog.records)

@@ -161,10 +161,12 @@ async def refresh_application_site_catalog(
     allowed_bundle_ids predate the assembly descriptor: its registry and props
     reads omit apps the deployment now allows. It is skipped the same way when
     the new catalog would drop a stored site that the descriptor authority,
-    read fresh, still declares: this process's view lags a concurrent reload,
-    and publishing it would replace every peer's catalog with one that lost
-    sites (on one cloud deployment a second worker published 0 sites during a reload of
-    every app). A catalog whose revision equals
+    read fresh, still declares. That covers this process's app list lagging the
+    descriptor (a concurrent reload of every app) and a descriptor rewritten
+    between the two reads. It does not cover a props read that yields no site
+    for an app the process lists: the authority read goes through the same
+    descriptor read, so it agrees. The minute reconcile loop repairs that case.
+    A catalog whose revision equals
     the stored one is not published again, so periodic refreshes add no
     generations.
     """
@@ -252,6 +254,21 @@ async def refresh_application_site_catalog(
                 if runtime is not None:
                     runtime.replace(stored)
                 return stored
+    if stored is not None:
+        dropping = sorted(
+            {site.application_id for site in stored.sites} - {site.application_id for site in catalog.sites}
+        )
+        if dropping:
+            logger.warning(
+                "Application site catalog drops the sites of %s. tenant=%s project=%s "
+                "stored_revision=%s stored_sites=%s new_sites=%s",
+                ",".join(dropping),
+                tenant,
+                project,
+                stored.revision,
+                len(stored.sites),
+                len(catalog.sites),
+            )
     projected = await publish_application_site_catalog(redis, catalog)
     if runtime is not None:
         runtime.replace(projected)
