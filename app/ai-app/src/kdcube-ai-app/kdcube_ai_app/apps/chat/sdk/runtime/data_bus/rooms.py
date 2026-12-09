@@ -167,7 +167,9 @@ async def require_current_page_session(*, gateway_session_manager: Any, tenant: 
     """The page member's session is current; returns its credential's hard expiry (0 when unknown).
 
     Reads the session record and, when the session names its platform sign-in,
-    the authoritative sign-in state, so a sign-out ends the member.
+    the authoritative sign-in state (failing closed without that authority), so a
+    sign-out or a disabled user ends the member. A session that names no platform
+    sign-in is bounded by its session record alone.
     """
     try:
         session = await gateway_session_manager.get_session_by_id(page.session_id)
@@ -184,12 +186,18 @@ async def require_current_page_session(*, gateway_session_manager: Any, tenant: 
 
     try:
         store = bundle_session_store_for(tenant=tenant, project=project)
-        if store is None:
-            return 0
+        if store is None:  # a session naming its sign-in has an authority to ask; without it, fail closed
+            raise DataBusRoomError("room_page_authority_unavailable")
         state = await store.get_validation_state(platform_session_id)
+    except DataBusRoomError:
+        raise
     except Exception:
         raise DataBusRoomError("room_page_authority_unavailable") from None
-    if state is None or state.session_state != "active" or state.user_disabled:
+    record = state.session if state is not None else None
+    if (state is None or state.session_state != "active" or not isinstance(record, Mapping)
+            or record.get("active") is not True or record.get("session_id") != platform_session_id
+            or state.user_state != "active" or not state.user
+            or state.user_disabled or state.user.get("disabled")):
         raise DataBusRoomError("room_page_session_inactive")
     expires = min(int(state.idle_expires_at or 0) or 2**62, int(state.hard_expires_at or 0) or 2**62)
     if expires <= int(time.time()):
