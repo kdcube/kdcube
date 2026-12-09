@@ -2432,6 +2432,8 @@ class AwsSecretsManagerSecretsManager(ISecretsManager):
                         break
                     if not isinstance(parent[part], dict):
                         raise SecretsManagerWriteError("Bundle secret path conflicts with an existing value")
+                    if secret_records.is_record(parent[part]):
+                        raise SecretsManagerWriteError(f"{secret_records.BENEATH_RECORD}: {tail!r}")
                     parent = parent[part]
                 inventory = await self._inventory_for_mutation()
                 inventory.add(key)
