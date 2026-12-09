@@ -407,6 +407,7 @@ def _collect_descriptor_payload_env(
     *,
     bundle_id: str | None = None,
     descriptor_payload_scope: str | None = None,
+    user_id: str | None = None,
 ) -> Dict[str, str]:
     specs = (
         ("KDCUBE_RUNTIME_ASSEMBLY_YAML_B64", "assembly.yaml", ("ASSEMBLY_YAML_DESCRIPTOR_PATH",)),
@@ -430,11 +431,22 @@ def _collect_descriptor_payload_env(
         if payload:
             exported[env_name] = payload
     records = _secret_records_payload(
-        exported, bundle_id=bundle_id, descriptor_payload_scope=descriptor_payload_scope,
+        exported, bundle_id=bundle_id, descriptor_payload_scope=descriptor_payload_scope, user_id=user_id,
     )
     if records:
         exported["KDCUBE_RUNTIME_SECRET_RECORDS_B64"] = records
     return exported
+
+
+def _user_owns_secret_key(key: str, user_id: str) -> bool:
+    """True when ``key`` is one of ``user_id``'s own records: ``users.<user_id>.secrets.*`` or
+    ``users.<user_id>.bundles.*``. The segment after the id must be one of those two, so a user whose id
+    is a prefix of another's (``a`` and ``a.b``) never matches the other's records."""
+    prefix = f"users.{user_id}."
+    if not key.startswith(prefix):
+        return False
+    rest = key[len(prefix):]
+    return rest.startswith("secrets.") or rest.startswith("bundles.")
 
 
 def _secret_records_payload(
@@ -442,11 +454,13 @@ def _secret_records_payload(
     *,
     bundle_id: str | None,
     descriptor_payload_scope: str | None,
+    user_id: str | None = None,
 ) -> str | None:
     """The secrets-file provider keeps per-user and app secrets in folders, not in the yaml copies an
-    isolated runtime receives. Carry those records with exactly the yaml copies' scope: users.* when the
-    secrets.yaml copy is exported, app secrets when the bundles.secrets.yaml copy is (only the active
-    bundle's when that copy is scoped). Never logged."""
+    isolated runtime receives. Carry those records with the yaml copies' scope: app secrets when the
+    bundles.secrets.yaml copy is exported (only the active bundle's when that copy is scoped), and, when
+    the secrets.yaml copy is, the records of the run's own user only. Another user's records never reach
+    a run, and with no known user id no user record is sent (fail closed). Never logged."""
     want_users = "KDCUBE_RUNTIME_SECRETS_YAML_B64" in exported
     want_apps = "KDCUBE_RUNTIME_BUNDLES_SECRETS_YAML_B64" in exported
     if not (want_users or want_apps):
@@ -462,8 +476,9 @@ def _secret_records_payload(
             return None
         store = manager._user_store()
         keys: list[str] = []
-        if want_users:
-            keys.extend(store.list_keys())
+        owner = str(user_id or "").strip()
+        if want_users and owner:
+            keys.extend(key for key in store.list_keys() if _user_owns_secret_key(key, owner))
         if want_apps:
             active_only = _normalize_descriptor_payload_scope(descriptor_payload_scope) == "active_bundle"
             scoped = str(bundle_id or "").strip()
@@ -492,6 +507,7 @@ def collect_platform_env_groups(
     *,
     bundle_id: str | None = None,
     descriptor_payload_scope: str | None = None,
+    user_id: str | None = None,
 ) -> Dict[str, str]:
     requested = tuple(groups)
     filtered_host_env = filter_host_environment(
@@ -525,6 +541,7 @@ def collect_platform_env_groups(
             host_env,
             bundle_id=bundle_id,
             descriptor_payload_scope=scope,
+            user_id=user_id,
         ).items():
             collected.setdefault(key, value)
     return collected
@@ -556,6 +573,7 @@ def build_external_runtime_base_env(
     settings: object | None = None,
     bundle_id: str | None = None,
     descriptor_payload_scope: str | None = None,
+    user_id: str | None = None,
 ) -> Dict[str, str]:
     requested_keys = EXTERNAL_RUNTIME_ENV_KEYS | _DESCRIPTOR_SOURCE_ENV_KEYS
     merged_env = _merge_host_and_managed_env(
@@ -568,6 +586,7 @@ def build_external_runtime_base_env(
         EXTERNAL_RUNTIME_ENV_GROUPS,
         bundle_id=bundle_id,
         descriptor_payload_scope=descriptor_payload_scope,
+        user_id=user_id,
     )
 
 
