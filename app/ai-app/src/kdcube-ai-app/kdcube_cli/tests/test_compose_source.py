@@ -591,3 +591,71 @@ def test_unique_runtime_overlay_merge_overrides_and_alias_reuse_are_supported(tm
         encoding="utf-8",
     )
     assert _runtime_selection(runtime, repo, base, [base, override]) == (base.resolve(), override.resolve())
+
+
+def test_refresh_holds_the_window_lock_and_releases_it(monkeypatch, tmp_path):
+    from kdcube_cli import window_lock
+
+    home = tmp_path / "devmain-watch"
+    home.mkdir()
+    monkeypatch.setattr(window_lock, "WATCH_HOME", home)
+    repo = tmp_path / "selected"
+    base = _file(repo / "deployment" / "compose.yaml")
+    config = tmp_path / "runtime" / "config"
+    config.mkdir(parents=True)
+    (config / ".env").write_text("", encoding="utf-8")
+    calls = _refresh(monkeypatch, repo, base.parent, config)
+    seen: list[str] = []
+    monkeypatch.setattr(cli, "build_compose_images",
+                        lambda *a, **kw: seen.append((home / "WINDOW").read_text()))
+
+    cli.main()
+
+    assert len(seen) == 1 and seen[0].startswith("kdcube-cli refresh-build:runtime:pid")
+    assert len(seen[0].split()) == 4
+    assert not (home / "WINDOW").exists()
+
+
+def test_refresh_releases_the_window_lock_when_it_fails(monkeypatch, tmp_path):
+    from kdcube_cli import window_lock
+
+    home = tmp_path / "devmain-watch"
+    home.mkdir()
+    monkeypatch.setattr(window_lock, "WATCH_HOME", home)
+    repo = tmp_path / "selected"
+    base = _file(repo / "deployment" / "compose.yaml")
+    config = tmp_path / "runtime" / "config"
+    config.mkdir(parents=True)
+    (config / ".env").write_text("", encoding="utf-8")
+    _refresh(monkeypatch, repo, base.parent, config)
+
+    def _fail(*a, **kw):
+        assert (home / "WINDOW").exists()
+        raise cli.subprocess.CalledProcessError(1, ["docker", "build"])
+
+    monkeypatch.setattr(cli, "build_compose_images", _fail)
+
+    with pytest.raises(SystemExit):
+        cli.main()
+
+    assert not (home / "WINDOW").exists()
+
+
+def test_refresh_leaves_an_installers_lock_alone(monkeypatch, tmp_path):
+    from kdcube_cli import window_lock
+
+    home = tmp_path / "devmain-watch"
+    home.mkdir()
+    theirs = "example-project item-1 2026-12-09T13:00:00Z 2026-12-09T15:00:00Z\n"
+    (home / "WINDOW").write_text(theirs)
+    monkeypatch.setattr(window_lock, "WATCH_HOME", home)
+    repo = tmp_path / "selected"
+    base = _file(repo / "deployment" / "compose.yaml")
+    config = tmp_path / "runtime" / "config"
+    config.mkdir(parents=True)
+    (config / ".env").write_text("", encoding="utf-8")
+    _refresh(monkeypatch, repo, base.parent, config)
+
+    cli.main()
+
+    assert (home / "WINDOW").read_text() == theirs

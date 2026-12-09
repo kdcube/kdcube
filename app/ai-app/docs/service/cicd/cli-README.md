@@ -2331,6 +2331,31 @@ Before stopping, the CLI checks:
 `docker compose ps`. If the recorded deployment is no longer running, the lock
 is considered stale, reported as such, and cleared automatically.
 
+### Runtime-window lock for a host watch<a id="window-lock"></a>
+
+A host can run a watch that checks the local runtime and may restart it, for
+example App Ecosystem's dev-main watch (`products/kdcube/tools/devmain_watch`).
+While `~/.kdcube/devmain-watch/WINDOW` exists, that watch only observes.
+
+`kdcube start`, `refresh`, `reload` and `bundle reload` hold that lock for as
+long as they run:
+
+- **Only where a watch is installed:** the CLI writes the lock only when
+  `~/.kdcube/devmain-watch/` already exists, and never creates that folder.
+- **The agreed one-line format:** `<project> <item or correlation id> <start ISO> <expected-end ISO>`,
+  here `kdcube-cli <command>:<workdir name>:pid<pid> <start> <expected end>`. The
+  expected end is 30 minutes for `start` and `refresh`, 20 for a reload, and
+  120 for `refresh --build`.
+- **Removed when the command ends,** whether it succeeded or failed, and only
+  while the file still holds the line this process wrote. A process killed
+  outright leaves its lock behind; the watch reports a lock 30 minutes past its
+  expected end as stale.
+- **Never someone else's lock:** when a lock already exists, the CLI leaves it
+  alone. An installer whose window spans several commands, or a pause between
+  them (a backup, a Docker restart), still writes the lock by hand at the
+  window's announcement and removes it at its ALL CLEAR. The CLI's own lock
+  covers single commands run outside such a window.
+
 ## 12) Instances (`kdcube provision`, `deprovision`, `instances list`, `info --instance`)
 
 An **instance** is a copy of a prepared **seed environment**: a runtime workdir a

@@ -34,6 +34,7 @@ from kdcube_cli.authority_cutover import (
     run_authority_command,
 )
 from kdcube_cli.banner import print_cli_banner
+from kdcube_cli import window_lock
 from kdcube_cli.bundle_delete_transaction import (
     advance_bundle_delete_transaction,
     begin_bundle_delete_transaction,
@@ -6817,6 +6818,9 @@ def main() -> None:
         if args.descriptors_location
         else implicit_descriptors_location
     )
+    # The runtime-window lock a host watch reads (kdcube_cli/window_lock.py): held around start, refresh,
+    # reload and bundle reload, released below whatever the outcome.
+    _window: window_lock.WindowLock | None = None
     try:
         if args.command == "authority":
             _authority_workdir = _resolve_subcommand_workdir(
@@ -7190,6 +7194,7 @@ def main() -> None:
                 project_arg=getattr(args, "project", "") or "",
             )
             _repo = _resolve_subcommand_repo(args.path, workdir=_workdir, path_provided=_arg_provided("--path"))
+            _window = window_lock.hold("reload", _resolve_cli_workdir(_workdir))
             reload_bundle_from_descriptor(
                 console,
                 repo_root=_repo,
@@ -7310,6 +7315,7 @@ def main() -> None:
                         "`kdcube bundle config apply`."
                     )
                 _repo = _resolve_subcommand_repo(args.path, workdir=_resolved, path_provided=_arg_provided("--path"))
+                _window = window_lock.hold("bundle-reload", _resolved)
                 reload_bundle_from_descriptor(
                     console,
                     repo_root=_repo,
@@ -8121,6 +8127,7 @@ def main() -> None:
             _repo = _resolve_subcommand_repo(args.path, workdir=_resolved, path_provided=_arg_provided("--path"))
             _t, _p = _parse_workdir_namespace(_resolved)
             _check_before_start(console, tenant=_t, project=_p, workdir=_resolved)
+            _window = window_lock.hold("start", _resolved)
             start_compose_stack(console, repo_root=_repo, workdir=_resolved, build=args.build,
                                 docker_maintenance=not getattr(args, "no_docker_maintenance", False))
             return
@@ -8206,6 +8213,7 @@ def main() -> None:
                     "the override is installed while constructing platform images."
                 )
 
+            _window = window_lock.hold("refresh-build" if args.build else "refresh", _resolved)
             _repo = _resolve_subcommand_repo(args.path, workdir=_resolved, path_provided=_refresh_path_provided)
             _refresh_selected_source = _repo.resolve() if _refresh_path_provided else None
             if _refresh_version_selector:
@@ -9124,6 +9132,9 @@ def main() -> None:
         raise SystemExit(130)
     except subprocess.CalledProcessError as exc:
         raise SystemExit(f"Command failed with exit code {exc.returncode}.") from exc
+    finally:
+        if _window is not None:
+            _window.release()
 
 
 if __name__ == "__main__":
