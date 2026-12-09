@@ -183,9 +183,9 @@ Two safeguards keep one lagging process from removing sites for everyone:
   descriptor read. Every proc process re-checks the catalog every minute and
   republishes it when its own differs, so a wrong catalog is restored within a
   minute. That check does not depend on
-  `bundle_scheduler_reconcile_interval_seconds`. A pass that publishes fewer
-  sites than the stored catalog held logs `Application site catalog drops the
-  sites of …`, naming the apps.
+  `bundle_scheduler_reconcile_interval_seconds`. A publication that drops every
+  site of an app the stored catalog listed logs `Application site catalog drops
+  the sites of …`, naming those apps.
 
 ## Browser And Trust Boundary
 
