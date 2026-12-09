@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 from urllib.parse import quote, urlparse
 
+from kdcube_ai_app.infra.secrets import records as secret_records
 from kdcube_ai_app.storage.uri import local_file_uri_path
 
 logger = logging.getLogger("kdcube.secrets.manager")
@@ -706,27 +707,11 @@ def validate_secret_provider_key(
 
 
 def _flatten_mapping(prefix: str, node: Any, out: dict[str, str]) -> None:
-    if node is None:
-        return
-    if isinstance(node, dict):
-        for key, value in node.items():
-            if key is None:
-                continue
-            child = str(key).strip()
-            if not child:
-                continue
-            _flatten_mapping(f"{prefix}.{child}" if prefix else child, value, out)
-        return
-    if isinstance(node, list):
-        for idx, value in enumerate(node):
-            _flatten_mapping(f"{prefix}.{idx}" if prefix else str(idx), value, out)
-        return
-    if isinstance(node, str):
-        if node == "":
-            return
-        out[prefix] = node
-        return
-    out[prefix] = str(node)
+    """Flatten a nested secrets document; a secret record (``_secret: v1``) is one key (see ``records``)."""
+    try:
+        secret_records.flatten(prefix, node, out)
+    except secret_records.SecretRecordError as exc:
+        raise SecretsManagerError(f"Secrets document holds an invalid secret record under {prefix!r}") from exc
 
 
 def _flatten_global_secrets_descriptor(data: Mapping[str, Any]) -> dict[str, str]:
@@ -818,24 +803,11 @@ def _parse_secret_mapping_payload(raw: str | None) -> dict[str, Any] | None:
 
 
 def _resolve_nested_value(root: Any, path: str) -> Any:
-    parts = [part.strip() for part in str(path or "").split(".") if part.strip()]
-    if not parts:
-        return root
-    cursor: Any = root
-    for part in parts:
-        if isinstance(cursor, dict):
-            cursor = cursor.get(part)
-            if cursor is None:
-                return None
-            continue
-        if isinstance(cursor, list) and part.isdigit():
-            idx = int(part)
-            if idx < 0 or idx >= len(cursor):
-                return None
-            cursor = cursor[idx]
-            continue
-        return None
-    return cursor
+    """The leaf at ``path``: a record's value, never a member of it; None beneath a record or when absent."""
+    try:
+        return secret_records.resolve(root, path)
+    except secret_records.SecretRecordError as exc:
+        raise SecretsManagerError(f"Secret {path!r} is an invalid secret record") from exc
 
 
 def _storage_backend_and_key_from_uri(storage_uri: str) -> tuple[str, str]:
@@ -940,40 +912,21 @@ def _write_yaml_mapping_to_storage(storage_uri: str, payload: Mapping[str, Any])
 
 
 def _set_nested_value(root: dict[str, Any], path: str, value: str) -> None:
-    parts = [part.strip() for part in str(path or "").split(".") if part.strip()]
-    if not parts:
-        raise SecretsManagerWriteError("Secret key path is empty")
-    cursor = root
-    for part in parts[:-1]:
-        existing = cursor.get(part)
-        if not isinstance(existing, dict):
-            existing = {}
-            cursor[part] = existing
-        cursor = existing
-    cursor[parts[-1]] = value
+    """Set a leaf; a record keeps its metadata; a write beneath a record is refused (see ``records``)."""
+    try:
+        secret_records.set_value(root, path, value)
+    except secret_records.SecretRecordError as exc:
+        if str(exc) == "secret_key_path_empty":
+            raise SecretsManagerWriteError("Secret key path is empty") from exc
+        raise SecretsManagerWriteError(f"{exc}: {path!r}") from exc
 
 
 def _delete_nested_value(root: dict[str, Any], path: str) -> None:
-    parts = [part.strip() for part in str(path or "").split(".") if part.strip()]
-    if not parts:
-        return
-
-    def _walk(node: dict[str, Any], idx: int) -> bool:
-        key = parts[idx]
-        if key not in node:
-            return not node
-        if idx == len(parts) - 1:
-            node.pop(key, None)
-            return not node
-        child = node.get(key)
-        if not isinstance(child, dict):
-            return not node
-        should_prune_child = _walk(child, idx + 1)
-        if should_prune_child:
-            node.pop(key, None)
-        return not node
-
-    _walk(root, 0)
+    """Delete a leaf (a record whole) and prune emptied namespaces; a delete beneath a record is refused."""
+    try:
+        secret_records.delete(root, path)
+    except secret_records.SecretRecordError as exc:
+        raise SecretsManagerWriteError(f"{exc}: {path!r}") from exc
 
 
 def _global_descriptor_root(data: dict[str, Any]) -> dict[str, Any]:

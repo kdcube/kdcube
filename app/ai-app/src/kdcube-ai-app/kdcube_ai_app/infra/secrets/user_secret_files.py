@@ -24,6 +24,7 @@ import time
 from pathlib import Path
 from urllib.parse import unquote
 
+from kdcube_ai_app.infra.secrets import records as secret_records
 from kdcube_ai_app.infra.secrets.runtime_file import (
     PLATFORM_OWNER, RuntimeFileError, adopt, require_writer, secrets_owner_uid,
 )
@@ -187,6 +188,12 @@ class UserSecretFileStore:
 
     @staticmethod
     def _read(path: Path) -> str | None:
+        record = UserSecretFileStore._read_record(path)
+        return None if record is None else record["value"]
+
+    @staticmethod
+    def _read_record(path: Path) -> dict | None:
+        """The record at ``path``: ``{"value"}`` plus optional plain-text metadata (``records``), or None."""
         try:
             descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
         except FileNotFoundError:
@@ -203,9 +210,11 @@ class UserSecretFileStore:
         if len(raw) > _MAX_FILE_BYTES:
             raise ValueError
         record = json.loads(raw)
-        if type(record) is not dict or set(record) != {"value"} or type(record["value"]) is not str:
-            raise ValueError
-        return record["value"]
+        try:
+            secret_records.read_file_record(record, max_value_bytes=_MAX_VALUE_BYTES)
+        except secret_records.SecretRecordError:
+            raise ValueError from None
+        return record
 
     @staticmethod
     def _fsync_folder(folder: Path) -> None:
@@ -234,11 +243,14 @@ class UserSecretFileStore:
                 raise ValueError
         except (ValueError, UnicodeError):
             raise UserSecretFileError("user_secret_value_invalid") from None
-        encoded = json.dumps({"value": value}, ensure_ascii=True).encode("ascii")
         try:
             self._create(chain)
             folder = chain[-1]
             self._check_record(folder / name)  # an unsafe existing record is refused, not replaced
+            # A value-only write keeps the record's metadata (a description set beside the value).
+            existing = None if if_absent else self._read_record(folder / name)
+            encoded = json.dumps(secret_records.file_record_for_write(value, existing),
+                                 ensure_ascii=True).encode("ascii")
             descriptor, temporary = tempfile.mkstemp(prefix=".write-", dir=folder)
             try:
                 with os.fdopen(descriptor, "wb") as stream:
@@ -263,7 +275,7 @@ class UserSecretFileStore:
                     pass
             self._fsync_folder(folder)
             return True
-        except OSError:
+        except (OSError, UnicodeError, ValueError):
             raise UserSecretFileError("user_secret_storage_unavailable") from None
 
     def delete(self, *, user_id: str, bundle_id: str | None, key: str) -> None:
