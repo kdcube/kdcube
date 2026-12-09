@@ -217,6 +217,23 @@ class SocketIOChatHandler:
 
         attach_data_bus_socketio_handlers(self)
 
+        @self.sio.on("data_bus.room.join")
+        async def _on_data_bus_room_join(sid, data):
+            socket_session = await self.sio.get_session(sid)
+            return await self._data_bus_rooms().join(sid=sid, socket_session=socket_session or {}, data=data)
+
+        @self.sio.on("data_bus.room.send")
+        async def _on_data_bus_room_send(sid, data):
+            return await self._data_bus_rooms().send(sid=sid, data=data)
+
+    def _data_bus_rooms(self):
+        rooms = getattr(self, "_rooms", None)
+        if rooms is None:
+            from kdcube_ai_app.apps.chat.ingress.socketio.rooms import DataBusRoomIngress
+
+            rooms = self._rooms = DataBusRoomIngress(self)
+        return rooms
+
     # ---------- Relay (pub/sub -> socket) ----------
 
     @exact_live_delivery_listener
@@ -225,6 +242,10 @@ class SocketIOChatHandler:
         Relay events published by workers/processors to connected sockets.
         { event, data, target_sid?, session_id? }
         """
+        if "room_binding" in message:
+            # A Data Bus room: final delivery to one member socket held here, ordered per socket.
+            self._data_bus_rooms().submit(message)
+            return  # room envelopes never enter the legacy fan-out path
         if "delivery_binding" in message:
             if getattr(self, "_exact_delivery_stopped", False):
                 logger.debug("[socketio.relay] exact_delivery_stopped")
@@ -502,6 +523,8 @@ class SocketIOChatHandler:
                 "bundle_id": auth.get("bundle_id"),
                 "federated_claims": federated_claims,
                 "data_bus_scope": data_bus_scope,
+                # The connect Origin, kept for Data Bus room membership (an exact allowlist, never "*").
+                "origin": str(environ.get("HTTP_ORIGIN") or ""),
             }
 
             await self.sio.save_session(sid, socket_meta)
@@ -605,6 +628,8 @@ class SocketIOChatHandler:
 
     async def _handle_disconnect(self, sid):
         logger.info("Chat client disconnected: %s", sid)
+        if getattr(self, "_rooms", None) is not None:
+            self._rooms.drop(sid)
         registration_id = None
         if getattr(self, "_live_leases", None) is not None:
             registration_id = self._live_leases.registration_id(sid)

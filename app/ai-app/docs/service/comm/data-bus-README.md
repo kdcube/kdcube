@@ -1,10 +1,10 @@
 ---
 id: repo:kdcube-ai-app/app/ai-app/docs/service/comm/data-bus-README.md
 title: "Data Bus"
-summary: "Runtime contract for bundle-scoped Data Bus messages, delegated-Card admission, handlers, correlated results, live-session fanout and exact socket delivery."
+summary: "Runtime contract for bundle-scoped Data Bus messages, delegated-Card admission, handlers, correlated results, live-session fanout, exact socket delivery and two-member rooms."
 status: active
 tags: ["service", "comm", "data-bus", "socketio", "sse", "redis-streams", "bundle-runtime"]
-updated_at: 2026-12-04
+updated_at: 2026-12-09
 keywords:
   [
     "data bus",
@@ -18,6 +18,7 @@ keywords:
     "correlated handler result",
     "document patch",
     "domain state",
+    "data bus room",
   ]
 see_also:
   - repo:kdcube-ai-app/app/ai-app/docs/service/comm/README-comm.md
@@ -508,6 +509,84 @@ session and route stores; they are not one transaction across those stores.
 The default-off rollout gate is not proof that all replicas were upgraded;
 deployment coordination must establish that before enabling it. Exact delivery currently supports
 delegated-Card Socket.IO connections. The existing fanout API keeps its contract.
+
+### Rooms Between A Card Socket And A Page Socket
+
+A room is exact delivery made two-way: one delegated-Card Socket.IO registration
+(`card`) and one signed-in person's platform-session socket (`page`) exchange
+small messages through ingress, for example a terminal's keystrokes one way and
+its screen the other. Nothing else receives them. The application authorizes
+once, at open and at each renewal; ingress forwards in between without running
+a handler or writing a Data Bus stream.
+
+Rooms are off by default and have no environment fallback. After every ingress
+and processor replica carries this implementation, set
+`platform.services.ingress.service.data_bus_rooms_enabled` and
+`platform.services.proc.service.data_bus_rooms_enabled` to `true` in the
+descriptor. Page members also need
+`platform.services.ingress.service.data_bus_room_allowed_origins`: the exact
+Origins of the application's pages. A value containing `*` is dropped, and an
+empty list admits no page member. Turning the key off refuses new grants,
+joins and sends at once.
+
+In an admitted handler, after the application's own authorization:
+
+```python
+from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.rooms import DataBusRoomPage, DataBusRoomRegistry
+
+rooms = DataBusRoomRegistry(redis, session_manager=session_manager)
+card = await publisher.registry.exact_route_for_message(message)   # or registry.exact_route(...)
+opened = await rooms.open(card=card, page=DataBusRoomPage(session_id=..., user_id=...))
+# Return opened.page_token to the page in the application's own same-origin HTTPS response.
+grant = await rooms.renew(tenant=..., project=..., room_id=opened.grant.room_id,
+                          generation=opened.grant.generation)            # within ROOM_TTL_SECONDS
+await rooms.close(tenant=..., project=..., room_id=..., code="room_revoked",
+                  relay=relay)   # the ChatRelayCommunicator: both members are told at once
+```
+
+`open()` and `renew()` check both members now: the Card registration, lease,
+original credential session and current Card authority as for exact delivery,
+and the page's session and platform sign-in. The grant lapses at the earliest
+of 45 seconds, the Card's credential expiry, its registration lease and the
+page sign-in's expiry, so a renewal never extends a member past its own
+credential. The stored grant holds no payload and only the SHA-256 of the page
+token; the token is returned once.
+
+Clients use three events. `data_bus.room.join` `{room_id, token?}`: a page
+presents the token, from an Origin on the allowlist; a Card socket is admitted
+only as the exact registration, socket, session and bundle the grant names, and
+needs no token. `data_bus.room.send` `{room_id, n?, data}` forwards `data` (at
+most 16 KiB of JSON) to the other member, who receives `data_bus.room.message`
+`{room_id, generation, from, n, data}`. A member whose room ends receives
+`data_bus.room.closed` `{room_id, code}`. A new `open()` is a new room id; a
+page that joins again replaces the previous page socket of that room.
+
+Each send re-reads the grant, so a closed or lapsed room stops at the next
+message. Each member's authority (Card revocation, Control narrowing, sign-out)
+is re-read at least every 5 seconds while the room is used, on the sending side
+and on the receiving replica before it emits: that is the bound within which a
+revocation ends a room without an explicit `close()`. Each member may send 64
+messages a second with a burst of 256; each receiving socket queues at most 256
+messages in order. Envelopes carry an internal `room_binding`, cross the
+member's existing session Pub/Sub channel, are handled only by the Socket.IO
+listener marked as the guarded one, and are emitted with `ignore_queue=True` to
+that one socket. The SSE relay and ordinary listeners receive none. Refusals
+and logs carry fixed codes only, including `room_disabled`, `room_closed`,
+`room_origin_missing`, `room_origin_not_allowed`, `room_token_invalid`,
+`room_member_mismatch`, `room_page_session_inactive`, `room_card_<exact code>`,
+`room_rate_limited`, `room_message_too_large` and `room_peer_absent`. Payloads
+and token values are never logged or stored.
+
+Delivery is at most once. `n` is the sender's own counter, carried untouched
+with the room's `generation`; a receiver that sees a gap in `n`, or a
+`data_bus.room.closed`, resynchronizes through the application (for example by
+asking for a fresh snapshot over its ordinary request path) instead of
+expecting a replay. While a member's socket reconnects, messages to it are
+dropped and its sender gets `room_peer_absent`; the application shows that
+state (for example "reconnecting") and falls back to its ordinary path until
+the member joins again. Room messages cross Redis Pub/Sub in transit, as
+other live events do: deployments that carry keystrokes or other private input
+through rooms run Redis with TLS and ACLs.
 
 ## Core Envelope
 

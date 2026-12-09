@@ -406,6 +406,10 @@ class DataBusTimingConfig(BaseModel):
 class ServiceConfig(BaseModel):
     DATA_BUS_TIMING: DataBusTimingConfig = Field(default_factory=DataBusTimingConfig)
     DATA_BUS_EXACT_DELIVERY_ENABLED: bool = False
+    # Data Bus rooms: descriptor-only (no environment fallback), off by default.
+    DATA_BUS_ROOMS_ENABLED: bool = False
+    # Origins whose page sockets may join a room: exact values, never "*"; empty refuses every page member.
+    DATA_BUS_ROOM_ALLOWED_ORIGINS: tuple[str, ...] = ()
     REDIS_POOL_WAIT_TIMEOUT_SEC: float = Field(default=5.0, gt=0, allow_inf_nan=False, strict=True)
     REDIS_HEALTH_POOL_WAIT_TIMEOUT_SEC: float = Field(
         default=0.25, gt=0, lt=DEFAULT_REDIS_MONITOR_PROBE_TIMEOUT_SEC, allow_inf_nan=False, strict=True,

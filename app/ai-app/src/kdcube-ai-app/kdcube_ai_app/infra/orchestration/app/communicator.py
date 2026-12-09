@@ -177,6 +177,18 @@ class ServiceCommunicator:
         if delivery_binding is not None and not receivers:
             raise NoExactDeliverySubscribers()
 
+    async def publish_guarded(self, logical_channel: str, message: dict) -> int:
+        """Publish one guarded envelope (exact delivery or a room) and return the receiver count.
+
+        The payload is never logged; a transport error is a fixed code.
+        """
+        await self._ensure_async()
+        payload = json.dumps(message, ensure_ascii=True, separators=(",", ":"))
+        try:
+            return int(await self._aioredis.publish(self._fmt_channel(logical_channel), payload) or 0)
+        except Exception:
+            raise RuntimeError("guarded_delivery_transport_unavailable") from None
+
     async def pub(
             self,
             event: str,
