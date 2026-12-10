@@ -10,11 +10,9 @@ CONFIG_IMPORTING_REQUIREMENTS = (
     "requirements-metric-service.txt",
 )
 CONNECTION_HUB_REQUIREMENT = "connection-hub>=2026.10.25.0100,<2027"
-PROJECT_BOARD_HOST_REQUIREMENTS = (
-    "requirements-chat.txt",
-    "requirements-chat-processor.txt",
+ALL_SERVICE_REQUIREMENTS = tuple(
+    sorted(path.name for path in PROJECT_ROOT.glob("requirements*.txt"))
 )
-PROJECT_BOARD_REQUIREMENT = "project-board>=2026.10.25.0100,<2027"
 
 
 def _requirement(filename: str, distribution: str) -> str:
@@ -42,15 +40,20 @@ def test_shared_config_services_use_the_same_connection_hub_compatibility_floor(
     assert requirements == {CONNECTION_HUB_REQUIREMENT}
 
 
-def test_problem_board_host_images_use_the_same_compatibility_floor() -> None:
-    requirements = {
-        _requirement(filename, "project-board")
-        for filename in PROJECT_BOARD_HOST_REQUIREMENTS
-    }
-    assert requirements == {PROJECT_BOARD_REQUIREMENT}, (
-        "Project Board host images must use the shared compatibility floor "
-        f"{PROJECT_BOARD_REQUIREMENT}; found {requirements}"
-    )
+def test_no_platform_image_installs_the_project_board_package() -> None:
+    # The Project Board app carries its own copy of the contracts it serves
+    # and no platform code imports `project_board`; its client is installed
+    # on each host. An image requirement on it only adds an unused package.
+    assert ALL_SERVICE_REQUIREMENTS, "no service requirement files found"
+    declaring = [
+        filename
+        for filename in ALL_SERVICE_REQUIREMENTS
+        if any(
+            line.strip().startswith("project-board")
+            for line in (PROJECT_ROOT / filename).read_text(encoding="utf-8").splitlines()
+        )
+    ]
+    assert declaring == [], f"project-board is still required by {declaring}"
 
 
 def test_every_fastapi_image_pins_the_same_sse_starlette() -> None:

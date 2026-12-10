@@ -681,13 +681,13 @@ libraries, so a `python:3.12-slim` image without it fails with exit 127.
 `deployment/docker/tests/test_playwright_driver_prerequisites.py` finds every
 Dockerfile that runs Playwright and checks this.
 
-##### Pinned Project Board source family
+##### Pinned App Ecosystem source family
 
-Project Board deployments use two dedicated, clean source trees checked out at
-approved full commits: KDCube supplies `kdcube-cli`, and App Ecosystem supplies
-the five distributions that make up the client and its governed transport.
-Record both commits with the resulting image identifiers, then stage the whole
-family in one build:
+A runtime that stages App Ecosystem source, such as one that serves Project
+Board, uses two dedicated, clean source trees checked out at approved full
+commits: KDCube supplies `kdcube-cli`, and App Ecosystem supplies the four
+distributions the images use. Record both commits with the resulting image
+identifiers, then stage the whole family in one build:
 
 ```bash
 KDCUBE_COMMIT=$(git -C "$KDCUBE_REPO" rev-parse HEAD^{commit})
@@ -709,24 +709,26 @@ kdcube refresh \
   --maintainer-local-python-package \
     "connection-hub=$APP_ECOSYSTEM_REPO/products/connection-hub/packages/connection-hub" \
   --maintainer-local-python-package \
-    "connection-hub-cli=$APP_ECOSYSTEM_REPO/products/connection-hub/packages/connection-hub-cli" \
-  --maintainer-local-python-package \
-    "project-board=$APP_ECOSYSTEM_REPO/products/project-board/packages/project-board"
+    "connection-hub-cli=$APP_ECOSYSTEM_REPO/products/connection-hub/packages/connection-hub-cli"
 ```
 
-The service requirement files retain `connection-hub` and `project-board`
-compatibility floors. During this source build, the planner replaces those
-lines with the selected directories, while the four transitive packages are
-also present in the same local install set. The deployed source path therefore
+The service requirement files retain the `connection-hub` and
+`app-foundation` compatibility floors. During this source build, the planner
+replaces those lines with the selected directories, while `kdcube-cli`,
+`service-foundation` and `connection-hub-cli` are also present in the same
+local install set. The deployed source path therefore
 uses the two recorded repository commits as its first-party package source.
 An index release remains an independent distribution path for installations
 that choose released packages.
 
-Outside the complete Project Board source family above, select
-`service-foundation` only for a process or image that imports it. The ordinary
-Connection Hub platform-image path does not import that distribution; the
-Project Board family includes it because the `project-board` distribution
-declares it as a runtime dependency.
+`service-foundation` is a runtime dependency of `connection-hub`, so a build
+that selects `connection-hub` from source selects `service-foundation` from the
+same commit.
+
+The images do not install `project-board`. The Project Board app carries its
+own copy of the contracts it serves, no platform code imports the package, and
+its client (`pb`) is installed on each host, not in the images. A build stages
+no `project-board` selector.
 
 The build-storage policy is host-independent. It applies to the Docker host's
 disposable objects through commands supported by Docker Engine and Docker
