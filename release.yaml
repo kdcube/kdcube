@@ -1,41 +1,34 @@
 platform:
   repo: "kdcube-ai-app"
-  ref: "2026.12.10.1534"
+  ref: "2026.12.10.2140"
   description: |
-    Platform and kdcube-cli 2026.12.10.1534 follow 2026.12.10.0124.
+    Platform and kdcube-cli 2026.12.10.2140 follow 2026.12.10.1534.
 
-    Data Bus exact route. A Connection Hub Card issued without a credential
-    session (every standard Card) now routes on its live Card: an exact send
-    or a room reaches it, while a revoked or unknown Card is still refused.
-    A registration that gains a credential session is another binding.
+    Sign-in for app-hosted screens. GET /api/platform/session/sign-in with
+    Accept: application/json (and not text/html) starts the same attempt as
+    the platform's page, sets the same HttpOnly attempt cookie, and answers
+    the state, next, identity providers and the step routes as JSON, so an
+    app can host its own sign-in screens over the platform's password steps.
+    issuer.sign_in.page_url, a same-origin path, names where the login route
+    sends the browser when the own page is on; without it the platform's page
+    stays. The session status reports it as signInUrl, with signInAttemptUrl
+    for the attempt route. A value that is not a same-origin path is refused
+    when the lane's descriptor is read.
 
-    Device page. GET /oauth/device with surface=card carries surface=card on
-    to the Connection Hub consent link, so a page that frames the device link
-    gets the consent card alone.
+    Sign-in page. The sign-in view no longer shows a lead line that repeated
+    its email and password fields; the other views keep theirs.
 
-    App loader. Evicting an app never removes the platform's own modules: a
-    catch-up reload of every app on a worker that did not run it no longer
-    leaves a second, empty app registry behind.
+    Chat images. The chat and chat-processor images no longer install the
+    project-board package: nothing they serve imports it.
 
-    Sites. When a process keeps the stored site catalog because it would drop
-    sites the descriptor still declares, the warning names which input lost
-    them (not_listed or no_site_props), with the process id and how many apps
-    it listed.
+    Requirement floors. The database-deploy and metrics images now require
+    connection-hub from 2026.12.09.0425 like the chat images, so every image
+    that shares the platform configuration has one Connection Hub floor.
 
-    CLI refresh. kdcube refresh --build builds the images while the running
-    stack keeps serving, then stops it, reclaims the replaced images and
-    starts it: the outage is the swap alone, and a failed build leaves the
-    running containers untouched.
-
-    Local infra stack. The local Postgres preloads pg_stat_statements
-    (POSTGRES_SHARED_PRELOAD_LIBRARIES, unset means pg_stat_statements, an
-    empty value loads nothing) with track=top, and its host port is
-    POSTGRES_HOST_PORT (default 5432).
-
-    The platform image requirement files keep consuming the PB package set
-    from the 2026.12.03 family or later, with connection-hub from
-    2026.12.09.0425, below 2027. Installed package versions and immutable
-    image identities are recorded at publication.
+    The platform image requirement files consume connection-hub from
+    2026.12.09.0425 and app-foundation from the 2026.12.03 family, below
+    2027. Installed package versions and immutable image identities are
+    recorded at publication.
 
 config:
-  version: "2026.12.10.1534"
+  version: "2026.12.10.2140"
