@@ -668,6 +668,19 @@ kdcube bundle <bundle_id> \
 kdcube bundle reload <bundle_id>
 ```
 
+Pass a YAML value to `--set-config`. Quote lists and mappings for your shell.
+Standalone property edits preserve unrelated descriptor lines. Use
+`--dry-run` with `--set-config` or `--del-config` to print the diff before
+writing.
+
+```bash
+kdcube bundle <bundle_id> --dry-run \
+  --set-config agent_terminal.room_agents '["agent-one", "agent-two"]'
+```
+
+Preview applies to configuration properties. Secret edits write to
+`bundles.secrets.yaml` and show only the file path in their output.
+
 Normal reload output is concise and operator-facing. Use `--verbose` only when
 you need the raw Docker Compose command and full proc response. Use `--json`
 for scriptable output.
