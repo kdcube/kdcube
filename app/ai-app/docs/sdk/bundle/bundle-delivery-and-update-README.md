@@ -58,7 +58,7 @@ kdcube bundle reload workspace@2026-03-31-13-36 --workdir ~/.kdcube/kdcube-runti
 - reapplies the bundle registry from descriptor/env state
 - rebuilds descriptor-backed bundle props from `bundles.yaml`
 - evicts the target bundle from proc bundle-loader caches
-- drops matching dynamic bundle modules from `sys.modules`
+- drops matching dynamic bundle modules from `sys.modules`, never the platform's own modules
 - invalidates static widget entrypoint load state for that bundle
 - broadcasts `changed_bundle_ids` so other proc workers evict the same bundle
 - returns an `activation` block naming what loaded: the mounted tree's head and

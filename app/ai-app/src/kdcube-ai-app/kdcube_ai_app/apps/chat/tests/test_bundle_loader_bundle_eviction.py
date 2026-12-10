@@ -130,3 +130,51 @@ def test_bundle_cache_key_includes_application_id(tmp_path):
 def test_bundle_spec_requires_application_id(tmp_path):
     with pytest.raises(ValueError, match="non-empty id"):
         BundleSpec(id="", path=str(tmp_path), module="entrypoint")
+
+
+def test_evicting_the_builtin_admin_app_keeps_the_platform_modules(tmp_path):
+    """The built-in admin app's root is the platform's own plugin package. Evicting it (a reload of
+    every app reaches a non-origin worker as a catch-up that evicts each changed app) must not remove
+    the platform modules under that folder: a later in-function import would build a second registry
+    module with an empty app registry, and that worker would project no app sites."""
+    import importlib
+
+    from kdcube_ai_app.infra.plugin import bundle_registry
+
+    admin = bundle_registry._admin_bundle_spec()
+    admin_root = Path(admin["path"]).resolve()
+    assert Path(bundle_registry.__file__).resolve().parent == admin_root  # the premise
+
+    spec = BundleSpec(id=admin["id"], path=admin["path"], module=admin["module"], singleton=True)
+    app_pkg = types.ModuleType("kdcube_bundle_admin_test")
+    app_pkg.__path__ = [str(admin_root / "admin_bundle")]
+    app_entry = types.ModuleType("kdcube_bundle_admin_test.entrypoint")
+    app_entry.__file__ = str(admin_root / "admin_bundle" / "entrypoint.py")
+    key = cache_key_for_spec(spec)
+
+    saved = dict(sys.modules)
+    try:
+        _module_cache[key] = app_entry
+        sys.modules[app_pkg.__name__] = app_pkg
+        sys.modules[app_entry.__name__] = app_entry
+        get_all_before = bundle_registry.get_all
+        platform_before = {
+            name: module for name, module in sys.modules.items()
+            if name == "kdcube_ai_app" or name.startswith("kdcube_ai_app.")
+        }
+
+        evict_bundle_scope(spec, drop_sys_modules=True)
+
+        # The app's own code goes; every platform module stays, the same object.
+        assert app_pkg.__name__ not in sys.modules and app_entry.__name__ not in sys.modules
+        removed = sorted(name for name, module in platform_before.items() if sys.modules.get(name) is not module)
+        assert removed == []
+        assert sys.modules.get("kdcube_ai_app.infra.plugin.bundle_registry") is bundle_registry
+        assert sys.modules.get("kdcube_ai_app.infra.plugin.bundle_loader") is not None
+        reimported = importlib.import_module("kdcube_ai_app.infra.plugin.bundle_registry")
+        assert reimported is bundle_registry and reimported.get_all is get_all_before
+    finally:
+        _module_cache.pop(key, None)
+        for name in [n for n in sys.modules if n not in saved]:
+            sys.modules.pop(name, None)
+        sys.modules.update(saved)

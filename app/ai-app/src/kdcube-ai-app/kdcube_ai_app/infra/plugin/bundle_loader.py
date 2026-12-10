@@ -3351,6 +3351,24 @@ def clear_bundle_loader_caches() -> None:
 clear_agentic_caches = clear_bundle_loader_caches
 
 
+# The platform's own top-level package. The built-in admin app's root is a
+# folder of this package (kdcube_ai_app/infra/plugin), so a path match alone
+# would remove the platform's own modules, the registry among them.
+_PLATFORM_PACKAGE = __name__.split(".", 1)[0]
+
+
+def _is_platform_module_name(mod_name: str) -> bool:
+    """True for a module of the platform package itself, which app eviction never removes.
+
+    App code is loaded under its own virtual package (``kdcube_bundle_*``) or a
+    generated name, never as a platform module. Removing a platform module makes
+    the next ``import`` build a second copy with empty module state (an empty app
+    registry, empty descriptor caches) while code that imported it earlier keeps
+    the first copy.
+    """
+    return mod_name == _PLATFORM_PACKAGE or mod_name.startswith(_PLATFORM_PACKAGE + ".")
+
+
 def _module_matches_bundle_scope(mod: types.ModuleType, bundle_root: Path) -> bool:
     try:
         bundle_root = bundle_root.resolve()
@@ -3470,7 +3488,7 @@ def evict_inactive_specs(
             mod_name = getattr(mod, "__name__", None)
             mod_file = getattr(mod, "__file__", None) or ""
             mod_path_key = key.split("::")[0]
-            if mod_name and (
+            if mod_name and not _is_platform_module_name(mod_name) and (
                 mod_name.startswith("agentic_bundle_")
                 or (mod_file and mod_path_key and str(mod_file).find(str(Path(mod_path_key))) >= 0)
             ):
@@ -3500,7 +3518,7 @@ def evict_spec(spec: BundleSpec, *, drop_sys_modules: bool = True) -> bool:
             mod_name = getattr(mod, "__name__", None)
             mod_file = getattr(mod, "__file__", None) or ""
             mod_path_key = key.split("::")[0]
-            if mod_name and (
+            if mod_name and not _is_platform_module_name(mod_name) and (
                 mod_name.startswith("agentic_bundle_")
                 or (mod_file and mod_path_key and str(mod_file).find(str(Path(mod_path_key))) >= 0)
             ):
@@ -3561,6 +3579,8 @@ def evict_bundle_scope(spec: BundleSpec, *, drop_sys_modules: bool = True) -> Di
                 continue
             if any(mod_name == root or mod_name.startswith(root + ".") for root in virtual_roots):
                 to_delete.add(mod_name)
+                continue
+            if _is_platform_module_name(mod_name):
                 continue
             if isinstance(candidate, types.ModuleType) and _module_matches_bundle_scope(candidate, bundle_root):
                 to_delete.add(mod_name)
