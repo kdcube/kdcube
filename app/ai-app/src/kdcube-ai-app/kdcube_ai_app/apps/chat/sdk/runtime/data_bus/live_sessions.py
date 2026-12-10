@@ -612,6 +612,59 @@ class DataBusLiveSessionRegistry:
         except Exception:
             raise DataBusExactRouteError("exact_route_store_unavailable") from None
 
+    async def exact_routes(
+        self, *, tenant: str, project: str, bundle_id: str, principal: str,
+    ) -> tuple[DataBusExactRoute, ...]:
+        """The principal's live exact routes in this scope, newest lease first.
+
+        For an application that must address a Card's own socket before that
+        Card has sent anything (a room it opens for a person's request). Safe
+        for the same reason as ``exact_route``: every coordinate comes from the
+        records ingress wrote at registration, read through the principal's own
+        lease index, never from caller JSON. A registration that fails its
+        binding (replaced, lease ended, malformed, not a delegated Card) is
+        skipped; a store failure raises ``exact_route_store_unavailable`` and is
+        never an empty answer. Nothing is written. The Card's current authority
+        is not checked here: ``validate_exact`` (which ``exact_route`` and the
+        room's ``open`` run) does that on the route the caller picks.
+        """
+        now = int(time.time())
+        index_key = self._index_key(tenant=tenant, project=project, bundle_id=bundle_id, principal=principal)
+        try:
+            raw_members = await self.redis.zrangebyscore(index_key, now, "+inf")
+        except Exception:
+            raise DataBusExactRouteError("exact_route_store_unavailable") from None
+        routes: list[DataBusExactRoute] = []
+        for raw in raw_members or ():
+            try:
+                member = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw))
+            except (TypeError, ValueError, UnicodeError):
+                continue
+            if not isinstance(member, Mapping):
+                continue
+            session_id, socket_id = member.get("session_id"), member.get("socket_id")
+            if type(session_id) is not str or type(socket_id) is not str or not session_id or not socket_id:
+                continue
+            try:
+                raw_record = await self.redis.get(self._socket_key(socket_id))
+            except Exception:
+                raise DataBusExactRouteError("exact_route_store_unavailable") from None
+            try:
+                record = json.loads(raw_record) if raw_record else None
+            except (TypeError, ValueError, UnicodeError):
+                record = None
+            registration_id = record.get("registration_id") if isinstance(record, Mapping) else None
+            if type(registration_id) is not str or not registration_id:
+                continue
+            try:
+                routes.append(await self._exact_record(
+                    tenant=tenant, project=project, bundle_id=bundle_id, principal=principal,
+                    session_id=session_id, socket_id=socket_id, registration_id=registration_id))
+            except DataBusExactRouteError as exc:
+                if exc.code == "exact_route_store_unavailable":
+                    raise
+        return tuple(sorted(routes, key=lambda route: route.lease_expires_at, reverse=True))
+
     async def exact_registered(self, route: DataBusExactRoute) -> bool:
         """Whether the registration a route names is still live: its socket connected and its lease current.
 

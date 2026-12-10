@@ -535,6 +535,18 @@ session_id=..., socket_id=..., registration_id=...)` returns the same
 non-secret metadata. A route constructed from caller JSON confers no authority;
 bind it only to authenticated ingress and the application's authorized state.
 
+An application that must reach a Card's own socket before that Card has sent
+anything (for example to open a room for a person's request) reads
+`registry.exact_routes(tenant=..., project=..., bundle_id=..., principal=...)`:
+the principal's live routes in that scope, newest lease first. It is safe for
+the same reason: every coordinate comes from the records ingress wrote at
+registration, read through the principal's own lease index (no scan), never
+from caller JSON. A registration that fails its binding (replaced, lease ended,
+malformed, not a delegated Card) is skipped; a store failure raises
+`exact_route_store_unavailable`, never an empty answer. It writes nothing and
+does not check the Card's current authority: `validate_exact` (run by a send
+and by a room's `open`) does that on the route the application picks.
+
 Each send checks the scoped shared Redis record, exact registration and index
 lease, current Card/Control resource authority, and original credential session
 against the scoped authoritative session store. A revoked or expired original
