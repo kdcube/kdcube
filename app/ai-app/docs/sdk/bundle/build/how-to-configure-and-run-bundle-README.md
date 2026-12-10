@@ -1484,7 +1484,7 @@ kdcube bundle reload <bundle_id> --workdir ~/.kdcube/kdcube-runtime/<tenant_id>_
 - requires `chat-proc` to be running
 - reapplies the runtime descriptor
 - evicts the target bundle from proc bundle-loader caches
-- drops matching dynamic bundle modules from `sys.modules`
+- drops matching dynamic bundle modules from `sys.modules`, never the platform's own modules
 - invalidates static widget entrypoint load state for that bundle
 - broadcasts `changed_bundle_ids` so other proc workers evict the same bundle
 - fingerprints the mounted app source and starts supervised preparation for a
