@@ -21,10 +21,15 @@ server-held browser session.
 
 When the lane's ``issuer.login_page`` is ``own``, the login route sends the
 browser to the platform's own sign-in page instead of the authenticator's,
-unless it names a listed social provider (``?idp=Google``), which goes
-straight to that provider:
+or to ``issuer.sign_in.page_url`` when the deployment names one (a same-origin
+path, such as an app's public sign-in operation), unless it names a listed
+social provider (``?idp=Google``), which goes straight to that provider:
 
-    GET  /api/platform/session/sign-in?next=      the page, with a fresh attempt
+    GET  /api/platform/session/sign-in?next=      the page, with a fresh attempt;
+                                                   with ``Accept: application/json``
+                                                   the attempt as JSON (state, next,
+                                                   identity providers, step routes),
+                                                   for a sign-in page an app hosts
     POST /api/platform/session/password            {state, email, password}
     POST /api/platform/session/challenge           {state, answers}
     POST /api/platform/session/reset               {email}
@@ -183,6 +188,23 @@ def _default_page_look(_request: Request | None) -> SignInLook:
     return config.look if config is not None else SignInLook()
 
 
+def _default_sign_in_url(_request: Request) -> str:
+    config = _lane_config()
+    return (config.sign_in_page_url if config is not None else "") or SIGN_IN_PAGE_ROUTE
+
+
+def _wants_json(request: Request) -> bool:
+    """A sign-in page hosted elsewhere (an app) asks for the attempt as JSON."""
+    accept = str(request.headers.get("accept") or "").lower()
+    return "application/json" in accept and "text/html" not in accept
+
+
+def _with_next(target: str, raw_next: str | None) -> str:
+    if not raw_next:
+        return target
+    return f"{target}{'&' if '?' in target else '?'}{urlencode({'next': raw_next})}"
+
+
 def _default_proxy_hops(_request: Request) -> int:
     config = _lane_config()
     return config.trusted_proxy_hops if config is not None else 0
@@ -237,11 +259,13 @@ def create_platform_session_router(
     page_title: Callable[[Request], str] | None = None,
     proxy_hops: Callable[[Request], int] | None = None,
     page_look: Callable[[Request], SignInLook] | None = None,
+    sign_in_url: Callable[[Request], str] | None = None,
 ) -> APIRouter:
     provider = flow_provider or _default_flow_provider
     title_for = page_title or _default_page_title
     look_for = page_look or _default_page_look
     hops_for = proxy_hops or _default_proxy_hops
+    sign_in_url_for = sign_in_url or _default_sign_in_url
 
     def address(request: Request) -> str:
         return client_address(request, hops_for(request))
@@ -257,10 +281,9 @@ def create_platform_session_router(
             return JSONResponse({"detail": "platform session sign-in is not configured"}, status_code=404, headers=NO_STORE)
         identity_provider = str(request.query_params.get("idp") or "").strip()
         if flow.password_enabled and not identity_provider:
-            # issuer.login_page: own: the platform's sign-in page, never the authenticator's.
-            target = SIGN_IN_PAGE_ROUTE
-            if request.query_params.get("next"):
-                target = f"{SIGN_IN_PAGE_ROUTE}?{urlencode({'next': request.query_params.get('next')})}"
+            # issuer.login_page: own: the deployment's sign-in page (issuer.sign_in.page_url,
+            # else the platform's own), never the authenticator's.
+            target = _with_next(sign_in_url_for(request), request.query_params.get("next"))
             return RedirectResponse(target, status_code=302, headers=NO_STORE)
         try:
             start = await flow.begin_login(request.query_params.get("next"), identity_provider=identity_provider)
@@ -280,16 +303,44 @@ def create_platform_session_router(
         if flow is None:
             return JSONResponse({"detail": "platform session sign-in is not configured"}, status_code=404, headers=NO_STORE)
         raw_next = request.query_params.get("next")
+        as_json = _wants_json(request)
         if not flow.password_enabled:
-            target = f"{LOGIN_ROUTE}?{urlencode({'next': raw_next})}" if raw_next else LOGIN_ROUTE
+            target = _with_next(LOGIN_ROUTE, raw_next)
+            if as_json:
+                # No password sign-in here: the page sends the browser to the login route.
+                return _answer({"status": "redirect", "location": target})
             return RedirectResponse(target, status_code=302, headers=NO_STORE)
         try:
             start = await flow.begin_password(raw_next)
         except OneTimeStateUnavailable as exc:
+            if as_json:
+                return _error(exc.code, message=exc.reason, status_code=503)
             return _failure_page(exc.code, exc.reason, retry_url=SIGN_IN_PAGE_ROUTE, status_code=503)
+        next_path = safe_next_target(raw_next, allowed_origins=flow.policy.return_origins)
+        if as_json:
+            # The same attempt the platform's page starts, for a sign-in page an
+            # app hosts: the attempt cookie is set here (HttpOnly), the state and
+            # the providers come back as data. No look travels with it.
+            response = _answer({
+                "status": "attempt",
+                "state": start.state,
+                "next": next_path,
+                "identityProviders": list(flow.identity_providers),
+                "routes": {
+                    "login": LOGIN_ROUTE,
+                    "password": PASSWORD_ROUTE,
+                    "challenge": CHALLENGE_ROUTE,
+                    "reset": RESET_ROUTE,
+                    "resetConfirm": RESET_CONFIRM_ROUTE,
+                },
+            })
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            if start.attempt_cookie is not None:
+                apply_cookie(response, start.attempt_cookie)
+            return response
         page, nonce = render_sign_in_page(
             state=start.state,
-            next_path=safe_next_target(raw_next, allowed_origins=flow.policy.return_origins),
+            next_path=next_path,
             title=title_for(request),
             identity_providers=flow.identity_providers,
             look=look_for(request),
@@ -499,7 +550,8 @@ def create_platform_session_router(
         }
         payload["loginPage"] = "own" if flow is not None and flow.password_enabled else "hosted"
         if flow is not None and flow.password_enabled:
-            payload["signInUrl"] = SIGN_IN_PAGE_ROUTE
+            payload["signInUrl"] = sign_in_url_for(request)
+            payload["signInAttemptUrl"] = SIGN_IN_PAGE_ROUTE
         if flow is not None:
             payload["identityProviders"] = list(flow.identity_providers)
             payload["authenticator"] = flow.upstream.name
