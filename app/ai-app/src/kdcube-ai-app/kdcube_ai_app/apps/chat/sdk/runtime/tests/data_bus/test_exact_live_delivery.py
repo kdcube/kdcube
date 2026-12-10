@@ -243,15 +243,79 @@ async def test_authority_await_cannot_reuse_a_replaced_or_expired_route(authorit
     assert not wire.messages
 
 
+SESSIONLESS = {k: v for k, v in AUTH.items() if k != "credential_session_id"}
+
+
+def _no_session_read(authority):
+    def store_for(**_):
+        raise AssertionError("a Card without a credential session reads no session store")
+    authority.monkeypatch.setattr(session_runtime, "bundle_session_store_for", store_for)
+
+
 @pytest.mark.asyncio
-async def test_missing_original_session_and_malformed_guard_fail_closed(authority, caplog):
+@pytest.mark.parametrize("scope", [SESSIONLESS, {**AUTH, "credential_session_id": ""}])
+async def test_card_issued_without_a_credential_session_routes_on_its_live_card(authority, scope):
+    # Connection Hub's standard Card issuance mints no session: ingress
+    # registers no credential_session_id, and the live Card is the authority.
+    _no_session_read(authority)
+    wire = Wire()
+    registry = DataBusLiveSessionRegistry(wire)
+    live, route = await register(registry, auth=scope)
+    assert route.credential_session_id == ""
+    assert (await registry.exact_routes(**SCOPE)) == (route,)
+    assert DataBusExactRoute.from_mapping(route.to_dict()) == route
+    holder = replica(wire, live)
+    await publisher(wire).publish_exact(route=route, event_type="example.answer", data={"answer": MARKER})
+    await receive(holder, wire.messages[-1][1])
+    assert len(holder.sent) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("card,reason", [
+    (False, "exact_card_authority_refused"),
+    (None, "exact_card_authority_unavailable"),
+])
+async def test_a_sessionless_card_that_is_revoked_or_unknown_is_refused(authority, caplog, card, reason):
+    _no_session_read(authority)
+    wire = Wire()
+    registry = DataBusLiveSessionRegistry(wire)
+    live, route = await register(registry, auth=SESSIONLESS)
+    holder = replica(wire, live)
+    await publisher(wire).publish_exact(route=route, event_type="example.answer", data={"answer": MARKER})
+    authority.card = card
+    await receive(holder, wire.messages[-1][1])
+    assert not holder.sent
+    assert reason in caplog.text
+    with pytest.raises(DataBusExactRouteError, match=f"^{reason}$"):
+        await registry.exact_route(**SCOPE, session_id=live.session_id, socket_id=live.socket_id,
+                                   registration_id=live.registration_id)
+
+
+@pytest.mark.asyncio
+async def test_a_registration_that_gains_a_credential_session_is_another_binding(authority):
+    wire = Wire()
+    registry = DataBusLiveSessionRegistry(wire)
+    _, sessionless = await register(registry, auth=SESSIONLESS)
+    _, with_session = await register(registry)
+    assert not sessionless.same_binding(with_session)
+    assert not with_session.same_binding(sessionless)
+
+
+@pytest.mark.parametrize("value", [" ", " bsn-original", "bsn\noriginal", None, 7])
+def test_a_malformed_credential_session_id_is_invalid(value):
+    fields = dict(**SCOPE, session_id="runtime-a", socket_id="socket-a", registration_id="reg-a",
+                  **{k: v for k, v in AUTH.items() if k != "credential_kind"},
+                  expires_at=1200, lease_expires_at=1075)
+    with pytest.raises(DataBusExactRouteError, match="exact_route_invalid"):
+        DataBusExactRoute(**{**fields, "credential_session_id": value})
+
+
+@pytest.mark.asyncio
+async def test_malformed_guard_fails_closed(authority, caplog):
     wire = Wire()
     registry = DataBusLiveSessionRegistry(wire)
     live = await registry.register(**SCOPE, session_id="runtime-a", socket_id="socket-a",
-                                   expires_at=1200, authorization_scope={**AUTH, "credential_session_id": ""})
-    with pytest.raises(DataBusExactRouteError, match="exact_route_invalid"):
-        await registry.exact_route(**SCOPE, session_id=live.session_id, socket_id=live.socket_id,
-                                   registration_id=live.registration_id)
+                                   expires_at=1200, authorization_scope=AUTH)
     holder = replica(wire, live)
     await receive(holder, {
         "delivery_binding": None, "event": "chat_service", "session_id": "runtime-a",

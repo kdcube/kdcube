@@ -514,7 +514,8 @@ cannot enforce the guard. Disabling it refuses new exact sends and pending
 final checks. Guarded envelopes never fall back to ordinary transport fanout.
 
 Ingress captures the original credential session from the verified credential
-envelope and caps the registration at that credential's expiry. The
+envelope, when the credential has one, and caps the registration at that
+credential's expiry. The
 server-normalized message's `reply.registration_id`, `reply.socket_id`,
 `reply.session_id` and actor identify the connection. In an admitted handler:
 
@@ -554,7 +555,17 @@ session fails even when a reissued Card keeps its access id. A registration
 replaced during an authority lookup also fails. The original-session metadata
 lookup resolves no bearer or signing key. An unavailable authoritative store,
 including a migration-only deployment without that store, refuses exact sends.
-Older registrations without original-session metadata require reconnect.
+
+A Card issued without a credential session has none to check. Connection Hub's
+standard Card issuance mints no session, so ingress records none and the route's
+`credential_session_id` is empty. Such a route skips only the session lookup.
+Its authority is the current Card, which every send and every room `open` check
+first: an unknown or unavailable Card refuses with
+`exact_card_authority_unavailable`, and a revoked Card or one with no grant on
+the resource refuses with `exact_card_authority_refused`. The value comes only
+from the authenticated bearer's own envelope at registration, never from caller
+JSON, so a Card that has a session is always checked against it, and a
+registration that gains or loses a session id is a different binding.
 This registration cap also applies to ordinary delegated-Card sockets: renewal
 does not extend the original bearer's expiry. Clients must reauthenticate and
 reconnect when that credential expires (often about an hour, depending on its
