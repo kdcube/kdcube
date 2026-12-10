@@ -118,7 +118,7 @@ code.secret{display:block;word-break:break-all;padding:6px;background:var(--sign
 </style></head>
 <body><main>
 __BRAND__<h1 id="heading">__TITLE__</h1>
-<p id="lead">Sign in with your email and password.</p>
+<p id="lead" hidden></p>
 
 <form id="view-sign-in" novalidate>
   <label for="email">Email</label><input id="email" name="email" type="email" autocomplete="username" required>
@@ -172,7 +172,8 @@ __BRAND__<h1 id="heading">__TITLE__</h1>
   var $ = function(id){ return document.getElementById(id); };
   var views = ['view-sign-in','view-new-password','view-code','view-setup','view-select','view-reset','view-reset-confirm'];
   var LEADS = {
-    'view-sign-in': 'Sign in with your email and password.',
+    // The sign-in view needs no lead: its fields already say what to use.
+    'view-sign-in': '',
     'view-new-password': 'Choose a new password for your account.',
     'view-code': 'Enter the code from your authenticator app.',
     'view-setup': 'Set up an authenticator app for this account.',
@@ -196,7 +197,9 @@ __BRAND__<h1 id="heading">__TITLE__</h1>
     challenge_unsupported: 'This account needs a sign-in step this page does not offer.',
     origin_refused: 'This sign-in must be done on this site.'
   };
-  function show(id){ views.forEach(function(v){ $(v).hidden = (v !== id); }); $('lead').textContent = LEADS[id] || '';
+  // An empty lead is hidden, so the view leaves no gap where it would be.
+  function setLead(text){ $('lead').textContent = text; $('lead').hidden = !text; }
+  function show(id){ views.forEach(function(v){ $(v).hidden = (v !== id); }); setLead(LEADS[id] || '');
     var first = $(id).querySelector('input,button'); if (first) first.focus(); }
   function say(text, ok){ var m = $('message'); m.textContent = text || ''; m.className = ok ? 'message ok' : 'message'; }
   function restart(){ window.location.assign(cfg.routes.login + '?next=' + encodeURIComponent(cfg.next)); }
@@ -219,7 +222,7 @@ __BRAND__<h1 id="heading">__TITLE__</h1>
     if (name === 'NEW_PASSWORD_REQUIRED') return show('view-new-password');
     if (name === 'SOFTWARE_TOKEN_MFA') { $('code').value = ''; return show('view-code'); }
     if (name === 'SMS_MFA' || name === 'EMAIL_OTP') { $('code').value = ''; show('view-code');
-      $('lead').textContent = 'Enter the code we sent' + (pub.destination ? ' to ' + pub.destination : '') + '.'; return; }
+      setLead('Enter the code we sent' + (pub.destination ? ' to ' + pub.destination : '') + '.'); return; }
     if (name === 'MFA_SETUP') { $('setup-secret').textContent = pub.totp_secret || ''; $('setup-link').href = pub.totp_uri || '#';
       $('setup-code').value = ''; return show('view-setup'); }
     if (name === 'SELECT_MFA_TYPE') {
