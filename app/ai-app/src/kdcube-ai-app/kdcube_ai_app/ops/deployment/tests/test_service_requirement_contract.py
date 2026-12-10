@@ -9,7 +9,7 @@ CONFIG_IMPORTING_REQUIREMENTS = (
     "requirements-dbdeploy.txt",
     "requirements-metric-service.txt",
 )
-CONNECTION_HUB_REQUIREMENT = "connection-hub>=2026.10.25.0100,<2027"
+CONNECTION_HUB_REQUIREMENT = "connection-hub>=2026.12.09.0425,<2027"
 ALL_SERVICE_REQUIREMENTS = tuple(
     sorted(path.name for path in PROJECT_ROOT.glob("requirements*.txt"))
 )

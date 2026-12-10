@@ -5,4 +5,4 @@ pydantic-settings==2.10.1
 PyYAML==6.0.2
 
 # Shared descriptor and authority configuration.
-connection-hub>=2026.12.03.0000,<2027
+connection-hub>=2026.12.09.0425,<2027
