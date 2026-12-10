@@ -2047,7 +2047,9 @@ def _bundle_load_scope(spec: BundleSpec, comm_context: ExternalEventPayload) -> 
     return BundleBackgroundScope(
         cache_key=cache_key,
         load_key=_bundle_load_key(spec, comm_context),
-        generation=_bundle_scope_generations.get(cache_key, 0),
+        # Recorded, so a clear of every app's caches advances a scope that no
+        # eviction has advanced yet.
+        generation=_bundle_scope_generations.setdefault(cache_key, 0),
     )
 
 
@@ -3472,7 +3474,10 @@ def clear_bundle_loader_caches() -> None:
     for task in tuple(_bundle_load_tasks.values()):
         _cancel_task_if_pending(task)
     _bundle_load_tasks.clear()
-    for cache_key in set(_bundle_scope_generations) | {item.split("::", 1)[0] for item in _bundle_background_tasks}:
+    # A load key is "<cache key>::<tenant>::<project>"; every scope's cache key
+    # is also recorded when the scope is made.
+    for cache_key in set(_bundle_scope_generations) | {
+            item.rsplit("::", 2)[0] for item in _bundle_background_tasks}:
         _advance_bundle_scope_generation(cache_key)
     _cancel_bundle_background_tasks_where(lambda _load_key: True)
     _bundle_static_entrypoint_load_done.clear()

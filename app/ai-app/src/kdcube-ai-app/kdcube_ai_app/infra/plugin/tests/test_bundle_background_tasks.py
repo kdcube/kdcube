@@ -72,7 +72,7 @@ async def test_on_bundle_load_schedules_without_awaiting_and_a_finished_task_lea
     assert bundle_background_task_count() == 1
 
     release.set()
-    await app.task
+    await asyncio.wait_for(app.task, timeout=2)
     await asyncio.sleep(0)
     assert seen == [True]
     assert bundle_background_task_count() == 0
@@ -91,7 +91,7 @@ async def test_eviction_cancels_only_the_evicted_applications_tasks(tmp_path) ->
 
     evict_bundle_scope(agent, drop_sys_modules=False)
     with pytest.raises(asyncio.CancelledError):
-        await agent_app.task
+        await asyncio.wait_for(agent_app.task, timeout=2)
     assert not other_app.task.done()
     assert bundle_background_task_count() == 1
     other_app.task.cancel()
@@ -115,9 +115,44 @@ async def test_a_task_in_flight_sees_its_scope_go_stale_on_eviction(tmp_path) ->
     spec = BundleSpec(id="agent@1-0", path=str(tmp_path / "agent"), module="entrypoint")
     app = _App(work)
     await _load(app, spec, _context())
-    await inside_call.wait()
+    await asyncio.wait_for(inside_call.wait(), timeout=2)
     evict_bundle_scope(spec, drop_sys_modules=False)
-    await app.task
+    await asyncio.wait_for(app.task, timeout=2)
+    assert writes == []
+
+
+@pytest.mark.asyncio
+async def test_a_clear_of_every_applications_caches_makes_a_task_in_flight_stale(tmp_path) -> None:
+    """A reload of every app clears the loader's caches: the old load's scope stops being current."""
+    inside_call = asyncio.Event()
+    writes: list[str] = []
+    scopes: list = []
+
+    async def work(scope):
+        scopes.append(scope)
+        try:
+            inside_call.set()
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            pass  # a call that swallows the cancellation and returns
+        if scope.is_current():
+            writes.append("written")
+
+    spec = BundleSpec(id="agent@1-0", path=str(tmp_path / "agent"), module="entrypoint")
+    app = _App(work)
+    await _load(app, spec, _context())
+    await asyncio.wait_for(inside_call.wait(), timeout=2)
+    assert scopes[0].is_current()
+    bundle_loader.clear_bundle_loader_caches()
+    await asyncio.wait_for(app.task, timeout=2)
+    assert writes == []
+    assert not scopes[0].is_current()
+
+    async def late(_scope):
+        writes.append("late")
+
+    assert start_bundle_background_task(late, name="late", scope=scopes[0]) is None
+    await asyncio.sleep(0)
     assert writes == []
 
 
@@ -160,7 +195,7 @@ async def test_a_failed_task_is_logged_and_forgotten(tmp_path, caplog) -> None:
     with caplog.at_level(logging.ERROR, logger="bundle.background"):
         await _load(app, spec, _context())
         with pytest.raises(RuntimeError):
-            await app.task
+            await asyncio.wait_for(app.task, timeout=2)
         await asyncio.sleep(0)
     assert bundle_background_task_count() == 0
     assert "task failed: name=ensure" in caplog.text and "hub said no" in caplog.text
