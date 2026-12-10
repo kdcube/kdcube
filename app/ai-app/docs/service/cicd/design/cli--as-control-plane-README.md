@@ -177,7 +177,8 @@ allowed to patch the default descriptor set with that namespace during init.
 Purpose of `kdcube refresh`:
 
 - re-init an existing deployment workdir without touching staged descriptors
-- stop the stack if running, optionally rebuild platform images, restart
+- optionally rebuild platform images while the stack keeps serving, then stop
+  the stack if running and restart it
 
 Target shape:
 

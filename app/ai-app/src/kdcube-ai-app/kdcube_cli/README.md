@@ -533,8 +533,10 @@ kdcube init --workdir-base /opt/kdcube --tenant acme --project staging
 ### `kdcube refresh`
 
 Use `kdcube refresh` to apply platform-side changes (new images, updated
-SDK code) on an existing initialized workdir. It stops the stack, rebuilds
-images when `--build` is given, and restarts — **without** touching staged
+SDK code) on an existing initialized workdir. It rebuilds images when
+`--build` is given while the running stack keeps serving, then stops the stack
+and restarts it, so the outage is the swap alone and a failed build leaves the
+running stack untouched — **without** touching staged
 descriptors (`bundles.yaml`, `bundles.secrets.yaml`, `assembly.yaml`,
 `secrets.yaml`, `gateway.yaml`):
 
@@ -593,7 +595,7 @@ kdcube defaults \
 | Command | What it does |
 |---|---|
 | `kdcube init` | First-time setup of a fresh runtime workdir: stage descriptors, generate env files, optionally stage local secrets, optionally build images. Refuses if the target workdir is already initialized. |
-| `kdcube refresh` | Re-init an existing workdir: optionally select platform source with `--latest`, `--upstream`, or `--release <ref>`, stop the stack, rebuild images with `--build`, restart. Never touches staged descriptors. |
+| `kdcube refresh` | Re-init an existing workdir: optionally select platform source with `--latest`, `--upstream`, or `--release <ref>`, rebuild images with `--build` while the stack keeps serving, then stop and restart it. Never touches staged descriptors. |
 | `kdcube start` | Start the platform stack for an initialized workdir |
 | `kdcube stop` | Stop the stack; `--remove-volumes` also wipes local volumes |
 

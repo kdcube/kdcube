@@ -557,13 +557,17 @@ build contexts/includes and actual installation of maintainer-selected
 packages still require separate verification.
 Foreign bind mounts and a top-level `name` are outside this four-key contract.
 
-Refresh stops the stack, builds, then starts it again. After a successful
-build it records a deployment source receipt for the built images, reading the
-Compose config with the `proxylogin` profile when that image was built. If only
-that receipt fails, refresh still starts the stack on the images it just built
-and then exits non-zero, naming the receipt failure; with `--no-restart` it
-says the stack was not started. A failed build stops there, as before: check
-`docker compose ps` and run `kdcube start` once the build is fixed.
+Refresh builds the images first, while the running stack keeps serving, then
+stops the stack and starts it on the new images. So a runtime that serves
+others is down only for the swap, not for the whole build, and a failed build
+leaves the running containers untouched: fix the build and run the refresh
+again. The build runs next to the running stack, so it needs the memory and
+the free Docker disk for both. After a successful build refresh records a
+deployment source receipt for the built images, reading the Compose config with
+the `proxylogin` profile when that image was built. If only that receipt fails,
+refresh still stops the stack and starts it on the images it just built, then
+exits non-zero, naming the receipt failure; with `--no-restart` it stops the
+stack and says it was not started.
 
 #### Building a distribution from a local checkout
 
@@ -606,8 +610,9 @@ Behaviour:
 - refuses if the workdir is not initialized (no `install-meta.json`);
 - accepts `--latest`, `--upstream`, or `--release <ref>` as platform-source
   selectors;
-- stops the stack if it is running;
-- rebuilds platform Docker images when `--build` is given;
+- rebuilds platform Docker images when `--build` is given, while the running
+  stack keeps serving; a failed build leaves it untouched;
+- then stops the stack if it is running (the swap starts here);
 - removes superseded dangling images and bounds disposable BuildKit cache
   before and after a source build;
 - restarts the stack (unless `--no-restart` is passed);

@@ -128,3 +128,94 @@ def test_a_failed_start_after_a_receipt_failure_names_both(tmp_path: Path) -> No
 
     assert "receipt failed: boom" in str(raised.value)
     assert "compose up failed" in str(raised.value)
+
+
+# `kdcube refresh --build` builds before it stops: the running stack serves
+# through the whole image build, and the outage is the swap alone. A refresh
+# that stopped first kept a shared runtime down for the entire build.
+
+
+def test_a_refresh_builds_before_it_stops_the_running_stack(tmp_path: Path) -> None:
+    steps: list[str] = []
+    cli._build_and_restart(
+        Console(quiet=True),
+        build=lambda: steps.append("build"),
+        stop=lambda: steps.append("stop"),
+        start=lambda: steps.append("start"),
+        workdir=tmp_path,
+    )
+    assert steps == ["build", "stop", "start"]
+
+
+def test_a_failed_build_leaves_the_running_stack_untouched(tmp_path: Path) -> None:
+    steps: list[str] = []
+
+    def build() -> None:
+        raise SystemExit("Command failed: docker compose build")
+
+    with pytest.raises(SystemExit, match="docker compose build"):
+        cli._build_and_restart(
+            Console(quiet=True),
+            build=build,
+            stop=lambda: steps.append("stop"),
+            start=lambda: steps.append("start"),
+            workdir=tmp_path,
+        )
+    assert steps == []
+
+
+def test_a_receipt_failure_still_swaps_to_the_built_images(tmp_path: Path) -> None:
+    steps: list[str] = []
+
+    def build() -> None:
+        raise cli.ImageReceiptError("receipt failed: boom")
+
+    with pytest.raises(SystemExit, match="started on the new images"):
+        cli._build_and_restart(
+            Console(quiet=True),
+            build=build,
+            stop=lambda: steps.append("stop"),
+            start=lambda: steps.append("start"),
+            workdir=tmp_path,
+        )
+    assert steps == ["stop", "start"]
+
+
+def test_a_failed_stop_after_a_receipt_failure_names_both(tmp_path: Path) -> None:
+    def build() -> None:
+        raise cli.ImageReceiptError("receipt failed: boom")
+
+    def stop() -> None:
+        raise SystemExit("compose stop failed")
+
+    with pytest.raises(SystemExit) as raised:
+        cli._build_and_restart(
+            Console(quiet=True), build=build, stop=stop, start=lambda: None, workdir=tmp_path,
+        )
+    assert "receipt failed: boom" in str(raised.value)
+    assert "compose stop failed" in str(raised.value)
+
+
+def test_no_restart_still_stops_after_the_build(tmp_path: Path) -> None:
+    steps: list[str] = []
+    cli._build_and_restart(
+        Console(quiet=True),
+        build=lambda: steps.append("build"),
+        stop=lambda: steps.append("stop"),
+        start=None,
+        workdir=tmp_path,
+    )
+    assert steps == ["build", "stop"]
+
+
+def test_the_refresh_command_stops_only_through_the_swap() -> None:
+    """The refresh command must not stop the stack before `_build_and_restart`:
+    its only stop is the `_refresh_stop` it hands over, which runs after the build."""
+    source = Path(cli.__file__).read_text(encoding="utf-8")
+    begin = source.index('if args.command == "refresh":')
+    refresh = source[begin:source.index('if args.command == "init":', begin)]
+    stop_fn = refresh[refresh.index("def _refresh_stop() -> None:"):refresh.index("def _record_refresh_source() -> None:")]
+    assert refresh.count("stop_compose_stack(") == 1
+    assert "stop_compose_stack(" in stop_fn
+    call = refresh[refresh.index("_build_and_restart("):]
+    assert "stop=_refresh_stop," in call[:call.index(")")]

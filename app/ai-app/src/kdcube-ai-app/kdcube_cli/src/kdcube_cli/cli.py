@@ -866,13 +866,18 @@ def _build_and_restart(
     build: Callable[[], None] | None,
     start: Callable[[], None] | None,
     workdir: Path,
+    stop: Callable[[], None] | None = None,
 ) -> None:
-    """The tail of ``kdcube refresh``: build (optional), then start the stack.
+    """The tail of ``kdcube refresh``: build (optional), stop, then start the stack.
 
-    The stack was already stopped. A receipt failure after a successful build
-    never leaves it down: the stack starts on the images just built, and the
-    receipt failure is raised after that (operator, 2026-09-26: a refresh left
-    the whole stack down on a proxylogin receipt).
+    The images are built while the running stack keeps serving; the stack is
+    stopped only after the build, so the outage is the swap alone, not the
+    whole build. A build that fails leaves the running containers untouched.
+
+    A receipt failure after a successful build never leaves the stack down: it
+    is stopped and started on the images just built, and the receipt failure
+    is raised after that (operator, 2026-09-26: a refresh left the whole stack
+    down on a proxylogin receipt).
     """
 
     receipt_failure: ImageReceiptError | None = None
@@ -882,6 +887,13 @@ def _build_and_restart(
         except ImageReceiptError as exc:
             receipt_failure = exc
             console.print(f"[yellow]{exc}[/yellow]")
+    if stop is not None:
+        try:
+            stop()
+        except SystemExit as exc:
+            if receipt_failure is None:
+                raise
+            raise SystemExit(f"{receipt_failure} Stopping the stack for the swap then failed: {exc}") from exc
     if start is not None:
         if receipt_failure is not None:
             console.print("[yellow]Refresh: starting the stack on the images just built.[/yellow]")
@@ -8159,9 +8171,10 @@ def main() -> None:
             #      explicit non-default forms; or cli-lock fallback).
             #   2. Refuse if the workdir is not initialized
             #      (no install-meta.json or missing canonical descriptors).
-            #   3. Stop the stack if it is running.
-            #   4. If --build, rebuild platform Docker images from the staged
-            #      repo (or from --path).
+            #   3. If --build, rebuild platform Docker images from the staged
+            #      repo (or from --path) while the running stack keeps
+            #      serving; a failed build leaves it untouched.
+            #   4. Stop the stack if it is running (the swap begins here).
             #   5. Unless --no-restart, start the stack again.
             _refresh_workdir_arg = args.workdir or ""
             _refresh_tenant_arg = (args.tenant or "").strip()
@@ -8290,24 +8303,28 @@ def main() -> None:
                     "[dim]Refresh: generated missing platform runtime secrets in staged descriptors.[/dim]"
                 )
             _t, _p = _parse_workdir_namespace(_resolved)
-            # Stop if running (no-op if already stopped).
-            try:
-                stop_compose_stack(console, repo_root=_repo, workdir=_resolved)
-            except SystemExit as _stop_exit:
-                _stop_msg = str(_stop_exit)
-                if "Deployment is not running" in _stop_msg:
-                    _clear_cli_lock(_resolved)
+
+            def _refresh_stop() -> None:
+                # Stop if running (no-op if already stopped). Called after the
+                # build, so the running stack serves while the images build.
+                try:
+                    stop_compose_stack(console, repo_root=_repo, workdir=_resolved)
+                except SystemExit as _stop_exit:
+                    _stop_msg = str(_stop_exit)
+                    if "Deployment is not running" in _stop_msg:
+                        _clear_cli_lock(_resolved)
+                        console.print(
+                            f"[dim]Refresh: deployment was already stopped; continuing. Workdir: {_resolved}[/dim]"
+                        )
+                    else:
+                        # stop_compose_stack already prints; re-raise so the user sees it.
+                        raise
+                except Exception as _stop_exc:
                     console.print(
-                        f"[dim]Refresh: deployment was already stopped; continuing. Workdir: {_resolved}[/dim]"
+                        f"[yellow]Refresh: stop_compose_stack reported {_stop_exc}; "
+                        "continuing anyway.[/yellow]"
                     )
-                else:
-                    # stop_compose_stack already prints; re-raise so the user sees it.
-                    raise
-            except Exception as _stop_exc:
-                console.print(
-                    f"[yellow]Refresh: stop_compose_stack reported {_stop_exc}; "
-                    "continuing anyway.[/yellow]"
-                )
+
             def _record_refresh_source() -> None:
                 if _refresh_selected_source is not None:
                     _record_install_meta_repo_root(console, _resolved, _refresh_selected_source)
@@ -8345,6 +8362,7 @@ def main() -> None:
             _build_and_restart(
                 console,
                 build=_refresh_build if args.build else None,
+                stop=_refresh_stop,
                 start=None if args.no_restart else _refresh_start,
                 workdir=_resolved,
             )
