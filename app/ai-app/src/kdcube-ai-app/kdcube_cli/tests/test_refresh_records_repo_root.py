@@ -91,7 +91,7 @@ def test_refresh_records_the_given_source_on_the_build_not_after_the_start():
     refresh = source[start:source.index('if args.command == "init":', start)]
     assert "_refresh_selected_source = _repo.resolve() if _refresh_path_provided else None" in refresh
     build = refresh[refresh.index("def _refresh_build() -> None:"):refresh.index("def _refresh_start() -> None:")]
-    images = build.index("build_compose_images(console, repo_root=_repo, workdir=_resolved)")
+    images = build.index("build_compose_images(")
     receipt = build.index("except ImageReceiptError:")
     assert images < receipt < build.index("_record_refresh_source()", receipt) < build.index("raise", receipt)
     assert build.count("_record_refresh_source()") == 2

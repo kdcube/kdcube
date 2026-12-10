@@ -39,6 +39,7 @@ def _refresh(monkeypatch, repo: Path, cwd: Path, config: Path) -> list[str]:
     monkeypatch.setattr(cli, "_parse_workdir_namespace", lambda path: ("sample", "project"))
     monkeypatch.setattr(cli, "stop_compose_stack", lambda *a, **kw: calls.append("stop"))
     monkeypatch.setattr(cli, "build_compose_images", lambda *a, **kw: calls.append("build"))
+    monkeypatch.setattr(cli, "_reclaim_replaced_images", lambda *a, **kw: calls.append("reclaim"))
     monkeypatch.setattr(cli, "_check_before_start", lambda *a, **kw: None)
     monkeypatch.setattr(cli, "start_compose_stack", lambda *a, **kw: calls.append("start"))
     return calls
@@ -77,7 +78,7 @@ def test_refresh_accepts_selected_checkout_before_normal_lifecycle(monkeypatch, 
 
     cli.main()
 
-    assert calls == ["proxy", "secrets", "stop", "build", "start"]
+    assert calls == ["proxy", "secrets", "build", "stop", "reclaim", "start"]
 
 
 def _selection(repo, cwd, *, environment=None, options=()):
@@ -386,7 +387,7 @@ def test_refresh_accepts_runtime_host_ports_before_normal_lifecycle(monkeypatch,
         monkeypatch.setenv("COMPOSE_FILE", f"{base}:{override}")
     calls = _refresh(monkeypatch, repo, base.parent, config)
     cli.main()
-    assert calls == ["proxy", "secrets", "stop", "build", "start"]
+    assert calls == ["proxy", "secrets", "build", "stop", "reclaim", "start"]
 
 
 @pytest.mark.parametrize("document", [
@@ -450,7 +451,7 @@ def test_compose_merge_tags_keep_runtime_refresh_lifecycle(monkeypatch, tmp_path
     (config / ".env").write_text(f"COMPOSE_FILE={base}:{override}\n", encoding="utf-8")
     calls = _refresh(monkeypatch, repo, base.parent, config)
     cli.main()
-    assert calls == ["proxy", "secrets", "stop", "build", "start"]
+    assert calls == ["proxy", "secrets", "build", "stop", "reclaim", "start"]
 
 
 def test_compose_reset_empty_ports_is_source_neutral(tmp_path):
