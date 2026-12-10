@@ -1,43 +1,32 @@
 platform:
   repo: "kdcube-ai-app"
-  ref: "2026.12.09.2126"
+  ref: "2026.12.10.0124"
   description: |
-    Platform and kdcube-cli 2026.12.09.2126 follow 2026.12.04.0234.
+    Platform and kdcube-cli 2026.12.10.0124 follow 2026.12.09.2126.
 
-    Sign-in. A platform sign-in page serves the server-held login lane:
-    password, challenges, reset and direct social sign-in, with the identity
-    providers taken only from the descriptor. It has one compact look that
-    takes the application's name, logo and colours from the descriptor.
+    Data Bus presence. Each ingress replica publishes, every heard_seconds
+    (default 5), one batch per opted-in app (data_bus.presence_heard) naming
+    the principals whose sockets are healthy now, empty included, so an app
+    sees a relay leave as an empty batch rather than as silence. A live
+    session is renewed only on a recent Socket.IO pong, and the ping interval
+    and timeout come from the descriptor. A per-principal seen key with a TTL
+    answers last_seen_many(). A session publish and an app's service_event
+    return how many sockets received the message.
 
-    Application sites. A site catalog is never published when it would lose
-    sites the descriptor still declares, and a periodic repair on every
-    processor restores a lost catalog within a minute, independent of the
-    scheduler interval. A publication that drops every site of an app logs
-    those apps. Sites can opt in to a public discovery route.
+    Data Bus transient lane. An app lists subjects in
+    data_bus.transient_subjects and marks their handlers delivery="transient":
+    ingress forwards such a message over Pub/Sub, proc runs it once across
+    replicas, and nothing is stored. A mismatched declaration leaves only that
+    subject off the transient lane; the app's durable handlers keep running.
+    Off unless the descriptor's data_bus_transient.enabled is set.
 
-    Secrets and isolation. Every secret reader and writer treats a record as
-    one key; isolated runs receive only their own user's folder-stored secret
-    records; startup secret status reads presence through the selected
-    provider.
-
-    Host vault. One-command certificate renewal, with expiry shown in
-    kdcube info and the broker's /health and a warning before expiry.
-
-    Rendering. Mermaid and MathJax are bundled, so rendered pages make no
-    network request; rendered pages are limited in what they may load; the
-    rendering browser runs unprivileged with an empty environment.
-
-    Runtime. Redis clients queue at the pool cap with a separate health
-    pool; PubSub closes on every teardown path; Socket.IO and Data Bus
-    shutdown cleanup is hardened; context snapshots restore their values;
-    named services refuse a service switched off in Capabilities and never
-    let an uninstalled app's record shadow a live provider.
-
-    CLI. kdcube info --remote gives a read-only receipt of what a cloud
-    environment runs; start, refresh and reload hold a host watch's
-    runtime-window lock; the build cache is bounded at 8GB; a platform build
-    removes the superseded code-execution image; config apply preserves app
-    paths, mount roots and frontend bind sources.
+    Data Bus rooms. An app can grant a room between a Card's socket and a
+    page's socket; ingress forwards small messages between the two at a
+    bounded rate and size, stored nowhere. A revoked Card ends the room for
+    both members, and a page is told when the relay's socket is gone.
+    exact_routes() reads a principal's live exact routes, newest lease first,
+    for an app that opens a room before the Card has sent anything. Off unless
+    the descriptor enables rooms and names the allowed origins.
 
     The platform image requirement files keep consuming the PB package set
     from the 2026.12.03 family or later, with connection-hub from
@@ -45,4 +34,4 @@ platform:
     image identities are recorded at publication.
 
 config:
-  version: "2026.12.09.2126"
+  version: "2026.12.10.0124"
