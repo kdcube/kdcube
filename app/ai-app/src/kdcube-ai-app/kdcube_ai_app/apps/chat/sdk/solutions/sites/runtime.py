@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import threading
 from typing import Any, Mapping, Optional
 
@@ -241,15 +242,24 @@ async def refresh_application_site_catalog(
                 tenant=tenant, project=project, application_ids=dropped,
             )
             if still_declared:
+                # Which of this process's two inputs lost the site: an app missing from its registry
+                # view (not_listed), or an app it listed whose props carried no enabled site (no_site_props).
+                not_listed = [bid for bid in still_declared if bid not in application_specs]
+                no_site_props = [bid for bid in still_declared if bid in application_specs]
                 logger.warning(
                     "Application site catalog not published: it would drop the sites of %s, which the "
                     "descriptor authority still declares; this process's view lags a concurrent change. "
-                    "tenant=%s project=%s kept_revision=%s stale_sites=%s",
+                    "tenant=%s project=%s kept_revision=%s stale_sites=%s pid=%s listed_apps=%s "
+                    "not_listed=%s no_site_props=%s",
                     ",".join(still_declared),
                     tenant,
                     project,
                     stored.revision,
                     len(catalog.sites),
+                    os.getpid(),
+                    len(application_specs),
+                    ",".join(not_listed) or "-",
+                    ",".join(no_site_props) or "-",
                 )
                 if runtime is not None:
                     runtime.replace(stored)

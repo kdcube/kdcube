@@ -270,6 +270,40 @@ async def test_a_worker_with_a_stale_view_keeps_the_stored_sites(monkeypatch, st
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stale_view", "not_listed", "no_site_props", "listed_apps"),
+    [("registry lags", "site@1", "-", 0), ("props lack the site", "-", "site@1", 1)],
+)
+async def test_the_kept_catalog_warning_names_which_input_lost_the_site(
+    monkeypatch, caplog, stale_view, not_listed, no_site_props, listed_apps
+) -> None:
+    """The warning says whether the process's registry view lacked the app or its props lacked the
+    site, so a worker that keeps computing fewer sites shows which input is stale."""
+    import os
+
+    from kdcube_ai_app.infra.plugin import bundle_store
+
+    redis = FakeRedis()
+    await _publish_one_site(monkeypatch, redis)
+    _authority(monkeypatch, declared=True)
+
+    async def _no_props(_redis, *, tenant, project, bundle_id):
+        return {}
+    monkeypatch.setattr(bundle_store, "get_bundle_props", _no_props)
+    await refresh_application_site_catalog(
+        redis,
+        tenant="tenant-a",
+        project="project-a",
+        applications={} if stale_view == "registry lags" else SITE_APP,
+    )
+
+    messages = [r.getMessage() for r in caplog.records if "not published: it would drop" in r.getMessage()]
+    assert len(messages) == 1
+    assert f"pid={os.getpid()} listed_apps={listed_apps} " in messages[0]
+    assert f"not_listed={not_listed} no_site_props={no_site_props}" in messages[0]
+
+
+@pytest.mark.asyncio
 async def test_a_site_the_authority_no_longer_declares_is_removed(monkeypatch, caplog) -> None:
     from kdcube_ai_app.infra.plugin import bundle_store
 
