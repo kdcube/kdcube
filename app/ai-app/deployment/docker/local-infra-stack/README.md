@@ -34,6 +34,20 @@ cp sample_env/.env.postgres.setup ./.env.postgres.setup
 
 Optional (compose‑only):
 - `POSTGRES_MAX_CONNECTIONS` (override Postgres `max_connections`; default `200`)
+- `POSTGRES_HOST_PORT` (the host port Postgres is published on; default `5432`)
+- `POSTGRES_SHARED_PRELOAD_LIBRARIES` (Postgres `shared_preload_libraries`;
+  default `pg_stat_statements`, so statement statistics are available; set it
+  to an empty value to load nothing)
+- `POSTGRES_STAT_STATEMENTS_TRACK` (`pg_stat_statements.track`; default `top`)
+
+A preload change takes effect only when Postgres restarts. After the first
+start with `pg_stat_statements` preloaded, create the extension once in the
+platform database to read it:
+
+```shell
+docker exec kdcube-local-postgres sh -c \
+  'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "CREATE EXTENSION IF NOT EXISTS pg_stat_statements"'
+```
 
 3. Edit `.env.postgres.setup` (one‑shot schema bootstrap):
 
