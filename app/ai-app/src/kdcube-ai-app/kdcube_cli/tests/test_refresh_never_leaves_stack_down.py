@@ -219,3 +219,76 @@ def test_the_refresh_command_stops_only_through_the_swap() -> None:
     assert "stop_compose_stack(" in stop_fn
     call = refresh[refresh.index("_build_and_restart("):]
     assert "stop=_refresh_stop," in call[:call.index(")")]
+
+
+# The build's own image cleanup runs while the old containers still use the
+# images it replaced, so they survive it; the swap releases them, and refresh
+# reclaims them between the stop and the start.
+
+
+def test_a_refresh_reclaims_the_replaced_images_between_stop_and_start(tmp_path: Path) -> None:
+    steps: list[str] = []
+    cli._build_and_restart(
+        Console(quiet=True),
+        build=lambda: steps.append("build"),
+        stop=lambda: steps.append("stop"),
+        reclaim=lambda: steps.append("reclaim"),
+        start=lambda: steps.append("start"),
+        workdir=tmp_path,
+    )
+    assert steps == ["build", "stop", "reclaim", "start"]
+
+
+def test_reclaim_follows_a_receipt_failure_but_not_a_failed_build_or_a_refresh_without_build(tmp_path: Path) -> None:
+    steps: list[str] = []
+
+    def receipt_failed() -> None:
+        raise cli.ImageReceiptError("receipt failed")
+
+    with pytest.raises(SystemExit):
+        cli._build_and_restart(
+            Console(quiet=True), build=receipt_failed, stop=lambda: steps.append("stop"),
+            reclaim=lambda: steps.append("reclaim"), start=lambda: steps.append("start"), workdir=tmp_path,
+        )
+    assert steps == ["stop", "reclaim", "start"]
+
+    steps.clear()
+
+    def build_failed() -> None:
+        raise SystemExit("Command failed: docker compose build")
+
+    with pytest.raises(SystemExit):
+        cli._build_and_restart(
+            Console(quiet=True), build=build_failed, stop=lambda: steps.append("stop"),
+            reclaim=lambda: steps.append("reclaim"), start=lambda: steps.append("start"), workdir=tmp_path,
+        )
+    assert steps == []
+
+    cli._build_and_restart(
+        Console(quiet=True), build=None, stop=lambda: steps.append("stop"),
+        reclaim=lambda: steps.append("reclaim"), start=lambda: steps.append("start"), workdir=tmp_path,
+    )
+    assert steps == ["stop", "start"]
+
+
+def test_the_post_swap_reclaim_prunes_only_kdcube_images_and_never_raises(monkeypatch) -> None:
+    ran: list[list[str]] = []
+
+    def docker_output(command, timeout):
+        ran.append(list(command))
+        raise SystemExit("docker is gone")
+
+    monkeypatch.setattr(cli, "_docker_output", docker_output)
+    cli._reclaim_replaced_images(Console(quiet=True))
+    assert ran, "the reclaim ran no command"
+    assert all(command[:3] == ["docker", "image", "prune"] for command in ran)
+    assert all("--filter" in command for command in ran)
+
+
+def test_the_refresh_command_reclaims_through_the_swap() -> None:
+    source = Path(cli.__file__).read_text(encoding="utf-8")
+    begin = source.index('if args.command == "refresh":')
+    refresh = source[begin:source.index('if args.command == "init":', begin)]
+    call = refresh[refresh.index("_build_and_restart("):]
+    assert "reclaim=lambda: _reclaim_replaced_images(console)," in call[:call.index("\n            )")]
+    assert "stack_not_started_note=False" in refresh

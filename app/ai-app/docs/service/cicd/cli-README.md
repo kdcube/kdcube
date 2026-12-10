@@ -614,7 +614,8 @@ Behaviour:
   stack keeps serving; a failed build leaves it untouched;
 - then stops the stack if it is running (the swap starts here);
 - removes superseded dangling images and bounds disposable BuildKit cache
-  before and after a source build;
+  before and after a source build, and after the swap prunes the dangling
+  KDCube images the old containers held until they stopped;
 - restarts the stack (unless `--no-restart` is passed);
 - once the images are built from `--path <source> --build` (even if the start
   then fails), records that source as `repo_root` in
