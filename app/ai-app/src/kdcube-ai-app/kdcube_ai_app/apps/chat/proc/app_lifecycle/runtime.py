@@ -204,6 +204,12 @@ class ProcApplicationLifecycle:
         self._ready_callback: Callable[[ApplicationPreparation], Awaitable[None]] | None = None
         self._authority_discovery_lock = asyncio.Lock()
         self._authority_discovery_registry_revision = 0
+        # This process prepares applications, so their loads keep their
+        # descriptor Controls current in the background (on_bundle_load).
+        from kdcube_ai_app.apps.chat.proc.app_deployment.descriptor_controls import ensure_agent_descriptor_controls
+        from kdcube_ai_app.apps.chat.sdk.infra.descriptor_control_ensure import register_descriptor_control_ensure
+
+        register_descriptor_control_ensure(ensure_agent_descriptor_controls)
         self.supervisor = ApplicationLifecycleSupervisor(
             tenant=self.tenant,
             project=self.project,
@@ -587,4 +593,9 @@ class ProcApplicationLifecycle:
             )
 
     async def shutdown(self) -> None:
+        # Background work the applications scheduled from on_bundle_load ends
+        # with the process, bounded, before preparation itself is cancelled.
+        from kdcube_ai_app.infra.plugin.bundle_loader import cancel_bundle_background_tasks
+
+        await cancel_bundle_background_tasks(tenant=self.tenant, project=self.project)
         await self.supervisor.shutdown()

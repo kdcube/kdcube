@@ -384,19 +384,41 @@ containers. See
 [Delegated Access Cards](https://github.com/elenaviter/app-ecosystem/blob/main/docs/connection-hub/package/delegated-cards.md)
 for that Card read-model contract.
 
-The Control has exactly two writers. The application's deployment publishes
-it with `agent_capability.publish`: when the app deploys (from the props
-re-read under the deployment's shared lock) and, as a fallback, when a user's
-sync answers `agent_descriptor_control_not_published` or
+The Control has three writers. The application publishes it with
+`agent_capability.publish`: when the app deploys (from the props re-read under
+the deployment's shared lock), after every load of the app in a proc process
+(the background ensure below), and, as a fallback, when a user's sync answers
+`agent_descriptor_control_not_published` or
 `agent_descriptor_control_not_current` (only when that runtime's descriptor
-equals the props authority's, then the sync runs once more). At deploy, an
+equals the props authority's, then the sync runs once more). A platform
+administrator edits it (below). Connection Hub itself moves it to a new
+catalog version when another application's reload moves the catalog under an
+unchanged descriptor: a re-pin, or a re-expansion of an `object.action`
+namespace, recorded as `hub_catalog_repin` and never widening an
+administrator's list; see
+[Delegated Access Cards](https://github.com/elenaviter/app-ecosystem/blob/main/docs/connection-hub/package/delegated-cards.md). At deploy, an
 unreachable or busy Hub is retried in the background and the app becomes ready
 meanwhile; a final refusal (a non-retryable answer) keeps the app not ready,
 retrying, as a failed widget declaration does, until its descriptor is fixed.
 The app's lifecycle state then reads `descriptor_control_refused:
 application=<id> ... agent=<agent> error=<code> reason=<reason>
 status=<status>` for each refused agent; only the Hub's codes cross back,
-never its message. A platform
+never its message.
+
+A platform-only restart or refresh keeps the deployment's generation, so the
+deployment publishes nothing then. Every load of an app that declares agents
+therefore schedules one background publication from the SDK's
+`on_bundle_load`, in proc processes only. The app is ready without it: it is
+scheduled, never awaited, and owned by that load, so a reload or shutdown
+cancels it and a cancelled attempt writes nothing. It takes only the app's
+publication lock, re-reads the props under it, and Connection Hub answers
+`unchanged` to every process after the first. An unreachable or busy Hub is
+retried with a capped backoff (1 s up to 60 s), logged once per change of
+state. A refusal leaves the app ready: it is recorded once on the app's
+readiness record (`notice_code: descriptor_control_refused`, with the text
+above) and not retried until the app is loaded again.
+
+A platform
 administrator edits it in the Connection Hub Card editor; the Save is one
 revision-checked Control Card update, recorded with the administrator as actor,
 and reaches every user's next governed call at once. Neither writes

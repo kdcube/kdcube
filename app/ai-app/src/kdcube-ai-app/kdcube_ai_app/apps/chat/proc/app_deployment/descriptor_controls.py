@@ -26,6 +26,15 @@ resource-phase lock; an on-demand publication takes only this one.
   ``sdk/infra/descriptor_control_publisher.py``; the platform answers it with
   :func:`make_descriptor_control_publisher` for an application that is ready in
   this process, and never loads one for it.
+- Every load of an application in a proc process schedules
+  :func:`ensure_agent_descriptor_controls` from its ``on_bundle_load``
+  (``sdk/infra/descriptor_control_ensure.py``), so a platform-only restart,
+  which keeps the deployment's generation and so publishes nothing, still
+  leaves the Hub holding the current descriptor within seconds of being
+  reachable. It runs in the background, owned by that load: the application
+  is ready without it, an unreachable Hub is retried with a capped backoff, and
+  a refusal is recorded once on the application's readiness record and never
+  retried.
 """
 
 from __future__ import annotations
@@ -33,7 +42,7 @@ from __future__ import annotations
 import asyncio
 import pathlib
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator, Mapping, Sequence
+from typing import Any, AsyncIterator, Callable, Mapping, Sequence
 
 from kdcube_ai_app.apps.chat.sdk.infra.bundle_operations import (
     bind_bundle_named_service_caller,
@@ -126,8 +135,13 @@ async def descriptor_control_publish_lock(storage_root: Any, *, bundle_id: str,
 
 async def _publish_agents(*, workflow: Any, tenant: str, project: str, bundle_id: str, agents: Sequence[str],
                           props: Mapping[str, Any], redis: Any, pg_pool: Any,
-                          failures: dict[str, Mapping[str, Any]] | None = None) -> dict[str, str]:
-    """Publish ``agents`` as the application: its own context and a caller built for it, never a request's."""
+                          failures: dict[str, Mapping[str, Any]] | None = None,
+                          still_current: Callable[[], bool] | None = None) -> dict[str, str]:
+    """Publish ``agents`` as the application: its own context and a caller built for it, never a request's.
+
+    ``still_current`` is asked right before each agent's publication; once it
+    answers false, the remaining agents are not published.
+    """
     from kdcube_ai_app.apps.chat.sdk.runtime.agent_capability_control import publish_agent_capability_control
     from kdcube_ai_app.apps.chat.sdk.runtime.agent_inventory import agent_capabilities_catalog
 
@@ -139,6 +153,8 @@ async def _publish_agents(*, workflow: Any, tenant: str, project: str, bundle_id
     outcomes: dict[str, str] = {}
     with bind_current_request_context(context, comm=None), bind_bundle_named_service_caller(caller):
         for agent_id in agents:
+            if still_current is not None and not still_current():
+                break
             try:
                 catalog = agent_capabilities_catalog(dict(props), agent_id, bundle_root=bundle_root)
                 answer = await publish_agent_capability_control(
@@ -254,6 +270,93 @@ async def publish_agent_descriptor_control_now(*, workflow: Any, tenant: str, pr
     return OUTCOME_UNAVAILABLE if outcome.startswith("failed:") else outcome
 
 
+ENSURE_BACKOFF_SECONDS: Sequence[float] = (1.0, 2.0, 5.0, 10.0, 30.0, 60.0)
+ENSURE_LOCK_WAIT_SECONDS = 10.0
+ENSURE_REFUSED_NOTICE = "descriptor_control_refused"
+
+
+async def ensure_agent_descriptor_controls(*, workflow: Any, scope: Any, tenant: str, project: str, bundle_id: str,
+                                           storage_root: Any, redis: Any, pg_pool: Any, logger: Any = None,
+                                           sleep: Callable[[float], Any] = asyncio.sleep,
+                                           readiness: Any = None) -> dict[str, str]:
+    """Make Connection Hub hold this load's current descriptor for every declared agent.
+
+    Runs in the background, owned by one load of the application (``scope``,
+    a ``BundleBackgroundScope``); it never gates the application's readiness.
+
+    - Each attempt takes only the application's publication lock (bounded
+      wait, no other lock held), re-reads the effective props under it, and
+      checks ``scope.is_current()`` right before each publication, so an
+      attempt that outlived a reload writes nothing.
+    - ``published`` and ``unchanged`` end the agent's work; ``unchanged`` is
+      the answer every process after the first gets.
+    - An unreachable or busy Hub, or a lock held by another publication, is
+      retried with a capped backoff, logged once per change of state.
+    - A refusal is final for this load: recorded once on the application's
+      readiness record (the application stays ready) and not retried.
+
+    Returns the last outcome per agent.
+    """
+    from kdcube_ai_app.apps.chat.proc.app_deployment.coordinator import effective_props_now
+    from kdcube_ai_app.storage.observed_file_locks import ObservedFileLockTimeout
+
+    if storage_root is None:
+        return {}
+    if readiness is None:
+        from kdcube_ai_app.infra.plugin.app_readiness import application_readiness_registry as readiness
+    outcomes: dict[str, str] = {}
+    refused: dict[str, str] = {}
+    failures: dict[str, Mapping[str, Any]] = {}
+    last_state = ""
+    attempt = 0
+    while True:
+        if not scope.is_current():
+            _log(logger, f"[descriptor-controls.ensure] bundle={bundle_id} stopped: the application was reloaded",
+                 "INFO")
+            return outcomes
+        state = ""
+        try:
+            async with descriptor_control_publish_lock(storage_root, bundle_id=bundle_id,
+                                                       wait_seconds=ENSURE_LOCK_WAIT_SECONDS):
+                if not scope.is_current():
+                    continue
+                props = await effective_props_now(workflow, tenant=tenant, project=project, bundle_id=bundle_id)
+                agents = [agent for agent in declared_agents(props)
+                          if agent not in refused and not _current(outcomes.get(agent, ""))]
+                if not agents:
+                    return outcomes
+                outcomes.update(await _publish_agents(
+                    workflow=workflow, tenant=tenant, project=project, bundle_id=bundle_id, agents=agents,
+                    props=props, redis=redis, pg_pool=pg_pool, failures=failures,
+                    still_current=scope.is_current))
+        except ObservedFileLockTimeout:
+            state = "busy:publication-lock"
+        except Exception as exc:  # noqa: BLE001 - reading props or the Hub failed now: try again later
+            state = f"failed:{type(exc).__name__}"
+        newly_refused = {agent: outcome for agent, outcome in outcomes.items()
+                         if outcome.startswith("refused:") and agent not in refused}
+        if newly_refused:
+            refused.update(newly_refused)
+            text = str(DescriptorControlRefused(refused, bundle_id=bundle_id, failures=failures))
+            readiness.record_notice(tenant=tenant, project=project, application_id=bundle_id,
+                                    code=ENSURE_REFUSED_NOTICE, message=text)
+            _log(logger, f"[descriptor-controls.ensure] {text}", "ERROR")
+        pending = [agent for agent, outcome in outcomes.items()
+                   if not _current(outcome) and agent not in refused]
+        if not state and not pending:
+            if not scope.is_current():
+                continue
+            _log(logger, f"[descriptor-controls.ensure] bundle={bundle_id} current: {outcomes}", "INFO")
+            return outcomes
+        state = state or "unreachable:" + ",".join(sorted(outcomes[agent] for agent in pending))
+        if state != last_state:
+            _log(logger, f"[descriptor-controls.ensure] bundle={bundle_id} waiting: {state}; retrying in the "
+                         f"background", "WARNING")
+            last_state = state
+        await sleep(ENSURE_BACKOFF_SECONDS[min(attempt, len(ENSURE_BACKOFF_SECONDS) - 1)])
+        attempt += 1
+
+
 def make_descriptor_control_publisher(*, tenant: str, project: str, redis: Any, pg_pool: Any) -> Any:
     """The publisher the platform binds for requests routed to Connection Hub.
 
@@ -313,5 +416,6 @@ def _log(logger: Any, message: str, level: str) -> None:
         pass
 
 __all__ = ["DescriptorControlRefused", "declared_agents", "descriptor_control_publish_lock",
+           "ensure_agent_descriptor_controls",
            "make_descriptor_control_publisher", "publish_agent_descriptor_control_now",
            "publish_agent_descriptor_controls"]

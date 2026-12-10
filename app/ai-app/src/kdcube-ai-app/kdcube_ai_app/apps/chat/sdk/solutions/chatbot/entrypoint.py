@@ -51,6 +51,7 @@ from kdcube_ai_app.infra.plugin.bundle_loader import (
     api,
     bundle_default_chat,
     on_reactive_event,
+    start_bundle_background_task,
     ui_widget,
 )
 from kdcube_ai_app.infra.service_hub.inventory import (
@@ -1649,7 +1650,37 @@ class BaseEntrypoint:
         await self._ensure_named_services_schema_indexes()
         await self._publish_named_services_discovery()
         await self._ensure_public_content_indexes()
+        self._schedule_descriptor_control_ensure()
         return None
+
+    def _schedule_descriptor_control_ensure(self) -> Any:
+        """Keep this application's agents' descriptor Controls current, in the background.
+
+        Scheduled, never awaited: Connection Hub's readiness must not gate
+        this application's. The loader owns the task (cancelled on reload and
+        shutdown); only processes that prepare applications register the
+        implementation (``sdk/infra/descriptor_control_ensure.py``).
+        """
+        from kdcube_ai_app.apps.chat.sdk.infra.descriptor_control_ensure import get_descriptor_control_ensure
+
+        ensure = get_descriptor_control_ensure()
+        consumer = ((dict(self.bundle_props or {}).get("surfaces") or {}).get("as_consumer")) or {}
+        agents = consumer.get("agents") if isinstance(consumer, dict) else None
+        if ensure is None or not isinstance(agents, dict) or not agents:
+            return None
+        tenant = getattr(getattr(self.comm_context, "actor", None), "tenant_id", None)
+        project = getattr(getattr(self.comm_context, "actor", None), "project_id", None)
+        bundle_id = str(getattr(getattr(self.config, "ai_bundle_spec", None), "id", "") or "")
+        if not (tenant and project and bundle_id):
+            return None
+        storage_root = self.bundle_storage_root()
+
+        async def _ensure(scope: Any) -> Any:
+            return await ensure(workflow=self, scope=scope, tenant=tenant, project=project, bundle_id=bundle_id,
+                                storage_root=storage_root, redis=self.redis, pg_pool=self.pg_pool,
+                                logger=self.logger)
+
+        return start_bundle_background_task(_ensure, name=f"descriptor-control-ensure:{bundle_id}")
 
     async def on_app_deploy(self, **kwargs) -> None:
         """Optional fleet-coordinated application deployment hook.

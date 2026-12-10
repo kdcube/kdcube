@@ -78,6 +78,12 @@ owner.
 
 `on_bundle_load` remains process-local and runs in every proc process. Shared
 completion cannot substitute for another process's local initialization.
+Work it starts that may wait on another application, such as keeping the
+app's descriptor Controls current after a platform-only restart (which keeps
+the resource generation, so this phase does not run), is scheduled with
+`start_bundle_background_task` and never awaited, so it cannot gate the app's
+readiness. The loader cancels it when the app is reloaded or the process shuts
+down.
 
 ## Generation Inputs
 
