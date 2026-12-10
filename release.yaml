@@ -1,32 +1,36 @@
 platform:
   repo: "kdcube-ai-app"
-  ref: "2026.12.10.0124"
+  ref: "2026.12.10.1534"
   description: |
-    Platform and kdcube-cli 2026.12.10.0124 follow 2026.12.09.2126.
+    Platform and kdcube-cli 2026.12.10.1534 follow 2026.12.10.0124.
 
-    Data Bus presence. Each ingress replica publishes, every heard_seconds
-    (default 5), one batch per opted-in app (data_bus.presence_heard) naming
-    the principals whose sockets are healthy now, empty included, so an app
-    sees a relay leave as an empty batch rather than as silence. A live
-    session is renewed only on a recent Socket.IO pong, and the ping interval
-    and timeout come from the descriptor. A per-principal seen key with a TTL
-    answers last_seen_many(). A session publish and an app's service_event
-    return how many sockets received the message.
+    Data Bus exact route. A Connection Hub Card issued without a credential
+    session (every standard Card) now routes on its live Card: an exact send
+    or a room reaches it, while a revoked or unknown Card is still refused.
+    A registration that gains a credential session is another binding.
 
-    Data Bus transient lane. An app lists subjects in
-    data_bus.transient_subjects and marks their handlers delivery="transient":
-    ingress forwards such a message over Pub/Sub, proc runs it once across
-    replicas, and nothing is stored. A mismatched declaration leaves only that
-    subject off the transient lane; the app's durable handlers keep running.
-    Off unless the descriptor's data_bus_transient.enabled is set.
+    Device page. GET /oauth/device with surface=card carries surface=card on
+    to the Connection Hub consent link, so a page that frames the device link
+    gets the consent card alone.
 
-    Data Bus rooms. An app can grant a room between a Card's socket and a
-    page's socket; ingress forwards small messages between the two at a
-    bounded rate and size, stored nowhere. A revoked Card ends the room for
-    both members, and a page is told when the relay's socket is gone.
-    exact_routes() reads a principal's live exact routes, newest lease first,
-    for an app that opens a room before the Card has sent anything. Off unless
-    the descriptor enables rooms and names the allowed origins.
+    App loader. Evicting an app never removes the platform's own modules: a
+    catch-up reload of every app on a worker that did not run it no longer
+    leaves a second, empty app registry behind.
+
+    Sites. When a process keeps the stored site catalog because it would drop
+    sites the descriptor still declares, the warning names which input lost
+    them (not_listed or no_site_props), with the process id and how many apps
+    it listed.
+
+    CLI refresh. kdcube refresh --build builds the images while the running
+    stack keeps serving, then stops it, reclaims the replaced images and
+    starts it: the outage is the swap alone, and a failed build leaves the
+    running containers untouched.
+
+    Local infra stack. The local Postgres preloads pg_stat_statements
+    (POSTGRES_SHARED_PRELOAD_LIBRARIES, unset means pg_stat_statements, an
+    empty value loads nothing) with track=top, and its host port is
+    POSTGRES_HOST_PORT (default 5432).
 
     The platform image requirement files keep consuming the PB package set
     from the 2026.12.03 family or later, with connection-hub from
@@ -34,4 +38,4 @@ platform:
     image identities are recorded at publication.
 
 config:
-  version: "2026.12.10.0124"
+  version: "2026.12.10.1534"
