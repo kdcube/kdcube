@@ -2737,6 +2737,8 @@ bundles:
               #       title: Sign in     # the own page's heading and the account name in an authenticator app
               #       trusted_proxy_hops: 0  # proxies in front of nginx that append to X-Forwarded-For
               #                              # (a load balancer, a tunnel); the sign-in throttle's address
+              #       page_url: ""         # optional: a same-origin path the login route sends the browser to
+              #                            # instead of the platform's page (an app's own sign-in screens)
               #     ttl_seconds: 43200
               #     max_ttl_seconds: 604800
               #     touch_interval_seconds: 60

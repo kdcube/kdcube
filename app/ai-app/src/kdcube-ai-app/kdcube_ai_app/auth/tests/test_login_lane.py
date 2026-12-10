@@ -446,6 +446,27 @@ async def test_interactive_account_selection_policy_reaches_the_hosted_authorize
     assert query["code_challenge_method"] == ["S256"]
 
 
+def _with_sign_in(**sign_in):
+    platform_auth = _platform_auth()
+    platform_auth["provider"]["issuer"]["sign_in"] = sign_in
+    return _settings(platform_auth)
+
+
+def test_the_sign_in_page_url_is_read_and_empty_by_default():
+    assert bundle_login_config(_settings(_platform_auth())).sign_in_page_url == ""
+    config = bundle_login_config(_with_sign_in(page_url="/api/integrations/bundles/t/p/app@1-0/public/sign_in?x=1"))
+    assert config.sign_in_page_url == "/api/integrations/bundles/t/p/app@1-0/public/sign_in?x=1"
+
+
+@pytest.mark.parametrize("value", [
+    "https://evil.example.test/sign-in", "//evil.example.test/sign-in", "/\\evil.example.test",
+    "sign-in", "javascript:alert(1)", "/sign-in\nLocation: x",
+])
+def test_a_sign_in_page_url_off_this_origin_is_refused(value):
+    with pytest.raises(ValueError, match="issuer.sign_in.page_url must be a same-origin path"):
+        bundle_login_config(_with_sign_in(page_url=value))
+
+
 @pytest.mark.parametrize("value", ["true", "false", 1, 0, None])
 def test_interactive_account_selection_policy_requires_a_boolean(value):
     with pytest.raises(ValueError, match="input.select_account must be a boolean"):

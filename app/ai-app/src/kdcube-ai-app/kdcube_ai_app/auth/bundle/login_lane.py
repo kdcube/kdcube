@@ -96,6 +96,17 @@ GrantsResolver = Callable[[VerifiedIdentity, str], tuple[list[str], list[str], s
 PrincipalResolver = Callable[[VerifiedIdentity], Awaitable[PlatformPrincipalResolution]]
 
 
+def _same_origin_path(value: str) -> bool:
+    """A path on this origin: '/' then anything but a second '/' or a backslash,
+    with no control characters, so a browser can't read it as another host."""
+    return (
+        value.startswith("/")
+        and not value.startswith("//")
+        and "\\" not in value
+        and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+    )
+
+
 def _str(value: Any) -> str:
     return str(value or "").strip()
 
@@ -380,6 +391,11 @@ class BundleLoginConfig:
     # The sign-in throttle counts the address that many entries left of the one
     # nginx appended; 0 takes nginx's own entry, which no client can forge.
     trusted_proxy_hops: int = 0
+    # issuer.sign_in.page_url: where the login route sends a browser to sign in
+    # when the own page is on (issuer.login_page: own): a same-origin path, for
+    # example an app's public sign-in operation that drives the password steps
+    # itself. Empty: the platform's own page, SIGN_IN_PAGE_ROUTE.
+    sign_in_page_url: str = ""
     # issuer.sign_in.name, .logo and .colors: the application's name, logo and
     # colours on the own sign-in page and the signed-out page (auth/bundle/sign_in_look.py).
     look: SignInLook = field(default_factory=SignInLook)
@@ -461,6 +477,12 @@ def bundle_login_config(settings: Any | None = None) -> BundleLoginConfig | None
     hops = sign_in_cfg.get("trusted_proxy_hops", 0)
     if isinstance(hops, bool) or not isinstance(hops, int) or not 0 <= hops <= 10:
         raise ValueError("issuer.sign_in.trusted_proxy_hops must be a whole number from 0 to 10")
+    page_url = _str(sign_in_cfg.get("page_url"))
+    if page_url and not _same_origin_path(page_url):
+        raise ValueError(
+            "issuer.sign_in.page_url must be a same-origin path starting with '/' "
+            "(no scheme, host, '//' or backslash)"
+        )
     cookie_cfg = _dict(issuer_cfg.get("cookie"))
     scopes = tuple(_str(s) for s in (input_cfg.get("scopes") or ("openid", "email", "profile")) if _str(s))
     return_origins = tuple(_str(o) for o in (issuer_cfg.get("return_origins") or ()) if _str(o))
@@ -499,6 +521,7 @@ def bundle_login_config(settings: Any | None = None) -> BundleLoginConfig | None
         user_pool_id=_str(authenticator.get("user_pool_id") or authenticator.get("pool_id")),
         sign_in_title=_str(sign_in_cfg.get("title")),
         trusted_proxy_hops=hops,
+        sign_in_page_url=page_url,
         look=sign_in_look(sign_in_cfg),
     )
 

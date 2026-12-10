@@ -658,6 +658,56 @@ same session cookie, the same platform user for the same person. The default is
   creates users, a federated sign-in still creates a user unless a pre-sign-up
   trigger refuses or links it: decide that before listing a provider.
 
+#### A sign-in page hosted by an app
+
+An app can host the sign-in screens itself and keep the platform's server
+steps (the attempt, the password, challenge and reset steps, the throttle and
+the session). The platform then carries no look for it.
+
+- **Where the login route sends the browser:** `issuer.sign_in.page_url`, a
+  path on this origin, for example an app's public sign-in operation. With
+  `issuer.login_page: own` the login route redirects there instead of to
+  `/api/platform/session/sign-in`, keeping `next` (added with `&` when the path
+  already has a query). This covers the links the server sends to a signed-out
+  browser too (protected widget pages, approval links, secret export, connector
+  consent), which all go through the login route. `?idp=<name>` still goes
+  straight to that provider. Without the key nothing changes. A value that isn't
+  a same-origin path (a scheme, a host, `//`, a backslash, a control character)
+  is refused when the lane's descriptor is read.
+- **Starting the attempt from the app's page:** `GET
+  /api/platform/session/sign-in?next=` with `Accept: application/json` (and not
+  `text/html`) starts the same attempt as the platform's page and sets the same
+  HttpOnly attempt cookie, then answers it as JSON instead of the page:
+
+  ```json
+  {"status": "attempt", "state": "...", "next": "/sites/demo/",
+   "identityProviders": ["Google"],
+   "routes": {"login": "/api/platform/session/login",
+              "password": "/api/platform/session/password",
+              "challenge": "/api/platform/session/challenge",
+              "reset": "/api/platform/session/reset",
+              "resetConfirm": "/api/platform/session/reset/confirm"}}
+  ```
+
+  The page sends `state` to the password step from the same browser (the cookie
+  binds the attempt to it) and follows the steps' answers as above. Without
+  password sign-in on the lane, the answer is
+  `{"status": "redirect", "location": "/api/platform/session/login?next=..."}`;
+  when the attempt store is unavailable, `{"status": "error", "reason"}` with
+  status 503.
+- **The status route** names both: `signInUrl` is where the login route sends
+  the browser, and `signInAttemptUrl` is `/api/platform/session/sign-in`.
+
+```yaml
+issuer:
+  login_page: own
+  sign_in:
+    page_url: /api/integrations/bundles/<tenant>/<project>/<app id>/public/sign_in
+```
+
+`kdcube_ai_app/apps/chat/ingress/tests/test_platform_sign_in_for_app_pages.py`
+covers both against the same scripted Cognito.
+
 #### How the pages look
 
 The sign-in page, the signed-out page ("You are signed out." with one Sign in
