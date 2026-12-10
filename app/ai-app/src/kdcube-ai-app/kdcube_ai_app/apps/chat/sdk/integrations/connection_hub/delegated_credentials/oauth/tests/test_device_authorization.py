@@ -290,6 +290,24 @@ def _open_draft(client: TestClient, prompt: Mapping[str, Any]) -> str:
     ]
 
 
+def test_a_framed_device_page_asks_the_hub_for_the_consent_card_alone(device_client):
+    """A page that frames the device link adds surface=card; it survives the sign-in bounce and reaches the Hub."""
+    client, _device_store = device_client
+    prompt = _start(client).json()
+    framed = prompt["verification_uri_complete"] + "&surface=card"
+    bounced = client.get(framed, follow_redirects=False)
+    assert bounced.status_code == 302
+    assert up.quote("surface=card", safe="") in bounced.headers["location"]
+    opened = client.get(framed, headers={"Authorization": "Bearer admin-tok"}, follow_redirects=False)
+    assert opened.status_code == 302, opened.text
+    query = dict(up.parse_qsl(up.urlsplit(opened.headers["location"]).query))
+    assert query["surface"] == "card" and query["tab"] == "delegatedAccess" and query["oauth_consent"]
+    # the link without it keeps the whole Hub page
+    plain = client.get(prompt["verification_uri_complete"], headers={"Authorization": "Bearer admin-tok"},
+                       follow_redirects=False)
+    assert "surface" not in dict(up.parse_qsl(up.urlsplit(plain.headers["location"]).query))
+
+
 def test_device_flow_uses_existing_card_editor_and_token_issuer(
     device_client, monkeypatch
 ):

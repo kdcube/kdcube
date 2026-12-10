@@ -1445,9 +1445,13 @@ async def verify_device(request: Request) -> Response:
         },
     )
     separator = "&" if "?" in widget_base else "?"
+    query = {"tab": "delegatedAccess", "oauth_consent": draft}
+    # A page that shows this one inside its own frame (a board's "Add a machine" dialog) asks for the consent card
+    # alone, without the Hub's header, account and tabs; the Hub reads it from the same parameter.
+    if str(request.query_params.get("surface") or "").strip().lower() == "card":
+        query["surface"] = "card"
     return RedirectResponse(
-        f"{widget_base}{separator}"
-        + urlencode({"tab": "delegatedAccess", "oauth_consent": draft}),
+        f"{widget_base}{separator}" + urlencode(query),
         status_code=302,
         headers={
             "Cache-Control": "no-store",
