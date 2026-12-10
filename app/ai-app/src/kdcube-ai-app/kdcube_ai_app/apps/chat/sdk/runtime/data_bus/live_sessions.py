@@ -593,8 +593,10 @@ class DataBusLiveSessionRegistry:
                 raise DataBusExactRouteError("exact_credential_binding_missing")
             route = DataBusExactRoute(
                 **expected,
+                # Absent when the Card was issued without a credential session.
+                credential_session_id=auth.get("credential_session_id", ""),
                 **{name: auth.get(name) for name in (
-                    "credential_session_id", "access_id", "client_id", "resource",
+                    "access_id", "client_id", "resource",
                     "grantor_user_id", "delegate_identity")},
                 expires_at=record.get("expires_at"),
                 lease_expires_at=record.get("lease_expires_at"),
