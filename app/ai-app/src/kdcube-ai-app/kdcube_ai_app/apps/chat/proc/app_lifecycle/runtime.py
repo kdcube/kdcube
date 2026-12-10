@@ -587,4 +587,9 @@ class ProcApplicationLifecycle:
             )
 
     async def shutdown(self) -> None:
+        # Background work the applications scheduled from on_bundle_load ends
+        # with the process, bounded, before preparation itself is cancelled.
+        from kdcube_ai_app.infra.plugin.bundle_loader import cancel_bundle_background_tasks
+
+        await cancel_bundle_background_tasks(tenant=self.tenant, project=self.project)
         await self.supervisor.shutdown()
