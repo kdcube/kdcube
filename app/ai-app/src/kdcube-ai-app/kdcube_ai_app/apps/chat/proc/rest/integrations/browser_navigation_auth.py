@@ -65,30 +65,16 @@ _TOP_LEVEL_NEXT_SCRIPT = (
 )
 
 
-def _signed_out_look():
-    """The deployment's sign-in look (issuer.sign_in), or the neutral one."""
-    from kdcube_ai_app.auth.bundle.sign_in_look import SignInLook
-
-    try:
-        from kdcube_ai_app.auth.bundle.login_lane import bundle_login_config
-
-        config = bundle_login_config()
-    except Exception:  # noqa: BLE001 - the page's look is never worth a failed page
-        config = None
-    return config.look if config is not None else SignInLook()
-
-
 def _signed_out_page(sign_in: str, *, heading: str, framed: bool) -> HTMLResponse:
-    from kdcube_ai_app.auth.bundle.sign_in_look import render_signed_out_page
-
+    target = ' target="_top"' if framed else ""
+    script = _TOP_LEVEL_NEXT_SCRIPT if framed else ""
     return HTMLResponse(
-        render_signed_out_page(
-            sign_in,
-            heading=heading,
-            look=_signed_out_look(),
-            target_top=framed,
-            script=_TOP_LEVEL_NEXT_SCRIPT if framed else "",
-        ),
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Signed out</title>"
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"></head>"
+        "<body style=\"font-family: system-ui, sans-serif; margin: 3rem auto; max-width: 28rem; padding: 0 1rem\">"
+        f"<h1 style=\"font-size: 1.25rem\">{html.escape(heading)}</h1>"
+        f"<p><a id=\"kdcube-sign-in\" href=\"{html.escape(sign_in, quote=True)}\"{target}>Sign in</a></p>"
+        f"{script}</body></html>",
         status_code=200,
         headers=_NO_STORE,
     )

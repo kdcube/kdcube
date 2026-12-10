@@ -446,6 +446,22 @@ async def test_interactive_account_selection_policy_reaches_the_hosted_authorize
     assert query["code_challenge_method"] == ["S256"]
 
 
+@pytest.mark.parametrize("value", ["own", "OWN", "custom"])
+def test_a_login_page_other_than_hosted_is_refused_naming_the_in_app_recipe(value):
+    platform_auth = _platform_auth()
+    platform_auth["login_authenticator"]["provider"].setdefault("issuer", {})["login_page"] = value
+    with pytest.raises(ValueError, match="issuer.login_page") as refused:
+        bundle_login_config(_settings(platform_auth))
+    assert "host-platform-login-in-app-README.md" in str(refused.value)
+
+
+@pytest.mark.parametrize("value", [None, "", "hosted", "Hosted"])
+def test_the_hosted_login_page_is_still_accepted(value):
+    platform_auth = _platform_auth()
+    platform_auth["login_authenticator"]["provider"].setdefault("issuer", {})["login_page"] = value
+    assert bundle_login_config(_settings(platform_auth)) is not None
+
+
 @pytest.mark.parametrize("value", ["true", "false", 1, 0, None])
 def test_interactive_account_selection_policy_requires_a_boolean(value):
     with pytest.raises(ValueError, match="input.select_account must be a boolean"):
@@ -591,73 +607,3 @@ async def test_a_missing_session_secret_raises_the_same_coded_error():
         await store.put(attempt)
     assert raised.value.code == LOGIN_ATTEMPT_STORE_UNAVAILABLE
     assert isinstance(raised.value.__cause__, BundleSessionInvalid)
-
-
-# ---- the platform's own sign-in page (issuer.login_page) --------------------
-
-def _with_issuer(platform_auth, **issuer):
-    platform_auth["provider"]["issuer"].update(issuer)
-    return platform_auth
-
-
-def test_the_login_page_is_the_authenticators_unless_the_lane_says_own():
-    hosted = bundle_login_config(_settings(_platform_auth()))
-    assert hosted.login_page == "hosted" and hosted.identity_providers == ()
-    own = bundle_login_config(_settings(_with_issuer(
-        _platform_auth(input={"identity_providers": ["Google", "LinkedIn"]}), login_page="own", sign_in={"title": "Sign in to the workspace"},
-    )))
-    assert own.login_page == "own"
-    assert own.identity_providers == ("Google", "LinkedIn")
-    assert own.region == "eu-west-1" and own.user_pool_id == "eu-west-1_POOL"
-    assert own.sign_in_title == "Sign in to the workspace"
-    assert own.trusted_proxy_hops == 0
-    behind = bundle_login_config(_settings(_with_issuer(_platform_auth(), sign_in={"trusted_proxy_hops": 1})))
-    assert behind.trusted_proxy_hops == 1
-
-
-def test_the_lane_carries_the_pages_look_from_issuer_sign_in():
-    from kdcube_ai_app.auth.bundle.sign_in_look import DEFAULT_COLORS, SignInLook
-
-    assert bundle_login_config(_settings(_platform_auth())).look == SignInLook()
-    looked = bundle_login_config(_settings(_with_issuer(_platform_auth(), login_page="own", sign_in={
-        "title": "Sign in", "name": "Example App", "logo": "/sites/example/logo.svg", "colors": {"accent": "#3f6fc4"},
-    })))
-    assert looked.sign_in_title == "Sign in"
-    assert looked.look.name == "Example App" and looked.look.logo == "/sites/example/logo.svg"
-    assert looked.look.colors == {**DEFAULT_COLORS, "accent": "#3f6fc4"}
-
-
-@pytest.mark.parametrize("issuer, input_cfg, message", [
-    ({"login_page": "custom"}, {}, "issuer.login_page must be 'hosted' or 'own'"),
-    ({}, {"identity_providers": "Google"}, "input.identity_providers must be a list"),
-    ({"sign_in": {"trusted_proxy_hops": "1"}}, {}, "trusted_proxy_hops must be a whole number"),
-    ({"sign_in": {"trusted_proxy_hops": -1}}, {}, "trusted_proxy_hops must be a whole number"),
-])
-def test_the_sign_in_settings_are_checked(issuer, input_cfg, message):
-    with pytest.raises(ValueError, match=message):
-        bundle_login_config(_settings(_with_issuer(_platform_auth(input=input_cfg), **issuer)))
-
-
-def test_the_own_page_needs_a_cognito_authenticator():
-    platform_auth = _with_issuer(_platform_auth(authenticator_type="oidc"), login_page="own")
-    platform_auth["login_authenticator"]["provider"]["authenticator"]["issuer"] = "https://idp.example.test"
-    with pytest.raises(ValueError, match="needs a Cognito authenticator"):
-        bundle_login_config(_settings(platform_auth))
-
-
-@pytest.mark.asyncio
-async def test_a_listed_provider_reaches_the_authorize_url_only_when_asked(monkeypatch):
-    from connection_hub.server_side_login.oidc import OidcEndpoints
-    from kdcube_ai_app.auth.bundle import login_lane
-
-    config = bundle_login_config(_settings(_platform_auth(input={"identity_providers": ["Google"], "select_account": True})))
-    monkeypatch.setattr(login_lane, "_ENDPOINTS", {config.issuer_url: OidcEndpoints(
-        authorization_endpoint="https://auth.example.test/oauth2/authorize",
-        token_endpoint="https://auth.example.test/oauth2/token", issuer=config.issuer_url,
-    )})
-    flow = await login_lane._upstream(config, redirect_uri="https://app.test/api/platform/session/callback", client_secret="")
-    assert flow.allows_identity_provider("Google") and not flow.allows_identity_provider("LinkedIn")
-    attempt = LoginAttempt(state="st", binding="b", nonce="n", code_verifier="v" * 43, next_path="/",
-                           created_at=0, expires_at=999, metadata={"identity_provider": "Google"})
-    query = parse_qs(urlsplit(await flow.begin(attempt)).query)
-    assert query["identity_provider"] == ["Google"] and "prompt" not in query
