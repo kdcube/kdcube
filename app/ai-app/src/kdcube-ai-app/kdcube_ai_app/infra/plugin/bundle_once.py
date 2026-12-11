@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import inspect
 import json
 import logging
@@ -11,7 +12,9 @@ import os
 import pathlib
 import shutil
 import socket
+import threading
 import time
+import uuid
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Literal, Optional
 
@@ -41,6 +44,19 @@ class SharedStorageOnceTimeout(TimeoutError):
 
 
 _LOCK_HEARTBEAT_FILE = "heartbeat"
+_LOCK_OWNER_FILE = "owner.json"
+
+# A holder declares in its owner record how long its heartbeat may stand still
+# before waiters treat it as gone: this many heartbeat intervals, never less
+# than the floor. A heartbeat thread, not the event loop, writes the beat, so a
+# busy or blocked loop cannot make a live holder look dead.
+_DEAD_AFTER_INTERVALS = 3.0
+_DEAD_AFTER_FLOOR_SECONDS = 15.0
+
+# Locks this process holds, path -> owner token, so an interpreter exit that
+# skips the action's finally still releases them.
+_HELD_LOCKS: dict[pathlib.Path, str] = {}
+_HELD_LOCKS_GUARD = threading.Lock()
 
 
 def _sanitize_segment(raw: str) -> str:
@@ -110,15 +126,150 @@ def _lock_freshness_mtime(lock_path: pathlib.Path) -> float:
         return lock_path.stat().st_mtime
 
 
-def _remove_stale_lock(lock_path: pathlib.Path, *, lock_ttl_seconds: float) -> bool:
+def _lock_is_past_ttl(lock_path: pathlib.Path, *, lock_ttl_seconds: float) -> bool:
     try:
-        stale = (time.time() - _lock_freshness_mtime(lock_path)) > lock_ttl_seconds
+        return (time.time() - _lock_freshness_mtime(lock_path)) > lock_ttl_seconds
     except OSError:
-        stale = True
-    if not stale:
+        return True
+
+
+def _break_lock(lock_path: pathlib.Path, *, expected_token: Optional[str]) -> bool:
+    """Take a dead holder's lock away; True when the lock is gone.
+
+    The lock directory is renamed to a unique tombstone first, so of several
+    waiters that judge the same holder dead only one moves it. When the waiter
+    observed the holder's token, it moves the lock only while that token is
+    still in place, and puts back a lock that turns out to be newer.
+    """
+
+    if expected_token is not None and _read_lock_owner(lock_path).get("token") != expected_token:
         return False
-    shutil.rmtree(lock_path, ignore_errors=True)
+    tombstone = lock_path.with_name(f"{lock_path.name}.broken.{os.getpid()}.{uuid.uuid4().hex}")
+    try:
+        os.rename(lock_path, tombstone)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if expected_token is not None and _read_lock_owner(tombstone).get("token") != expected_token:
+        try:
+            os.rename(tombstone, lock_path)
+            return False
+        except OSError:
+            pass
+    shutil.rmtree(tombstone, ignore_errors=True)
     return True
+
+
+def _remove_stale_lock(lock_path: pathlib.Path, *, lock_ttl_seconds: float) -> bool:
+    if not _lock_is_past_ttl(lock_path, lock_ttl_seconds=lock_ttl_seconds):
+        return False
+    return _break_lock(lock_path, expected_token=None)
+
+
+def _boot_id() -> Optional[str]:
+    try:
+        return pathlib.Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip() or None
+    except OSError:
+        return None
+
+
+def _pid_namespace() -> Optional[str]:
+    """This process's pid namespace; pids are comparable only inside one."""
+
+    try:
+        return os.readlink("/proc/self/ns/pid") or None
+    except OSError:
+        return None
+
+
+def _process_start_token(pid: int) -> Optional[str]:
+    """The kernel's start time of a process, which a reused pid does not share."""
+
+    try:
+        stat = pathlib.Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return None
+    # Field 22 (starttime); the command name in field 2 may contain spaces,
+    # so count from its closing parenthesis.
+    fields = stat[stat.rfind(")") + 2:].split()
+    return fields[19] if len(fields) > 19 else None
+
+
+def _process_alive(pid: int) -> bool:
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except (PermissionError, OverflowError, ValueError):
+        return True
+    return True
+
+
+def _holder_process_gone(owner: dict[str, Any]) -> bool:
+    """True only when the holder ran on this machine and its process is gone.
+
+    "This machine" means the same host name, boot and pid namespace: two
+    containers on one machine have their own pid namespaces, so a pid from
+    another container is never looked up here. A holder elsewhere, or one whose
+    record lacks these, is never judged here; its heartbeat decides.
+    """
+
+    boot_id = owner.get("boot_id")
+    pid_ns = owner.get("pid_ns")
+    start = owner.get("pid_start")
+    pid = owner.get("pid")
+    if not boot_id or not pid_ns or not start or pid is None:
+        return False
+    if owner.get("host") != socket.gethostname() or boot_id != _boot_id() or pid_ns != _pid_namespace():
+        return False
+    if not _process_alive(pid):
+        return True
+    current = _process_start_token(pid)
+    return current is not None and current != str(start)
+
+
+def _read_heartbeat(lock_path: pathlib.Path) -> Optional[str]:
+    try:
+        return (lock_path / _LOCK_HEARTBEAT_FILE).read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+class _HolderWatch:
+    """A waiter's view of one holder's heartbeat, on the waiter's own clock.
+
+    The holder rewrites its heartbeat file with a new beat every interval. The
+    waiter remembers the last beat it read and when, by its monotonic clock, it
+    last saw it change; clocks of other hosts never enter the decision. The
+    holder is dead when the beat stood still for the dead-after time it
+    declared in its owner record. A record without that declaration (a holder
+    from before heartbeats were declared) leaves only the TTL.
+    """
+
+    def __init__(self) -> None:
+        self.token: Optional[str] = None
+        self.beat: Optional[str] = None
+        self.changed_at = time.monotonic()
+
+    def dead_reason(self, lock_path: pathlib.Path) -> tuple[Optional[str], Optional[str]]:
+        owner = _read_lock_owner(lock_path)
+        token = owner.get("token")
+        beat = _read_heartbeat(lock_path)
+        now = time.monotonic()
+        if token != self.token or beat != self.beat:
+            self.token, self.beat, self.changed_at = token, beat, now
+        if not token:
+            return None, None
+        if _holder_process_gone(owner):
+            return "holder process gone", token
+        try:
+            dead_after = float(owner.get("dead_after_seconds"))
+        except (TypeError, ValueError):
+            return None, token
+        if dead_after > 0 and (now - self.changed_at) >= dead_after:
+            return f"heartbeat still for {now - self.changed_at:.1f}s", token
+        return None, token
 
 
 def _lock_age_seconds(lock_path: pathlib.Path) -> Optional[float]:
@@ -128,24 +279,72 @@ def _lock_age_seconds(lock_path: pathlib.Path) -> Optional[float]:
         return None
 
 
-def _touch_lock_heartbeat(lock_path: pathlib.Path) -> None:
+def _touch_lock_heartbeat(lock_path: pathlib.Path, beat: int = 0) -> None:
     heartbeat_path = lock_path / _LOCK_HEARTBEAT_FILE
-    heartbeat_path.write_text(f"{time.time()}\n", encoding="utf-8")
+    heartbeat_path.write_text(f"{time.time()} {beat}\n", encoding="utf-8")
 
 
-async def _heartbeat_lock(lock_path: pathlib.Path, *, interval_seconds: float) -> None:
-    interval = max(0.01, float(interval_seconds))
-    while True:
+class _HeartbeatThread:
+    """Rewrites the lock's heartbeat every interval until stopped.
+
+    A daemon thread, so it beats while the event loop is busy and stops only
+    when it is stopped or the process ends: a stopped beat means a released
+    lock or a dead holder.
+    """
+
+    def __init__(self, lock_path: pathlib.Path, *, interval_seconds: float, name: str) -> None:
+        self._lock_path = lock_path
+        self._interval = max(0.01, float(interval_seconds))
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def _run(self) -> None:
+        beat = 0
+        while not self._stop.wait(self._interval):
+            beat += 1
+            try:
+                _touch_lock_heartbeat(self._lock_path, beat)
+            except Exception:
+                pass
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=max(1.0, self._interval * 2))
+
+
+def _release_lock(lock_path: pathlib.Path, token: str) -> None:
+    """Remove the lock if this holder still owns it.
+
+    A lock that waiters broke and someone else took since is left alone.
+    Synchronous, so it completes even while the event loop is shutting down.
+    """
+
+    with _HELD_LOCKS_GUARD:
+        _HELD_LOCKS.pop(lock_path, None)
+    owner_token = _read_lock_owner(lock_path).get("token")
+    if owner_token not in (None, token):
+        return
+    shutil.rmtree(lock_path, ignore_errors=True)
+
+
+@atexit.register
+def _release_held_locks_at_exit() -> None:
+    with _HELD_LOCKS_GUARD:
+        held = list(_HELD_LOCKS.items())
+    for lock_path, token in held:
         try:
-            await asyncio.to_thread(_touch_lock_heartbeat, lock_path)
+            _release_lock(lock_path, token)
         except Exception:
             pass
-        await asyncio.sleep(interval)
 
 
 def _read_lock_owner(lock_path: pathlib.Path) -> dict[str, Any]:
     try:
-        return json.loads((lock_path / "owner.json").read_text(encoding="utf-8"))
+        value = json.loads((lock_path / _LOCK_OWNER_FILE).read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else {}
     except Exception:
         return {}
 
@@ -198,6 +397,16 @@ async def run_once_for_shared_bundle_storage(
     The lock is a directory under `<storage_root>/.kdcube.once/`, which works for
     local filesystems and shared mounts such as EFS. Filesystem operations run
     outside the proc event loop.
+
+    A holder that stops (a task the deployment replaced, a crash) does not keep
+    waiters for the whole TTL. The holder releases the lock in ``finally`` and
+    at interpreter exit. When it dies without either, a waiter breaks the lock:
+    at once when the holder ran on the same machine and its process is gone,
+    otherwise when the holder's heartbeat, written by a thread every
+    ``lock_heartbeat_interval_seconds``, has not changed for the dead-after
+    time the holder declared (three intervals, at least 15 seconds), measured
+    on the waiter's own clock. ``lock_ttl_seconds`` stays the last resort for
+    a lock whose holder declared nothing.
     """
     root, sig_path = await asyncio.to_thread(
         lambda: (
@@ -217,6 +426,14 @@ async def run_once_for_shared_bundle_storage(
     deadline = time.time() + max(0.0, float(lock_wait_seconds))
     lock_acquired = False
     last_wait_log_at = 0.0
+    heartbeat_interval = (
+        float(lock_heartbeat_interval_seconds)
+        if lock_heartbeat_interval_seconds is not None
+        else min(max(1.0, float(lock_ttl_seconds) / 3.0), 10.0)
+    )
+    dead_after = max(_DEAD_AFTER_FLOOR_SECONDS, _DEAD_AFTER_INTERVALS * heartbeat_interval)
+    owner_token = uuid.uuid4().hex
+    holder_watch = _HolderWatch()
 
     while True:
         if await _signature_current(signature_path=sig_path, signature=signature, ready=ready):
@@ -230,15 +447,23 @@ async def run_once_for_shared_bundle_storage(
             owner.update(
                 {
                     "pid": os.getpid(),
+                    "pid_start": _process_start_token(os.getpid()),
+                    "boot_id": _boot_id(),
+                    "pid_ns": _pid_namespace(),
                     "host": socket.gethostname(),
                     "created_at": time.time(),
                     "operation": op,
                     "signature": signature,
+                    "token": owner_token,
+                    "heartbeat_interval_seconds": heartbeat_interval,
+                    "dead_after_seconds": dead_after,
                 }
             )
+            with _HELD_LOCKS_GUARD:
+                _HELD_LOCKS[lock_path] = owner_token
             try:
                 await asyncio.to_thread(
-                    (lock_path / "owner.json").write_text,
+                    (lock_path / _LOCK_OWNER_FILE).write_text,
                     json.dumps(owner, sort_keys=True),
                     encoding="utf-8",
                 )
@@ -249,6 +474,18 @@ async def run_once_for_shared_bundle_storage(
             break
         except FileExistsError:
             owner_summary = await asyncio.to_thread(_lock_owner_summary, lock_path)
+            dead_reason, dead_token = await asyncio.to_thread(holder_watch.dead_reason, lock_path)
+            if dead_reason is not None:
+                broken = await asyncio.to_thread(_break_lock, lock_path, expected_token=dead_token)
+                if broken:
+                    _logger_log(
+                        logger,
+                        f"{log_prefix} broke lock of a dead holder ({dead_reason}) "
+                        f"op={op} storage={root} {owner_summary}",
+                        "WARNING",
+                    )
+                    holder_watch = _HolderWatch()
+                    continue
             removed_stale = await asyncio.to_thread(
                 _remove_stale_lock,
                 lock_path,
@@ -292,21 +529,16 @@ async def run_once_for_shared_bundle_storage(
                 last_wait_log_at = now
             await asyncio.sleep(max(0.01, float(poll_interval_seconds)))
 
-    heartbeat_task: asyncio.Task | None = None
+    heartbeat: _HeartbeatThread | None = None
     try:
         if await _signature_current(signature_path=sig_path, signature=signature, ready=ready):
             _logger_log(logger, f"{log_prefix} skipped: signature cache hit under lock op={op} storage={root}", "INFO")
             return SharedStorageOnceResult("became_current", root, op, lock_path, sig_path, ran=False)
 
-        heartbeat_interval = (
-            float(lock_heartbeat_interval_seconds)
-            if lock_heartbeat_interval_seconds is not None
-            else min(max(1.0, float(lock_ttl_seconds) / 3.0), 10.0)
+        heartbeat = _HeartbeatThread(
+            lock_path, interval_seconds=heartbeat_interval, name=f"bundle-once-heartbeat:{op}"
         )
-        heartbeat_task = asyncio.create_task(
-            _heartbeat_lock(lock_path, interval_seconds=heartbeat_interval),
-            name=f"bundle-once-heartbeat:{op}",
-        )
+        heartbeat.start()
         await _run_action(action)
         if not await _run_ready(ready):
             raise RuntimeError(f"{op} action completed but ready() is false for storage={root}")
@@ -319,11 +551,9 @@ async def run_once_for_shared_bundle_storage(
         _logger_log(logger, f"{log_prefix} done: op={op} storage={root}", "INFO")
         return SharedStorageOnceResult("ran", root, op, lock_path, sig_path, ran=True)
     finally:
-        if heartbeat_task is not None:
-            heartbeat_task.cancel()
-            try:
-                await heartbeat_task
-            except asyncio.CancelledError:
-                pass
+        # Synchronous on purpose: a task cancelled during shutdown still
+        # releases its lock before the loop goes away.
+        if heartbeat is not None:
+            heartbeat.stop()
         if lock_acquired:
-            await asyncio.to_thread(shutil.rmtree, lock_path, ignore_errors=True)
+            _release_lock(lock_path, owner_token)

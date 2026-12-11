@@ -559,6 +559,40 @@ metadata from `<bundle-storage>/.kdcube.once/<operation>.lock/owner.json`. A
 successful waiter exits through the `became_current` path only after both the
 signature and `index.html` are present.
 
+### How a once-lock is released or broken
+
+Every `run_once_for_shared_bundle_storage` caller (UI and widget builds, app
+deployment, the public-content registry, the Connection Hub catalog publish)
+shares these rules:
+
+- **Released by its holder.** The holder removes the lock in `finally`,
+  synchronously, so a task cancelled during shutdown still releases it, and an
+  `atexit` hook releases any lock the process still holds at interpreter exit.
+  A holder removes the lock only while its own `token` is in `owner.json`: a
+  lock that waiters broke and another holder took is left alone.
+- **Broken at once when the holder's process is gone on this machine.** The
+  owner record carries the host, boot id, pid namespace, pid and the pid's
+  kernel start time. A waiter on the same machine and pid namespace breaks the
+  lock as soon as that process no longer exists, or the pid now belongs to a
+  process with another start time.
+- **Broken after the holder's heartbeat stood still.** A daemon thread, not the
+  event loop, rewrites `heartbeat` every heartbeat interval (the TTL / 3, at
+  most 10 s by default), so a busy loop cannot make a live holder look dead.
+  The holder declares `dead_after_seconds` in `owner.json`: three intervals, at
+  least 15 s, which is 30 s for the widget build's defaults. A waiter breaks
+  the lock when the heartbeat's content has not changed for that long, measured
+  on the waiter's own monotonic clock. A holder on another host or ECS task is
+  detected this way, and another host's clock never enters the decision.
+- **The TTL stays the last resort,** for a lock whose holder declared nothing:
+  a holder from before these rules, or one that died before writing
+  `owner.json`. It counts from the heartbeat file's modification time.
+
+A waiter breaks a lock by renaming its directory to a unique
+`<operation>.lock.broken.*` tombstone, and only while the dead holder's token
+is still in place. So of several waiters that judge the same holder dead, one
+moves the lock, and the action still runs once. A beating heartbeat and a
+running process on the same machine are never broken.
+
 `bundle_once.py` is the higher-level UI helper because UI builds need more than
 a raw critical section: they need an operation-specific lock, source signature,
 output readiness predicate, and atomic publication. The low-level observed file
