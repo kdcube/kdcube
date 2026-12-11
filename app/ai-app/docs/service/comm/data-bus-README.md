@@ -656,22 +656,17 @@ await rooms.close(tenant=..., project=..., room_id=..., code="room_revoked",
                   relay=relay)   # the ChatRelayCommunicator: both members are told at once
 ```
 
-`open()` and `renew()` check both members now: the Card registration, lease,
-original credential session and current Card authority as for exact delivery,
-and the page's session and platform sign-in. The grant lapses at the earliest
-of 45 seconds, the Card's credential expiry, its registration lease and the
-page sign-in's expiry, so a renewal never extends a member past its own
-credential. The stored grant holds no payload and only the SHA-256 of the page
-token; the token is returned once.
+Room creation validates the Card's live registration, original credential
+session and authority. Renewal checks the Card and the page's sign-in. A room
+expires within 45 seconds and never outlives either credential. The stored
+grant holds only the SHA-256 of the page token, which is returned once.
 
-A grant names the Card, not one of its sockets. The route given to `open()`
-(any live registration of the Card) supplies the Card's identity and authority;
-`open_for_principal()` takes one itself, and refuses with `room_card_absent`
-when the Card has no live registration. Until the Card joins, the room is bound
-to no socket (`card_epoch` 0): a page's send gets `room_peer_absent`, and a
-`close()` tells only the page. The Card's own join binds the socket it joins
-from, with one compare-and-set on the stored grant, so two ingress processes
-never both bind.
+`open(card=route, ...)` opens with that exact route already bound, preserving
+the route-based API. `open_for_principal()` verifies the named Card through a
+live registration and opens without a socket binding. Until the Card joins,
+a page send returns `room_peer_absent` and close targets only the page. A Card
+join binds the joining socket with an atomic compare-and-set on a separate
+expiring key. Renewal updates the grant expiry and extends the binding's TTL.
 
 Clients use three events. `data_bus.room.join` `{room_id, token?}`: a page
 presents the token, from an Origin on the allowlist; a Card socket needs no
@@ -679,12 +674,12 @@ token and is admitted when its own live registration (the one ingress recorded
 for that socket at connect) belongs to the Card the grant names, in the grant's
 app. A registration of another Card, or a registration id the socket does not
 hold, is `room_member_mismatch`. The join binds the room to that socket; when
-the Card joins again from another socket (after a reconnect, or a second relay),
-the binding moves there and the grant's `card_epoch` goes up by one. The socket
-bound before then gets `room_member_moved` on its next send and leaves the room,
-and nothing bound to it is emitted any more. The page sees no event on a
-rebind: its next messages go to the new socket. Two joins racing to bind give
-one of them `room_card_rebind_conflict`, and it may join again. `data_bus.room.send` `{room_id, n?, data}` forwards `data` (at
+the Card joins from a different socket while the current registration is live,
+ingress returns `room_card_bound`. After the current registration ends, a new
+live registration can bind and advances the Card epoch. Ingress fences the
+previous socket on send and checks the epoch again before delivery. The
+page's room generation remains stable. Concurrent bind requests are fenced
+by the binding compare-and-set. `data_bus.room.send` `{room_id, n?, data}` forwards `data` (at
 most 16 KiB of JSON) to the other member, who receives `data_bus.room.message`
 `{room_id, generation, from, n, data}`. A member whose room ends receives
 `data_bus.room.closed` `{room_id, code}`. A new `open()` is a new room id; a
@@ -694,8 +689,8 @@ beyond that is refused with `room_limit`): a page with two live terminals, or
 one Card socket serving several, joins each room on the same connection, and
 joining, sending to or closing one room never affects another.
 
-Each send re-reads the grant, so a closed or lapsed room stops at the next
-message. Each member's authority (Card revocation, Control narrowing, sign-out)
+Each send and final delivery reads the grant and Card binding together in one
+Redis request. A closed or lapsed room stops at the next message. Each member's authority (Card revocation, Control narrowing, sign-out)
 is re-read at least every 5 seconds while the room is used, on the sending side
 and on the receiving replica before it emits: that is the bound within which a
 revocation ends a room without an explicit `close()`. The Card's authority is

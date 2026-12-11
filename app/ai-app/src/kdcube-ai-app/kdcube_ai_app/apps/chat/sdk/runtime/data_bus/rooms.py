@@ -32,7 +32,7 @@ import json
 import secrets
 import time
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any, Mapping
 
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.exact_route import (
@@ -54,9 +54,20 @@ ROOM_CLOSED_EVENT = "data_bus.room.closed"
 """Per member: sustained messages a second, and the burst above it."""
 
 _KEY_PREFIX = "kdcube:data-bus-room"
-# Replace a key's value only if it is still exactly the value read (KEYS[1]; ARGV: expected, new, ttl ms).
-_COMPARE_AND_SET = ("if redis.call('GET', KEYS[1]) == ARGV[1] then "
-                    "redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3]) return 1 end return 0")
+# Both keys share a Redis hash slot. The grant owns the binding's lifetime.
+_BIND_CARD = """
+local ttl = redis.call('PTTL', KEYS[1])
+if ttl <= 0 then return -1 end
+local current = redis.call('GET', KEYS[2]) or ''
+if current ~= ARGV[1] then return 0 end
+redis.call('SET', KEYS[2], ARGV[2], 'PX', ttl)
+return 1
+"""
+_RENEW_CARD = """
+if not redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2], 'XX') then return 0 end
+redis.call('PEXPIRE', KEYS[2], ARGV[2])
+return 1
+"""
 _ROLES = ("page", "card")
 
 
@@ -82,6 +93,11 @@ def room_key(tenant: str, project: str, room_id: str) -> str:
 def page_socket_key(tenant: str, project: str, room_id: str) -> str:
     """Which socket currently holds the page member (set by ingress at join)."""
     return f"{room_key(tenant, project, room_id)}:page-socket"
+
+
+def card_socket_key(tenant: str, project: str, room_id: str) -> str:
+    """The socket binding, colocated with the grant for atomic Redis operations."""
+    return f"{{{room_key(tenant, project, room_id)}}}:card-socket"
 
 
 def token_digest(token: str) -> str:
@@ -240,16 +256,20 @@ class DataBusRoomRegistry:
             live_registry = DataBusLiveSessionRegistry(redis)
         self.live = live_registry
 
-    async def _members_expiry(self, *, card: DataBusExactRoute, page: DataBusRoomPage) -> int:
+    async def _members_expiry(self, *, card: DataBusExactRoute, page: DataBusRoomPage,
+                              opening: bool = False) -> int:
         """Both members are current now; the grant never outlives either credential."""
         if not data_bus_rooms_enabled():
             raise DataBusRoomError("room_disabled")
         try:
-            current = await self.live.validate_exact(card, tenant=card.tenant, project=card.project,
-                                                     bundle_id=card.bundle_id, principal=card.principal)
+            if opening:
+                await self.live.validate_exact(card, tenant=card.tenant, project=card.project,
+                                               bundle_id=card.bundle_id, principal=card.principal)
+            else:
+                await self.live.validate_room_card_authority(card)
         except DataBusExactRouteError as exc:
             raise DataBusRoomError(f"room_card_{exc.code}") from None
-        caps = [int(time.time()) + self.ttl_seconds, current.expires_at, current.lease_expires_at]
+        caps = [int(time.time()) + self.ttl_seconds, card.expires_at]
         if self.session_manager is not None:
             page_expiry = await require_current_page_session(
                 gateway_session_manager=self.session_manager, tenant=card.tenant, project=card.project, page=page)
@@ -258,17 +278,16 @@ class DataBusRoomRegistry:
         return min(caps)
 
     async def open(self, *, card: DataBusExactRoute, page: DataBusRoomPage) -> DataBusRoomOpened:
-        """A new room (a new generation): the page's token is returned once and stored only as its hash.
+        """Open a room using its existing exact-route contract."""
+        return await self._open(card=card, page=page, card_epoch=1)
 
-        ``card`` names the Card: any live registration of it, checked now. The room is not bound to that socket;
-        the Card's own first join binds the socket it joins from (``bind_card``), so the application never has to
-        guess which of the Card's registrations will join.
-        """
-        expires_at = await self._members_expiry(card=card, page=page)
+    async def _open(self, *, card: DataBusExactRoute, page: DataBusRoomPage,
+                    card_epoch: int) -> DataBusRoomOpened:
+        expires_at = await self._members_expiry(card=card, page=page, opening=True)
         token = secrets.token_urlsafe(32)
         grant = DataBusRoomGrant(tenant=card.tenant, project=card.project, bundle_id=card.bundle_id,
                                  room_id=uuid.uuid4().hex, generation=1, expires_at=expires_at,
-                                 token_sha256=token_digest(token), page=page, card=card)
+                                 token_sha256=token_digest(token), page=page, card=card, card_epoch=card_epoch)
         await self._write(grant, create=True)
         return DataBusRoomOpened(grant=grant, page_token=token)
 
@@ -286,56 +305,45 @@ class DataBusRoomRegistry:
             raise DataBusRoomError(f"room_card_{exc.code}") from None
         if not routes:
             raise DataBusRoomError("room_card_absent")
-        return await self.open(card=routes[0], page=page)
+        return await self._open(card=routes[0], page=page, card_epoch=0)
 
     async def bind_card(self, *, grant: DataBusRoomGrant, route: DataBusExactRoute) -> DataBusRoomGrant:
-        """The Card joined from ``route``: bind the room's Card socket to it, atomically.
-
-        The caller has validated ``route`` as a live registration of this socket (ingress, at join). A route of
-        another Card is ``room_member_mismatch``. The same binding is kept as it is. Otherwise the stored grant is
-        replaced only if it is still exactly the one read (one Redis compare-and-set, so two ingress processes
-        cannot both bind), with ``card_epoch`` one higher; a lost race is ``room_card_rebind_conflict``, and the
-        join may be retried.
-        """
-        if not grant.same_card(route):
-            raise DataBusRoomError("room_member_mismatch")
-        if grant.card_epoch > 0 and grant.card.same_binding(route):
-            return grant
+        """Bind a live registration if the Card has no live incumbent."""
         key = room_key(grant.tenant, grant.project, grant.room_id)
-        raw = await self.redis.get(key)
-        if raw is None:
-            raise DataBusRoomError("room_closed")
-        current = await self.read(tenant=grant.tenant, project=grant.project, room_id=grant.room_id)
+        binding_key = card_socket_key(grant.tenant, grant.project, grant.room_id)
+        current, raw_binding, _ = await self._read_with_binding(
+            tenant=grant.tenant, project=grant.project, room_id=grant.room_id)
         if current is None:
             raise DataBusRoomError("room_closed")
         if current.generation != grant.generation:
             raise DataBusRoomError("room_generation_stale")
-        if current.card_epoch > 0 and current.card.same_binding(route):
-            return current
-        ttl_ms = (current.expires_at - int(time.time())) * 1000
-        if ttl_ms <= 0:
-            raise DataBusRoomError("room_expired")
-        bound = DataBusRoomGrant(**{**{name: getattr(current, name) for name in DataBusRoomGrant.__dataclass_fields__},
-                                    "card": route, "card_epoch": current.card_epoch + 1})
-        value = json.dumps(bound.to_dict(), separators=(",", ":"), sort_keys=True)
-        expected = raw.decode() if isinstance(raw, bytes) else raw
-        swapped = await self.redis.eval(_COMPARE_AND_SET, 1, key, expected, value, ttl_ms)
-        if not swapped:
+        if not current.same_card(route):
+            raise DataBusRoomError("room_member_mismatch")
+        if current.card_epoch > 0:
+            if current.card.same_binding(route):
+                return current
+            if await self.live.exact_registered(current.card):
+                raise DataBusRoomError("room_card_bound")
+        bound = replace(current, card=route, card_epoch=current.card_epoch + 1)
+        value = json.dumps({"card": route.to_dict(), "epoch": bound.card_epoch}, separators=(",", ":"), sort_keys=True)
+        changed = await self.redis.eval(_BIND_CARD, 2, key, binding_key, raw_binding or "", value)
+        if changed == -1:
+            raise DataBusRoomError("room_closed")
+        if changed != 1:
             raise DataBusRoomError("room_card_rebind_conflict")
         return bound
 
     async def renew(self, *, tenant: str, project: str, room_id: str, generation: int) -> DataBusRoomGrant:
         """Extend a live grant after the application re-authorized; both members are checked again."""
-        grant = await self.read(tenant=tenant, project=project, room_id=room_id)
-        if grant is None:
+        grant, _, original = await self._read_with_binding(tenant=tenant, project=project, room_id=room_id)
+        if grant is None or original is None:
             raise DataBusRoomError("room_closed")
         if grant.generation != generation:
             raise DataBusRoomError("room_generation_stale")
         expires_at = await self._members_expiry(card=grant.card, page=grant.page)
-        renewed = DataBusRoomGrant(**{**{name: getattr(grant, name) for name in DataBusRoomGrant.__dataclass_fields__},
-                                      "expires_at": expires_at})
-        await self._write(renewed, create=False)
-        return renewed
+        # Only the grant's expiry writer runs here. It never writes the Card binding.
+        await self._write(replace(original, expires_at=expires_at), create=False)
+        return replace(grant, expires_at=expires_at)
 
     async def close(self, *, tenant: str, project: str, room_id: str, code: str = "room_closed",
                     relay: Any = None) -> bool:
@@ -348,6 +356,7 @@ class DataBusRoomRegistry:
         page_sid = (raw.decode() if isinstance(raw, bytes) else raw) or ""
         removed = bool(await self.redis.delete(room_key(tenant, project, room_id)))
         await self.redis.delete(page_socket_key(tenant, project, room_id))
+        await self.redis.delete(card_socket_key(tenant, project, room_id))
         if grant is None or relay is None:
             return removed
         targets = [("card", grant.card.session_id, grant.card.socket_id)] if grant.card_epoch > 0 else []
@@ -364,7 +373,28 @@ class DataBusRoomRegistry:
         return removed
 
     async def read(self, *, tenant: str, project: str, room_id: str) -> DataBusRoomGrant | None:
-        raw = await self.redis.get(room_key(tenant, project, room_id))
+        grant, _, _ = await self._read_with_binding(tenant=tenant, project=project, room_id=room_id)
+        return grant
+
+    async def _read_with_binding(self, *, tenant: str, project: str, room_id: str
+                                 ) -> tuple[DataBusRoomGrant | None, str | bytes | None, DataBusRoomGrant | None]:
+        raw, binding = await self.redis.mget(room_key(tenant, project, room_id),
+                                            card_socket_key(tenant, project, room_id))
+        grant = self._decode_grant(raw, tenant=tenant, project=project, room_id=room_id)
+        if grant is None or binding is None:
+            return grant, binding, grant
+        try:
+            row = json.loads(binding)
+            route = DataBusExactRoute.from_mapping(row["card"])
+            epoch = row["epoch"]
+            if not grant.same_card(route) or type(epoch) is not int or epoch <= grant.card_epoch:
+                raise DataBusRoomError("room_grant_invalid")
+        except (ValueError, TypeError, KeyError, DataBusExactRouteError):
+            raise DataBusRoomError("room_grant_invalid") from None
+        return replace(grant, card=route, card_epoch=epoch), binding, grant
+
+    @staticmethod
+    def _decode_grant(raw: Any, *, tenant: str, project: str, room_id: str) -> DataBusRoomGrant | None:
         if raw is None:
             return None
         try:
@@ -380,7 +410,11 @@ class DataBusRoomRegistry:
         if ttl_ms <= 0:
             raise DataBusRoomError("room_expired")
         value = json.dumps(grant.to_dict(), separators=(",", ":"), sort_keys=True)
-        written = await self.redis.set(room_key(grant.tenant, grant.project, grant.room_id), value,
-                                       px=ttl_ms, nx=create, xx=not create)
-        if not written:
-            raise DataBusRoomError("room_closed" if not create else "room_conflict")
+        key = room_key(grant.tenant, grant.project, grant.room_id)
+        if create:
+            if not await self.redis.set(key, value, px=ttl_ms, nx=True):
+                raise DataBusRoomError("room_conflict")
+        elif not await self.redis.eval(_RENEW_CARD, 2, key,
+                                       card_socket_key(grant.tenant, grant.project, grant.room_id),
+                                       value, ttl_ms):
+            raise DataBusRoomError("room_closed")

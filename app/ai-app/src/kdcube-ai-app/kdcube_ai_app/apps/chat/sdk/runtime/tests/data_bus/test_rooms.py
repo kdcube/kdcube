@@ -60,16 +60,30 @@ class FakeRedis:
     async def delete(self, key):
         return 1 if self.values.pop(key, None) is not None else 0
 
-    async def eval(self, script, numkeys, key, expected, value, ttl_ms):
-        # Only the room's compare-and-set: one key, replaced only while it still holds the value read.
-        assert script == rooms._COMPARE_AND_SET and numkeys == 1
+    async def mget(self, *keys):
+        return [await self.get(key) for key in keys]
+
+    async def eval(self, script, numkeys, grant_key, key, *args):
+        assert numkeys == 2
+        if await self.get(grant_key) is None:
+            return -1
+        if script == rooms._RENEW_CARD:
+            value, ttl_ms = args
+            expires_at = time.time() + int(ttl_ms) / 1000
+            self.values[grant_key] = (value, expires_at)
+            if await self.get(key) is not None:
+                self.values[key] = (self.values[key][0], expires_at)
+            return 1
+        assert script == rooms._BIND_CARD
         if self.before_swap is not None:
             hook, self.before_swap = self.before_swap, None
             await hook()
-        if await self.get(key) != expected:
+        expected, value = args
+        if (await self.get(key) or "") != expected:
             return 0
-        self.values[key] = (value, time.time() + int(ttl_ms) / 1000)
+        self.values[key] = (value, self.values[grant_key][1])
         return 1
+
 
     before_swap = None
 
@@ -93,6 +107,10 @@ class FakeLive:
         self._current(route)
         return route
 
+    async def validate_room_card_authority(self, route):
+        if self.refuse:
+            raise DataBusExactRouteError(self.refuse)
+
     async def exact_route(self, *, tenant, project, bundle_id, principal, session_id, socket_id, registration_id):
         registration = self.registrations.get(socket_id)
         if registration is None or registration[2] != principal:
@@ -106,7 +124,7 @@ class FakeLive:
                      for sid, (reg, session, owner) in self.registrations.items() if owner == principal)
 
     async def exact_registered(self, route):
-        return True
+        return await _registered(self, route)
 
 
 class FakeSessions:
@@ -172,7 +190,11 @@ def _page_session(origin=ORIGIN, session_id="page-session"):
 
 
 async def _opened(world, **kwargs):
-    opened = await world.registry.open(card=_route(**kwargs), page=PAGE)
+    if kwargs:
+        opened = await world.registry.open(card=_route(**kwargs), page=PAGE)
+    else:
+        opened = await world.registry.open_for_principal(
+            tenant=TENANT, project=PROJECT, bundle_id=BUNDLE, principal="card:access-a", page=PAGE)
     return opened.grant, opened.page_token
 
 
@@ -224,10 +246,10 @@ async def test_the_two_members_exchange_messages_and_nothing_else_receives_them(
         "room_id": grant.room_id, "generation": 1, "from": "page", "n": 1, "data": {"keys": MARKER}}, "card-sid")]
     assert page_ingress.handler.sio.emitted == [(ingress_rooms.ROOM_MESSAGE_EVENT, {
         "room_id": grant.room_id, "generation": 1, "from": "card", "n": 7, "data": {"screen": "x"}}, "page-sid")]
-    # A non-member socket on the same replica is never a target, and nothing was written to the store but the grant
-    # and the page's socket.
+    # Only the grant and the two expiring socket bindings are stored.
     assert set(world.redis.values) == {rooms.room_key(TENANT, PROJECT, grant.room_id),
-                                       rooms.page_socket_key(TENANT, PROJECT, grant.room_id)}
+                                       rooms.page_socket_key(TENANT, PROJECT, grant.room_id),
+                                       rooms.card_socket_key(TENANT, PROJECT, grant.room_id)}
     assert MARKER not in json.dumps({k: v[0] for k, v in world.redis.values.items()})
 
 
@@ -479,7 +501,10 @@ async def test_a_rejoin_from_a_new_socket_moves_the_binding_and_the_old_socket_c
                                    data={"room_id": grant.room_id}))["ok"] is True
     assert (await page_ingress.join(sid="page-sid", socket_session=_page_session(),
                                     data={"room_id": grant.room_id, "token": token}))["ok"] is True
-    # the Card reconnects: its new socket joins and takes the room over (the generation the page holds is kept)
+    assert await new_ingress.join(sid="card-sid-2", socket_session=_card_session_on("reg-2", "card-session-2"),
+                                  data={"room_id": grant.room_id}) == {"ok": False, "error": "room_card_bound"}
+    del world.live.registrations["card-sid"]
+    # The disconnected registration can now be replaced without changing the page generation.
     assert (await new_ingress.join(sid="card-sid-2", socket_session=_card_session_on("reg-2", "card-session-2"),
                                    data={"room_id": grant.room_id}))["ok"] is True
     moved = await world.registry.read(tenant=TENANT, project=PROJECT, room_id=grant.room_id)
@@ -496,14 +521,19 @@ async def test_a_rejoin_from_a_new_socket_moves_the_binding_and_the_old_socket_c
     assert [data.get("n") for event, data, _sid in old_ingress.handler.sio.emitted
             if event == ingress_rooms.ROOM_MESSAGE_EVENT] == []
     assert [(sid, data["n"]) for _e, data, sid in page_ingress.handler.sio.emitted] == [("page-sid", 3)]
-    # an envelope bound to the old socket's epoch is never emitted, even if that socket joins nothing else
+    # A previous ingress may have queued a frame for the page before the Card rebound.
+    page_ingress.submit({"room_binding": {"tenant": TENANT, "project": PROJECT, "room_id": grant.room_id,
+                                          "generation": 1, "to_role": "page", "target_sid": "page-sid",
+                                          "card_epoch": 1}, "data": {"n": 98}})
+    # A stale receiver and a stale envelope can agree with each other, but not with Redis.
     old_ingress.members.setdefault("card-sid", {})[grant.room_id] = ingress_rooms.RoomMember(
         tenant=TENANT, project=PROJECT, room_id=grant.room_id, generation=1, role="card",
         expires_at=moved.expires_at, checked_at=time.monotonic(), card_epoch=1)
     old_ingress.submit({"room_binding": {"tenant": TENANT, "project": PROJECT, "room_id": grant.room_id,
                                          "generation": 1, "to_role": "card", "target_sid": "card-sid",
-                                         "card_epoch": 2}, "data": {"n": 99}})
+                                         "card_epoch": 1}, "data": {"n": 99}})
     await _flush()
+    assert all(data.get("n") != 98 for _e, data, _sid in page_ingress.handler.sio.emitted)
     assert all(data.get("n") != 99 for _e, data, _sid in old_ingress.handler.sio.emitted)
 
 
@@ -547,6 +577,7 @@ async def test_two_joins_racing_bind_once_and_the_loser_may_join_again(world):
                              data={"room_id": grant.room_id}) == {"ok": False, "error": "room_card_rebind_conflict"}
     bound = await world.registry.read(tenant=TENANT, project=PROJECT, room_id=grant.room_id)
     assert (bound.card.socket_id, bound.card_epoch) == ("card-sid", 1)
+    del world.live.registrations["card-sid"]
     assert (await second.join(sid="card-sid-2", socket_session=_card_session_on("reg-2", "card-session-2"),
                               data={"room_id": grant.room_id}))["ok"] is True
     assert (await world.registry.read(tenant=TENANT, project=PROJECT, room_id=grant.room_id)).card_epoch == 2
@@ -618,3 +649,24 @@ async def test_open_for_principal_names_the_card_without_choosing_a_socket(world
         await world.registry.open_for_principal(tenant=TENANT, project=PROJECT, bundle_id=BUNDLE,
                                                 principal="card:access-z", page=PAGE)
     assert refused.value.code == "room_card_absent"
+
+
+@pytest.mark.asyncio
+async def test_room_renewal_does_not_replace_a_concurrent_card_binding(world, monkeypatch):
+    grant, _ = await _opened(world)
+    route = grant.card
+    saved_write = world.registry._write
+
+    async def write_after_join(renewed, *, create):
+        assert not create
+        bound = await world.registry.bind_card(grant=grant, route=route)
+        assert bound.card_epoch == 1
+        await saved_write(renewed, create=create)
+
+    monkeypatch.setattr(world.registry, "_write", write_after_join)
+    await world.registry.renew(tenant=TENANT, project=PROJECT, room_id=grant.room_id,
+                               generation=grant.generation)
+    current = await world.registry.read(tenant=TENANT, project=PROJECT, room_id=grant.room_id)
+    assert current.card_epoch == 1
+    assert current.card.same_binding(route)
+    assert current.generation == grant.generation

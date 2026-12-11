@@ -135,9 +135,12 @@ class DataBusRoomIngress:
         """The room's authority, fresh: the Card's (its registration, session and authority) on either member's
         check, since a revoked Card ends the room for both; for a page member also the person's sign-in."""
         try:
-            await self._registry().live.validate_exact(
-                grant.card, tenant=grant.tenant, project=grant.project,
-                bundle_id=grant.bundle_id, principal=grant.card.principal)
+            live = self._registry().live
+            if member.role == "page":
+                await live.validate_room_card_authority(grant.card)
+            else:
+                await live.validate_exact(grant.card, tenant=grant.tenant, project=grant.project,
+                                          bundle_id=grant.bundle_id, principal=grant.card.principal)
         except DataBusExactRouteError as exc:
             raise DataBusRoomError(f"room_card_{exc.code}") from None
         if member.role == "page":
@@ -286,7 +289,7 @@ class DataBusRoomIngress:
             if grant is None or grant.generation != member.generation:
                 await self._close_local(sid, member.room_id, "room_closed")
                 return _refuse("room_closed")
-            if member.role == "card" and grant.card_epoch != member.card_epoch:
+            if member.role == "card" and (grant.card_epoch != member.card_epoch or grant.card.socket_id != sid):
                 # The Card joined again from another socket: this one no longer holds the room.
                 await self._close_local(sid, member.room_id, "room_member_moved")
                 return _refuse("room_member_moved")
@@ -379,14 +382,18 @@ class DataBusRoomIngress:
         if binding.get("close"):
             await self._close_local(sid, member.room_id, str(binding.get("close")))
             return
+        # The sender may have queued this envelope before a different ingress changed the binding.
+        grant = await self._registry().read(tenant=member.tenant, project=member.project, room_id=member.room_id)
+        if grant is None or grant.generation != member.generation:
+            raise DataBusRoomError("room_closed")
+        if member.role == "card" and (grant.card_epoch != member.card_epoch or grant.card.socket_id != sid):
+            raise DataBusRoomError("room_member_moved")
+        # Legacy publishers predate rebinding and can only speak for the first binding.
+        if binding.get("card_epoch", 1) != grant.card_epoch:
+            return
         if member.expires_at <= int(time.time()) or time.monotonic() - member.checked_at >= self.recheck_seconds:
-            grant = await self._registry().read(tenant=member.tenant, project=member.project, room_id=member.room_id)
-            if grant is None or grant.generation != member.generation:
-                raise DataBusRoomError("room_closed")
-            if member.role == "card" and grant.card_epoch != member.card_epoch:
-                raise DataBusRoomError("room_member_moved")
-            member.expires_at = grant.expires_at
             await self._check_member(sid, member, grant)
+        member.expires_at = grant.expires_at
         if self.member(sid, member.room_id) is not member:
             return
         await self.handler.sio.emit(ROOM_MESSAGE_EVENT, message.get("data") or {}, room=sid, ignore_queue=True)
