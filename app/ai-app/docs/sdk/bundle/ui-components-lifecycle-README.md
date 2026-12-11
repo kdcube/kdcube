@@ -508,8 +508,14 @@ Build subprocess timeout:
 
 There is no completed signature after failure. Automatic retry belongs to the
 app supervisor. A hard worker crash is recovered at the resource boundary: the
-lock heartbeat stops, the lock expires, and another proc process can claim the
-same shared resource while preparing its desired app generation.
+lock heartbeat stops, and another proc process breaks the lock and claims the
+same shared resource while preparing its desired app generation. It does not
+wait for the TTL: on the same machine it breaks the lock as soon as the
+holder's process is gone, elsewhere once the heartbeat has stood still for the
+holder's declared dead-after time, 30 s with the defaults. A task the
+deployment stops releases its lock on its way out. The rules are in
+[critical sections](../../service/synch-mechanisms/critical-section-README.md),
+"How a once-lock is released or broken".
 
 Timeout, supersession, and shutdown terminate the subprocess tree instead of
 leaving npm or Vite descendants behind. The process/container supervisor
@@ -526,7 +532,7 @@ remains responsible for a hard proc crash.
        no relationship               v          heartbeat stops
        to build task            SIGTERM group          |
                                      |                 v
-                                grace period       lock TTL expires
+                                grace period      lock broken (dead)
                                      |                 |
                                      v                 v
                                SIGKILL if needed  another worker
@@ -543,7 +549,9 @@ Shared-lock wait behavior:
 
 - default wait is controlled by `BUNDLE_UI_BUILD_LOCK_WAIT_SECONDS`, default
   `600`
-- lock TTL is controlled by `BUNDLE_UI_BUILD_LOCK_TTL_SECONDS`, default `300`
+- lock TTL is controlled by `BUNDLE_UI_BUILD_LOCK_TTL_SECONDS`, default `300`;
+  it is the last resort, used only for a holder that declared no heartbeat
+  (see above)
 - static UI builds do not serve stale output while locked unless the code
   explicitly opts into that mode
 
