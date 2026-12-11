@@ -938,3 +938,34 @@ async def test_owner_browser_capacity_preserves_current_members_and_reclaims_exp
     await world.registry.add_owner_client(grant=grant, page=PAGE, member_id="new", token="n" * 32)
     after = (await world.registry.read_owner_clients(grant))["members"]
     assert set(after) == (set(before) - {"two"}) | {"new"}
+
+
+@pytest.mark.asyncio
+async def test_new_leader_recredentials_the_same_page_session(world):
+    grant, old_browser, _ = await _room_with_independent_browser(world)
+    old = old_browser.member("two", grant.room_id)
+    page = rooms.DataBusRoomPage(session_id="session-two", user_id=PAGE.user_id)
+    args = dict(grant=grant, page=page, member_id="two", token="l" * 32, relay=world.relay)
+    credential = await world.registry.add_owner_client(**args)
+    assert credential == await world.registry.add_owner_client(**args)
+    assert credential["member_generation"] != old.owner_client_generation
+    await _flush()
+    assert old_browser.handler.sio.emitted[-1][1]["code"] == "room_member_removed"
+    leader = world.ingress()
+    join = dict(room_id=grant.room_id, member_id="two")
+    assert await leader.join(sid="leader", socket_session=_page_session(session_id=page.session_id),
+                             data={**join, "token": "t" * 32}) == {"ok": False, "error": "room_token_invalid"}
+    assert (await leader.join(sid="leader", socket_session=_page_session(session_id=page.session_id),
+                              data={**join, "token": "l" * 32}))["ok"]
+
+
+@pytest.mark.asyncio
+async def test_remote_removal_notifies_the_browser_and_ends_delivery(world):
+    grant, browser, _ = await _room_with_independent_browser(world)
+    member = browser.member("two", grant.room_id)
+    assert await world.registry.remove_owner_client(
+        grant=grant, member_id="two", generation=member.owner_client_generation, relay=world.relay,
+    )
+    await _flush()
+    assert browser.handler.sio.emitted[-1][1]["code"] == "room_member_removed"
+    assert browser.member("two", grant.room_id) is None
