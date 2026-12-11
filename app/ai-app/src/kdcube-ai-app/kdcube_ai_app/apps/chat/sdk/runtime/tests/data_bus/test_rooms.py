@@ -767,6 +767,16 @@ async def test_owner_browsers_share_one_room_and_initialize_independently(world,
         }))["ok"]
         await _flush()
         assert browser.handler.sio.emitted[-1][1]["snapshot"] is True
+        if member_id == "two":
+            # The next piece can queue while the browser is applying the snapshot.
+            assert (await card.send(sid="card-sid", data={
+                "room_id": grant.room_id, "n": 11, "data": "after snapshot",
+            }))["ok"]
+            await _flush()
+            assert [event[1]["n"] for event in browser.handler.sio.emitted[-2:]] == [10, 11]
+            assert await browser.send(sid=member_id, data={"room_id": grant.room_id, "data": "key"}) == {
+                "ok": False, "error": "room_snapshot_required",
+            }
         assert await browser.send(sid=member_id, data={
             "room_id": grant.room_id, "owner_client_control": "ready", "n": 9,
         }) == {"ok": False, "error": "room_snapshot_required"}
@@ -784,14 +794,14 @@ async def test_owner_browsers_share_one_room_and_initialize_independently(world,
         return await read_owner_room(self, **kwargs)
 
     monkeypatch.setattr(rooms.DataBusRoomRegistry, "read_owner_room", counting_read)
-    assert (await card.send(sid="card-sid", data={"room_id": grant.room_id, "n": 11, "data": "screen"}))["ok"]
-    await _flush()
-    assert [first.handler.sio.emitted[-1][1]["n"], second.handler.sio.emitted[-1][1]["n"]] == [11, 11]
-    assert reads == [grant.room_id]  # One audience read at send; neither browser reads on this frame.
-    assert (await first.send(sid="one", data={"room_id": grant.room_id, "owner_client_control": "leave"}))["ok"]
     assert (await card.send(sid="card-sid", data={"room_id": grant.room_id, "n": 12, "data": "screen"}))["ok"]
     await _flush()
-    assert second.handler.sio.emitted[-1][1]["n"] == 12
+    assert [first.handler.sio.emitted[-1][1]["n"], second.handler.sio.emitted[-1][1]["n"]] == [12, 12]
+    assert reads == [grant.room_id]  # One audience read at send; neither browser reads on this frame.
+    assert (await first.send(sid="one", data={"room_id": grant.room_id, "owner_client_control": "leave"}))["ok"]
+    assert (await card.send(sid="card-sid", data={"room_id": grant.room_id, "n": 13, "data": "screen"}))["ok"]
+    await _flush()
+    assert second.handler.sio.emitted[-1][1]["n"] == 13
     assert (await second.send(sid="two", data={"room_id": grant.room_id, "owner_client_control": "leave"}))["ok"]
     assert await world.registry.read(tenant=TENANT, project=PROJECT, room_id=grant.room_id) is None
 
@@ -881,3 +891,50 @@ async def test_browser_rejoin_closes_its_prior_socket(world):
     with pytest.raises(rooms.DataBusRoomError, match="room_member_moved"):
         await world.registry.remove_owner_client(grant=grant, member_id="two", generation=old_generation)
     assert browser.member("replacement", grant.room_id) is not None
+
+
+@pytest.mark.asyncio
+async def test_recredential_retry_and_delayed_close_preserve_the_new_browser_generation(world, monkeypatch):
+    grant, browser, _ = await _room_with_independent_browser(world)
+    old = browser.member("two", grant.room_id)
+    notices = []
+
+    async def hold_notice(**kwargs):
+        notices.append(kwargs["message"])
+        return 1
+
+    monkeypatch.setattr(world.relay, "publish_guarded", hold_notice)
+    page = rooms.DataBusRoomPage(session_id="replacement-session", user_id=PAGE.user_id)
+    kwargs = dict(grant=grant, page=page, member_id="two", token="r" * 32, relay=world.relay)
+    credential = await world.registry.add_owner_client(**kwargs)
+    assert credential == await world.registry.add_owner_client(**kwargs)
+    assert len(notices) == 1
+    assert notices[0]["room_binding"]["owner_client_generation"] == old.owner_client_generation
+    joined = await browser.join(
+        sid="two", socket_session=_page_session(session_id=page.session_id),
+        data={"room_id": grant.room_id, "member_id": "two", "token": "r" * 32},
+    )
+    assert joined["ok"]
+    assert joined["member_generation"] != old.owner_client_generation
+    await browser._deliver("two", notices[0])
+    assert browser.member("two", grant.room_id).owner_client_generation == joined["member_generation"]
+
+
+@pytest.mark.asyncio
+async def test_owner_browser_capacity_preserves_current_members_and_reclaims_expiry(world):
+    grant, _, _ = await _room_with_independent_browser(world)
+    for index in range(rooms.MAX_OWNER_CLIENTS - 1):
+        await world.registry.add_owner_client(
+            grant=grant, page=PAGE, member_id=f"client-{index}", token=str(index).zfill(32),
+        )
+    before = (await world.registry.read_owner_clients(grant))["members"]
+    assert len(before) == rooms.MAX_OWNER_CLIENTS
+    with pytest.raises(rooms.DataBusRoomError, match="room_client_limit"):
+        await world.registry.add_owner_client(grant=grant, page=PAGE, member_id="new", token="n" * 32)
+    assert (await world.registry.read_owner_clients(grant))["members"] == before
+    await world.registry.update_owner_client(
+        grant, member_id="two", generation=before["two"]["generation"], expires_at=int(time.time()) - 1,
+    )
+    await world.registry.add_owner_client(grant=grant, page=PAGE, member_id="new", token="n" * 32)
+    after = (await world.registry.read_owner_clients(grant))["members"]
+    assert set(after) == (set(before) - {"two"}) | {"new"}

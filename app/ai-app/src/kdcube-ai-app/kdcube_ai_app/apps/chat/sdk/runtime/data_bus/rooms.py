@@ -317,6 +317,8 @@ class DataBusRoomRegistry:
         No socket is chosen here; the Card's join binds one. ``room_card_absent`` when the Card has no live
         registration in this scope.
         """
+        if owner_clients and any("{" in value or "}" in value for value in (tenant, project)):
+            raise DataBusRoomError("room_scope_invalid")
         try:
             routes = await self.live.exact_routes(tenant=tenant, project=project, bundle_id=bundle_id,
                                                   principal=principal)
@@ -521,8 +523,8 @@ class DataBusRoomRegistry:
         return await self.close(tenant=grant.tenant, project=grant.project, room_id=grant.room_id, relay=relay)
 
     async def add_owner_client(self, *, grant: DataBusRoomGrant, page: DataBusRoomPage,
-                               member_id: str, token: str) -> None:
-        """Register a browser authorized by the app. Retry with the same member ID and secret."""
+                               member_id: str, token: str, relay: Any = None) -> dict[str, Any]:
+        """Register or recredential an authorized owner browser; exact retries preserve its generation."""
         if page.user_id != grant.page.user_id:
             raise DataBusRoomError("room_member_mismatch")
         if not _text(member_id, limit=128) or not _text(token, limit=256) or len(token) < 32:
@@ -535,21 +537,28 @@ class DataBusRoomRegistry:
         expires_at = min(int(time.time()) + self.ttl_seconds, expiry or 2**62)
         credential = token_digest(token)
 
-        def add(state: dict[str, Any]) -> None:
+        def add(state: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None]:
             members = state["members"]
             current = members.get(member_id)
+            page_record = asdict(page)
             if current is not None:
-                if current["page"] != asdict(page) or not hmac.compare_digest(current["token_sha256"], credential):
+                if current["page"]["user_id"] != page.user_id:
                     raise DataBusRoomError("room_member_mismatch")
-                return
-            if len(members) >= MAX_OWNER_CLIENTS:
+                if current["page"] == page_record and hmac.compare_digest(current["token_sha256"], credential):
+                    return current, None
+            elif len(members) >= MAX_OWNER_CLIENTS:
                 raise DataBusRoomError("room_client_limit")
             members[member_id] = {
-                "page": asdict(page), "token_sha256": credential, "expires_at": expires_at,
+                "page": page_record, "token_sha256": credential, "expires_at": expires_at,
                 "generation": secrets.token_hex(16), "sid": "", "snapshot": None, "ready": False,
             }
+            return members[member_id], current
 
-        await self._mutate_owner_clients(grant, add)
+        member, displaced = await self._mutate_owner_clients(grant, add)
+        if displaced is not None:
+            await self._notify_owner_client_removed(grant, member_id, displaced, relay)
+        return {"member_id": member_id, "member_generation": member["generation"],
+                "expires_at": member["expires_at"]}
 
     async def bind_owner_client(self, grant: DataBusRoomGrant, *, member_id: str,
                                 token: Any, sid: str, page: DataBusRoomPage,

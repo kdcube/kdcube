@@ -1548,8 +1548,12 @@ identifies the owner. Each independently authenticated browser uses
 joining. The application supplies an opaque browser membership ID and a
 random credential of at least 32 characters through its authorized HTTPS
 path. Retrying an add with the same ID, page and credential is idempotent.
-A different session needs its own membership. Other callers can continue
-to use the original single-page API.
+The result includes the ID, member generation and expiry. The board may
+keep the same member ID and supply fresh credentials when the same
+owner's browser reloads or changes leader. This advances its generation,
+clears the old socket and readiness, and optionally sends a close notice
+through the supplied relay. A distinct browser uses a distinct member ID.
+Other callers can continue to use the original single-page API.
 
 A browser includes `member_id` and `token` in its room join. Its windows
 and tabs share that connection locally. The join returns
@@ -1598,3 +1602,9 @@ the application should call `close`. Remove and reconnect send a best-effort
 `room_member_removed` notice for the prior generation. That notice uses
 the same recipient queue as screen pieces. The authority recheck still
 bounds delivery if the notice is missed or overtaken.
+
+An add beyond the membership cap is refused with `room_client_limit`.
+Expired slots are reclaimable. After four unsuccessful state comparisons,
+a competing membership mutation returns `room_members_changed`. Owner-client
+rooms require tenant and project keys without Redis hash-tag braces so all
+keys in a room mutation share one slot.
