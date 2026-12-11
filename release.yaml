@@ -1,29 +1,15 @@
 platform:
   repo: "kdcube-ai-app"
-  ref: "2026.12.10.2140"
+  ref: "2026.12.11.0344"
   description: |
-    Platform and kdcube-cli 2026.12.10.2140 follow 2026.12.10.1534.
+    Platform and kdcube-cli 2026.12.11.0344 follow 2026.12.10.2140.
 
-    Sign-in for app-hosted screens. GET /api/platform/session/sign-in with
-    Accept: application/json (and not text/html) starts the same attempt as
-    the platform's page, sets the same HttpOnly attempt cookie, and answers
-    the state, next, identity providers and the step routes as JSON, so an
-    app can host its own sign-in screens over the platform's password steps.
-    issuer.sign_in.page_url, a same-origin path, names where the login route
-    sends the browser when the own page is on; without it the platform's page
-    stays. The session status reports it as signInUrl, with signInAttemptUrl
-    for the attempt route. A value that is not a same-origin path is refused
-    when the lane's descriptor is read.
-
-    Sign-in page. The sign-in view no longer shows a lead line that repeated
-    its email and password fields; the other views keep theirs.
-
-    Chat images. The chat and chat-processor images no longer install the
-    project-board package: nothing they serve imports it.
-
-    Requirement floors. The database-deploy and metrics images now require
-    connection-hub from 2026.12.09.0425 like the chat images, so every image
-    that shares the platform configuration has one Connection Hub floor.
+    Data Bus rooms. One socket may be a member of several rooms at once (at
+    most 32; a join beyond that is refused with room_limit). A page with two
+    live terminals, or one Card socket serving several, joins each room on the
+    same connection, and joining, sending to or closing one room never affects
+    another. Before, a second join on the same socket replaced the first room,
+    whose sends were then refused with room_not_joined.
 
     The platform image requirement files consume connection-hub from
     2026.12.09.0425 and app-foundation from the 2026.12.03 family, below
@@ -31,4 +17,4 @@ platform:
     recorded at publication.
 
 config:
-  version: "2026.12.10.2140"
+  version: "2026.12.11.0344"
