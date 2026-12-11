@@ -573,9 +573,11 @@ once and never removed, and it is held only for the check and the change. The
 long-held lock stays the directory, with its token and heartbeat.
 
 - **Where the guard holds.** Record locks exclude other processes on a local
-  disk and on NFSv4 mounts such as EFS, where the NFS server keeps the lock
-  (EFS supports NFSv4.1 byte-range locking). They don't exclude threads of one
-  process, so a per-path thread lock serialises a process's own callers first.
+  disk and on NFSv4 mounts such as EFS, where the NFS server keeps the lock:
+  AWS documents advisory NFSv4 byte-range locking on EFS
+  ([Amazon EFS features](https://docs.aws.amazon.com/efs/latest/ug/features.html)).
+  They don't exclude threads of one process, so a per-path thread lock
+  serialises a process's own callers first.
 - **A mount without NFS locking** (for example NFS mounted with `nolock`) gives
   no cross-host exclusion. KDCube's shared bundle storage must not be mounted
   that way.
@@ -599,6 +601,10 @@ long-held lock stays the directory, with its token and heartbeat.
   - A daemon thread, not the event loop, rewrites `heartbeat` every heartbeat
     interval (the TTL / 3, at most 10 s by default), so a busy loop cannot make
     a live holder look dead.
+  - Each beat is written under the guard, by temp file and rename, and only
+    while the lock carries the holder's token. A former holder's thread
+    therefore never touches a successor's heartbeat: on a token mismatch it
+    stops and records that its holder lost the lock.
   - The holder declares `dead_after_seconds` in `owner.json`: three intervals,
     at least 15 s, which is 30 s for the widget build's defaults.
   - A waiter judges the holder dead when the heartbeat's content has not
@@ -611,12 +617,26 @@ long-held lock stays the directory, with its token and heartbeat.
   never removed by the TTL, however late a beat is.
 
 A waiter breaks a lock under the guard. It checks again that the lock still
-carries the token it judged dead (and, on the TTL path, that the holder is
-still a legacy one past its TTL), then renames the directory to a unique
+carries the token it judged dead and re-judges the holder there:
+
+- **Its heartbeat** must still be the exact beat the waiter saw stand still
+  for the declared dead-after time. Beats take the same guard, so a holder
+  that resumed and beat since is never broken.
+- **A same-machine process check** must still find the process gone.
+- **On the TTL path,** the holder must still be a legacy one past its TTL.
+
+Only then does it rename the directory to a unique
 `<operation>.lock.broken.*` tombstone and removes the tombstone after leaving
 the guard. A lock carrying any other token is a newer owner's and is never
 moved or removed. So of several waiters that judge the same holder dead, one
 breaks the lock, and the action still runs once.
+
+**A holder that lost its lock publishes nothing.** The success signature is
+written under the guard, and only while the lock still carries the holder's
+token. A holder whose lock was broken and taken while its action ran writes
+no signature. It logs the loss at `ERROR` and returns status `lost_lock`
+(`lost_lock=True`, `ran=True`), so the caller can tell that the output it
+produced was not declared current.
 
 `bundle_once.py` is the higher-level UI helper because UI builds need more than
 a raw critical section: they need an operation-specific lock, source signature,

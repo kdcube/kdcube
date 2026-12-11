@@ -28,6 +28,7 @@ OnceStatus = Literal[
     "became_current",
     "lock_existing",
     "lock_timeout_existing",
+    "lost_lock",
 ]
 
 
@@ -39,6 +40,9 @@ class SharedStorageOnceResult:
     lock_path: pathlib.Path
     signature_path: pathlib.Path
     ran: bool = False
+    # True when the action ran but the lock was taken from this holder before
+    # it finished (status "lost_lock"): no signature was written.
+    lost_lock: bool = False
 
 
 class SharedStorageOnceTimeout(TimeoutError):
@@ -111,6 +115,19 @@ async def _signature_current(
         return current.strip() == signature and await _run_ready(ready)
     except Exception:
         return False
+
+
+def _publish_signature_if_owner(
+    lock_path: pathlib.Path, token: str, signature_path: pathlib.Path, signature: str
+) -> bool:
+    """Write the success signature only while the lock is still this holder's."""
+
+    with _ownership_guard(lock_path):
+        _transition("publish:guarded", lock_path)
+        if not _still_owner(lock_path, token):
+            return False
+        _write_signature(signature_path, signature)
+        return True
 
 
 def _write_signature(signature_path: pathlib.Path, signature: str) -> None:
@@ -216,18 +233,24 @@ def _try_acquire_lock(lock_path: pathlib.Path, owner: dict[str, Any]) -> bool:
         return True
 
 
+_UNSET: Any = object()
+
+
 def _break_lock(
     lock_path: pathlib.Path,
     *,
     expected_token: Optional[str],
+    expected_beat: Any = _UNSET,
     still_breakable: Optional[Callable[[], bool]] = None,
 ) -> bool:
     """Take a dead holder's lock away; True when no lock is left at the path.
 
     Under the guard, the lock is moved aside only while its token is still
-    ``expected_token`` (None meaning "no token": a holder that wrote none) and
-    ``still_breakable`` still holds. A lock with another token is a newer
-    owner's and is left untouched.
+    ``expected_token`` (None meaning "no token": a holder that wrote none),
+    its heartbeat is still ``expected_beat`` (the beat the waiter saw stand
+    still; heartbeat writes take the same guard), and ``still_breakable`` still
+    holds. A lock with another token, or a holder that beat since, is left
+    untouched.
     """
 
     tombstone: Optional[pathlib.Path] = None
@@ -236,6 +259,8 @@ def _break_lock(
         if not lock_path.exists():
             return True
         if _read_lock_owner(lock_path).get("token") != expected_token:
+            return False
+        if expected_beat is not _UNSET and _read_heartbeat(lock_path) != expected_beat:
             return False
         if still_breakable is not None and not still_breakable():
             return False
@@ -378,6 +403,31 @@ class _HolderWatch:
             return f"heartbeat still for {now - self.changed_at:.1f}s", token
         return None, token
 
+    def still_dead(self, lock_path: pathlib.Path) -> bool:
+        """Re-judge the holder at break time; called under the ownership guard.
+
+        Heartbeat writes take the same guard, so no beat lands between this
+        check and the break. True only while the token is the one observed,
+        and the holder's process is still gone on this machine, or its
+        heartbeat is still the exact beat the waiter saw stand still for the
+        declared dead-after time. A holder that beat since, or a new holder,
+        is never broken.
+        """
+
+        owner = _read_lock_owner(lock_path)
+        token = owner.get("token")
+        if not token or token != self.token:
+            return False
+        if _holder_process_gone(owner):
+            return True
+        if _read_heartbeat(lock_path) != self.beat:
+            return False
+        try:
+            dead_after = float(owner.get("dead_after_seconds"))
+        except (TypeError, ValueError):
+            return False
+        return dead_after > 0 and (time.monotonic() - self.changed_at) >= dead_after
+
 
 def _lock_age_seconds(lock_path: pathlib.Path) -> Optional[float]:
     try:
@@ -387,22 +437,48 @@ def _lock_age_seconds(lock_path: pathlib.Path) -> Optional[float]:
 
 
 def _touch_lock_heartbeat(lock_path: pathlib.Path, beat: int = 0) -> None:
+    """Write a beat by temp file and rename, so a reader never sees half a beat."""
+
     heartbeat_path = lock_path / _LOCK_HEARTBEAT_FILE
-    heartbeat_path.write_text(f"{time.time()} {beat}\n", encoding="utf-8")
+    tmp_path = lock_path / f".{_LOCK_HEARTBEAT_FILE}.tmp.{os.getpid()}.{threading.get_ident()}"
+    tmp_path.write_text(f"{time.time()} {beat}\n", encoding="utf-8")
+    os.replace(tmp_path, heartbeat_path)
+
+
+def _still_owner(lock_path: pathlib.Path, token: str) -> bool:
+    """Whether the lock at its path is still this holder's. Call under the guard."""
+
+    return lock_path.is_dir() and _read_lock_owner(lock_path).get("token") == token
+
+
+def _beat_if_owner(lock_path: pathlib.Path, token: str, beat: int) -> bool:
+    """One heartbeat, written only while the lock is still this holder's."""
+
+    with _ownership_guard(lock_path):
+        _transition("heartbeat:guarded", lock_path)
+        if not _still_owner(lock_path, token):
+            return False
+        _touch_lock_heartbeat(lock_path, beat)
+        return True
 
 
 class _HeartbeatThread:
     """Rewrites the lock's heartbeat every interval until stopped.
 
     A daemon thread, so it beats while the event loop is busy and stops only
-    when it is stopped or the process ends: a stopped beat means a released
-    lock or a dead holder.
+    when it is stopped, the process ends, or the lock is no longer its
+    holder's. Each beat is written under the ownership guard and only while
+    the lock carries the holder's token, so a former holder's thread never
+    touches a successor's heartbeat; on a token mismatch it stops and records
+    that the holder lost the lock.
     """
 
-    def __init__(self, lock_path: pathlib.Path, *, interval_seconds: float, name: str) -> None:
+    def __init__(self, lock_path: pathlib.Path, *, token: str, interval_seconds: float, name: str) -> None:
         self._lock_path = lock_path
+        self._token = token
         self._interval = max(0.01, float(interval_seconds))
         self._stop = threading.Event()
+        self.lost = threading.Event()
         self._thread = threading.Thread(target=self._run, name=name, daemon=True)
 
     def start(self) -> None:
@@ -413,7 +489,9 @@ class _HeartbeatThread:
         while not self._stop.wait(self._interval):
             beat += 1
             try:
-                _touch_lock_heartbeat(self._lock_path, beat)
+                if not _beat_if_owner(self._lock_path, self._token, beat):
+                    self.lost.set()
+                    return
             except Exception:
                 pass
 
@@ -577,7 +655,13 @@ async def run_once_for_shared_bundle_storage(
         owner_summary = await asyncio.to_thread(_lock_owner_summary, lock_path)
         dead_reason, dead_token = await asyncio.to_thread(holder_watch.dead_reason, lock_path)
         if dead_reason is not None:
-            broken = await asyncio.to_thread(_break_lock, lock_path, expected_token=dead_token)
+            broken = await asyncio.to_thread(
+                _break_lock,
+                lock_path,
+                expected_token=dead_token,
+                expected_beat=holder_watch.beat,
+                still_breakable=lambda: holder_watch.still_dead(lock_path),
+            )
             if broken:
                 _logger_log(
                     logger,
@@ -638,7 +722,10 @@ async def run_once_for_shared_bundle_storage(
             return SharedStorageOnceResult("became_current", root, op, lock_path, sig_path, ran=False)
 
         heartbeat = _HeartbeatThread(
-            lock_path, interval_seconds=heartbeat_interval, name=f"bundle-once-heartbeat:{op}"
+            lock_path,
+            token=owner_token,
+            interval_seconds=heartbeat_interval,
+            name=f"bundle-once-heartbeat:{op}",
         )
         heartbeat.start()
         await _run_action(action)
@@ -649,7 +736,20 @@ async def run_once_for_shared_bundle_storage(
         )
         if not isinstance(committed_signature, str):
             raise TypeError("signature_after_action must return a string")
-        await asyncio.to_thread(_write_signature, sig_path, committed_signature)
+        published = await asyncio.to_thread(
+            _publish_signature_if_owner, lock_path, owner_token, sig_path, committed_signature
+        )
+        if not published:
+            # Waiters judged this holder dead and took the lock; the output it
+            # produced is not declared current, and the caller is told so.
+            _logger_log(
+                logger,
+                f"{log_prefix} lost the lock before finishing; signature not written op={op} storage={root}",
+                "ERROR",
+            )
+            return SharedStorageOnceResult(
+                "lost_lock", root, op, lock_path, sig_path, ran=True, lost_lock=True
+            )
         _logger_log(logger, f"{log_prefix} done: op={op} storage={root}", "INFO")
         return SharedStorageOnceResult("ran", root, op, lock_path, sig_path, ran=True)
     finally:

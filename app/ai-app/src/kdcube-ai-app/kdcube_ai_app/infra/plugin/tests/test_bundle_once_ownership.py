@@ -260,3 +260,147 @@ def test_the_guard_excludes_another_process(tmp_path):
         if not release.exists():
             release.write_text("go", encoding="utf-8")
         proc.wait(timeout=10)
+
+
+def test_a_holder_that_beats_after_the_waiter_saw_it_stand_still_is_not_broken(tmp_path, monkeypatch):
+    storage_root, lock_path, signature_path, output_path = _paths(tmp_path)
+    # A holder on another task, judged dead once its beat stood still 0.05 s.
+    _write_owner(lock_path, dead_after_seconds=0.05, heartbeat_interval_seconds=0.02)
+    stop = threading.Event()
+    beater = {"thread": None}
+
+    def holder_resumes():
+        # From here the holder beats again, as a paused process does when it
+        # resumes; its first beat lands after the waiter's observation and
+        # before the waiter's break.
+        def beat():
+            n = 0
+            while True:
+                n += 1
+                (lock_path / "heartbeat").write_text(f"resumed {n}\n", encoding="utf-8")
+                if stop.wait(0.01):
+                    return
+
+        (lock_path / "heartbeat").write_text("resumed 0\n", encoding="utf-8")
+        beater["thread"] = threading.Thread(target=beat, daemon=True)
+        beater["thread"].start()
+
+    fired = {"n": 0}
+
+    def hook(step, path):
+        if step == "break:guarded" and fired["n"] == 0:
+            fired["n"] += 1
+            holder_resumes()
+
+    monkeypatch.setattr(bundle_once, "_TRANSITION_HOOK", hook, raising=False)
+    calls = []
+
+    async def action():
+        calls.append("run")
+
+    try:
+        with pytest.raises(SharedStorageOnceTimeout):
+            asyncio.run(
+                run_once_for_shared_bundle_storage(
+                    storage_root=storage_root,
+                    operation="demo",
+                    signature_path=signature_path,
+                    signature="sig-1",
+                    ready=output_path.exists,
+                    action=action,
+                    lock_wait_seconds=0.6,
+                    lock_ttl_seconds=TTL,
+                    poll_interval_seconds=0.01,
+                    allow_existing_on_timeout=False,
+                )
+            )
+    finally:
+        stop.set()
+        if beater["thread"] is not None:
+            beater["thread"].join()
+    assert fired["n"] == 1, "the waiter never tried to break the stalled holder"
+    assert calls == []
+    assert _token(lock_path) == "A"
+
+
+class _HolderThatLosesTheLock:
+    """A real holder whose lock a successor takes while its action runs."""
+
+    def __init__(self, storage_root, signature_path, output_path, lock_path):
+        self.started = threading.Event()
+        self.finish = threading.Event()
+        self.result = None
+        self.error = None
+        self.lock_path = lock_path
+
+        async def action():
+            self.started.set()
+            await asyncio.to_thread(self.finish.wait, 30)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_text("ok", encoding="utf-8")
+
+        def run():
+            try:
+                self.result = asyncio.run(
+                    run_once_for_shared_bundle_storage(
+                        storage_root=storage_root,
+                        operation="demo",
+                        signature_path=signature_path,
+                        signature="sig-1",
+                        ready=output_path.exists,
+                        action=action,
+                        lock_ttl_seconds=TTL,
+                        lock_heartbeat_interval_seconds=0.02,
+                    )
+                )
+            except BaseException as exc:
+                self.error = exc
+
+        self.thread = threading.Thread(target=run, name="former-holder", daemon=True)
+
+    def take_over(self):
+        """Waiters broke the lock and a successor took it, through the guard."""
+        with bundle_once._ownership_guard(self.lock_path):
+            self.lock_path.rename(self.lock_path.with_name("demo.lock.broken.test"))
+            self.lock_path.mkdir()
+            (self.lock_path / "owner.json").write_text(json.dumps({"token": "successor"}), encoding="utf-8")
+            (self.lock_path / "heartbeat").write_text("successor 0\n", encoding="utf-8")
+
+
+def _heartbeat_threads():
+    return [t for t in threading.enumerate() if t.name == "bundle-once-heartbeat:demo" and t.is_alive()]
+
+
+def test_a_former_holders_heartbeat_thread_never_touches_the_successors_heartbeat(tmp_path):
+    storage_root, lock_path, signature_path, output_path = _paths(tmp_path)
+    holder = _HolderThatLosesTheLock(storage_root, signature_path, output_path, lock_path)
+    holder.thread.start()
+    try:
+        assert holder.started.wait(10)
+        holder.take_over()
+        # The former holder's thread stops by itself once it sees the token;
+        # without that it keeps beating for as long as the action runs.
+        deadline = time.monotonic() + 3.0
+        while _heartbeat_threads() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not _heartbeat_threads(), "the former holder's heartbeat thread is still running"
+        assert (lock_path / "heartbeat").read_text(encoding="utf-8") == "successor 0\n"
+        assert _token(lock_path) == "successor"
+    finally:
+        holder.finish.set()
+        holder.thread.join(timeout=30)
+
+
+def test_a_former_holder_finishing_after_losing_the_lock_publishes_no_signature(tmp_path):
+    storage_root, lock_path, signature_path, output_path = _paths(tmp_path)
+    holder = _HolderThatLosesTheLock(storage_root, signature_path, output_path, lock_path)
+    holder.thread.start()
+    assert holder.started.wait(10)
+    holder.take_over()
+    holder.finish.set()
+    holder.thread.join(timeout=30)
+    assert holder.error is None
+    assert not signature_path.exists(), "the former holder published a success signature"
+    assert holder.result.status == "lost_lock"
+    assert holder.result.lost_lock is True
+    assert _token(lock_path) == "successor"  # and it did not release the successor's lock
