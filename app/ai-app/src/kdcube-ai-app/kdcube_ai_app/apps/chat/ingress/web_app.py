@@ -53,9 +53,8 @@ os.environ.setdefault("INSTANCE_ID", f"ingress-{uuid.uuid4().hex[:8]}")
 
 import kdcube_ai_app.apps.utils.logging_config as logging_config
 logging_config.configure_logging()
-from kdcube_ai_app.apps.chat.sdk.config import get_settings, log_secret_statuses
+from kdcube_ai_app.apps.chat.sdk.config import get_settings, log_secret_statuses_async
 get_settings.cache_clear()
-log_secret_statuses(force=True)
 try:
     # Ensure faulthandler is enabled in all processes (including Uvicorn workers).
     faulthandler.enable()
@@ -196,6 +195,9 @@ async def lifespan(app: FastAPI):
     # mark not shutting down yet
     app.state.shutting_down = False
     app.state.draining = False
+
+    # Platform key presence, read through the selected secrets provider (never a value).
+    await log_secret_statuses_async(force=True)
 
     try:
         # Initialize gateway adapter and store in app state

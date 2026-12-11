@@ -141,6 +141,13 @@ The supported guardrails are:
   package already present in `sys.modules`
 - shared bundle-suite import lint rejects top-level imports whose root is a
   Python module or package owned by the bundle directory
+- evicting an app never removes a module of the platform package
+  (`kdcube_ai_app`) from `sys.modules`, even when the app's root is a folder of
+  that package, as the built-in admin app's is (`kdcube_ai_app/infra/plugin`).
+  Removing one would make the next import build a second copy with empty module
+  state, such as an empty app registry, while code that imported it earlier keeps
+  the first. The app's own code is still evicted through its virtual package.
+  A loader test evicts the admin app and checks every platform module is kept.
 
 These guardrails keep the current in-process scaling model while making import
 collisions deterministic authoring errors.

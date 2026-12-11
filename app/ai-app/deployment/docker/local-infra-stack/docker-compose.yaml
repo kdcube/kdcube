@@ -43,8 +43,12 @@ services:
       - postgres
       - -c
       - max_connections=${POSTGRES_MAX_CONNECTIONS:-200}
+      - -c
+      - shared_preload_libraries=${POSTGRES_SHARED_PRELOAD_LIBRARIES-pg_stat_statements}
+      - -c
+      - pg_stat_statements.track=${POSTGRES_STAT_STATEMENTS_TRACK:-top}
     ports:
-      - "5432:5432"
+      - "${POSTGRES_HOST_PORT:-5432}:5432"
     volumes:
       - ./data/postgres:/var/lib/postgresql/data
     healthcheck:

@@ -25,6 +25,17 @@ from kdcube_ai_app.infra.redis.pubsub import close_pubsub
 # Logging
 logger = logging.getLogger("ServiceCommunicator")
 
+
+def _receiver_count(value) -> int:
+    """PUBLISH's reply as an int (clients and doubles may return other int-like values)."""
+    if isinstance(value, bool) or value is None:
+        return int(bool(value))
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
 # Queue prefix to match web server expectations
 KDCUBE_ORCHESTRATOR_QUEUES_PREFIX = "kdcube_orch_"
 
@@ -135,7 +146,13 @@ class ServiceCommunicator:
             channel: str = "kb.process_resource_out",
             session_id: str | None = None,
             delivery_binding: dict | None = None,
-    ):
+    ) -> int:
+        """Publish one event; return how many subscribers Redis delivered it to.
+
+        0 means nobody is subscribed to the channel (or, without an exact
+        delivery binding, that the publish failed and was logged). With a
+        binding, a failure or zero receivers raises instead.
+        """
         message = {
             "target_sid": target_sid,
             "session_id": session_id,
@@ -173,9 +190,22 @@ class ServiceCommunicator:
                 full_channel,
                 e,
             )
-            return
+            return 0
         if delivery_binding is not None and not receivers:
             raise NoExactDeliverySubscribers()
+        return _receiver_count(receivers)
+
+    async def publish_guarded(self, logical_channel: str, message: dict) -> int:
+        """Publish one guarded envelope (exact delivery or a room) and return the receiver count.
+
+        The payload is never logged; a transport error is a fixed code.
+        """
+        await self._ensure_async()
+        payload = json.dumps(message, ensure_ascii=True, separators=(",", ":"))
+        try:
+            return int(await self._aioredis.publish(self._fmt_channel(logical_channel), payload) or 0)
+        except Exception:
+            raise RuntimeError("guarded_delivery_transport_unavailable") from None
 
     async def pub(
             self,
@@ -185,9 +215,10 @@ class ServiceCommunicator:
             channel: str = "kb.process_resource_out",
             session_id: str | None = None,
             delivery_binding: dict | None = None,
-    ):
+    ) -> int:
+        """Publish one event; return Redis PUBLISH's receiver count (see ``_pub_async``)."""
         options = {"delivery_binding": delivery_binding} if delivery_binding is not None else {}
-        await self._pub_async(event, target_sid, data, channel=channel, session_id=session_id, **options)
+        return await self._pub_async(event, target_sid, data, channel=channel, session_id=session_id, **options)
 
     # ---------- subscriber API (async) ----------
 

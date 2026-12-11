@@ -1,3 +1,4 @@
+import logging
 import os
 import time
 from datetime import datetime
@@ -9,7 +10,9 @@ from urllib.parse import unquote, urlparse
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_settings import BaseSettings
+from kdcube_ai_app.infra.secrets import records
 from kdcube_ai_app.infra.redis.policy import DEFAULT_REDIS_MONITOR_PROBE_TIMEOUT_SEC
+from kdcube_ai_app.apps.chat.sdk.data_bus_transient_config import DataBusTransientConfig  # noqa: F401
 
 def _descriptors_dir() -> Path | None:
     raw = str(os.getenv("PLATFORM_DESCRIPTORS_DIR") or "").strip()
@@ -64,13 +67,19 @@ def _load_plain_yaml_cached(path_str: str, _mtime_ns: int, _size: int) -> Any:
         return None
 
 
-def _resolve_dotted_value(data: Any, dotted_path: str) -> Any:
+def _resolve_dotted_value(data: Any, dotted_path: str, *, secret_records: bool = False) -> Any:
+    """The value at ``dotted_path`` (dotted keys and list ``id``s may contain dots).
+
+    With ``secret_records``, a secret record (``_secret: v1``) is one leaf: the path ends at it with its
+    value, and nothing lies beneath it."""
     if not dotted_path:
-        return data
+        return _secret_leaf(data) if secret_records else data
     cur: Any = data
     segments = [part for part in dotted_path.split(".") if part]
     idx = 0
     while idx < len(segments):
+        if secret_records and records.is_record(cur):
+            return None
         segment = segments[idx]
         if isinstance(cur, dict):
             if segment in cur:
@@ -116,7 +125,16 @@ def _resolve_dotted_value(data: Any, dotted_path: str) -> Any:
             idx = next_idx
             continue
         return None
-    return cur
+    return _secret_leaf(cur) if secret_records else cur
+
+
+def _secret_leaf(node: Any) -> Any:
+    """A secret record's value; a malformed record reads as absent (never as its mapping), and is logged."""
+    try:
+        return records.leaf_value(node)
+    except records.SecretRecordError:
+        logging.getLogger(__name__).warning("code=secret_record_invalid step=global_secrets_descriptor")
+        return None
 
 
 def _load_assembly_plain(dotted_path: str) -> Any:
@@ -209,7 +227,7 @@ def _load_global_secret_plain(dotted_path: str) -> Any:
     )
     if isinstance(data, dict) and isinstance(data.get("secrets"), dict):
         data = data.get("secrets")
-    return _resolve_dotted_value(data, dotted_path)
+    return _resolve_dotted_value(data, dotted_path, secret_records=True)
 
 
 def _parse_plain_key(key: str) -> tuple[Path, str]:
@@ -403,9 +421,51 @@ class DataBusTimingConfig(BaseModel):
         return self
 
 
+class DataBusPresenceConfig(BaseModel):
+    """Data Bus presence knobs of the ingress service (``...service.data_bus_presence``).
+
+    ``seen_ttl_seconds`` is how long a principal's "last seen" key lives after
+    its latest registration or renewal; ``heard_seconds`` is the period of the
+    ``data_bus.presence.heard`` batches each ingress replica publishes.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    seen_ttl_seconds: int = Field(default=3600, gt=0, strict=True)
+    heard_seconds: int = Field(default=5, gt=0, strict=True)
+
+    @classmethod
+    def from_descriptor(cls, path: str):
+        value = _load_assembly_plain(path)
+        return cls.model_validate({} if value is None else value)
+
+
+class SocketIOConfig(BaseModel):
+    """Engine.IO heartbeat of the ingress Socket.IO server (``...service.socketio``).
+
+    The defaults are Engine.IO's own (25 s and 20 s), so a deployment changes
+    nothing until its descriptor sets them.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    ping_interval_seconds: int = Field(default=25, gt=0, strict=True)
+    ping_timeout_seconds: int = Field(default=20, gt=0, strict=True)
+
+    @classmethod
+    def from_descriptor(cls, path: str):
+        value = _load_assembly_plain(path)
+        return cls.model_validate({} if value is None else value)
+
+
 class ServiceConfig(BaseModel):
     DATA_BUS_TIMING: DataBusTimingConfig = Field(default_factory=DataBusTimingConfig)
+    DATA_BUS_TRANSIENT: DataBusTransientConfig = Field(default_factory=DataBusTransientConfig)
+    DATA_BUS_PRESENCE: DataBusPresenceConfig = Field(default_factory=DataBusPresenceConfig)
+    SOCKETIO: SocketIOConfig = Field(default_factory=SocketIOConfig)
     DATA_BUS_EXACT_DELIVERY_ENABLED: bool = False
+    # Data Bus rooms: descriptor-only (no environment fallback), off by default.
+    DATA_BUS_ROOMS_ENABLED: bool = False
+    # Origins whose page sockets may join a room: exact values, never "*"; empty refuses every page member.
+    DATA_BUS_ROOM_ALLOWED_ORIGINS: tuple[str, ...] = ()
     REDIS_POOL_WAIT_TIMEOUT_SEC: float = Field(default=5.0, gt=0, allow_inf_nan=False, strict=True)
     REDIS_HEALTH_POOL_WAIT_TIMEOUT_SEC: float = Field(
         default=0.25, gt=0, lt=DEFAULT_REDIS_MONITOR_PROBE_TIMEOUT_SEC, allow_inf_nan=False, strict=True,

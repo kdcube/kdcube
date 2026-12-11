@@ -171,6 +171,12 @@ code receives the narrow executor environment and calls trusted tools through
 the supervisor socket. Provider-account credentials and user secrets resolve
 through those trusted supervisor-side implementations.
 
+Under the `secrets-file` provider, the folder-stored secret records a Docker or
+Fargate supervisor receives belong to the run's own user only, taken from the
+execution context's `user_id`, plus the app records the payload scope allows.
+Another user's records never reach a run, and a run with no known user receives
+no user record at all.
+
 ## ReAct Agent Identity
 
 `agent_id` is part of the ReAct runtime context and the accounting context. The

@@ -569,6 +569,22 @@ Examples:
 
 These are used as shared service-wide defaults.
 
+**The startup status.** At startup each chat-ingress and chat-proc worker logs
+whether these platform keys are present (`log_secret_statuses_async` in
+`sdk/config.py`). It reads presence only, never a value, from the environment,
+then settings, then the selected provider:
+
+| Line | Meaning |
+| --- | --- |
+| `Secret <key> loaded (provider)` | The selected provider holds the key. This is the usual case: KDCube has no environment configuration. |
+| `Secret <key> loaded (env)` or `(settings)` | An environment variable or a settings value supplies it. |
+| `Secret <key> not set` | No source holds it. |
+| `Secret <key> could not be read from the secrets provider (<error>)` | The provider failed or didn't answer in time. The reads share one 5-second deadline, so a hung provider delays startup by 5 seconds at most. This is not a missing key: check the provider. |
+
+Building `Settings` logs no secret status, since it sees only the environment and
+plain configuration. Before this, both `Settings` and the status read only those,
+so every worker reported "not set" for keys the provider held.
+
 ### Bundle-shared secrets
 
 Examples:

@@ -21,6 +21,7 @@ from kdcube_ai_app.apps.chat.ids import new_exec_id
 from kdcube_ai_app.apps.chat.sdk.runtime.external.detect_aws_env import check_and_apply_cloud_environment
 from kdcube_ai_app.apps.chat.sdk.runtime.external.base import (
     active_bundle_id_from_runtime_globals,
+    active_user_id_from_runtime_globals,
     build_external_exec_env,
     descriptor_payload_scope_from_runtime_config,
 )
@@ -1203,6 +1204,7 @@ async def run_py_in_docker(
         descriptor_payload_scope=descriptor_payload_scope_from_runtime_config(
             exec_runtime_cfg if isinstance(exec_runtime_cfg, dict) else {}
         ),
+        user_id=active_user_id_from_runtime_globals(runtime_globals),
     )
     # Add any extra_env passed in
     if extra_env:

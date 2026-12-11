@@ -43,6 +43,8 @@ LIVE_SESSION_INDEX_TTL_SECONDS = 3600
 # principals or socket records per Redis pipeline.
 LIVE_SESSION_BATCH_CONCURRENCY = 16
 LIVE_SESSION_BATCH_CHUNK = 64
+# Principals per MGET when reading "last seen" keys.
+LAST_SEEN_BATCH_CHUNK = 64
 
 
 def _principal_digest(principal: str) -> str:
@@ -51,6 +53,31 @@ def _principal_digest(principal: str) -> str:
 
 def _scope_prefix(*, tenant: str, project: str, bundle_id: str) -> str:
     return f"kdcube:data-bus-live:{tenant}:{project}:{bundle_id}"
+
+
+def seen_key(*, tenant: str, project: str, bundle_id: str, principal: str) -> str:
+    """The principal's "last seen" key: unix seconds of its latest registration or renewal."""
+    return (
+        f"{_scope_prefix(tenant=tenant, project=project, bundle_id=bundle_id)}:"
+        f"seen:{_principal_digest(principal)}"
+    )
+
+
+def _seen_seconds(raw: Any) -> int | None:
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", "replace")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        return int(str(raw).strip())
+    except ValueError:
+        return None
+
+
+def _configured_seen_ttl() -> int:
+    from kdcube_ai_app.apps.chat.sdk.config import get_settings
+
+    return get_settings().PLATFORM.SERVICE.DATA_BUS_PRESENCE.seen_ttl_seconds
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,13 +92,26 @@ class DataBusLiveSession:
 class DataBusLiveSessionRegistry:
     """Redis-backed routing index for currently connected federated sockets."""
 
-    def __init__(self, redis: Any, *, lease_seconds: int = DEFAULT_TRANSPORT_LEASE_SECONDS) -> None:
+    def __init__(
+        self, redis: Any, *, lease_seconds: int = DEFAULT_TRANSPORT_LEASE_SECONDS,
+        seen_ttl_seconds: int | None = None,
+    ) -> None:
         if redis is None:
             raise ValueError("A Redis client is required for live Data Bus sessions.")
         self.redis = redis
         if lease_seconds <= 0:
             raise ValueError("A live transport lease must have a positive duration.")
         self.lease_seconds = int(lease_seconds)
+        if seen_ttl_seconds is not None and (type(seen_ttl_seconds) is not int or seen_ttl_seconds <= 0):
+            raise ValueError("A last-seen TTL must be a positive integer.")
+        # None: read the descriptor (data_bus_presence.seen_ttl_seconds) at each write.
+        self._seen_ttl_seconds = seen_ttl_seconds
+
+    @property
+    def seen_ttl_seconds(self) -> int:
+        if self._seen_ttl_seconds is not None:
+            return self._seen_ttl_seconds
+        return _configured_seen_ttl()
 
     @staticmethod
     def _index_key(*, tenant: str, project: str, bundle_id: str, principal: str) -> str:
@@ -135,6 +175,8 @@ class DataBusLiveSessionRegistry:
             self.redis, socket_key=self._socket_key(socket_id), index_key=index_key,
             member=member, record=record, now=now, lease_seconds=self.lease_seconds,
             index_ttl=LIVE_SESSION_INDEX_TTL_SECONDS,
+            seen_key=seen_key(tenant=tenant, project=project, bundle_id=bundle_id, principal=principal),
+            seen_ttl=self.seen_ttl_seconds,
         )
         return DataBusLiveSession(
             principal=str(principal),
@@ -154,6 +196,9 @@ class DataBusLiveSessionRegistry:
             member=routing_member(session_id=session.session_id, socket_id=session.socket_id),
             registration_id=session.registration_id, now=int(time.time()),
             lease_seconds=self.lease_seconds, index_ttl=LIVE_SESSION_INDEX_TTL_SECONDS,
+            seen_key=seen_key(tenant=tenant, project=project, bundle_id=bundle_id,
+                              principal=session.principal),
+            seen_ttl=self.seen_ttl_seconds,
         )
 
     async def unregister(self, *, socket_id: str, registration_id: str | None = None) -> None:
@@ -459,6 +504,15 @@ class DataBusLiveSessionRegistry:
             return False
         tenant = str(record.get("tenant") or "")
         project = str(record.get("project") or "")
+        return await self._card_authority(
+            tenant=tenant, project=project, access_id=access_id, resource=resource,
+            client_id=str(authorization.get("client_id") or "").strip(),
+            grantor=str(authorization.get("grantor_user_id") or "").strip(),
+            delegate=str(authorization.get("delegate_identity") or "").strip(),
+        )
+
+    async def _card_authority(self, *, tenant: str, project: str, access_id: str, resource: str,
+                              client_id: str, grantor: str, delegate: str) -> bool | None:
         try:
             # A record written before the grantor was kept resolves without
             # the store; a missing projection then reads as unknown, not
@@ -468,15 +522,9 @@ class DataBusLiveSessionRegistry:
                 tenant=tenant,
                 project=project,
                 access_id=access_id,
-                expected_client_id=str(
-                    authorization.get("client_id") or ""
-                ).strip(),
-                expected_grantor_subject=str(
-                    authorization.get("grantor_user_id") or ""
-                ).strip(),
-                expected_delegate_subject=str(
-                    authorization.get("delegate_identity") or ""
-                ).strip(),
+                expected_client_id=client_id,
+                expected_grantor_subject=grantor,
+                expected_delegate_subject=delegate,
                 card_store=delegated_card_store(tenant=tenant, project=project),
             )
         except LiveGrantCardError:
@@ -486,6 +534,19 @@ class DataBusLiveSessionRegistry:
         if card is None:
             return False
         return live_grants_for_resource(card, resource) is not None
+
+    async def validate_room_card_authority(self, route: DataBusExactRoute) -> None:
+        """Check the grant's recorded Card without requiring a current transport socket."""
+        if route.expires_at <= int(time.time()):
+            raise DataBusExactRouteError("exact_credential_session_expired")
+        live = await self._card_authority(
+            tenant=route.tenant, project=route.project, access_id=route.access_id, resource=route.resource,
+            client_id=route.client_id, grantor=route.grantor_user_id, delegate=route.delegate_identity,
+        )
+        if live is not True:
+            raise DataBusExactRouteError("exact_card_authority_unavailable" if live is None
+                                         else "exact_card_authority_refused")
+        await require_current_credential_session(route)
 
     async def connected(self, **scope: Any) -> bool:
         return bool(await self.sessions(**scope))
@@ -548,8 +609,10 @@ class DataBusLiveSessionRegistry:
                 raise DataBusExactRouteError("exact_credential_binding_missing")
             route = DataBusExactRoute(
                 **expected,
+                # Absent when the Card was issued without a credential session.
+                credential_session_id=auth.get("credential_session_id", ""),
                 **{name: auth.get(name) for name in (
-                    "credential_session_id", "access_id", "client_id", "resource",
+                    "access_id", "client_id", "resource",
                     "grantor_user_id", "delegate_identity")},
                 expires_at=record.get("expires_at"),
                 lease_expires_at=record.get("lease_expires_at"),
@@ -566,6 +629,76 @@ class DataBusLiveSessionRegistry:
             raise DataBusExactRouteError("exact_route_invalid") from None
         except Exception:
             raise DataBusExactRouteError("exact_route_store_unavailable") from None
+
+    async def exact_routes(
+        self, *, tenant: str, project: str, bundle_id: str, principal: str,
+    ) -> tuple[DataBusExactRoute, ...]:
+        """The principal's live exact routes in this scope, newest lease first.
+
+        For an application that must address a Card's own socket before that
+        Card has sent anything (a room it opens for a person's request). Safe
+        for the same reason as ``exact_route``: every coordinate comes from the
+        records ingress wrote at registration, read through the principal's own
+        lease index, never from caller JSON. A registration that fails its
+        binding (replaced, lease ended, malformed, not a delegated Card) is
+        skipped; a store failure raises ``exact_route_store_unavailable`` and is
+        never an empty answer. Nothing is written. The Card's current authority
+        is not checked here: ``validate_exact`` (which ``exact_route`` and the
+        room's ``open`` run) does that on the route the caller picks.
+        """
+        now = int(time.time())
+        index_key = self._index_key(tenant=tenant, project=project, bundle_id=bundle_id, principal=principal)
+        try:
+            raw_members = await self.redis.zrangebyscore(index_key, now, "+inf")
+        except Exception:
+            raise DataBusExactRouteError("exact_route_store_unavailable") from None
+        routes: list[DataBusExactRoute] = []
+        for raw in raw_members or ():
+            try:
+                member = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw))
+            except (TypeError, ValueError, UnicodeError):
+                continue
+            if not isinstance(member, Mapping):
+                continue
+            session_id, socket_id = member.get("session_id"), member.get("socket_id")
+            if type(session_id) is not str or type(socket_id) is not str or not session_id or not socket_id:
+                continue
+            try:
+                raw_record = await self.redis.get(self._socket_key(socket_id))
+            except Exception:
+                raise DataBusExactRouteError("exact_route_store_unavailable") from None
+            try:
+                record = json.loads(raw_record) if raw_record else None
+            except (TypeError, ValueError, UnicodeError):
+                record = None
+            registration_id = record.get("registration_id") if isinstance(record, Mapping) else None
+            if type(registration_id) is not str or not registration_id:
+                continue
+            try:
+                routes.append(await self._exact_record(
+                    tenant=tenant, project=project, bundle_id=bundle_id, principal=principal,
+                    session_id=session_id, socket_id=socket_id, registration_id=registration_id))
+            except DataBusExactRouteError as exc:
+                if exc.code == "exact_route_store_unavailable":
+                    raise
+        return tuple(sorted(routes, key=lambda route: route.lease_expires_at, reverse=True))
+
+    async def exact_registered(self, route: DataBusExactRoute) -> bool:
+        """Whether the registration a route names is still live: its socket connected and its lease current.
+
+        Reads only the registration, never the Card's authority (``validate_exact`` does both). False when the
+        socket disconnected or its lease ran out; a store failure still raises.
+        """
+        if type(route) is not DataBusExactRoute:
+            raise DataBusExactRouteError("exact_route_invalid")
+        try:
+            current = await self._exact_record(**{name: getattr(route, name) for name in (
+                "tenant", "project", "bundle_id", "principal", "session_id", "socket_id", "registration_id")})
+        except DataBusExactRouteError as exc:
+            if exc.code in {"exact_registration_mismatch", "exact_transport_lease_expired"}:
+                return False
+            raise
+        return route.same_binding(current)
 
     async def validate_exact(
         self, route: DataBusExactRoute, *, tenant: str, project: str,
@@ -639,6 +772,33 @@ class DataBusLiveSessionPublisher:
             principals=principals,
         )
         return {principal: bool(found) for principal, found in sessions.items()}
+
+    async def last_seen_many(self, principals: Any, *, chunk: int = LAST_SEEN_BATCH_CHUNK) -> dict[str, int | None]:
+        """Each principal's "last seen" unix seconds, or None when none is kept.
+
+        The live-session registry writes the seen key with every registration
+        and successful renewal; it expires ``data_bus_presence.seen_ttl_seconds``
+        after the latest one. Reads take one MGET per ``chunk`` principals and
+        no call at all for an empty list. This says when a principal was last
+        heard, not that it is connected now (``connected_many`` says that).
+        """
+
+        if type(chunk) is not int or chunk <= 0:
+            raise ValueError("chunk must be a positive integer")
+        unique = list(dict.fromkeys(str(principal) for principal in principals))
+        seen: dict[str, int | None] = {}
+        for start in range(0, len(unique), chunk):
+            group = unique[start:start + chunk]
+            keys = [
+                seen_key(tenant=self.tenant, project=self.project, bundle_id=self.bundle_id, principal=principal)
+                for principal in group
+            ]
+            values = await self.registry.redis.mget(keys)
+            for principal, raw in zip(group, values or ()):
+                seen[principal] = _seen_seconds(raw)
+            for principal in group:
+                seen.setdefault(principal, None)
+        return seen
 
     async def publish(
         self,

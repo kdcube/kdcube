@@ -19,6 +19,28 @@ server-held browser session.
     GET /api/platform/session/status
         whether the lane is configured on this deployment, and its routes.
 
+When the lane's ``issuer.login_page`` is ``own``, the login route sends the
+browser to the platform's own sign-in page instead of the authenticator's,
+or to ``issuer.sign_in.page_url`` when the deployment names one (a same-origin
+path, such as an app's public sign-in operation), unless it names a listed
+social provider (``?idp=Google``), which goes straight to that provider:
+
+    GET  /api/platform/session/sign-in?next=      the page, with a fresh attempt;
+                                                   with ``Accept: application/json``
+                                                   the attempt as JSON (state, next,
+                                                   identity providers, step routes),
+                                                   for a sign-in page an app hosts
+    POST /api/platform/session/password            {state, email, password}
+    POST /api/platform/session/challenge           {state, answers}
+    POST /api/platform/session/reset               {email}
+    POST /api/platform/session/reset/confirm       {email, code, new_password}
+
+Every POST must come from this origin (its ``Origin`` header), is bound to the
+attempt cookie where it continues a sign-in, and is throttled per client
+address and per account. Answers are JSON: ``signed_in`` with the session
+cookie set, ``challenge`` with the next step's state, or ``error`` with a
+reason that never says whether an account exists.
+
 The flow is built per request from the deployment's descriptors
 (``kdcube_ai_app.auth.bundle.login_lane``); a test injects its own
 through ``flow_provider``.
@@ -34,20 +56,35 @@ from urllib.parse import urlencode
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
-from connection_hub.server_side_login.flow import BrowserSessionFlow, LoginAttemptRejected, LoginRejected
+from connection_hub.server_side_login.flow import (
+    BrowserSessionFlow,
+    LoginAttemptRejected,
+    LoginCompleted,
+    LoginRejected,
+    PasswordRejected,
+    PasswordStep,
+)
 from connection_hub.server_side_login.model import CookieSpec
 from connection_hub.server_side_login.next_url import safe_next_target
 
 from kdcube_ai_app.auth.AuthManager import AuthenticationError
 from kdcube_ai_app.auth.bundle.login_lane import (
     CALLBACK_ROUTE,
+    CHALLENGE_ROUTE,
     LOGIN_ROUTE,
+    PASSWORD_ROUTE,
+    RESET_CONFIRM_ROUTE,
+    RESET_ROUTE,
+    SIGN_IN_PAGE_ROUTE,
     LOGOUT_ROUTE,
     PROFILE_ROUTE,
     SIGNED_OUT_ROUTE,
     platform_login_flow,
     public_origin,
 )
+from kdcube_ai_app.auth.bundle.sign_in_throttle import SignInThrottle, default_throttle
+from kdcube_ai_app.apps.chat.ingress.sign_in_page import content_security_policy, render_sign_in_page
+from kdcube_ai_app.auth.bundle.sign_in_look import BASE_CSS, SignInLook, brand_html
 from kdcube_ai_app.infra.redis.one_time_state import OneTimeStateUnavailable
 from kdcube_ai_app.auth.sessions import UserType
 from kdcube_ai_app.apps.middleware.gateway import STATE_SESSION
@@ -115,13 +152,15 @@ def _failure_page(
     status_code: int = 400,
 ) -> HTMLResponse:
     text = html.escape(detail or reason.replace("_", " "))
+    look = _default_page_look(None)
     body = (
-        "<!doctype html><meta charset='utf-8'><title>Sign-in did not complete</title>"
-        "<style>body{font-family:system-ui,sans-serif;max-width:32rem;margin:4rem auto;padding:0 1rem;color:#0D1E2C}"
-        "a{color:#009C92}code{background:#E6F1F0;padding:.1em .3em;border-radius:3px}</style>"
-        f"<h1>Sign-in did not complete</h1><p>{text}</p>"
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width, initial-scale=1'><title>Sign-in did not complete</title>"
+        f"<style>:root{{{look.css_variables()}}}{BASE_CSS}"
+        "code{background:var(--signin-background);padding:.1em .3em;border-radius:3px}</style></head>"
+        f"<body><main>{brand_html(look)}<h1>Sign-in did not complete</h1><p>{text}</p>"
         f"<p>Reason code: <code>{html.escape(reason)}</code></p>"
-        f"<p><a href='{html.escape(retry_url)}'>Try again</a></p>"
+        f"<a class='button' href='{html.escape(retry_url)}'>Try again</a></main></body></html>"
     )
     return HTMLResponse(body, status_code=status_code, headers=NO_STORE)
 
@@ -130,24 +169,291 @@ async def _default_flow_provider(request: Request) -> BrowserSessionFlow | None:
     return await platform_login_flow(origin=public_origin(request))
 
 
-def create_platform_session_router(*, flow_provider: FlowProvider | None = None) -> APIRouter:
+def _lane_config():
+    from kdcube_ai_app.auth.bundle.login_lane import bundle_login_config
+
+    try:
+        return bundle_login_config()
+    except Exception:  # noqa: BLE001 - page settings are never worth a failed page
+        return None
+
+
+def _default_page_title(_request: Request) -> str:
+    config = _lane_config()
+    return config.sign_in_title if config is not None else ""
+
+
+def _default_page_look(_request: Request | None) -> SignInLook:
+    config = _lane_config()
+    return config.look if config is not None else SignInLook()
+
+
+def _default_sign_in_url(_request: Request) -> str:
+    config = _lane_config()
+    return (config.sign_in_page_url if config is not None else "") or SIGN_IN_PAGE_ROUTE
+
+
+def _wants_json(request: Request) -> bool:
+    """A sign-in page hosted elsewhere (an app) asks for the attempt as JSON."""
+    accept = str(request.headers.get("accept") or "").lower()
+    return "application/json" in accept and "text/html" not in accept
+
+
+def _with_next(target: str, raw_next: str | None) -> str:
+    if not raw_next:
+        return target
+    return f"{target}{'&' if '?' in target else '?'}{urlencode({'next': raw_next})}"
+
+
+def _default_proxy_hops(_request: Request) -> int:
+    config = _lane_config()
+    return config.trusted_proxy_hops if config is not None else 0
+
+
+def client_address(request: Request, trusted_proxy_hops: int = 0) -> str:
+    """The browser's address for the sign-in throttle.
+
+    The platform's nginx appends its own peer to X-Forwarded-For, so the
+    rightmost entry is the one no client can forge; every entry left of it may
+    be the client's own invention. With ``trusted_proxy_hops`` proxies in front
+    of nginx (``issuer.sign_in.trusted_proxy_hops``, each appending its peer),
+    the browser is that many entries further left. A header shorter than that
+    falls back to the leftmost entry the trusted chain could have written, never
+    further left. Without the header: the peer.
+    """
+    entries = [e.strip() for e in str(request.headers.get("x-forwarded-for") or "").split(",") if e.strip()]
+    if entries:
+        return entries[max(0, len(entries) - 1 - max(0, int(trusted_proxy_hops)))]
+    return request.client.host if request.client else ""
+
+
+def _same_origin(request: Request) -> bool:
+    """A sign-in POST must come from a page on this origin."""
+    origin = str(request.headers.get("origin") or "").rstrip("/").lower()
+    return bool(origin) and origin == public_origin(request).rstrip("/").lower()
+
+
+def _answer(payload: dict[str, Any], status_code: int = 200) -> JSONResponse:
+    return JSONResponse(payload, status_code=status_code, headers=NO_STORE)
+
+
+def _error(reason: str, *, state: str = "", message: str = "", status_code: int = 400) -> JSONResponse:
+    payload: dict[str, Any] = {"status": "error", "reason": reason, "state": state}
+    if message:
+        payload["message"] = message
+    return _answer(payload, status_code)
+
+
+async def _json_body(request: Request) -> dict[str, Any]:
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001 - a broken body is a refused step
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def create_platform_session_router(
+    *,
+    flow_provider: FlowProvider | None = None,
+    throttle: SignInThrottle | None = None,
+    page_title: Callable[[Request], str] | None = None,
+    proxy_hops: Callable[[Request], int] | None = None,
+    page_look: Callable[[Request], SignInLook] | None = None,
+    sign_in_url: Callable[[Request], str] | None = None,
+) -> APIRouter:
     provider = flow_provider or _default_flow_provider
+    title_for = page_title or _default_page_title
+    look_for = page_look or _default_page_look
+    hops_for = proxy_hops or _default_proxy_hops
+    sign_in_url_for = sign_in_url or _default_sign_in_url
+
+    def address(request: Request) -> str:
+        return client_address(request, hops_for(request))
     router = APIRouter(tags=["platform-session"])
+
+    def limiter() -> SignInThrottle:
+        return throttle or default_throttle()
 
     @router.get(LOGIN_ROUTE)
     async def session_login(request: Request) -> Response:
         flow = await provider(request)
         if flow is None:
             return JSONResponse({"detail": "platform session sign-in is not configured"}, status_code=404, headers=NO_STORE)
+        identity_provider = str(request.query_params.get("idp") or "").strip()
+        if flow.password_enabled and not identity_provider:
+            # issuer.login_page: own: the deployment's sign-in page (issuer.sign_in.page_url,
+            # else the platform's own), never the authenticator's.
+            target = _with_next(sign_in_url_for(request), request.query_params.get("next"))
+            return RedirectResponse(target, status_code=302, headers=NO_STORE)
         try:
-            start = await flow.begin_login(request.query_params.get("next"))
+            start = await flow.begin_login(request.query_params.get("next"), identity_provider=identity_provider)
         except OneTimeStateUnavailable as exc:
             return _failure_page(exc.code, exc.reason, retry_url=LOGIN_ROUTE, status_code=503)
+        except LoginRejected as exc:
+            return _failure_page(exc.reason, "This sign-in provider is not offered here.", retry_url=LOGIN_ROUTE)
         if not start.redirect_url:
             return JSONResponse({"detail": "the configured authenticator does not redirect"}, status_code=500, headers=NO_STORE)
         response = RedirectResponse(start.redirect_url, status_code=302, headers=NO_STORE)
         apply_cookie(response, start.attempt_cookie)
         return response
+
+    @router.get(SIGN_IN_PAGE_ROUTE, include_in_schema=False)
+    async def sign_in_page(request: Request) -> Response:
+        flow = await provider(request)
+        if flow is None:
+            return JSONResponse({"detail": "platform session sign-in is not configured"}, status_code=404, headers=NO_STORE)
+        raw_next = request.query_params.get("next")
+        as_json = _wants_json(request)
+        if not flow.password_enabled:
+            target = _with_next(LOGIN_ROUTE, raw_next)
+            if as_json:
+                # No password sign-in here: the page sends the browser to the login route.
+                return _answer({"status": "redirect", "location": target})
+            return RedirectResponse(target, status_code=302, headers=NO_STORE)
+        try:
+            start = await flow.begin_password(raw_next)
+        except OneTimeStateUnavailable as exc:
+            if as_json:
+                return _error(exc.code, message=exc.reason, status_code=503)
+            return _failure_page(exc.code, exc.reason, retry_url=SIGN_IN_PAGE_ROUTE, status_code=503)
+        next_path = safe_next_target(raw_next, allowed_origins=flow.policy.return_origins)
+        if as_json:
+            # The same attempt the platform's page starts, for a sign-in page an
+            # app hosts: the attempt cookie is set here (HttpOnly), the state and
+            # the providers come back as data. No look travels with it.
+            response = _answer({
+                "status": "attempt",
+                "state": start.state,
+                "next": next_path,
+                "identityProviders": list(flow.identity_providers),
+                "routes": {
+                    "login": LOGIN_ROUTE,
+                    "password": PASSWORD_ROUTE,
+                    "challenge": CHALLENGE_ROUTE,
+                    "reset": RESET_ROUTE,
+                    "resetConfirm": RESET_CONFIRM_ROUTE,
+                },
+            })
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            if start.attempt_cookie is not None:
+                apply_cookie(response, start.attempt_cookie)
+            return response
+        page, nonce = render_sign_in_page(
+            state=start.state,
+            next_path=next_path,
+            title=title_for(request),
+            identity_providers=flow.identity_providers,
+            look=look_for(request),
+        )
+        response = HTMLResponse(page, headers={
+            **NO_STORE,
+            "Content-Security-Policy": content_security_policy(nonce),
+            "X-Frame-Options": "DENY",
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+        })
+        if start.attempt_cookie is not None:
+            apply_cookie(response, start.attempt_cookie)
+        return response
+
+    async def _password_result(flow: BrowserSessionFlow, run) -> JSONResponse:
+        try:
+            result = await run()
+        except OneTimeStateUnavailable as exc:
+            return _error(exc.code, status_code=503)
+        except PasswordRejected as exc:
+            logger.info("platform sign-in step refused: %s", exc.reason)
+            return _error(exc.reason, state=exc.state, message=exc.detail if exc.reason == "password_policy" else "")
+        except LoginAttemptRejected as exc:
+            return _error(exc.reason)
+        except LoginRejected as exc:
+            return _error(exc.reason)
+        except AuthenticationError:
+            logger.error("platform sign-in could not resolve its platform identity", exc_info=True)
+            return _error("platform_identity_unavailable", status_code=503)
+        if isinstance(result, PasswordStep):
+            return _answer({"status": "challenge", "state": result.state, "challenge": result.challenge, "public": dict(result.public)})
+        assert isinstance(result, LoginCompleted)
+        response = _answer({"status": "signed_in", "redirect": result.redirect_to})
+        apply_cookie(response, result.session_cookie)
+        apply_cookie(response, result.clear_attempt_cookie)
+        logger.info(
+            "platform session issued subject=%s session=%s provider=%s method=password",
+            result.session.subject, result.session.session_id, result.identity.provider,
+        )
+        return response
+
+    async def _password_flow(request: Request) -> BrowserSessionFlow | JSONResponse:
+        if not _same_origin(request):
+            return _error("origin_refused", status_code=403)
+        flow = await provider(request)
+        if flow is None or not flow.password_enabled:
+            return _error("password_sign_in_off", status_code=404)
+        return flow
+
+    @router.post(PASSWORD_ROUTE, include_in_schema=False)
+    async def password_sign_in(request: Request) -> Response:
+        flow = await _password_flow(request)
+        if isinstance(flow, JSONResponse):
+            return flow
+        body = await _json_body(request)
+        state = str(body.get("state") or "")
+        email = str(body.get("email") or "").strip()
+        if not await limiter().allow(address=address(request), email=email):
+            # Refused before the attempt is touched: the same state stays usable.
+            return _error("try_later", state=state, status_code=429)
+        binding = request.cookies.get(flow.cookies.clear_attempt_cookie().name)
+        return await _password_result(flow, lambda: flow.password_sign_in(
+            state, email, str(body.get("password") or ""), attempt_binding=binding,
+        ))
+
+    @router.post(CHALLENGE_ROUTE, include_in_schema=False)
+    async def password_challenge(request: Request) -> Response:
+        flow = await _password_flow(request)
+        if isinstance(flow, JSONResponse):
+            return flow
+        body = await _json_body(request)
+        state = str(body.get("state") or "")
+        answers = body.get("answers") if isinstance(body.get("answers"), dict) else {}
+        if not await limiter().allow(address=address(request)):
+            return _error("try_later", state=state, status_code=429)
+        binding = request.cookies.get(flow.cookies.clear_attempt_cookie().name)
+        return await _password_result(flow, lambda: flow.password_answer(state, answers, attempt_binding=binding))
+
+    @router.post(RESET_ROUTE, include_in_schema=False)
+    async def password_reset(request: Request) -> Response:
+        flow = await _password_flow(request)
+        if isinstance(flow, JSONResponse):
+            return flow
+        body = await _json_body(request)
+        email = str(body.get("email") or "").strip()
+        if not email:
+            return _error("email_missing")
+        if not await limiter().allow(address=address(request), email=email, reset=True):
+            return _error("try_later", status_code=429)
+        try:
+            await flow.request_password_reset(email)
+        except PasswordRejected as exc:
+            # Cognito's rate limit and a failed delivery only happen to real
+            # accounts: passing them on would tell, so they answer "sent" too.
+            logger.info("platform password reset refused: %s", exc.reason)
+        # The same answer whether or not the account exists.
+        return _answer({"status": "sent"})
+
+    @router.post(RESET_CONFIRM_ROUTE, include_in_schema=False)
+    async def password_reset_confirm(request: Request) -> Response:
+        flow = await _password_flow(request)
+        if isinstance(flow, JSONResponse):
+            return flow
+        body = await _json_body(request)
+        email = str(body.get("email") or "").strip()
+        if not await limiter().allow(address=address(request), email=email, reset=True):
+            return _error("try_later", status_code=429)
+        try:
+            await flow.confirm_password_reset(email, str(body.get("code") or ""), str(body.get("new_password") or ""))
+        except PasswordRejected as exc:
+            return _error(exc.reason, message=exc.detail if exc.reason == "password_policy" else "")
+        return _answer({"status": "reset"})
 
     @router.get(REQUIRE_SESSION_ROUTE, include_in_schema=False)
     async def require_session(request: Request) -> Response:
@@ -242,7 +548,12 @@ def create_platform_session_router(*, flow_provider: FlowProvider | None = None)
             "logoutUrl": LOGOUT_ROUTE,
             "profileUrl": PROFILE_ROUTE,
         }
+        payload["loginPage"] = "own" if flow is not None and flow.password_enabled else "hosted"
+        if flow is not None and flow.password_enabled:
+            payload["signInUrl"] = sign_in_url_for(request)
+            payload["signInAttemptUrl"] = SIGN_IN_PAGE_ROUTE
         if flow is not None:
+            payload["identityProviders"] = list(flow.identity_providers)
             payload["authenticator"] = flow.upstream.name
             payload["idleTtlSeconds"] = flow.policy.idle_ttl_seconds
             payload["maxTtlSeconds"] = flow.policy.max_ttl_seconds
@@ -252,6 +563,7 @@ def create_platform_session_router(*, flow_provider: FlowProvider | None = None)
 
 
 __all__ = [
+    "client_address",
     "LOGIN_LOCATION_HEADER",
     "REQUIRE_SESSION_ROUTE",
     "apply_cookie",

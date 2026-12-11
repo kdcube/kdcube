@@ -1,10 +1,10 @@
 ---
 id: repo:kdcube-ai-app/app/ai-app/docs/service/comm/data-bus-README.md
 title: "Data Bus"
-summary: "Runtime contract for bundle-scoped Data Bus messages, delegated-Card admission, handlers, correlated results, live-session fanout and exact socket delivery."
+summary: "Runtime contract for bundle-scoped Data Bus messages, delegated-Card admission, handlers, correlated results, live-session fanout, exact socket delivery and two-member rooms."
 status: active
 tags: ["service", "comm", "data-bus", "socketio", "sse", "redis-streams", "bundle-runtime"]
-updated_at: 2026-12-04
+updated_at: 2026-12-09
 keywords:
   [
     "data bus",
@@ -18,6 +18,7 @@ keywords:
     "correlated handler result",
     "document patch",
     "domain state",
+    "data bus room",
   ]
 see_also:
   - repo:kdcube-ai-app/app/ai-app/docs/service/comm/README-comm.md
@@ -313,7 +314,8 @@ The routing registration has a short transport lease, capped at the admitted
 credential's expiry. Ingress renews it while its own Engine.IO socket is healthy,
 including an idle connection whose ping/pong exchange continues. The lease spans
 three times the larger configured ping interval or timeout (75 seconds with
-the default 25/20-second heartbeat). A crashed ingress stops renewing; both the
+the default 25/20-second heartbeat; the heartbeat is a descriptor setting, see
+"Presence" below). A crashed ingress stops renewing; both the
 socket TTL and the principal-index score expire. Missing socket records are
 pruned from their exact index, and readers reject older registrations that lack
 a bounded lease. After an upgrade or a lost registration, successful reconnect
@@ -329,7 +331,11 @@ Controls and resource grants. Unknown authority fails closed for that delivery.
 Ingress reports a refused renewal as `reason=registration_refused`; the registry
 returns a boolean, so that label does not distinguish expiry, removal, or a
 generation mismatch. Transport stops name `namespace_disconnected`,
-`socket_missing`, `socket_closed`, `ping_timeout`, or `liveness_unavailable`.
+`socket_missing`, `socket_closed`, `pong_stale`, `ping_timeout`, or
+`liveness_unavailable`. `pong_stale` means a ping is still unanswered more than
+the ping interval plus one second after it was sent (Engine.IO sets the
+socket's `last_ping` when it sends a ping and clears it when the pong arrives),
+so a half-open socket stops renewing before Engine.IO's own timeout closes it.
 The diagnostic `lag_ms` measures wake-up delay beyond the scheduled check and
 is capped at one day; `lease_seconds` is the configured maximum window, not a
 measurement of the remaining Redis TTL. Delays of at least one check interval
@@ -396,6 +402,87 @@ single-principal contract and only takes fewer sequential round trips:
 - Nothing is kept after the call. Publishing and action admission still call
   `sessions()` and read authority fresh.
 
+### Presence: Last Seen, Heard Batches And Receiver Counts
+
+Three signals let a display show who is online without Postgres. None of them
+grants anything; delivery still resolves current authority.
+
+**Last seen.** Every live-session registration and every successful renewal
+writes, in the same Redis round trip (the lease script itself),
+`kdcube:data-bus-live:{tenant}:{project}:{bundle}:seen:{sha256(principal)}`
+with the current unix seconds and a TTL of `seen_ttl_seconds` (default 3600).
+A refused renewal leaves it untouched. `DataBusLiveSessionPublisher.last_seen_many(principals)`
+returns `{principal: int | None}` (None: nothing kept), one `MGET` per 64
+principals and no call for an empty list. It says when a principal was last
+heard, not that it is connected now; `connected_many` says that.
+
+**Heartbeat.** The ingress Socket.IO server takes its Engine.IO ping interval
+and timeout from the descriptor (defaults 25 s and 20 s, Engine.IO's own). The
+routing lease follows them (three cycles), so with 10 s and 10 s a half-open
+socket's lease lapses within 30 s, and renewal already stops at `pong_stale`
+about 11 s after the last unanswered ping.
+
+**Heard batches.** When the ingress service's transient gate is on and an app
+sets the app property `data_bus.presence_heard: true`, each ingress replica
+publishes, every `heard_seconds` (default 5), one Pub/Sub message per opted-in
+app on `kdcube:data-bus:{tenant}:{project}:{bundle}:live`:
+
+```json
+{"schema": "kdcube.data_bus.presence_heard.v1",
+ "message_id": "presence_<uuid4 hex>",
+ "subject": "data_bus.presence.heard",
+ "tenant": "...", "project": "...", "bundle_id": "...",
+ "payload": {"principals": ["card:..."], "at": 1765300000}}
+```
+
+`principals` lists the delegated principals whose socket on that replica is
+healthy now: its lease task runs and the transport check passes (no stale
+pong). A replica publishes for every opted-in app of its tenant and project
+(the app registry) and of the leases it holds, **with an empty list when none
+of its sockets for that app is healthy**: each batch is also the listener's
+clock, so the last relay leaving shows as an empty batch. A listener unions
+the batches of all replicas over a window of about two periods; a replica that
+dies simply falls silent, and there is no goodbye event and no sweep. Nothing
+is stored. Without the property, or with the gate off, nothing is published.
+The loop is `DataBusSocketLeases.run_heard(redis=...)`, one pass
+`publish_heard(redis=...)`; the ingress handler starts it on start and cancels
+it on stop. Each batch carries a fresh `message_id`, so the proc transient lane
+runs it once across proc replicas; an app receives the batches through a
+transient handler for `data_bus.presence.heard` ("The Transient Lane" below).
+
+**Receiver counts.** `ServiceCommunicator.pub` / `_pub_async` and the
+`ChatRelayCommunicator` publish methods (`emit`, `emit_envelope`, `emit_step`
+and the rest) return Redis `PUBLISH`'s receiver count as an int: 0 when no
+ingress replica is subscribed to that session's channel (nobody has the page
+open), otherwise the number of subscribed replicas. A failed publish without an
+exact-delivery binding is logged and returns 0; with a binding, failure and
+zero receivers still raise.
+
+The descriptor settings (all descriptor-only; no environment variable reads
+them, and a malformed value is refused at startup):
+
+```yaml
+platform:
+  services:
+    ingress:
+      service:
+        socketio:
+          ping_interval_seconds: 25   # Engine.IO default
+          ping_timeout_seconds: 20    # Engine.IO default
+        data_bus_presence:
+          seen_ttl_seconds: 3600      # life of the last-seen key
+          heard_seconds: 5            # period of the heard batches
+        data_bus_transient:
+          enabled: false              # transient lane gate, per service
+          max_bytes: 65536
+```
+
+All values are positive integers (`enabled` a boolean). The typed SDK values
+are `PLATFORM.SERVICE.SOCKETIO`, `DATA_BUS_PRESENCE` and `DATA_BUS_TRANSIENT`.
+The transient gate is read per service (`ingress` and `proc` each have their
+own block); the heard batches and the transient lane ("The Transient Lane"
+below) use it.
+
 The client-side `app_foundation.data_bus.FederatedDataBusClient` uses the same
 socket for worker requests, correlated handler results, and unmatched
 application events. An ingress acknowledgement proves only that a package
@@ -427,7 +514,8 @@ cannot enforce the guard. Disabling it refuses new exact sends and pending
 final checks. Guarded envelopes never fall back to ordinary transport fanout.
 
 Ingress captures the original credential session from the verified credential
-envelope and caps the registration at that credential's expiry. The
+envelope, when the credential has one, and caps the registration at that
+credential's expiry. The
 server-normalized message's `reply.registration_id`, `reply.socket_id`,
 `reply.session_id` and actor identify the connection. In an admitted handler:
 
@@ -448,6 +536,18 @@ session_id=..., socket_id=..., registration_id=...)` returns the same
 non-secret metadata. A route constructed from caller JSON confers no authority;
 bind it only to authenticated ingress and the application's authorized state.
 
+An application that must reach a Card's own socket before that Card has sent
+anything (for example to open a room for a person's request) reads
+`registry.exact_routes(tenant=..., project=..., bundle_id=..., principal=...)`:
+the principal's live routes in that scope, newest lease first. It is safe for
+the same reason: every coordinate comes from the records ingress wrote at
+registration, read through the principal's own lease index (no scan), never
+from caller JSON. A registration that fails its binding (replaced, lease ended,
+malformed, not a delegated Card) is skipped; a store failure raises
+`exact_route_store_unavailable`, never an empty answer. It writes nothing and
+does not check the Card's current authority: `validate_exact` (run by a send
+and by a room's `open`) does that on the route the application picks.
+
 Each send checks the scoped shared Redis record, exact registration and index
 lease, current Card/Control resource authority, and original credential session
 against the scoped authoritative session store. A revoked or expired original
@@ -455,7 +555,17 @@ session fails even when a reissued Card keeps its access id. A registration
 replaced during an authority lookup also fails. The original-session metadata
 lookup resolves no bearer or signing key. An unavailable authoritative store,
 including a migration-only deployment without that store, refuses exact sends.
-Older registrations without original-session metadata require reconnect.
+
+A Card issued without a credential session has none to check. Connection Hub's
+standard Card issuance mints no session, so ingress records none and the route's
+`credential_session_id` is empty. Such a route skips only the session lookup.
+Its authority is the current Card, which every send and every room `open` check
+first: an unknown or unavailable Card refuses with
+`exact_card_authority_unavailable`, and a revoked Card or one with no grant on
+the resource refuses with `exact_card_authority_refused`. The value comes only
+from the authenticated bearer's own envelope at registration, never from caller
+JSON, so a Card that has a session is always checked against it, and a
+registration that gains or loses a session id is a different binding.
 This registration cap also applies to ordinary delegated-Card sockets: renewal
 does not extend the original bearer's expiry. Clients must reauthenticate and
 reconnect when that credential expires (often about an hour, depending on its
@@ -508,6 +618,121 @@ session and route stores; they are not one transaction across those stores.
 The default-off rollout gate is not proof that all replicas were upgraded;
 deployment coordination must establish that before enabling it. Exact delivery currently supports
 delegated-Card Socket.IO connections. The existing fanout API keeps its contract.
+
+### Rooms Between A Card Socket And A Page Socket
+
+A room is exact delivery made two-way: one delegated-Card Socket.IO registration
+(`card`) and one signed-in person's platform-session socket (`page`) exchange
+small messages through ingress, for example a terminal's keystrokes one way and
+its screen the other. Nothing else receives them. The application authorizes
+once, at open and at each renewal; ingress forwards in between without running
+a handler or writing a Data Bus stream.
+
+Rooms are off by default and have no environment fallback. After every ingress
+and processor replica carries this implementation, set
+`platform.services.ingress.service.data_bus_rooms_enabled` and
+`platform.services.proc.service.data_bus_rooms_enabled` to `true` in the
+descriptor. Page members also need
+`platform.services.ingress.service.data_bus_room_allowed_origins`: the exact
+Origins of the application's pages. A value containing `*` is dropped, and an
+empty list admits no page member. Turning the key off refuses new grants,
+joins and sends at once.
+
+In an admitted handler, after the application's own authorization:
+
+```python
+from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.rooms import DataBusRoomPage, DataBusRoomRegistry
+
+rooms = DataBusRoomRegistry(redis, session_manager=session_manager)
+card = await publisher.registry.exact_route_for_message(message)   # or registry.exact_route(...)
+opened = await rooms.open(card=card, page=DataBusRoomPage(session_id=..., user_id=...))
+# or, naming the Card by its principal only:
+opened = await rooms.open_for_principal(tenant=..., project=..., bundle_id=..., principal="card:<access id>",
+                                        page=DataBusRoomPage(session_id=..., user_id=...))
+# Return opened.page_token to the page in the application's own same-origin HTTPS response.
+grant = await rooms.renew(tenant=..., project=..., room_id=opened.grant.room_id,
+                          generation=opened.grant.generation)            # within ROOM_TTL_SECONDS
+await rooms.close(tenant=..., project=..., room_id=..., code="room_revoked",
+                  relay=relay)   # the ChatRelayCommunicator: both members are told at once
+```
+
+Room creation validates the Card's live registration, original credential
+session and authority. Renewal checks the Card and the page's sign-in. A room
+expires within 45 seconds and never outlives either credential. The stored
+grant holds only the SHA-256 of the page token, which is returned once.
+
+`open(card=route, ...)` opens with that exact route already bound, preserving
+the route-based API. `open_for_principal()` verifies the named Card through a
+live registration and opens without a socket binding. Until the Card joins,
+a page send returns `room_peer_absent` and close targets only the page. A Card
+join binds the joining socket with an atomic compare-and-set on a separate
+expiring key. Renewal updates the grant expiry and extends the binding's TTL.
+
+Clients use three events. `data_bus.room.join` `{room_id, token?}`: a page
+presents the token, from an Origin on the allowlist; a Card socket needs no
+token and is admitted when its own live registration (the one ingress recorded
+for that socket at connect) belongs to the Card the grant names, in the grant's
+app. A registration of another Card, or a registration id the socket does not
+hold, is `room_member_mismatch`. The join binds the room to that socket; when
+the Card joins from a different socket while the current registration is live,
+ingress returns `room_card_bound`. After the current registration ends, a new
+live registration can bind and advances the Card epoch. Ingress fences the
+previous socket on send and checks the epoch again before delivery. The
+page's room generation remains stable. Concurrent bind requests are fenced
+by the binding compare-and-set. `data_bus.room.send` `{room_id, n?, data}` forwards `data` (at
+most 16 KiB of JSON) to the other member, who receives `data_bus.room.message`
+`{room_id, generation, from, n, data}`. A member whose room ends receives
+`data_bus.room.closed` `{room_id, code}`. A new `open()` is a new room id; a
+page that joins again replaces the previous page socket of that room.
+One socket may be a member of several rooms at once (at most 32; a join
+beyond that is refused with `room_limit`): a page with two live terminals, or
+one Card socket serving several, joins each room on the same connection, and
+joining, sending to or closing one room never affects another.
+
+Each send, and each final delivery to the Card, reads the grant and Card
+binding together in one Redis request. Output to the page (the high-rate
+side) reads neither per frame: the page member keeps the newest Card epoch it
+has seen, which only moves forward. A frame from a newer binding is shown at
+once, so the first screen after the Card reconnects is never dropped, and a
+frame from an older binding is dropped once a newer one has been seen. A frame
+that was valid when sent may still reach the same authorized page before it
+sees the newer epoch. A closed or lapsed room stops at the next send, and at
+the receiving replica's next authority check. Each member's authority (Card revocation, Control narrowing, sign-out)
+is re-read at least every 5 seconds while the room is used, on the sending side
+and on the receiving replica before it emits: that is the bound within which a
+revocation ends a room without an explicit `close()`. The Card's authority is
+re-read on either member's check, and a refused one (or a page's sign-out) ends
+the room for both: the grant is removed and the other member receives
+`data_bus.room.closed` at once. A page's send also checks that the Card's
+registration is still live, so after the relay's socket disconnects (its ingress
+replica restarted, for example) the page gets `room_peer_absent`, never `ok`
+for a message nobody holds. A member whose own registration ended leaves the
+room locally, and neither case ends the room, so the Card can join again from
+its new socket; an authority or store that does not answer refuses that one
+message and ends nothing; a replica that dies without disconnecting is
+noticed when the registration's lease runs out. Each member may send 64
+messages a second with a burst of 256; each receiving socket queues at most 256
+messages in order. Envelopes carry an internal `room_binding`, cross the
+member's existing session Pub/Sub channel, are handled only by the Socket.IO
+listener marked as the guarded one, and are emitted with `ignore_queue=True` to
+that one socket. The SSE relay and ordinary listeners receive none. Refusals
+and logs carry fixed codes only, including `room_disabled`, `room_closed`,
+`room_origin_missing`, `room_origin_not_allowed`, `room_token_invalid`,
+`room_member_mismatch`, `room_member_moved`, `room_card_rebind_conflict`, `room_card_absent`,
+`room_page_session_inactive`, `room_card_<exact code>`,
+`room_rate_limited`, `room_message_too_large`, `room_limit` and `room_peer_absent`. Payloads
+and token values are never logged or stored.
+
+Delivery is at most once. `n` is the sender's own counter, carried untouched
+with the room's `generation`; a receiver that sees a gap in `n`, or a
+`data_bus.room.closed`, resynchronizes through the application (for example by
+asking for a fresh snapshot over its ordinary request path) instead of
+expecting a replay. While a member's socket reconnects, messages to it are
+dropped and its sender gets `room_peer_absent`; the application shows that
+state (for example "reconnecting") and falls back to its ordinary path until
+the member joins again. Room messages cross Redis Pub/Sub in transit, as
+other live events do: deployments that carry keystrokes or other private input
+through rooms run Redis with TLS and ACLs.
 
 ## Core Envelope
 
@@ -707,6 +932,134 @@ silently denying existing handlers whose Cards could not previously select a
 Data Bus-only operation. New delegated handlers should declare the operation
 explicitly. Do not reuse one explicit id for handlers that have different
 effects or authorization requirements.
+
+## The Transient Lane
+
+Some subjects are light signals that are worth nothing a moment later: a
+cursor move, a "still here" beat, a selection highlight. Storing each one in the
+stream, its result record, retries and DLQ costs more than the signal is
+worth. The transient lane carries such a subject on the application's Redis
+Pub/Sub channel instead: **at most once, stored nowhere**.
+
+**Which subjects go there.** Only the subjects the application declares, in two
+places that must agree:
+
+- the application property `data_bus.transient_subjects`, a list of subjects;
+- the handler, `@data_bus_handler(subject=..., delivery="transient")`.
+
+`delivery` is `"durable"` by default (the stream, as above). Its accepted values
+are `DATA_BUS_DELIVERY_MODES = ("durable", "transient")` in
+`kdcube_ai_app.infra.plugin.bundle_loader`, beside `data_bus_handler`; any other
+value (`"Transient"`, `""`, `None`) is refused when the app is loaded. An app
+that must also load on an older platform reads
+`getattr(bundle_loader, "DATA_BUS_DELIVERY_MODES", ())` before passing
+`delivery=`. A transient handler cannot use `ordering="serial_per_partition"`
+(a transient message is never retried, so it takes no partition lock).
+
+When proc loads the app, only the subjects declared in both places are active
+on the transient lane. **A mismatch never stops the app's durable handlers**
+(a rollback of the code or of the descriptor can leave the two apart); it
+leaves only the mismatched subject inactive, with a warning that names its
+code:
+
+| Code | Case | What happens |
+| --- | --- | --- |
+| `transient_subject_handler_durable` | listed, but its handler is durable | ignored as transient: ingress still PUBLISHes it, no replica runs it |
+| `transient_subject_without_handler` | listed, but no handler | ignored |
+| `transient_handler_not_listed` | a transient handler the property omits | not subscribed; ingress treats the subject as durable |
+| `transient_subjects_invalid` | the property is not a list of subject strings | no subject of the app is transient (ingress and proc alike) |
+| `transient_props_unavailable` | the app's props could not be read | every transient handler idle until a read succeeds |
+
+A transient handler runs only from the live channel: a stream entry for its
+subject (from an omitted property, or a server-side
+`DataBusPublisher.publish`) is acknowledged without running it, with a
+`transient_handler_on_stream` warning and error reply, and nothing more is
+recorded (no result, no DLQ). An app whose handlers are all transient and all
+inactive gets no worker.
+
+A props read that fails is never read as empty props. Proc keeps the last good
+read for that app; without one it retries the read twice (after 0.2 s and
+0.5 s) and, if that fails too, runs only the durable handlers until a later
+reconcile reads the props. A change in the active transient subjects restarts
+the app's worker with them.
+
+```yaml
+# bundles.yaml, the app's props
+data_bus:
+  transient_subjects: [board.cursor, data_bus.presence.heard]
+```
+
+```python
+@data_bus_handler(subject="board.cursor", delivery="transient")
+async def on_cursor(self, ctx, message):
+    ...
+```
+
+**The gate.** `platform.services.<component>.service.data_bus_transient`
+(`enabled`, default `false`; `max_bytes`, default 65536), read separately by
+`ingress` and `proc` (`PLATFORM.SERVICE.DATA_BUS_TRANSIENT`, descriptor-only;
+see the settings under "Presence" above). With stock descriptors nothing
+changes: an app that declares no transient subject publishes exactly as before.
+
+**Ingress.** A client `data_bus.publish` runs the same admission as a durable
+publish (credential, rate limits, registration, app enabled). Then, for each
+message whose subject the app lists, ingress does not XADD: it PUBLISHes the
+message envelope (`kdcube.data_bus.message.v1`, the same shape the stream
+holds) on `kdcube:data-bus:{tenant}:{project}:{bundle}:live`
+(`data_bus_live_channel`). The accepted item is
+`{"message_id": ..., "subscribers": n}`, `n` being the proc replicas that
+received it. A durable subject in the same package is XADDed as today. The
+refusal codes (`rejected[].error_type`):
+
+| Code | Meaning |
+| --- | --- |
+| `transient_disabled` | the ingress gate is off; the listed subject is refused, never stored instead |
+| `transient_no_subscriber` | PUBLISH reached no proc replica: the message was lost |
+| `transient_too_large` | the message's JSON `payload` is over `max_bytes` (`limit_value`, `observed`) |
+| `transient_publish_failed` | Redis did not take the PUBLISH |
+| `subject_reserved` | a client published `data_bus.presence.heard`, which only ingress itself sends |
+
+**Proc.** When the proc gate is on, the Data Bus worker of each app with a
+transient handler subscribes to the app's live channel; every proc replica
+receives every message. For each one, the replica that first sets
+`kdcube:data-bus:{tenant}:{project}:{bundle}:live-run:{message_id}`
+(`SET NX EX 60`, the value names the replica) runs it; the others skip it. The
+handler gets the same actor admission as on the durable lane (live delegated
+Card, application operation, app and handler visibility) and the same
+`DataBusContext`, with `stream_id=None`. Nothing goes to a stream, a result
+record, a retry or the DLQ. A refusal or a failing handler is logged without the
+payload and answered with one `kdcube.data_bus.error` reply when the message
+has a reply route; success sends no default reply. A replica holds at most
+1024 transient messages at once and drops beyond that; a lost subscription is
+re-made, and what was published meanwhile is lost. With the proc gate off the
+transient handlers stay idle, so ingress answers `transient_no_subscriber`.
+
+**Presence batches** ("Presence" above) travel on the same channel. The worker
+turns a `kdcube.data_bus.presence_heard.v1` envelope into a `DataBusMessage`
+with subject `data_bus.presence.heard`, the batch's `message_id` and its
+`payload` (`principals`, `at`), no actor and no reply route, and runs it, once
+across proc replicas, on the app's
+`@data_bus_handler(subject="data_bus.presence.heard", delivery="transient")`
+(listed in `data_bus.transient_subjects` like any transient subject). That
+subject is taken only from a presence envelope, never from a client message.
+
+**A heartbeat-like subject** (a beat every few seconds per client) follows three
+rules:
+
+- **Each message needs its own `message_id`.** The run marker lasts 60 s, so a
+  second message with the same id within 60 s is dropped as a duplicate. Omit
+  `message_id` (ingress then makes a fresh one) or make it unique per beat.
+- **A transient handler may answer with `publish_exact`**
+  (`DataBusLiveSessionPublisher.publish_exact`, "Exact Delivery" above). That
+  keeps its own gate (`data_bus_exact_delivery_enabled`) and its own 64 KiB
+  limit on the data; the transient gate does not open it.
+- **`transient_no_subscriber` means the message was lost.** A client must not
+  fall back to the durable lane for it: the next beat replaces it, and a
+  durable copy would store exactly what the app declared not to store.
+
+The transient lane is the client `data_bus.publish` path. A server-side
+`DataBusPublisher.publish` writes to the stream for any subject, and a
+transient handler does not run from there (above).
 
 ## Producer APIs From Bundle Runtimes
 
@@ -1157,7 +1510,25 @@ Core tests should cover:
 - a message running past the autoclaim idle time not being taken by a second
   worker, and a late refresh never taking back a message another worker took;
 - stale `base_revision` returning conflict;
-- federated token/session rejection at ingress.
+- federated token/session rejection at ingress;
+- the last-seen key written in the registration's and renewal's own round
+  trip, untouched by a refused renewal, expiring after `seen_ttl_seconds`, and
+  read by `last_seen_many` in one `MGET` per 64 principals;
+- the descriptor ping settings reaching Socket.IO, and renewal refused with
+  `pong_stale`;
+- heard batches once per period per opted-in app, an empty list included,
+  nothing without the property or the gate, nothing stored;
+- publishing to a session returning the receiver count;
+- a transient subject PUBLISHed on the live channel and never XADDed, refused
+  with `transient_disabled`, `transient_no_subscriber` and
+  `transient_too_large`, and a durable subject in the same package unchanged;
+- a mismatch between `data_bus.transient_subjects` and the handlers'
+  `delivery` leaving only that subject inactive while the app's durable
+  handlers run, a props read failure at load keeping the durable lane, and an
+  unknown `delivery` refused at declaration;
+- each transient message run once across proc replicas with nothing stored
+  but the 60 s run marker, and each presence batch reaching the app's transient
+  handler once.
 
 Regression tests should prove:
 
@@ -1167,3 +1538,73 @@ Regression tests should prove:
   fanout remain unchanged;
 - ReAct timeline behavior changes only when a bundle explicitly bridges a Data
   Bus result into conversation events.
+
+### One room with multiple clients of the same owner
+
+Applications that own a canonical terminal can open its room with
+`open_for_principal(..., owner_clients=True)`. The first page in the grant
+identifies the owner. Each independently authenticated browser uses
+`add_owner_client(grant=..., page=..., member_id=..., token=...)` before
+joining. The application supplies an opaque browser membership ID and a
+random credential of at least 32 characters through its authorized HTTPS
+path. Retrying an add with the same ID, page and credential is idempotent.
+The result includes the ID, member generation and expiry. The board may
+keep the same member ID and supply fresh credentials when the same
+owner's browser reloads or changes leader. This advances its generation,
+clears the old socket and readiness, and optionally sends a close notice
+through the supplied relay. A distinct browser uses a distinct member ID.
+Other callers can continue to use the original single-page API.
+
+A browser includes `member_id` and `token` in its room join. Its windows
+and tabs share that connection locally. The join returns
+`member_generation`, which changes when that browser reconnects. Browser
+control messages use `data_bus.room.send` with `owner_client_control`:
+
+| Control | Effect |
+| --- | --- |
+| `snapshot_request` | Ask the Card for a snapshot for the requesting member and generation. |
+| `ready` | Acknowledge the applied snapshot sequence in `n` and enable input for that member. |
+| `renew` | Renew that membership after checking the page session. |
+| `leave` | Remove that membership. The last explicit leave closes the room. |
+
+The Card answers a snapshot request with a room send that includes
+`snapshot_member`, `snapshot_generation` and the snapshot boundary in
+`n`. The client applies the snapshot before acknowledging the boundary,
+and buffers any subsequent ordered messages it received in the meantime.
+The relay supplies the sequence from its single ordered terminal stream.
+The Card publishes each ordinary screen piece once with its sequence in
+`n`; the platform delivers it to each eligible connected browser. The
+application can call `close_owner_room_if_empty` when reconciling expired
+memberships. An ordinary disconnect clears only the departing socket,
+leaving that membership eligible to reconnect until expiry.
+
+Member records and the room grant share a Redis hash slot. Membership
+mutations compare the observed state atomically; grant renewal extends
+the membership key's lifetime without overwriting its contents. A send
+reads the grant, binding and memberships together and publishes once per
+recipient. Final Card delivery reads the authoritative Card binding and
+the input's originating browser generation. Screen delivery compares the
+local browser generation and rechecks its authoritative membership on
+snapshot, expiry or the existing authority recheck bound. Within that
+bound there is no Redis read per screen piece at final delivery. An
+already-queued piece may reach a removed member before this bound; new
+pieces exclude it as soon as the audience read observes removal. Window and tab count do not
+affect server membership or delivery. Terminal payloads are transient.
+A room admits up to 16 browser memberships at a time. The room renewal
+checks the Card; each browser renews and rechecks its own sign-in
+independently, so sign-out in one browser does not end another browser's
+membership.
+
+Applications can remove an exact generation with
+`remove_owner_client(grant=..., member_id=..., generation=..., relay=...)`.
+If it returns true, the last membership has moved the room to closing and
+the application should call `close`. Remove and reconnect send a best-effort
+`room_member_removed` notice for the prior generation. That notice uses
+the same recipient queue as screen pieces. The authority recheck still
+bounds delivery if the notice is missed or overtaken.
+
+An add beyond the membership cap is refused with `room_client_limit`.
+Expired slots are reclaimable. After four unsuccessful state comparisons,
+a competing membership mutation returns `room_members_changed`. Owner-client
+rooms require tenant and project keys without Redis hash-tag braces so all
+keys in a room mutation share one slot.

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 import os
 from dataclasses import dataclass, replace
@@ -66,8 +67,17 @@ from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.stream import (
     RedisDataBusStream,
 )
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.timing import CAPTURE, CURRENT, Phase, Outcome, observe, drain_worker_timings
+from kdcube_ai_app.apps.chat.sdk.data_bus_transient_config import (
+    TRANSIENT_DEDUPE_SECONDS,
+    resolve_transient_declaration,
+    transient_gate,
+)
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.types import (
+    DATA_BUS_DELIVERY_TRANSIENT,
     DATA_BUS_HANDLER_TIMEOUT_PROPERTY,
+    DATA_BUS_MESSAGE_SCHEMA,
+    DATA_BUS_PRESENCE_HEARD_SCHEMA,
+    DATA_BUS_PRESENCE_HEARD_SUBJECT,
     DATA_BUS_IDEMPOTENCY_REQUIRED,
     DATA_BUS_ORDERING_SERIAL_PER_PARTITION,
     DATA_BUS_PARTITION_OBJECT_REF,
@@ -78,6 +88,8 @@ from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.types import (
     DataBusResult,
     application_handler_timeout,
     coerce_data_bus_result,
+    data_bus_live_channel,
+    data_bus_live_run_key,
     now_ms,
 )
 from kdcube_ai_app.infra.plugin.bundle_snapshot import pinned_snapshot_path
@@ -113,6 +125,14 @@ DATA_BUS_CLAIM_KEEP_INTERVAL_SECONDS = max(0.2, min(20.0, DATA_BUS_AUTOCLAIM_IDL
 # On stop, how long a concurrent worker lets its in-flight messages finish before cancelling them (a
 # cancelled message stays pending and is reclaimed, as before).
 DATA_BUS_DRAIN_SECONDS = max(0.0, float(os.getenv("DATA_BUS_DRAIN_SECONDS", "30") or "30"))
+# How many transient messages one application worker holds at once (running or waiting for a handler slot).
+# Beyond it a transient message is dropped: the lane is at most once, and a backlog would only grow Redis's
+# Pub/Sub output buffer for this connection.
+DATA_BUS_TRANSIENT_MAX_PENDING = 1024
+# How long one wait for a live-channel message lasts, so a stop is seen promptly.
+DATA_BUS_TRANSIENT_POLL_SECONDS = 1.0
+# The pauses before re-reading an application's props when the read fails and no earlier good read is kept.
+DATA_BUS_PROPS_RETRY_DELAYS_SECONDS = (0.2, 0.5)
 
 _USER_TYPE_VISIBILITY_ORDER: dict[str, int] = {
     "anonymous": 0,
@@ -516,6 +536,7 @@ class DataBusBundleWorker:
         bundle_allowed_roles: tuple[str, ...] = (),
         instance_id: str,
         handler_timeout_seconds: float | None = None,
+        transient_subjects: Any = None,
     ) -> None:
         self.redis = redis
         self.redis_url = redis_url
@@ -529,6 +550,8 @@ class DataBusBundleWorker:
         self.instance_id = instance_id
         # The application's handler time limit (property data_bus.handler_timeout_seconds), else the default.
         self.handler_timeout_seconds = handler_timeout_seconds
+        # The transient subjects proc resolved as active for this application (None: every transient handler).
+        self._active_transient = None if transient_subjects is None else frozenset(transient_subjects)
         self.consumer_name = f"{instance_id or os.getpid()}:{os.getpid()}:{bundle_id}"
         self.stream = RedisDataBusStream(
             redis,
@@ -547,6 +570,22 @@ class DataBusBundleWorker:
     def capacity(self) -> int:
         """How many messages this application's worker runs at once: the largest max_concurrency (default 1)."""
         return max([1] + [int(getattr(spec, "max_concurrency", 1) or 1) for spec in self.handler_specs.values()])
+
+    @property
+    def transient_subjects(self) -> frozenset[str]:
+        """The active transient subjects: handlers that declared delivery="transient" and that proc resolved as
+        active (listed in the application's data_bus.transient_subjects). Only these are consumed from the live
+        channel."""
+        declared = frozenset(
+            subject for subject, spec in (getattr(self, "handler_specs", None) or {}).items()
+            if getattr(spec, "delivery", "durable") == DATA_BUS_DELIVERY_TRANSIENT
+        )
+        active = getattr(self, "_active_transient", None)
+        return declared if active is None else declared & active
+
+    @property
+    def _transient_pending(self) -> set[asyncio.Task]:
+        return self.__dict__.setdefault("_transient_pending_tasks", set())
 
     def _subject_slot(self, subject: str) -> asyncio.Semaphore:
         """Each handler runs at most its own max_concurrency messages at once."""
@@ -567,6 +606,13 @@ class DataBusBundleWorker:
             self.consumer_name,
             self.capacity,
         )
+        live_task: asyncio.Task | None = None
+        if self.transient_subjects:
+            if transient_gate().enabled:
+                live_task = asyncio.create_task(self._run_live(), name=f"data-bus-live:{self.bundle_id}")
+            else:
+                _log.info("[data_bus] Transient lane is off on this service; transient handlers stay idle: "
+                          "bundle=%s subjects=%s", self.bundle_id, sorted(self.transient_subjects))
         try:
             if self.capacity > 1:
                 await self._run_concurrent()
@@ -589,8 +635,161 @@ class DataBusBundleWorker:
                     _log.warning("[data_bus] Worker loop failed: bundle=%s", self.bundle_id, exc_info=True)
                     await asyncio.sleep(0.5)
         finally:
+            if live_task is not None:
+                live_task.cancel()
+                await asyncio.gather(live_task, return_exceptions=True)
             drain_worker_timings(stopping=True)
             _log.info("[data_bus] Worker stopped: bundle=%s", self.bundle_id)
+
+    # ------------------------------------------------------------------------------------------------------------
+    # The transient lane: the application's live Pub/Sub channel, at most once across replicas, stored nowhere.
+    # ------------------------------------------------------------------------------------------------------------
+
+    async def _run_live(self) -> None:
+        """Subscribe to the application's live channel and dispatch its transient messages until stopped.
+
+        Every proc replica subscribes and receives every message; ``_run_live_message`` lets exactly one run each.
+        A lost subscription is re-made after a short pause; what was published meanwhile is lost (at most once).
+        """
+        channel = data_bus_live_channel(tenant=self.tenant, project=self.project, bundle_id=self.bundle_id)
+        try:
+            while not self._stop_event.is_set():
+                pubsub = self.redis.pubsub()
+                try:
+                    await pubsub.subscribe(channel)
+                    _log.info("[data_bus] Transient lane subscribed: bundle=%s subjects=%s consumer=%s",
+                              self.bundle_id, sorted(self.transient_subjects), self.consumer_name)
+                    while not self._stop_event.is_set():
+                        item = await pubsub.get_message(ignore_subscribe_messages=True,
+                                                        timeout=DATA_BUS_TRANSIENT_POLL_SECONDS)
+                        if item and item.get("type") == "message":
+                            self._dispatch_live(item.get("data"))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    _log.warning("[data_bus] Transient lane subscription failed: bundle=%s error=%s",
+                                 self.bundle_id, type(exc).__name__)
+                    await asyncio.sleep(0.5)
+                finally:
+                    try:
+                        await pubsub.unsubscribe(channel)
+                    except Exception:
+                        pass
+                    closer = getattr(pubsub, "aclose", None) or getattr(pubsub, "close", None)
+                    try:
+                        result = closer() if closer else None
+                        if inspect.isawaitable(result):
+                            await result
+                    except Exception:
+                        pass
+        finally:
+            for task in set(self._transient_pending):
+                task.cancel()
+            if self._transient_pending:
+                await asyncio.gather(*self._transient_pending, return_exceptions=True)
+
+    def _live_message(self, raw: Any) -> DataBusMessage | None:
+        """The handler message a live-channel envelope carries, or None when it is not for a transient handler here.
+
+        Two envelopes travel on the channel: a client's transient publish (``kdcube.data_bus.message.v1``, built by
+        ingress) and an ingress presence batch (``kdcube.data_bus.presence_heard.v1``), which becomes a message with
+        subject ``data_bus.presence.heard`` and the batch's payload. Both need a ``message_id``; the presence subject
+        is taken only from a presence batch, never from a client message.
+        """
+        try:
+            data = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
+        except Exception:
+            return None
+        if not isinstance(data, Mapping):
+            return None
+        if (data.get("tenant"), data.get("project"), data.get("bundle_id")) != (
+                self.tenant, self.project, self.bundle_id):
+            return None
+        message_id = str(data.get("message_id") or "").strip()
+        subject = str(data.get("subject") or "").strip()
+        if not message_id or subject not in self.transient_subjects:
+            return None
+        schema = data.get("schema")
+        if schema == DATA_BUS_PRESENCE_HEARD_SCHEMA:
+            if subject != DATA_BUS_PRESENCE_HEARD_SUBJECT or not isinstance(data.get("payload"), Mapping):
+                return None
+            return DataBusMessage(message_id=message_id, tenant=self.tenant, project=self.project,
+                                  bundle_id=self.bundle_id, subject=subject, payload=dict(data["payload"]),
+                                  schema=DATA_BUS_PRESENCE_HEARD_SCHEMA)
+        if schema != DATA_BUS_MESSAGE_SCHEMA or subject == DATA_BUS_PRESENCE_HEARD_SUBJECT:
+            return None
+        try:
+            return DataBusMessage.from_dict(data)
+        except Exception:
+            return None
+
+    def _dispatch_live(self, raw: Any) -> None:
+        message = self._live_message(raw)
+        if message is None:
+            return
+        if len(self._transient_pending) >= DATA_BUS_TRANSIENT_MAX_PENDING:
+            now = asyncio.get_running_loop().time()
+            if now - self.__dict__.get("_transient_drop_warned_at", -60.0) >= 60:
+                self.__dict__["_transient_drop_warned_at"] = now
+                _log.warning("[data_bus] Transient message dropped: bundle=%s subject=%s pending=%s",
+                             self.bundle_id, message.subject, len(self._transient_pending))
+            return
+        task = asyncio.create_task(self._run_live_message(message),
+                                   name=f"data-bus-live:{self.bundle_id}:{message.message_id}")
+        self._transient_pending.add(task)
+        task.add_done_callback(self._transient_pending.discard)
+
+    async def _run_live_message(self, message: DataBusMessage) -> None:
+        """Run one transient message here if this replica is the first to mark it (SET NX EX), else skip it.
+
+        No stream entry, result record, retry or DLQ. A refusal or a failure is logged without the payload and,
+        for a client message, answered with one error reply; success sends no default reply (a handler may answer
+        itself, for example with ``publish_exact``).
+        """
+        try:
+            key = data_bus_live_run_key(tenant=message.tenant, project=message.project,
+                                        bundle_id=message.bundle_id, message_id=message.message_id)
+            if not await self.redis.set(key, self.consumer_name, nx=True, ex=TRANSIENT_DEDUPE_SECONDS):
+                return
+            handler_spec = self.handler_specs.get(message.subject)
+            if handler_spec is None:
+                return
+            try:
+                application_readiness_registry.require_ready(
+                    tenant=message.tenant, project=message.project, application_id=message.bundle_id)
+            except ApplicationNotReadyError:
+                _log.info("[data_bus] Transient message dropped while the application is unavailable: "
+                          "bundle=%s subject=%s message=%s", message.bundle_id, message.subject, message.message_id)
+                return
+            if message.schema != DATA_BUS_PRESENCE_HEARD_SCHEMA:
+                # A presence batch comes from ingress itself and has no actor; a client message is admitted as
+                # on the durable lane.
+                message, rejection, _dlq_reason = await self._admit_message(message, handler_spec)
+                if rejection is not None:
+                    _log.info("[data_bus] Transient message refused: bundle=%s subject=%s message=%s code=%s",
+                              message.bundle_id, message.subject, message.message_id,
+                              (rejection.error or {}).get("code"))
+                    await self._send_default_reply(message, rejection)
+                    return
+            claim = DataBusClaim(stream_key=data_bus_live_channel(tenant=message.tenant, project=message.project,
+                                                                  bundle_id=message.bundle_id),
+                                 stream_id=None, message=message, fields={}, consumer_name=self.consumer_name)
+            async with self._subject_slot(message.subject):
+                try:
+                    await self._invoke_handler(claim, handler_spec)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    _log.warning("[data_bus] Transient handler failed: bundle=%s subject=%s message=%s error=%s",
+                                 message.bundle_id, message.subject, message.message_id, type(exc).__name__)
+                    if message.reply:
+                        await self._send_default_reply(message, DataBusResult.error_result(
+                            message, code="handler_error", message_text="Data Bus handler failed"))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _log.warning("[data_bus] Transient message failed: bundle=%s subject=%s message=%s error=%s",
+                         message.bundle_id, message.subject, message.message_id, type(exc).__name__)
 
     async def _run_concurrent(self) -> None:
         """Claim whenever fewer than ``capacity`` messages are in progress; each runs in its own task.
@@ -752,122 +951,21 @@ class DataBusBundleWorker:
                 dlq_reason="handler_not_found",
             )
             return
-        try:
-            observe(Phase.AUTHORITY_START)
-            current_actor = await _resolve_live_delegated_actor(
-                getattr(self, "redis", None),
-                tenant=message.tenant,
-                project=message.project,
-                actor=message.actor,
-            )
-        except _DelegatedCardDenial as exc:
-            observe(Phase.AUTHORITY_END, Outcome.REJECTED)
-            result = DataBusResult.error_result(
-                message,
-                code=exc.code,
-                message_text=exc.message,
-                details=exc.details,
-                status="rejected",
-            )
-            await self._complete_terminal_result(claim, result)
+        if getattr(handler_spec, "delivery", "durable") == DATA_BUS_DELIVERY_TRANSIENT:
+            # A transient handler runs only from the live channel. A stream entry for it (a property that omits
+            # the subject, or a server-side publish) is acknowledged without running it, and nothing more is stored.
+            _log.warning("[data_bus] Stream message for a transient handler not run: bundle=%s subject=%s message=%s "
+                         "code=transient_handler_on_stream", message.bundle_id, message.subject, message.message_id)
+            await self._send_default_reply(message, DataBusResult.error_result(
+                message, code="transient_handler_on_stream",
+                message_text="This subject is delivered on the transient lane only", status="rejected"))
+            await self.stream.ack(claim)
             return
-        observe(Phase.AUTHORITY_END)
-        if current_actor != message.actor:
-            message = replace(message, actor=current_actor)
+        message, rejection, dlq_reason = await self._admit_message(message, handler_spec)
+        if message is not claim.message:
             claim = replace(claim, message=message)
-        try:
-            application_operations = delegated_application_operation_selection(
-                (message.actor or {}).get("identity_authority")
-            )
-        except ApplicationOperationPolicyError as exc:
-            result = DataBusResult.error_result(
-                message,
-                code="application_operation_policy_invalid",
-                message_text="Data Bus application operation policy is invalid",
-                details={"reason": exc.reason},
-                status="rejected",
-            )
-            await self._complete_terminal_result(claim, result)
-            return
-        if application_operations is not None and handler_spec.operation_id_explicit:
-            operation_ref = data_bus_application_operation_ref(
-                application_id=message.bundle_id,
-                subject=handler_spec.subject,
-                operation_id=handler_spec.operation_id,
-            )
-            if operation_ref not in application_operations:
-                result = DataBusResult.error_result(
-                    message,
-                    code="application_operation_not_granted",
-                    message_text="Data Bus application operation is not granted",
-                    details={"operation_ref": operation_ref},
-                    status="rejected",
-                )
-                await self._complete_terminal_result(claim, result)
-                return
-            try:
-                operation_actor = _project_application_operation_actor(
-                    message.actor,
-                    operation_ref=operation_ref,
-                )
-            except ApplicationOperationPolicyError as exc:
-                result = DataBusResult.error_result(
-                    message,
-                    code="application_operation_policy_invalid",
-                    message_text="Data Bus application operation policy is invalid",
-                    details={"reason": exc.reason},
-                    status="rejected",
-                )
-                await self._complete_terminal_result(claim, result)
-                return
-            message = replace(message, actor=operation_actor)
-            claim = replace(claim, message=message)
-        try:
-            native_actor = await cast_delegated_platform_actor(
-                message.actor, tenant=message.tenant, project=message.project,
-            )
-        except PlatformAuthorityResolutionError as exc:
-            result = DataBusResult.error_result(
-                message, code=exc.reason,
-                message_text="Native target authority does not admit this Data Bus invocation",
-                details={"reason": exc.reason, "status_code": exc.status_code, "retryable": exc.status_code == 503},
-                status="error" if exc.status_code == 503 else "rejected",
-            )
-            await self._complete_terminal_result(claim, result)
-            return
-        if native_actor != message.actor:
-            message = replace(message, actor=native_actor)
-            claim = replace(claim, message=message)
-        if not _raw_roles_visible(self.bundle_allowed_roles, message.actor):
-            result = DataBusResult.error_result(
-                message,
-                code="bundle_not_visible",
-                message_text="Data Bus bundle is not visible to this actor",
-                status="rejected",
-            )
-            await self._complete_terminal_result(claim, result)
-            return
-        if not _handler_visible(handler_spec, message.actor):
-            result = DataBusResult.error_result(
-                message,
-                code="handler_not_visible",
-                message_text=f"Data Bus subject is not visible to this actor: {message.subject}",
-                status="rejected",
-            )
-            await self._complete_terminal_result(claim, result)
-            return
-        if handler_spec.idempotency == DATA_BUS_IDEMPOTENCY_REQUIRED and not message.idempotency_key:
-            result = DataBusResult.error_result(
-                message,
-                code="idempotency_key_required",
-                message_text="Data Bus handler requires idempotency_key",
-                status="rejected",
-            )
-            await self._complete_terminal_result(
-                claim,
-                result,
-                dlq_reason="idempotency_key_required",
-            )
+        if rejection is not None:
+            await self._complete_terminal_result(claim, rejection, dlq_reason=dlq_reason)
             return
 
         lock = None
@@ -955,6 +1053,121 @@ class DataBusBundleWorker:
                     await self.locker.release(lock)
                 except Exception:
                     _log.debug("[data_bus] Failed to release partition lock: key=%s", lock.key, exc_info=True)
+
+    async def _admit_message(
+        self,
+        message: DataBusMessage,
+        handler_spec: DataBusHandlerSpec,
+    ) -> tuple[DataBusMessage, DataBusResult | None, str | None]:
+        """The actor admission both lanes share: live delegated Card, application operation policy, native target
+        authority, application and handler visibility, required idempotency key.
+
+        Returns the admitted message (its actor projected), or the message as far as it got with the rejection
+        result and the DLQ reason the durable lane records.
+        """
+        try:
+            observe(Phase.AUTHORITY_START)
+            current_actor = await _resolve_live_delegated_actor(
+                getattr(self, "redis", None),
+                tenant=message.tenant,
+                project=message.project,
+                actor=message.actor,
+            )
+        except _DelegatedCardDenial as exc:
+            observe(Phase.AUTHORITY_END, Outcome.REJECTED)
+            result = DataBusResult.error_result(
+                message,
+                code=exc.code,
+                message_text=exc.message,
+                details=exc.details,
+                status="rejected",
+            )
+            return message, result, None
+        observe(Phase.AUTHORITY_END)
+        if current_actor != message.actor:
+            message = replace(message, actor=current_actor)
+        try:
+            application_operations = delegated_application_operation_selection(
+                (message.actor or {}).get("identity_authority")
+            )
+        except ApplicationOperationPolicyError as exc:
+            result = DataBusResult.error_result(
+                message,
+                code="application_operation_policy_invalid",
+                message_text="Data Bus application operation policy is invalid",
+                details={"reason": exc.reason},
+                status="rejected",
+            )
+            return message, result, None
+        if application_operations is not None and handler_spec.operation_id_explicit:
+            operation_ref = data_bus_application_operation_ref(
+                application_id=message.bundle_id,
+                subject=handler_spec.subject,
+                operation_id=handler_spec.operation_id,
+            )
+            if operation_ref not in application_operations:
+                result = DataBusResult.error_result(
+                    message,
+                    code="application_operation_not_granted",
+                    message_text="Data Bus application operation is not granted",
+                    details={"operation_ref": operation_ref},
+                    status="rejected",
+                )
+                return message, result, None
+            try:
+                operation_actor = _project_application_operation_actor(
+                    message.actor,
+                    operation_ref=operation_ref,
+                )
+            except ApplicationOperationPolicyError as exc:
+                result = DataBusResult.error_result(
+                    message,
+                    code="application_operation_policy_invalid",
+                    message_text="Data Bus application operation policy is invalid",
+                    details={"reason": exc.reason},
+                    status="rejected",
+                )
+                return message, result, None
+            message = replace(message, actor=operation_actor)
+        try:
+            native_actor = await cast_delegated_platform_actor(
+                message.actor, tenant=message.tenant, project=message.project,
+            )
+        except PlatformAuthorityResolutionError as exc:
+            result = DataBusResult.error_result(
+                message, code=exc.reason,
+                message_text="Native target authority does not admit this Data Bus invocation",
+                details={"reason": exc.reason, "status_code": exc.status_code, "retryable": exc.status_code == 503},
+                status="error" if exc.status_code == 503 else "rejected",
+            )
+            return message, result, None
+        if native_actor != message.actor:
+            message = replace(message, actor=native_actor)
+        if not _raw_roles_visible(self.bundle_allowed_roles, message.actor):
+            result = DataBusResult.error_result(
+                message,
+                code="bundle_not_visible",
+                message_text="Data Bus bundle is not visible to this actor",
+                status="rejected",
+            )
+            return message, result, None
+        if not _handler_visible(handler_spec, message.actor):
+            result = DataBusResult.error_result(
+                message,
+                code="handler_not_visible",
+                message_text=f"Data Bus subject is not visible to this actor: {message.subject}",
+                status="rejected",
+            )
+            return message, result, None
+        if handler_spec.idempotency == DATA_BUS_IDEMPOTENCY_REQUIRED and not message.idempotency_key:
+            result = DataBusResult.error_result(
+                message,
+                code="idempotency_key_required",
+                message_text="Data Bus handler requires idempotency_key",
+                status="rejected",
+            )
+            return message, result, "idempotency_key_required"
+        return message, None, None
 
     async def _handle_handler_failure(
         self,
@@ -1204,6 +1417,8 @@ class DataBusRuntimeManager:
         self._project = project
         self._instance_id = instance_id
         self._workers: Dict[_DataBusWorkerKey, Tuple[asyncio.Task, str, DataBusBundleWorker]] = {}
+        # Each application's last props read that succeeded, used when a later read fails.
+        self._last_good_props: Dict[str, Dict[str, Any]] = {}
         _log.info(
             "[data_bus] Manager initialised: tenant=%s project=%s instance=%s",
             tenant,
@@ -1261,29 +1476,33 @@ class DataBusRuntimeManager:
                 continue
             if not manifest.data_bus_handlers:
                 continue
-            try:
-                props = await get_bundle_props(
-                    self._redis,
-                    tenant=self._tenant,
-                    project=self._project,
-                    bundle_id=bundle_id,
-                )
-            except Exception:
-                _log.warning("[data_bus] Failed to load props for bundle=%s; using empty props", bundle_id, exc_info=True)
-                props = {}
+            props, props_known = await self._read_props(get_bundle_props, bundle_id)
             if not is_bundle_enabled(props):
                 _log.info("[data_bus] Bundle disabled via enabled.bundle: bundle=%s", bundle_id)
                 continue
             effective_manifest = apply_bundle_overrides(manifest, dict(props or {}))
             handler_specs = {handler.subject: handler for handler in effective_manifest.data_bus_handlers}
+            # A mismatch leaves only the mismatched transient subjects inactive; durable handlers always run.
+            active_transient, problems = resolve_transient_declaration(
+                handler_specs.values(), props if props_known else None)
+            for code, subject in problems:
+                _log.warning("[data_bus] Transient subject inactive: bundle=%s subject=%s code=%s",
+                             bundle_id, subject, code)
+            if not active_transient and all(
+                    getattr(item, "delivery", "durable") == DATA_BUS_DELIVERY_TRANSIENT
+                    for item in handler_specs.values()):
+                _log.info("[data_bus] No active Data Bus handler; no worker: bundle=%s", bundle_id)
+                continue
             bundle_allowed_roles = tuple(effective_manifest.allowed_roles or ())
             signature = "|".join(
                 f"{item.subject}:{item.operation_id}:{item.method_name}:{item.partition_by}:{item.ordering}:{item.idempotency}:{','.join(item.user_types)}:{','.join(item.roles)}"
-                f":{item.max_concurrency}"
+                f":{item.max_concurrency}:{getattr(item, 'delivery', 'durable')}"
                 for item in sorted(handler_specs.values(), key=lambda spec_item: spec_item.subject)
             )
             if bundle_allowed_roles:
                 signature = f"{signature}|bundle_roles={','.join(bundle_allowed_roles)}"
+            # A change in the active transient subjects (a props read recovering, a fixed property) restarts it.
+            signature = f"{signature}|transient={','.join(sorted(active_transient))}"
             handler_timeout = _application_handler_timeout(bundle_id, props)
             if handler_timeout is not None:
                 # A changed timeout restarts this application's worker with it.
@@ -1305,6 +1524,7 @@ class DataBusRuntimeManager:
                 handler_specs,
                 bundle_allowed_roles,
                 handler_timeout,
+                active_transient,
             )
 
         for key in list(self._workers.keys()):
@@ -1320,7 +1540,8 @@ class DataBusRuntimeManager:
                 task.cancel()
                 del self._workers[key]
 
-        for key, (signature, spec, bundle_config, handler_specs, bundle_allowed_roles, handler_timeout) in desired.items():
+        for key, (signature, spec, bundle_config, handler_specs, bundle_allowed_roles, handler_timeout,
+                  active_transient) in desired.items():
             if key in self._workers:
                 continue
             worker = DataBusBundleWorker(
@@ -1335,10 +1556,42 @@ class DataBusRuntimeManager:
                 bundle_allowed_roles=bundle_allowed_roles,
                 instance_id=self._instance_id,
                 handler_timeout_seconds=handler_timeout,
+                transient_subjects=active_transient,
             )
             task = asyncio.create_task(worker.run(), name=f"data-bus:{key.bundle_id}")
             self._workers[key] = (task, signature, worker)
             _log.info("[data_bus] Worker scheduled: bundle=%s subjects=%s", key.bundle_id, sorted(handler_specs.keys()))
+
+    async def _read_props(self, get_bundle_props: Any, bundle_id: str) -> tuple[Dict[str, Any], bool]:
+        """The application's props and whether they are known.
+
+        A failed read never stands for empty props: the last good read for this application is used when there is
+        one, else the read is retried after each of DATA_BUS_PROPS_RETRY_DELAYS_SECONDS. When every attempt fails
+        the props are unknown: the caller runs the durable handlers on ``{}`` (as before) and leaves every
+        transient handler inactive until a later reconcile reads them.
+        """
+        last_good = self.__dict__.setdefault("_last_good_props", {})
+        attempts = (0.0,) + tuple(DATA_BUS_PROPS_RETRY_DELAYS_SECONDS)
+        for attempt, delay in enumerate(attempts):
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                props = await get_bundle_props(self._redis, tenant=self._tenant, project=self._project,
+                                               bundle_id=bundle_id)
+            except Exception as exc:
+                if bundle_id in last_good:
+                    _log.warning("[data_bus] Failed to load props; using the last good read: bundle=%s error=%s",
+                                 bundle_id, type(exc).__name__)
+                    return dict(last_good[bundle_id]), True
+                if attempt == len(attempts) - 1:
+                    _log.warning("[data_bus] Failed to load props; durable handlers only, transient handlers "
+                                 "inactive: bundle=%s error=%s code=transient_props_unavailable",
+                                 bundle_id, type(exc).__name__)
+                continue
+            props = dict(props or {})
+            last_good[bundle_id] = props
+            return props, True
+        return {}, False
 
     async def remove_bundle(self, bundle_id: str) -> None:
         """Stop one bundle's Data Bus worker and retain all other workers."""

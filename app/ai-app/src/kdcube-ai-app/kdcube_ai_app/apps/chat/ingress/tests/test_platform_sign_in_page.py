@@ -1,0 +1,271 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Elena Viter
+
+"""The platform's own sign-in page (issuer.login_page: own) over an in-memory
+flow and a scripted Cognito: the login route sends the browser to the page,
+the page carries a fresh attempt under a strict CSP, the password steps answer
+JSON and set only the platform's cookie, every step checks the origin and the
+attempt cookie, the throttle refuses before Cognito is asked, and the reset
+answers the same for an unknown email."""
+
+from __future__ import annotations
+
+import re
+from http.cookies import SimpleCookie
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from connection_hub.server_side_login.cognito_password import CognitoError, CognitoPasswordAuth, CognitoPasswordConfig
+from connection_hub.server_side_login.cookies import StandardCookiePolicy
+from connection_hub.server_side_login.flow import BrowserSessionFlow
+from connection_hub.server_side_login.memory import MemoryLoginAttemptStore, MemorySessionBackend
+from connection_hub.server_side_login.model import SessionPolicy
+from connection_hub.server_side_login.oidc import OidcClientConfig, OidcCodeFlow, OidcEndpoints
+
+from kdcube_ai_app.apps.chat.ingress.platform_session import client_address, create_platform_session_router
+from kdcube_ai_app.auth.bundle.sign_in_throttle import MemoryCounters, SignInThrottle, ThrottleRule
+
+ORIGIN = "https://app.example.test"
+ISSUER = "https://cognito-idp.eu-west-1.amazonaws.com/eu-west-1_POOL"
+TOKENS = {"AuthenticationResult": {"IdToken": "id-token", "AccessToken": "access-token"}}
+
+
+class ScriptedCognito:
+    def __init__(self) -> None:
+        self.script: dict[str, list] = {}
+        self.calls: list[tuple[str, dict]] = []
+
+    async def call(self, operation, payload):
+        self.calls.append((operation, dict(payload)))
+        answers = self.script.get(operation) or []
+        if not answers:
+            raise AssertionError(f"unexpected Cognito call {operation}")
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+class Verifier:
+    async def verify(self, id_token, *, audience, issuer=""):
+        assert (audience, issuer) == ("client-id", ISSUER)
+        return {"sub": "u-1", "token_use": "id", "email": "person@example.test", "email_verified": True}
+
+
+def _cookies(response) -> dict:
+    jar = {}
+    for header in response.headers.get_list("set-cookie"):
+        cookie = SimpleCookie()
+        cookie.load(header)
+        jar.update(cookie)
+    return jar
+
+
+def _harness(*, password=True, providers=("Google",), rules=None, hops=0, sign_in_url=None):
+    cognito = ScriptedCognito()
+    upstream = OidcCodeFlow(
+        OidcClientConfig.cognito(issuer=ISSUER, client_id="client-id", redirect_uri=f"{ORIGIN}/api/platform/session/callback",
+                                 hosted_ui_domain="https://login.example.test", identity_providers=providers),
+        verifier=Verifier(),
+        discover=None,
+    )
+    upstream._endpoints = OidcEndpoints(authorization_endpoint="https://login.example.test/oauth2/authorize",
+                                        token_endpoint="https://login.example.test/oauth2/token", issuer=ISSUER)
+    auth = CognitoPasswordAuth(CognitoPasswordConfig(region="eu-west-1", user_pool_id="eu-west-1_POOL", client_id="client-id"),
+                               verifier=Verifier(), idp=cognito) if password else None
+    flow = BrowserSessionFlow(
+        backend=MemorySessionBackend(secret="s"),
+        attempts=MemoryLoginAttemptStore(),
+        upstream=upstream,
+        cookies=StandardCookiePolicy(session_name="__Secure-LATC", secure=True),
+        policy=SessionPolicy(attempt_ttl_seconds=300),
+        password=auth,
+    )
+
+    async def provide(_request):
+        return flow
+
+    throttle = SignInThrottle(MemoryCounters(), rules=rules or {})
+    app = FastAPI()
+    app.include_router(create_platform_session_router(flow_provider=provide, throttle=throttle, page_title=lambda _r: "Sign in to the workspace",
+                                                  proxy_hops=lambda _r: hops,
+                                                  sign_in_url=(lambda _r: sign_in_url) if sign_in_url else None))
+    client = TestClient(app, base_url=ORIGIN)
+    return client, cognito
+
+
+def _open_page(client, next_path="/sites/demo/"):
+    page = client.get("/api/platform/session/sign-in", params={"next": next_path})
+    assert page.status_code == 200
+    state = re.search(r'"state": "([^"]+)"', page.text).group(1)
+    return page, state
+
+
+def _post(client, route, body, *, origin=ORIGIN, forwarded=None):
+    headers = {"origin": origin} if origin else {}
+    if forwarded:
+        headers["x-forwarded-for"] = forwarded
+    return client.post(route, json=body, headers=headers)
+
+
+def test_the_login_route_sends_the_browser_to_the_own_page_keeping_next():
+    client, _ = _harness()
+    response = client.get("/api/platform/session/login", params={"next": "/sites/demo/?view=inbox"}, follow_redirects=False)
+    assert response.status_code == 302
+    assert response.headers["location"] == "/api/platform/session/sign-in?next=%2Fsites%2Fdemo%2F%3Fview%3Dinbox"
+
+
+def test_a_listed_provider_goes_straight_to_it_and_an_unlisted_one_is_refused():
+    client, _ = _harness()
+    response = client.get("/api/platform/session/login", params={"idp": "Google", "next": "/sites/demo/"}, follow_redirects=False)
+    assert response.status_code == 302
+    query = parse_qs(urlsplit(response.headers["location"]).query)
+    assert query["identity_provider"] == ["Google"] and query["code_challenge_method"] == ["S256"]
+    assert "__Host-kdcube-login" in _cookies(response)
+    refused = client.get("/api/platform/session/login", params={"idp": "Facebook"}, follow_redirects=False)
+    assert refused.status_code == 400 and "identity_provider_unknown" in refused.text
+
+
+def test_the_page_carries_a_fresh_attempt_under_a_strict_policy():
+    client, _ = _harness()
+    page, state = _open_page(client)
+    csp = page.headers["content-security-policy"]
+    nonce = re.search(r"script-src 'nonce-([^']+)'", csp).group(1)
+    assert "default-src 'none'" in csp and "connect-src 'self'" in csp and "frame-ancestors 'none'" in csp
+    assert f'nonce="{nonce}"' in page.text and "unsafe-inline" not in csp
+    assert page.headers["x-frame-options"] == "DENY" and page.headers["cache-control"] == "no-store"
+    assert "__Host-kdcube-login" in _cookies(page) and state
+    assert "Sign in to the workspace" in page.text and '"name": "Google"' in page.text
+
+
+def test_a_hosted_lane_has_no_own_page():
+    client, _ = _harness(password=False)
+    response = client.get("/api/platform/session/sign-in", params={"next": "/x"}, follow_redirects=False)
+    assert response.status_code == 302 and response.headers["location"].startswith("/api/platform/session/login")
+    assert client.get("/api/platform/session/status").json()["loginPage"] == "hosted"
+    assert _post(client, "/api/platform/session/password", {"state": "s"}).status_code == 404
+
+
+def test_a_password_sign_in_sets_only_the_platform_cookie():
+    client, cognito = _harness()
+    cognito.script["InitiateAuth"] = [TOKENS]
+    _page, state = _open_page(client)
+    response = _post(client, "/api/platform/session/password", {"state": state, "email": "person@example.test", "password": "pw"})
+    assert response.status_code == 200
+    assert response.json() == {"status": "signed_in", "redirect": "/sites/demo/"}
+    jar = _cookies(response)
+    assert jar["__Secure-LATC"]["httponly"] and jar["__Secure-LATC"]["secure"]
+    assert jar["__Host-kdcube-login"]["max-age"] in ("0", 0)
+    assert "id-token" not in response.text and "access-token" not in response.text
+    assert "id-token" not in str(response.headers)
+
+
+@pytest.mark.parametrize("origin", ["https://evil.example.test", ""])
+def test_a_post_from_another_origin_or_none_is_refused_before_cognito(origin):
+    client, cognito = _harness()
+    _page, state = _open_page(client)
+    response = _post(client, "/api/platform/session/password", {"state": state, "email": "p@example.test", "password": "pw"}, origin=origin)
+    assert response.status_code == 403 and response.json()["reason"] == "origin_refused"
+    assert cognito.calls == []
+
+
+def test_an_invited_person_sets_a_password_and_the_cognito_session_never_reaches_the_browser():
+    client, cognito = _harness()
+    cognito.script["InitiateAuth"] = [{"ChallengeName": "NEW_PASSWORD_REQUIRED", "Session": "cognito-session", "ChallengeParameters": {}}]
+    cognito.script["RespondToAuthChallenge"] = [TOKENS]
+    _page, state = _open_page(client)
+    step = _post(client, "/api/platform/session/password", {"state": state, "email": "person@example.test", "password": "temp"})
+    assert step.json()["status"] == "challenge" and step.json()["challenge"] == "NEW_PASSWORD_REQUIRED"
+    assert "cognito-session" not in step.text
+    done = _post(client, "/api/platform/session/challenge", {"state": step.json()["state"], "answers": {"new_password": "a new long password"}})
+    assert done.json()["status"] == "signed_in"
+    assert cognito.calls[-1][1]["Session"] == "cognito-session"
+
+
+def test_a_wrong_password_reads_like_an_unknown_email_and_may_be_retried():
+    client, cognito = _harness()
+    cognito.script["InitiateAuth"] = [CognitoError("UserNotFoundException", "User does not exist."), TOKENS]
+    _page, state = _open_page(client)
+    wrong = _post(client, "/api/platform/session/password", {"state": state, "email": "nobody@example.test", "password": "pw"})
+    assert wrong.status_code == 400
+    assert wrong.json()["reason"] == "credentials_rejected" and "exist" not in wrong.text
+    again = _post(client, "/api/platform/session/password", {"state": wrong.json()["state"], "email": "person@example.test", "password": "pw"})
+    assert again.json()["status"] == "signed_in"
+
+
+def test_the_throttle_refuses_before_cognito_and_keeps_the_state():
+    client, cognito = _harness(rules={"account": ThrottleRule(limit=2, window_seconds=900)})
+    cognito.script["InitiateAuth"] = [CognitoError("NotAuthorizedException", "Incorrect username or password.")] * 2
+    _page, state = _open_page(client)
+    for _ in range(2):
+        state = _post(client, "/api/platform/session/password", {"state": state, "email": "person@example.test", "password": "x"}).json()["state"]
+    refused = _post(client, "/api/platform/session/password", {"state": state, "email": "Person@Example.test", "password": "x"})
+    assert refused.status_code == 429 and refused.json() == {"status": "error", "reason": "try_later", "state": state}
+    assert len(cognito.calls) == 2
+
+
+def test_another_browser_cannot_continue_the_sign_in():
+    client, cognito = _harness()
+    _page, state = _open_page(client)
+    client.cookies.clear()
+    response = _post(client, "/api/platform/session/password", {"state": state, "email": "person@example.test", "password": "pw"})
+    assert response.json()["reason"] == "binding_mismatch" and response.json()["state"] == ""
+    assert cognito.calls == []
+
+
+def test_the_reset_answers_the_same_for_an_unknown_email_and_confirms_with_the_code():
+    client, cognito = _harness()
+    cognito.script["ForgotPassword"] = [CognitoError("UserNotFoundException", ""), {"CodeDeliveryDetails": {"DeliveryMedium": "EMAIL"}},
+                                        CognitoError("LimitExceededException", ""), CognitoError("CodeDeliveryFailureException", "")]
+    cognito.script["ConfirmForgotPassword"] = [CognitoError("CodeMismatchException", ""), {}]
+    unknown = _post(client, "/api/platform/session/reset", {"email": "nobody@example.test"})
+    known = _post(client, "/api/platform/session/reset", {"email": "person@example.test"})
+    limited = _post(client, "/api/platform/session/reset", {"email": "person@example.test"})
+    undelivered = _post(client, "/api/platform/session/reset", {"email": "person@example.test"})
+    assert unknown.json() == known.json() == limited.json() == undelivered.json() == {"status": "sent"}
+    assert {r.status_code for r in (unknown, known, limited, undelivered)} == {200}
+    wrong = _post(client, "/api/platform/session/reset/confirm", {"email": "person@example.test", "code": "1", "new_password": "a new long password"})
+    assert wrong.json()["reason"] == "code_rejected"
+    done = _post(client, "/api/platform/session/reset/confirm", {"email": "person@example.test", "code": "123456", "new_password": "a new long password"})
+    assert done.json() == {"status": "reset"}
+
+
+def test_the_status_names_the_page_and_the_providers():
+    client, _ = _harness()
+    status = client.get("/api/platform/session/status").json()
+    assert status["loginPage"] == "own" and status["signInUrl"] == "/api/platform/session/sign-in"
+    assert status["identityProviders"] == ["Google"]
+
+
+@pytest.mark.parametrize("hops, chain", [
+    # nginx straight on the internet: it appends the peer it saw.
+    (0, lambda n: f"198.51.100.{n}, 203.0.113.7"),
+    # a load balancer in front: it appends the browser, nginx appends the balancer.
+    (1, lambda n: f"198.51.100.{n}, 203.0.113.7, 10.0.0.2"),
+])
+def test_a_forged_forwarded_address_does_not_escape_the_address_limit(hops, chain):
+    client, cognito = _harness(rules={"address": ThrottleRule(limit=2, window_seconds=600)}, hops=hops)
+    _page, state = _open_page(client)
+    answers = [
+        _post(client, "/api/platform/session/challenge", {"state": state, "answers": {"code": "1"}}, forwarded=chain(n))
+        for n in range(3)
+    ]
+    # The forged left-hand entry changes on every request; the counted address does not.
+    assert [a.status_code for a in answers][-1] == 429
+    assert answers[-1].json()["reason"] == "try_later"
+
+
+def test_the_counted_address_is_the_one_the_trusted_chain_wrote():
+    from starlette.requests import Request
+
+    def request(forwarded=None):
+        headers = [(b"x-forwarded-for", forwarded.encode())] if forwarded else []
+        return Request({"type": "http", "headers": headers, "client": ("192.0.2.1", 1234)})
+
+    assert client_address(request("evil, 203.0.113.7")) == "203.0.113.7"
+    assert client_address(request("evil, 203.0.113.7, 10.0.0.2"), 1) == "203.0.113.7"
+    assert client_address(request("203.0.113.7"), 3) == "203.0.113.7"
+    assert client_address(request()) == "192.0.2.1"

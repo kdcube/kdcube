@@ -9,6 +9,8 @@ from typing import Any
 
 import yaml
 
+from kdcube_cli import secret_records
+
 
 class SecretNamespaceMigrationError(RuntimeError):
     pass
@@ -96,7 +98,8 @@ def canonical_global_secret_root(document: dict[str, Any]) -> dict[str, Any]:
 
 
 def _leaf_count(node: Any) -> int:
-    if isinstance(node, dict):
+    """Secret leaves under ``node``; a secret record (``_secret: v1``) is one leaf."""
+    if isinstance(node, dict) and not secret_records.is_record(node):
         return sum(_leaf_count(value) for value in node.values())
     return 1
 
@@ -113,7 +116,9 @@ def _merge(
         destination[key] = copy.deepcopy(source)
         return _leaf_count(source), 0
     current = destination[key]
-    if isinstance(current, dict) and isinstance(source, dict):
+    # A record is one leaf: it is equal or in conflict as a whole, never merged field by field.
+    if (isinstance(current, dict) and isinstance(source, dict)
+            and not secret_records.is_record(current) and not secret_records.is_record(source)):
         moved = 0
         equal = 0
         for child, value in source.items():
@@ -140,7 +145,7 @@ def _legacy_bundle_leaves(
     *,
     parts: tuple[str, ...] = (),
 ) -> list[tuple[str, tuple[str, ...], Any]]:
-    if isinstance(node, dict):
+    if isinstance(node, dict) and not secret_records.is_record(node):
         leaves: list[tuple[str, tuple[str, ...], Any]] = []
         for key, value in node.items():
             leaves.extend(
@@ -215,7 +220,7 @@ def _insert_bundle_leaf(
         if existing is None:
             existing = {}
             cursor[segment] = existing
-        if not isinstance(existing, dict):
+        if not isinstance(existing, dict) or secret_records.is_record(existing):
             conflicts.append(identity)
             return 0, 0
         cursor = existing

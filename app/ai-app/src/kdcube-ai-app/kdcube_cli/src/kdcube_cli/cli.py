@@ -34,6 +34,8 @@ from kdcube_cli.authority_cutover import (
     run_authority_command,
 )
 from kdcube_cli.banner import print_cli_banner
+from kdcube_cli import secret_records
+from kdcube_cli import window_lock
 from kdcube_cli.bundle_delete_transaction import (
     advance_bundle_delete_transaction,
     begin_bundle_delete_transaction,
@@ -849,6 +851,31 @@ def _maintain_docker_build_storage(console: Console, *, phase: str) -> None:
             )
 
 
+def _reclaim_replaced_images(console: Console) -> None:
+    """Prune the dangling images KDCube built, after a swap released the replaced ones.
+
+    Image-only and label-scoped (``build_storage_maintenance_commands`` without the
+    build cache). Never raises: a failed prune leaves disk to the next build and
+    never keeps the stack from starting.
+    """
+    try:
+        commands = build_storage_maintenance_commands("", include_build_cache=False)
+    except Exception as exc:
+        console.print(f"[yellow]Could not plan the image cleanup after the swap: {exc}[/yellow]")
+        return
+    console.print("[dim]Reclaiming the images the swap replaced...[/dim]")
+    for command in commands:
+        try:
+            output = _docker_output(list(command), timeout=DOCKER_CLEAN_TIMEOUT_SECONDS)
+            lines = [line.strip() for line in output.splitlines() if line.strip()]
+            if lines:
+                console.print(f"[dim]{lines[-1]}[/dim]")
+        except (SystemExit, Exception) as exc:
+            console.print(
+                f"[yellow]Image cleanup could not run `{shlex.join(command)}`: {exc}[/yellow]"
+            )
+
+
 class ImageReceiptError(SystemExit):
     """The images were built; only their deployment source receipt failed.
 
@@ -864,13 +891,24 @@ def _build_and_restart(
     build: Callable[[], None] | None,
     start: Callable[[], None] | None,
     workdir: Path,
+    stop: Callable[[], None] | None = None,
+    reclaim: Callable[[], None] | None = None,
 ) -> None:
-    """The tail of ``kdcube refresh``: build (optional), then start the stack.
+    """The tail of ``kdcube refresh``: build (optional), stop, then start the stack.
 
-    The stack was already stopped. A receipt failure after a successful build
-    never leaves it down: the stack starts on the images just built, and the
-    receipt failure is raised after that (operator, 2026-09-26: a refresh left
-    the whole stack down on a proxylogin receipt).
+    The images are built while the running stack keeps serving; the stack is
+    stopped only after the build, so the outage is the swap alone, not the
+    whole build. A build that fails leaves the running containers untouched.
+
+    The build's own cleanup runs while the old containers still use the images
+    it replaced, so those survive it. ``reclaim`` runs after the stop, once the
+    images were built (a receipt failure included), and before the start; it
+    must not raise.
+
+    A receipt failure after a successful build never leaves the stack down: it
+    is stopped and started on the images just built, and the receipt failure
+    is raised after that (operator, 2026-09-26: a refresh left the whole stack
+    down on a proxylogin receipt).
     """
 
     receipt_failure: ImageReceiptError | None = None
@@ -880,6 +918,15 @@ def _build_and_restart(
         except ImageReceiptError as exc:
             receipt_failure = exc
             console.print(f"[yellow]{exc}[/yellow]")
+    if stop is not None:
+        try:
+            stop()
+        except SystemExit as exc:
+            if receipt_failure is None:
+                raise
+            raise SystemExit(f"{receipt_failure} Stopping the stack for the swap then failed: {exc}") from exc
+    if build is not None and reclaim is not None:
+        reclaim()
     if start is not None:
         if receipt_failure is not None:
             console.print("[yellow]Refresh: starting the stack on the images just built.[/yellow]")
@@ -907,6 +954,7 @@ def build_compose_images(
     *,
     repo_root: Path,
     workdir: Path,
+    stack_not_started_note: bool = True,
 ) -> None:
     ctx = _build_paths_for_repo(repo_root, workdir)
     env_file = ctx.config_dir / ".env"
@@ -979,7 +1027,11 @@ def build_compose_images(
             ) from exc
     finally:
         _maintain_docker_build_storage(console, phase="after")
-    console.print("[green]Docker images built. The stack was not started.[/green]")
+    console.print(
+        "[green]Docker images built. The stack was not started.[/green]"
+        if stack_not_started_note
+        else "[green]Docker images built.[/green]"
+    )
 
 
 def clean_docker_images(console: Console) -> None:
@@ -4764,9 +4816,10 @@ def _parse_yaml_scalar(raw: str) -> object:
 
 
 def _nested_key_exists(dct: dict, keys: list) -> bool:
+    """True when ``keys`` names a node; nothing lies beneath a secret record (``_secret: v1``)."""
     cur: object = dct
     for key in keys:
-        if not isinstance(cur, dict) or key not in cur:
+        if not isinstance(cur, dict) or secret_records.is_record(cur) or key not in cur:
             return False
         cur = cur[key]
     return True
@@ -6817,6 +6870,9 @@ def main() -> None:
         if args.descriptors_location
         else implicit_descriptors_location
     )
+    # The runtime-window lock a host watch reads (kdcube_cli/window_lock.py): held around start, refresh,
+    # reload and bundle reload, released below whatever the outcome.
+    _window: window_lock.WindowLock | None = None
     try:
         if args.command == "authority":
             _authority_workdir = _resolve_subcommand_workdir(
@@ -7190,6 +7246,7 @@ def main() -> None:
                 project_arg=getattr(args, "project", "") or "",
             )
             _repo = _resolve_subcommand_repo(args.path, workdir=_workdir, path_provided=_arg_provided("--path"))
+            _window = window_lock.hold("reload", _resolve_cli_workdir(_workdir))
             reload_bundle_from_descriptor(
                 console,
                 repo_root=_repo,
@@ -7310,6 +7367,7 @@ def main() -> None:
                         "`kdcube bundle config apply`."
                     )
                 _repo = _resolve_subcommand_repo(args.path, workdir=_resolved, path_provided=_arg_provided("--path"))
+                _window = window_lock.hold("bundle-reload", _resolved)
                 reload_bundle_from_descriptor(
                     console,
                     repo_root=_repo,
@@ -7605,16 +7663,23 @@ def main() -> None:
                 if not isinstance(_sec, dict):
                     _sec = {}
                     _bs_item["secrets"] = _sec
-                for _key, _raw in _set_secret_ops:
-                    _val = _parse_yaml_scalar(_raw)
-                    installer_mod._set_nested(_sec, _key.split("."), _val)
-                    console.print(f"[dim]set secret[/dim] {_key}")
-                for _key in _del_secret_ops:
-                    _parts = _key.split(".")
-                    if not _nested_key_exists(_sec, _parts):
-                        raise SystemExit(f"Secret key '{_key}' not found in bundle '{_bundle_id}'")
-                    installer_mod._delete_nested(_sec, _parts)
-                    console.print(f"[dim]del secret[/dim] {_key}")
+                try:
+                    for _key, _raw in _set_secret_ops:
+                        _val = _parse_yaml_scalar(_raw)
+                        installer_mod._set_nested(_sec, _key.split("."), _val)
+                        console.print(f"[dim]set secret[/dim] {_key}")
+                    for _key in _del_secret_ops:
+                        _parts = _key.split(".")
+                        if not _nested_key_exists(_sec, _parts):
+                            raise SystemExit(f"Secret key '{_key}' not found in bundle '{_bundle_id}'")
+                        installer_mod._delete_nested(_sec, _parts)
+                        console.print(f"[dim]del secret[/dim] {_key}")
+                except secret_records.SecretRecordError as exc:
+                    # Nothing is saved: the descriptor is written only after every operation applied.
+                    raise SystemExit(
+                        f"Secret key '{_key}' in bundle '{_bundle_id}' cannot be changed: {exc} "
+                        "(a secret record is one text value; set it as a whole)."
+                    ) from None
                 installer_mod.save_release_descriptor(_bundles_secrets_path, _bs_data)
                 console.print(f"[green]Updated:[/green] {_bundles_secrets_path}")
 
@@ -8121,6 +8186,7 @@ def main() -> None:
             _repo = _resolve_subcommand_repo(args.path, workdir=_resolved, path_provided=_arg_provided("--path"))
             _t, _p = _parse_workdir_namespace(_resolved)
             _check_before_start(console, tenant=_t, project=_p, workdir=_resolved)
+            _window = window_lock.hold("start", _resolved)
             start_compose_stack(console, repo_root=_repo, workdir=_resolved, build=args.build,
                                 docker_maintenance=not getattr(args, "no_docker_maintenance", False))
             return
@@ -8143,9 +8209,10 @@ def main() -> None:
             #      explicit non-default forms; or cli-lock fallback).
             #   2. Refuse if the workdir is not initialized
             #      (no install-meta.json or missing canonical descriptors).
-            #   3. Stop the stack if it is running.
-            #   4. If --build, rebuild platform Docker images from the staged
-            #      repo (or from --path).
+            #   3. If --build, rebuild platform Docker images from the staged
+            #      repo (or from --path) while the running stack keeps
+            #      serving; a failed build leaves it untouched.
+            #   4. Stop the stack if it is running (the swap begins here).
             #   5. Unless --no-restart, start the stack again.
             _refresh_workdir_arg = args.workdir or ""
             _refresh_tenant_arg = (args.tenant or "").strip()
@@ -8206,6 +8273,7 @@ def main() -> None:
                     "the override is installed while constructing platform images."
                 )
 
+            _window = window_lock.hold("refresh-build" if args.build else "refresh", _resolved)
             _repo = _resolve_subcommand_repo(args.path, workdir=_resolved, path_provided=_refresh_path_provided)
             _refresh_selected_source = _repo.resolve() if _refresh_path_provided else None
             if _refresh_version_selector:
@@ -8273,24 +8341,28 @@ def main() -> None:
                     "[dim]Refresh: generated missing platform runtime secrets in staged descriptors.[/dim]"
                 )
             _t, _p = _parse_workdir_namespace(_resolved)
-            # Stop if running (no-op if already stopped).
-            try:
-                stop_compose_stack(console, repo_root=_repo, workdir=_resolved)
-            except SystemExit as _stop_exit:
-                _stop_msg = str(_stop_exit)
-                if "Deployment is not running" in _stop_msg:
-                    _clear_cli_lock(_resolved)
+
+            def _refresh_stop() -> None:
+                # Stop if running (no-op if already stopped). Called after the
+                # build, so the running stack serves while the images build.
+                try:
+                    stop_compose_stack(console, repo_root=_repo, workdir=_resolved)
+                except SystemExit as _stop_exit:
+                    _stop_msg = str(_stop_exit)
+                    if "Deployment is not running" in _stop_msg:
+                        _clear_cli_lock(_resolved)
+                        console.print(
+                            f"[dim]Refresh: deployment was already stopped; continuing. Workdir: {_resolved}[/dim]"
+                        )
+                    else:
+                        # stop_compose_stack already prints; re-raise so the user sees it.
+                        raise
+                except Exception as _stop_exc:
                     console.print(
-                        f"[dim]Refresh: deployment was already stopped; continuing. Workdir: {_resolved}[/dim]"
+                        f"[yellow]Refresh: stop_compose_stack reported {_stop_exc}; "
+                        "continuing anyway.[/yellow]"
                     )
-                else:
-                    # stop_compose_stack already prints; re-raise so the user sees it.
-                    raise
-            except Exception as _stop_exc:
-                console.print(
-                    f"[yellow]Refresh: stop_compose_stack reported {_stop_exc}; "
-                    "continuing anyway.[/yellow]"
-                )
+
             def _record_refresh_source() -> None:
                 if _refresh_selected_source is not None:
                     _record_install_meta_repo_root(console, _resolved, _refresh_selected_source)
@@ -8308,7 +8380,9 @@ def main() -> None:
                                 f"{_local_package.distribution} <- {_local_package.source}"
                             )
                     try:
-                        build_compose_images(console, repo_root=_repo, workdir=_resolved)
+                        build_compose_images(
+                            console, repo_root=_repo, workdir=_resolved, stack_not_started_note=False,
+                        )
                     except ImageReceiptError:
                         # The images were built; only their receipt failed, and the stack
                         # still starts on them (_build_and_restart).
@@ -8328,6 +8402,8 @@ def main() -> None:
             _build_and_restart(
                 console,
                 build=_refresh_build if args.build else None,
+                stop=_refresh_stop,
+                reclaim=lambda: _reclaim_replaced_images(console),
                 start=None if args.no_restart else _refresh_start,
                 workdir=_resolved,
             )
@@ -9103,6 +9179,10 @@ def main() -> None:
                 pass
     except ManagementCliError as exc:
         raise SystemExit(f"error[{exc.code}]: {exc.message}") from exc
+    except secret_records.SecretRecordError as exc:
+        # A secret record in a staged descriptor that this command cannot use; the message names the key only.
+        raise SystemExit(f"error[{exc}]: fix that secret in the descriptor (a record is one text value) "
+                         "and run the command again.") from None
     except _AmbiguousWorkdirError as exc:
         tbl = Table(show_header=True, header_style="bold", box=None, padding=(0, 2))
         tbl.add_column("Tenant")
@@ -9124,6 +9204,9 @@ def main() -> None:
         raise SystemExit(130)
     except subprocess.CalledProcessError as exc:
         raise SystemExit(f"Command failed with exit code {exc.returncode}.") from exc
+    finally:
+        if _window is not None:
+            _window.release()
 
 
 if __name__ == "__main__":

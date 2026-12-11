@@ -56,6 +56,12 @@ class DataBusExactRoute:
             if name in {"expires_at", "lease_expires_at"}:
                 if type(value) is not int or value <= 0:
                     raise DataBusExactRouteError("exact_route_invalid")
+            elif name == "credential_session_id" and value == "":
+                # A Card issued without a credential session (Connection Hub's
+                # standard Card issuance): its authority is the live Card,
+                # which validate_exact re-checks; see
+                # require_current_credential_session.
+                continue
             elif (type(value) is not str or not value or value != value.strip()
                   or len(value) > 2048 or any(ord(char) < 32 for char in value)):
                 raise DataBusExactRouteError("exact_route_invalid")
@@ -88,7 +94,15 @@ async def require_current_credential_session(route: DataBusExactRoute) -> None:
     An old session retired by a same-Card rotation must fail even while the
     Card's access id and resource grant remain live. Migration-only deployments
     without the authoritative session store fail closed for exact delivery.
+
+    A Card issued without a credential session (an empty
+    ``credential_session_id``, which ingress records only from the
+    authenticated bearer's own envelope) has no session to retire: its
+    authority is the live Card, which ``validate_exact`` checks before this
+    call and refuses when unknown or revoked. Nothing is read for it here.
     """
+    if route.credential_session_id == "":
+        return
     from kdcube_ai_app.auth.session_authority_runtime import bundle_session_store_for
 
     try:

@@ -217,7 +217,7 @@ fails fast until Redis Cluster key-slot migration is complete.
 | `APPLICATION_PREPARATION_CONCURRENCY` | `platform.services.proc.bundles.application_preparation_concurrency` | `assembly.yaml` | proc in all modes; bounded process-local app preparation concurrency |
 | `APPLICATION_PREPARATION_RETRY_INITIAL_SECONDS` | `platform.services.proc.bundles.application_preparation_retry_initial_seconds` | `assembly.yaml` | proc in all modes; initial per-app retry delay |
 | `APPLICATION_PREPARATION_RETRY_MAX_SECONDS` | `platform.services.proc.bundles.application_preparation_retry_max_seconds` | `assembly.yaml` | proc in all modes; maximum exponential retry delay |
-| `BUNDLE_SCHEDULER_RECONCILE_INTERVAL_SECONDS` | `platform.services.proc.bundles.bundle_scheduler_reconcile_interval_seconds` | `assembly.yaml` | proc in all modes; `0` disables the periodic loop |
+| `BUNDLE_SCHEDULER_RECONCILE_INTERVAL_SECONDS` | `platform.services.proc.bundles.bundle_scheduler_reconcile_interval_seconds` | `assembly.yaml` | proc in all modes; `0` disables the periodic scheduler catch-up (not the site catalog's periodic check) |
 | `BUNDLE_GIT_RESOLUTION_ENABLED` | bundle items use `repo` / `ref` | `bundles.yaml` | proc in all modes |
 
 Important distinction:

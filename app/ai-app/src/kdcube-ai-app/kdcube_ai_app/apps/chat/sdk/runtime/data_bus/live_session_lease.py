@@ -43,8 +43,11 @@ def routing_member(*, session_id: str, socket_id: str) -> str:
 # Writers supply keys derived by the scoped registry, never client-selected keys.
 # Redis runs each script atomically. A registration generation prevents a late
 # old connection's renewal or disconnect from changing a newer registration.
+# An optional third key is the principal's "last seen" key: a successful
+# registration or renewal writes the current unix seconds there with its own
+# TTL, in the same round trip; a refused one leaves it untouched.
 REGISTER_LEASE = """
--- data_bus.register_transport_lease.v1
+-- data_bus.register_transport_lease.v2
 local socket_type = redis.call('TYPE', KEYS[1]).ok
 local index_type = redis.call('TYPE', KEYS[2]).ok
 if socket_type ~= 'none' and socket_type ~= 'string' then return 0 end
@@ -52,11 +55,12 @@ if index_type ~= 'none' and index_type ~= 'zset' then return 0 end
 redis.call('SETEX', KEYS[1], ARGV[1], ARGV[2])
 redis.call('ZADD', KEYS[2], ARGV[3], ARGV[4])
 redis.call('EXPIRE', KEYS[2], ARGV[5])
+if KEYS[3] then redis.call('SET', KEYS[3], ARGV[6], 'EX', ARGV[7]) end
 return 1
 """
 
 RENEW_LEASE = """
--- data_bus.renew_transport_lease.v1
+-- data_bus.renew_transport_lease.v2
 local socket_type = redis.call('TYPE', KEYS[1]).ok
 local index_type = redis.call('TYPE', KEYS[2]).ok
 if socket_type ~= 'string' then return 0 end
@@ -76,6 +80,7 @@ record.lease_expires_at = expiry
 redis.call('SETEX', KEYS[1], ttl, cjson.encode(record))
 redis.call('ZADD', KEYS[2], expiry, ARGV[3])
 redis.call('EXPIRE', KEYS[2], ARGV[5])
+if KEYS[3] then redis.call('SET', KEYS[3], ARGV[2], 'EX', ARGV[6]) end
 return 1
 """
 
@@ -108,9 +113,19 @@ return redis.call('ZREM', KEYS[2], ARGV[2])
 """
 
 
+def _seen_args(seen_key: str | None, seen_ttl: int | None) -> tuple[list[str], list[int]]:
+    """The optional "last seen" key and its TTL, appended to a lease script call."""
+    if seen_key is None:
+        return [], []
+    if type(seen_ttl) is not int or seen_ttl <= 0:
+        raise ValueError("A last-seen key needs a positive integer TTL.")
+    return [seen_key], [seen_ttl]
+
+
 async def register_lease(
     redis: Any, *, socket_key: str, index_key: str, member: str,
     record: Mapping[str, Any], now: int, lease_seconds: int, index_ttl: int,
+    seen_key: str | None = None, seen_ttl: int | None = None,
 ) -> int:
     expiry = lease_deadline(
         now=now, credential_expires_at=int(record["expires_at"]),
@@ -119,9 +134,11 @@ async def register_lease(
     value = dict(record)
     value.update(lease_expires_at=expiry, lease_index_key=index_key, lease_member=member)
     raw = json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    seen_keys, seen_ttls = _seen_args(seen_key, seen_ttl)
     applied = await redis.eval(
-        REGISTER_LEASE, 2, socket_key, index_key, expiry - now, raw, expiry,
-        member, max(index_ttl, lease_seconds),
+        REGISTER_LEASE, 2 + len(seen_keys), socket_key, index_key, *seen_keys,
+        expiry - now, raw, expiry, member, max(index_ttl, lease_seconds),
+        *([now] if seen_keys else []), *seen_ttls,
     )
     if not applied:
         raise ValueError("Live transport routing keys have incompatible types.")
@@ -131,12 +148,15 @@ async def register_lease(
 async def renew_lease(
     redis: Any, *, socket_key: str, index_key: str, member: str,
     registration_id: str, now: int, lease_seconds: int, index_ttl: int,
+    seen_key: str | None = None, seen_ttl: int | None = None,
 ) -> bool:
     if lease_seconds <= 0:
         raise ValueError("A live transport lease must have a positive duration.")
+    seen_keys, seen_ttls = _seen_args(seen_key, seen_ttl)
     return bool(await redis.eval(
-        RENEW_LEASE, 2, socket_key, index_key, registration_id, now, member,
-        now + lease_seconds, max(index_ttl, lease_seconds),
+        RENEW_LEASE, 2 + len(seen_keys), socket_key, index_key, *seen_keys,
+        registration_id, now, member, now + lease_seconds,
+        max(index_ttl, lease_seconds), *seen_ttls,
     ))
 
 

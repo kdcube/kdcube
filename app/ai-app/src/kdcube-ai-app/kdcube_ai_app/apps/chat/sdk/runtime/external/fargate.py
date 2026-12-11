@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Optional
 from kdcube_ai_app.infra.service_hub.inventory import AgentLogger
 from kdcube_ai_app.apps.chat.sdk.runtime.external.base import (
     active_bundle_id_from_runtime_globals,
+    active_user_id_from_runtime_globals,
     descriptor_payload_scope_from_runtime_config,
     ExternalExecRequest,
     ExternalExecResult,
@@ -177,6 +178,7 @@ class FargateRuntime(ExternalRuntime):
             settings=settings,
             bundle_id=active_bundle_id_from_runtime_globals(runtime_globals),
             descriptor_payload_scope=descriptor_payload_scope_from_runtime_config(exec_runtime_cfg),
+            user_id=active_user_id_from_runtime_globals(runtime_globals),
         )
         inline_env = build_external_runtime_inline_env(os.environ, settings=settings)
         if request.extra_env:

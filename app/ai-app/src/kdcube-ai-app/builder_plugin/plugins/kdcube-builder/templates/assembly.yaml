@@ -99,9 +99,9 @@ paths:
 
 platform:
   repo: "https://github.com/kdcube/kdcube.git"
-  ref: "2026.12.04.0234"
+  ref: "2026.12.11.0436"
   config:
-    version: "2026.12.04.0234"
+    version: "2026.12.11.0436"
   services:
     metrics:
       log:

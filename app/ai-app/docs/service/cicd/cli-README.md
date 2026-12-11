@@ -557,13 +557,17 @@ build contexts/includes and actual installation of maintainer-selected
 packages still require separate verification.
 Foreign bind mounts and a top-level `name` are outside this four-key contract.
 
-Refresh stops the stack, builds, then starts it again. After a successful
-build it records a deployment source receipt for the built images, reading the
-Compose config with the `proxylogin` profile when that image was built. If only
-that receipt fails, refresh still starts the stack on the images it just built
-and then exits non-zero, naming the receipt failure; with `--no-restart` it
-says the stack was not started. A failed build stops there, as before: check
-`docker compose ps` and run `kdcube start` once the build is fixed.
+Refresh builds the images first, while the running stack keeps serving, then
+stops the stack and starts it on the new images. So a runtime that serves
+others is down only for the swap, not for the whole build, and a failed build
+leaves the running containers untouched: fix the build and run the refresh
+again. The build runs next to the running stack, so it needs the memory and
+the free Docker disk for both. After a successful build refresh records a
+deployment source receipt for the built images, reading the Compose config with
+the `proxylogin` profile when that image was built. If only that receipt fails,
+refresh still stops the stack and starts it on the images it just built, then
+exits non-zero, naming the receipt failure; with `--no-restart` it stops the
+stack and says it was not started.
 
 #### Building a distribution from a local checkout
 
@@ -606,10 +610,12 @@ Behaviour:
 - refuses if the workdir is not initialized (no `install-meta.json`);
 - accepts `--latest`, `--upstream`, or `--release <ref>` as platform-source
   selectors;
-- stops the stack if it is running;
-- rebuilds platform Docker images when `--build` is given;
+- rebuilds platform Docker images when `--build` is given, while the running
+  stack keeps serving; a failed build leaves it untouched;
+- then stops the stack if it is running (the swap starts here);
 - removes superseded dangling images and bounds disposable BuildKit cache
-  before and after a source build;
+  before and after a source build, and after the swap prunes the dangling
+  KDCube images the old containers held until they stopped;
 - restarts the stack (unless `--no-restart` is passed);
 - once the images are built from `--path <source> --build` (even if the start
   then fails), records that source as `repo_root` in
@@ -675,13 +681,13 @@ libraries, so a `python:3.12-slim` image without it fails with exit 127.
 `deployment/docker/tests/test_playwright_driver_prerequisites.py` finds every
 Dockerfile that runs Playwright and checks this.
 
-##### Pinned Project Board source family
+##### Pinned App Ecosystem source family
 
-Project Board deployments use two dedicated, clean source trees checked out at
-approved full commits: KDCube supplies `kdcube-cli`, and App Ecosystem supplies
-the five distributions that make up the client and its governed transport.
-Record both commits with the resulting image identifiers, then stage the whole
-family in one build:
+A runtime that stages App Ecosystem source, such as one that serves Project
+Board, uses two dedicated, clean source trees checked out at approved full
+commits: KDCube supplies `kdcube-cli`, and App Ecosystem supplies the four
+distributions the images use. Record both commits with the resulting image
+identifiers, then stage the whole family in one build:
 
 ```bash
 KDCUBE_COMMIT=$(git -C "$KDCUBE_REPO" rev-parse HEAD^{commit})
@@ -703,24 +709,26 @@ kdcube refresh \
   --maintainer-local-python-package \
     "connection-hub=$APP_ECOSYSTEM_REPO/products/connection-hub/packages/connection-hub" \
   --maintainer-local-python-package \
-    "connection-hub-cli=$APP_ECOSYSTEM_REPO/products/connection-hub/packages/connection-hub-cli" \
-  --maintainer-local-python-package \
-    "project-board=$APP_ECOSYSTEM_REPO/products/project-board/packages/project-board"
+    "connection-hub-cli=$APP_ECOSYSTEM_REPO/products/connection-hub/packages/connection-hub-cli"
 ```
 
-The service requirement files retain `connection-hub` and `project-board`
-compatibility floors. During this source build, the planner replaces those
-lines with the selected directories, while the four transitive packages are
-also present in the same local install set. The deployed source path therefore
+The service requirement files retain the `connection-hub` and
+`app-foundation` compatibility floors. During this source build, the planner
+replaces those lines with the selected directories, while `kdcube-cli`,
+`service-foundation` and `connection-hub-cli` are also present in the same
+local install set. The deployed source path therefore
 uses the two recorded repository commits as its first-party package source.
 An index release remains an independent distribution path for installations
 that choose released packages.
 
-Outside the complete Project Board source family above, select
-`service-foundation` only for a process or image that imports it. The ordinary
-Connection Hub platform-image path does not import that distribution; the
-Project Board family includes it because the `project-board` distribution
-declares it as a runtime dependency.
+`service-foundation` is a runtime dependency of `connection-hub`, so a build
+that selects `connection-hub` from source selects `service-foundation` from the
+same commit.
+
+The images do not install `project-board`. The Project Board app carries its
+own copy of the contracts it serves, no platform code imports the package, and
+its client (`pb`) is installed on each host, not in the images. A build stages
+no `project-board` selector.
 
 The build-storage policy is host-independent. It applies to the Docker host's
 disposable objects through commands supported by Docker Engine and Docker
@@ -2330,6 +2338,31 @@ Before stopping, the CLI checks:
 `kdcube info` verifies the recorded lock via
 `docker compose ps`. If the recorded deployment is no longer running, the lock
 is considered stale, reported as such, and cleared automatically.
+
+### Runtime-window lock for a host watch<a id="window-lock"></a>
+
+A host can run a watch that checks the local runtime and may restart it, for
+example App Ecosystem's dev-main watch (`products/kdcube/tools/devmain_watch`).
+While `~/.kdcube/devmain-watch/WINDOW` exists, that watch only observes.
+
+`kdcube start`, `refresh`, `reload` and `bundle reload` hold that lock for as
+long as they run:
+
+- **Only where a watch is installed:** the CLI writes the lock only when
+  `~/.kdcube/devmain-watch/` already exists, and never creates that folder.
+- **The agreed one-line format:** `<project> <item or correlation id> <start ISO> <expected-end ISO>`,
+  here `kdcube-cli <command>:<workdir name>:pid<pid> <start> <expected end>`. The
+  expected end is 30 minutes for `start` and `refresh`, 20 for a reload, and
+  120 for `refresh --build`.
+- **Removed when the command ends,** whether it succeeded or failed, and only
+  while the file still holds the line this process wrote. A process killed
+  outright leaves its lock behind; the watch reports a lock 30 minutes past its
+  expected end as stale.
+- **Never someone else's lock:** when a lock already exists, the CLI leaves it
+  alone. An installer whose window spans several commands, or a pause between
+  them (a backup, a Docker restart), still writes the lock by hand at the
+  window's announcement and removes it at its ALL CLEAR. The CLI's own lock
+  covers single commands run outside such a window.
 
 ## 12) Instances (`kdcube provision`, `deprovision`, `instances list`, `info --instance`)
 

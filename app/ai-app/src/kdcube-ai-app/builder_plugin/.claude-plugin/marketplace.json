@@ -6,7 +6,7 @@
   },
   "metadata": {
     "description": "KDCube bundle-building and local-runtime tools for Claude Code.",
-    "version": "2026.12.04.0234",
+    "version": "2026.12.11.0436",
     "pluginRoot": "./plugins"
   },
   "plugins": [
@@ -14,7 +14,7 @@
       "name": "kdcube-builder",
       "source": "kdcube-builder",
       "description": "Build KDCube bundles, bootstrap local descriptors, and run KDCube locally.",
-      "version": "2026.12.04.0234",
+      "version": "2026.12.11.0436",
       "author": {
         "name": "KDCube",
         "email": "team@kdcube.tech"

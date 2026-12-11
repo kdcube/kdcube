@@ -204,3 +204,121 @@ async def test_rejected_route_prefix_conflict_preserves_last_valid_runtime(monke
         )
 
     assert runtime.snapshot() == last_valid
+
+
+SITE_PROPS = {"ui": {"main_view": {"site": {"enabled": True, "alias": "site", "default": True}}}}
+SITE_APP = {
+    "site@1": SimpleNamespace(
+        model_dump=lambda: {"id": "site@1", "path": "/managed/site@1", "module": "entrypoint", "singleton": True},
+    ),
+}
+
+
+async def _publish_one_site(monkeypatch, redis):
+    from kdcube_ai_app.infra.plugin import bundle_store
+
+    async def _props(_redis, *, tenant, project, bundle_id):
+        return SITE_PROPS
+    monkeypatch.setattr(bundle_store, "get_bundle_props", _props)
+    return await refresh_application_site_catalog(
+        redis, tenant="tenant-a", project="project-a", applications=SITE_APP,
+    )
+
+
+def _authority(monkeypatch, *, declared: bool):
+    from kdcube_ai_app.infra.plugin import bundle_store
+
+    async def _registry(tenant=None, project=None):
+        return SimpleNamespace(bundles={"site@1": object()} if declared else {})
+
+    async def _props(*, tenant, project, bundle_id):
+        return SITE_PROPS if declared else {}
+    monkeypatch.setattr(bundle_store, "load_registry_from_authority_readonly", _registry)
+    monkeypatch.setattr(bundle_store, "get_bundle_props_from_authority", _props)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale_view", ["registry lags", "descriptor rewritten between reads"])
+async def test_a_worker_with_a_stale_view_keeps_the_stored_sites(monkeypatch, stale_view) -> None:
+    """A catalog that drops a site the descriptor authority, read fresh, still declares is not
+    published: this process's app list lags the descriptor, or the descriptor was rewritten between
+    the build's read (no site) and the authority's read (the site)."""
+    from kdcube_ai_app.infra.plugin import bundle_store
+
+    redis = FakeRedis()
+    published = await _publish_one_site(monkeypatch, redis)
+    assert len(published.sites) == 1
+    _authority(monkeypatch, declared=True)
+
+    async def _no_props(_redis, *, tenant, project, bundle_id):
+        return {}
+    monkeypatch.setattr(bundle_store, "get_bundle_props", _no_props)
+    runtime = ApplicationSiteCatalogRuntime()
+    kept = await refresh_application_site_catalog(
+        redis,
+        tenant="tenant-a",
+        project="project-a",
+        applications={} if stale_view == "registry lags" else SITE_APP,
+        runtime=runtime,
+    )
+
+    assert kept.revision == published.revision and len(kept.sites) == 1
+    assert runtime.snapshot() == kept
+    stored = await load_application_site_catalog(redis, tenant="tenant-a", project="project-a")
+    assert stored.revision == published.revision and stored.generation == published.generation
+    assert len(redis.messages) == 1  # nothing published after the first catalog
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stale_view", "not_listed", "no_site_props", "listed_apps"),
+    [("registry lags", "site@1", "-", 0), ("props lack the site", "-", "site@1", 1)],
+)
+async def test_the_kept_catalog_warning_names_which_input_lost_the_site(
+    monkeypatch, caplog, stale_view, not_listed, no_site_props, listed_apps
+) -> None:
+    """The warning says whether the process's registry view lacked the app or its props lacked the
+    site, so a worker that keeps computing fewer sites shows which input is stale."""
+    import os
+
+    from kdcube_ai_app.infra.plugin import bundle_store
+
+    redis = FakeRedis()
+    await _publish_one_site(monkeypatch, redis)
+    _authority(monkeypatch, declared=True)
+
+    async def _no_props(_redis, *, tenant, project, bundle_id):
+        return {}
+    monkeypatch.setattr(bundle_store, "get_bundle_props", _no_props)
+    await refresh_application_site_catalog(
+        redis,
+        tenant="tenant-a",
+        project="project-a",
+        applications={} if stale_view == "registry lags" else SITE_APP,
+    )
+
+    messages = [r.getMessage() for r in caplog.records if "not published: it would drop" in r.getMessage()]
+    assert len(messages) == 1
+    assert f"pid={os.getpid()} listed_apps={listed_apps} " in messages[0]
+    assert f"not_listed={not_listed} no_site_props={no_site_props}" in messages[0]
+
+
+@pytest.mark.asyncio
+async def test_a_site_the_authority_no_longer_declares_is_removed(monkeypatch, caplog) -> None:
+    from kdcube_ai_app.infra.plugin import bundle_store
+
+    redis = FakeRedis()
+    await _publish_one_site(monkeypatch, redis)
+    _authority(monkeypatch, declared=False)
+
+    async def _no_props(_redis, *, tenant, project, bundle_id):
+        return {}
+    monkeypatch.setattr(bundle_store, "get_bundle_props", _no_props)
+    catalog = await refresh_application_site_catalog(
+        redis, tenant="tenant-a", project="project-a", applications=SITE_APP,
+    )
+
+    assert catalog.sites == () or list(catalog.sites) == []
+    assert catalog.generation == 2
+    # A publication that drops sites names them, so a process that keeps computing fewer sites shows in the log.
+    assert any("drops the sites of site@1" in record.getMessage() for record in caplog.records)

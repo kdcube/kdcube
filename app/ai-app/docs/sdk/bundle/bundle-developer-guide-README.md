@@ -680,7 +680,7 @@ What `kdcube bundle reload` does:
 - reapplies the bundle registry from descriptor/env state
 - rebuilds descriptor-backed bundle props from `bundles.yaml`
 - evicts the target bundle from proc bundle-loader caches
-- drops matching dynamic bundle modules from `sys.modules`
+- drops matching dynamic bundle modules from `sys.modules`, never the platform's own modules
 - invalidates static widget entrypoint load state for that bundle
 - broadcasts `changed_bundle_ids` so other proc workers evict the same bundle
 - lets new requests import updated code/config without a full platform rebuild

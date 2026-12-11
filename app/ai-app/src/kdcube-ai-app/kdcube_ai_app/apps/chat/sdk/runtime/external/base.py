@@ -101,6 +101,17 @@ def active_bundle_id_from_runtime_globals(runtime_globals: Mapping[str, Any] | N
     return None
 
 
+def active_user_id_from_runtime_globals(runtime_globals: Mapping[str, Any] | None) -> Optional[str]:
+    """The user a run belongs to, from its execution context. Only this user's folder-stored secret
+    records reach the isolated runtime; ``None`` sends none."""
+    exec_context = (runtime_globals or {}).get("EXEC_CONTEXT")
+    if isinstance(exec_context, Mapping):
+        text = str(exec_context.get("user_id") or "").strip()
+        if text:
+            return text
+    return None
+
+
 def descriptor_payload_scope_from_runtime_config(cfg: Mapping[str, Any] | None) -> Optional[str]:
     data = cfg or {}
     for key in (

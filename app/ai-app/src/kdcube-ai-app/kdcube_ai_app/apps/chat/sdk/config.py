@@ -17,7 +17,8 @@ from kdcube_ai_app.apps.chat.sdk.config_scopes import (
     PLATFORM_CONFIG, RUNTIME_CONFIG,
     _load_assembly_plain, _load_bundles_plain, _load_global_secret_plain, _parse_plain_key, _load_plain_yaml, _resolve_dotted_value,
     _descriptor_cache_token,
-    LOGConfig, ServiceConfig, DataBusTimingConfig, AVConfig, HostedServicesConfig, MonitoringConfig,
+    LOGConfig, ServiceConfig, DataBusTimingConfig, DataBusTransientConfig, DataBusPresenceConfig,
+    SocketIOConfig, AVConfig, HostedServicesConfig, MonitoringConfig,
     MetricsConfig, MetricsRuntimeConfig, MetricsProxyConfig, MetricsExportConfig,
     MetricsCloudWatchConfig, MetricsPrometheusConfig,
     PyExecConfig, ExecConfig, ReactDebugConfig, AccountingConfig, GitBundlesConfig, ApplicationsConfig,
@@ -77,6 +78,14 @@ _LEGACY_SECRET_TO_CANON: dict[str, str] = {
     legacy: canon for canon, aliases in _SECRET_ALIASES.items() for legacy in aliases
 }
 _PG_SSL_MODES = {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
+
+
+def _room_origins(value: Any) -> tuple[str, ...]:
+    """Data Bus room Origins from the descriptor: exact non-empty strings; "*" and patterns are dropped."""
+    if not isinstance(value, (list, tuple)):
+        return ()
+    return tuple(item.strip().rstrip("/") for item in value
+                 if isinstance(item, str) and item.strip() and "*" not in item)
 
 
 def _settings_secret_scope(settings: Any) -> tuple[str, str]:
@@ -661,27 +670,94 @@ async def delete_user_prop(
 
 
 
+# The platform keys the startup status names, with the environment variable and
+# settings attribute each may also come from. KDCube is configured by descriptors,
+# so in a deployment these are normally empty and the selected provider holds the key.
+_STATUS_SECRETS: tuple[tuple[str, str, str], ...] = (
+    ("platform.services.openai.api_key", "OPENAI_API_KEY", "OPENAI_API_KEY"),
+    ("platform.services.anthropic.api_key", "ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY"),
+    ("platform.services.google.api_key", "GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    ("platform.services.brave.api_key", "BRAVE_API_KEY", "BRAVE_API_KEY"),
+    ("platform.services.git.http_token", "GIT_HTTP_TOKEN", "GIT_HTTP_TOKEN"),
+    ("platform.services.git.http_user", "GIT_HTTP_USER", "GIT_HTTP_USER"),
+    ("platform.services.openrouter.api_key", "OPENROUTER_API_KEY", "OPENROUTER_API_KEY"),
+)
+_STATUS_PROVIDER_TIMEOUT_SECONDS = 5.0
+
+
 def log_secret_statuses(force: bool = False) -> None:
+    """Log which platform keys the environment or settings supply.
+
+    This synchronous check cannot read the selected secrets provider, so a key it
+    does not find is reported as left to the provider, never as "not set". The
+    services call :func:`log_secret_statuses_async` at startup, which reads the
+    provider too.
+    """
     if force:
         _SECRET_LOGGED.clear()
     settings = get_settings()
-    env_openai = os.getenv("OPENAI_API_KEY")
-    env_anthropic = os.getenv("ANTHROPIC_API_KEY")
-    env_gemini = os.getenv("GEMINI_API_KEY")
-    env_brave = os.getenv("BRAVE_API_KEY")
-    env_git_token = os.getenv("GIT_HTTP_TOKEN")
-    env_git_user = os.getenv("GIT_HTTP_USER")
-    env_openrouter = os.getenv("OPENROUTER_API_KEY")
-    git_user_source = "env" if env_git_user else "settings"
-    if not env_git_user and settings.GIT_HTTP_USER == "x-access-token" and settings.GIT_HTTP_TOKEN:
-        git_user_source = "default"
-    _log_secret_status("platform.services.openai.api_key", settings.OPENAI_API_KEY, "env" if env_openai else "settings")
-    _log_secret_status("platform.services.anthropic.api_key", settings.ANTHROPIC_API_KEY, "env" if env_anthropic else "settings")
-    _log_secret_status("platform.services.google.api_key", settings.GOOGLE_API_KEY, "env" if env_gemini else "settings")
-    _log_secret_status("platform.services.brave.api_key", settings.BRAVE_API_KEY, "env" if env_brave else "settings")
-    _log_secret_status("platform.services.git.http_token", settings.GIT_HTTP_TOKEN, "env" if env_git_token else "settings")
-    _log_secret_status("platform.services.git.http_user", settings.GIT_HTTP_USER, git_user_source)
-    _log_secret_status("platform.services.openrouter.api_key", settings.OPENROUTER_API_KEY, "env" if env_openrouter else "settings")
+    for key, env_name, attr in _STATUS_SECRETS:
+        if key in _SECRET_LOGGED:
+            continue
+        if os.getenv(env_name):
+            _log_secret_status(key, "present", "env")
+        elif getattr(settings, attr, None):
+            _log_secret_status(key, "present", "settings")
+        else:
+            _SECRET_LOG.info("Secret %s: not in the environment or settings; the secrets provider is read on use", key)
+
+
+async def log_secret_statuses_async(force: bool = False) -> dict[str, str]:
+    """Log each platform key's presence from the environment, settings, then the selected provider.
+
+    Only presence is read and logged, never a value. The provider reads run
+    together under one deadline, so a hung provider delays startup by at most
+    that deadline. A provider that fails or does not answer in time is reported
+    as unreadable, not as a missing key. Returns ``{key: source}`` where source is
+    ``env``, ``settings``, ``provider``, ``absent`` or ``unreadable``.
+    """
+    import asyncio
+
+    if force:
+        _SECRET_LOGGED.clear()
+    settings = get_settings()
+    statuses: dict[str, str] = {}
+    pending: list[str] = []
+    for key, env_name, attr in _STATUS_SECRETS:
+        if os.getenv(env_name):
+            statuses[key] = "env"
+        elif getattr(settings, attr, None):
+            statuses[key] = "settings"
+        else:
+            pending.append(key)
+    errors: dict[str, str] = {}
+    if pending:
+        try:
+            manager = get_secrets_manager(settings)
+            answers = await asyncio.wait_for(
+                asyncio.gather(*(manager.get_secret(_provider_secret_key(key)) for key in pending),
+                               return_exceptions=True),
+                timeout=_STATUS_PROVIDER_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:  # noqa: BLE001 - a status line must never stop startup
+            answers = [exc] * len(pending)
+        for key, answer in zip(pending, answers):
+            if isinstance(answer, BaseException):
+                statuses[key] = "unreadable"
+                errors[key] = type(answer).__name__
+            else:
+                statuses[key] = "provider" if answer else "absent"
+    for key, _env, _attr in _STATUS_SECRETS:
+        status = statuses[key]
+        if status == "unreadable":
+            if key not in _SECRET_LOGGED:
+                _SECRET_LOGGED.add(key)
+                _SECRET_LOG.warning("Secret %s could not be read from the secrets provider (%s)", key, errors[key])
+        elif status == "absent":
+            _log_secret_status(key, None, None)
+        else:
+            _log_secret_status(key, "present", status)
+    return statuses
 
 class CorsConfig(BaseModel):
     allow_origins: list[str] = Field(default_factory=lambda: ["*"])
@@ -1314,9 +1390,14 @@ class Settings(PLATFORM_CONFIG):
             ),
             SERVICE=ServiceConfig(
                 DATA_BUS_TIMING=DataBusTimingConfig.from_descriptor(f"{svc_p}.data_bus_timing"),
+                DATA_BUS_TRANSIENT=DataBusTransientConfig.from_descriptor(f"{svc_p}.data_bus_transient"),
+                DATA_BUS_PRESENCE=DataBusPresenceConfig.from_descriptor(f"{svc_p}.data_bus_presence"),
+                SOCKETIO=SocketIOConfig.from_descriptor(f"{svc_p}.socketio"),
                 DATA_BUS_EXACT_DELIVERY_ENABLED=self._resolve_bool(
                     "KDCUBE_DATA_BUS_EXACT_DELIVERY_ENABLED",
                     f"{svc_p}.data_bus_exact_delivery_enabled", False),
+                DATA_BUS_ROOMS_ENABLED=_load_assembly_plain(f"{svc_p}.data_bus_rooms_enabled") is True,
+                DATA_BUS_ROOM_ALLOWED_ORIGINS=_room_origins(_load_assembly_plain(f"{svc_p}.data_bus_room_allowed_origins")),
                 **redis_pool_policy,
                 UVICORN_RELOAD=self._resolve_bool("UVICORN_RELOAD", f"{svc_p}.uvicorn_reload", False),
                 HEARTBEAT_INTERVAL=self._resolve_int("HEARTBEAT_INTERVAL", f"{svc_p}.heartbeat_interval", 5),
@@ -1705,28 +1786,14 @@ class Settings(PLATFORM_CONFIG):
                 self.EMAIL_USE_TLS = val
 
         # 12. Secret-backed service credentials are resolved by await get_secret(...).
-        # Settings construction stays synchronous and only reflects env/plain config.
-        env_openai = os.getenv("OPENAI_API_KEY")
-        env_anthropic = os.getenv("ANTHROPIC_API_KEY")
-        env_gemini = os.getenv("GEMINI_API_KEY")
-        env_brave = os.getenv("BRAVE_API_KEY")
-        env_git_token = os.getenv("GIT_HTTP_TOKEN")
-        env_git_user = os.getenv("GIT_HTTP_USER")
-        env_openrouter = os.getenv("OPENROUTER_API_KEY")
-        git_http_user_source = "env" if env_git_user else "default"
-
+        # Settings construction stays synchronous and only reflects env/plain config,
+        # so it reports no secret status: a key the selected provider holds is not
+        # visible here. The services log the status at startup through the provider
+        # (log_secret_statuses_async).
         if not self.GIT_HTTP_USER and self.GIT_HTTP_TOKEN:
             self.GIT_HTTP_USER = "x-access-token"
         if not self.OPENROUTER_BASE_URL:
             self.OPENROUTER_BASE_URL = os.getenv("OPENROUTER_BASE_URL") or "https://openrouter.ai/api/v1"
-
-        _log_secret_status("platform.services.openai.api_key", self.OPENAI_API_KEY, "env" if env_openai else "settings")
-        _log_secret_status("platform.services.anthropic.api_key", self.ANTHROPIC_API_KEY, "env" if env_anthropic else "settings")
-        _log_secret_status("platform.services.google.api_key", self.GOOGLE_API_KEY, "env" if env_gemini else "settings")
-        _log_secret_status("platform.services.brave.api_key", self.BRAVE_API_KEY, "env" if env_brave else "settings")
-        _log_secret_status("platform.services.git.http_token", self.GIT_HTTP_TOKEN, "env" if env_git_token else "settings")
-        _log_secret_status("platform.services.git.http_user", self.GIT_HTTP_USER, git_http_user_source)
-        _log_secret_status("platform.services.openrouter.api_key", self.OPENROUTER_API_KEY, "env" if env_openrouter else "settings")
 
         # 13. Build AUTH config (env > Connection Hub authority registry > assembly.yaml > default).
         _cognito_region = (
