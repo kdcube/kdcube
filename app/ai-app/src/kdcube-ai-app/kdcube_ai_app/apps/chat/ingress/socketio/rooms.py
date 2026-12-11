@@ -18,6 +18,11 @@ and re-reads the sender's authority at least every
 ``ROOM_AUTHORITY_RECHECK_SECONDS``. The holding replica of the receiver checks
 its local membership, and re-reads that member's authority on the same bound,
 before emitting to that one socket. Nothing is stored and no payload is logged.
+
+One socket may be a member of several rooms (up to ``MAX_ROOMS_PER_SOCKET``): a
+page with two live terminals, or one Card socket serving several, joins each
+room on the same connection. Membership, closing and final delivery are per
+socket and room id, so joining one room never ends another.
 """
 
 from __future__ import annotations
@@ -40,6 +45,8 @@ from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.rooms import (
 LOGGER = logging.getLogger("kdcube.data_bus.rooms")
 PAGE_SOCKET_TTL_MS = 3600 * 1000
 _MAX_PENDING_PER_SOCKET = 256
+MAX_ROOMS_PER_SOCKET = 32
+"""The most rooms one socket may be a member of at once; a join beyond it is refused with ``room_limit``."""
 
 
 @dataclass(slots=True)
@@ -79,7 +86,8 @@ class DataBusRoomIngress:
         self.recheck_seconds = recheck_seconds
         self.rate_per_second, self.burst = rate_per_second, burst
         self._allowed_origins = allowed_origins
-        self.members: dict[str, RoomMember] = {}
+        # socket id -> room id -> its membership: one socket may be in several rooms
+        self.members: dict[str, dict[str, RoomMember]] = {}
         self._queues: dict[str, deque] = {}
         self._tasks: dict[str, asyncio.Task] = {}
 
@@ -98,6 +106,12 @@ class DataBusRoomIngress:
 
     def _registry(self) -> DataBusRoomRegistry:
         return DataBusRoomRegistry(self.redis, live_registry=self._live_registry)
+
+    def member(self, sid: Any, room_id: Any) -> RoomMember | None:
+        """This socket's membership of that room, or None."""
+        if not isinstance(sid, str) or not isinstance(room_id, str):
+            return None
+        return self.members.get(sid, {}).get(room_id)
 
     def _session_manager(self) -> Any:
         return self.handler.gateway_adapter.gateway.session_manager
@@ -118,15 +132,18 @@ class DataBusRoomIngress:
 
     async def _close_room(self, socket_id: str, member: RoomMember, code: str) -> None:
         """End the room for both members: this socket now, the grant removed, and the other member told."""
-        await self._close_local(socket_id, code)
+        await self._close_local(socket_id, member.room_id, code)
         try:
             await self._registry().close(tenant=member.tenant, project=member.project, room_id=member.room_id,
                                          code=code, relay=self.handler._comm)
         except Exception:  # noqa: BLE001 - the other member then stops at its next send or authority re-check
             LOGGER.warning("Data Bus room close not relayed reason=%s", code)
 
-    async def _close_local(self, socket_id: str, code: str) -> None:
-        member = self.members.pop(socket_id, None)
+    async def _close_local(self, socket_id: str, room_id: str, code: str) -> None:
+        rooms_of = self.members.get(socket_id)
+        member = rooms_of.pop(room_id, None) if rooms_of is not None else None
+        if rooms_of is not None and not rooms_of:
+            self.members.pop(socket_id, None)
         if member is None:
             return
         LOGGER.info("Data Bus room closed reason=%s role=%s", code, member.role)
@@ -147,6 +164,9 @@ class DataBusRoomIngress:
             grant = await self._registry().read(tenant=tenant, project=project, room_id=room_id)
             if grant is None:
                 return _refuse("room_closed")
+            joined = self.members.get(sid, {})
+            if room_id not in joined and len(joined) >= MAX_ROOMS_PER_SOCKET:
+                return _refuse("room_limit")
             role = self._role(sid=sid, socket_session=socket_session, grant=grant, data=data)
             member = RoomMember(tenant=tenant, project=project, room_id=room_id, generation=grant.generation,
                                 role=role, expires_at=grant.expires_at, checked_at=0.0)
@@ -158,7 +178,7 @@ class DataBusRoomIngress:
             return _refuse(exc.code)
         except Exception:
             return _refuse("room_unavailable")
-        self.members[sid] = member
+        self.members.setdefault(sid, {})[room_id] = member
         return {"ok": True, "room_id": room_id, "role": role, "generation": grant.generation,
                 "expires_at": grant.expires_at}
 
@@ -192,11 +212,11 @@ class DataBusRoomIngress:
     # ---------- send ----------
 
     async def send(self, *, sid: str, data: Any) -> dict[str, Any]:
-        member = self.members.get(sid)
-        if not isinstance(data, Mapping) or member is None or data.get("room_id") != member.room_id:
+        member = self.member(sid, data.get("room_id")) if isinstance(data, Mapping) else None
+        if member is None:
             return _refuse("room_not_joined")
         if not data_bus_rooms_enabled():
-            await self._close_local(sid, "room_disabled")
+            await self._close_local(sid, member.room_id, "room_disabled")
             return _refuse("room_disabled")
         if not member.take(time.monotonic(), rate=self.rate_per_second, burst=self.burst):
             return _refuse("room_rate_limited")
@@ -212,7 +232,7 @@ class DataBusRoomIngress:
         try:
             grant = await self._registry().read(tenant=member.tenant, project=member.project, room_id=member.room_id)
             if grant is None or grant.generation != member.generation:
-                await self._close_local(sid, "room_closed")
+                await self._close_local(sid, member.room_id, "room_closed")
                 return _refuse("room_closed")
             member.expires_at = grant.expires_at
             if member.role == "page" and not await self._registry().live.exact_registered(grant.card):
@@ -242,7 +262,7 @@ class DataBusRoomIngress:
             if exc.code.startswith("room_card_") or exc.code.startswith("room_page_"):
                 await self._close_room(sid, member, exc.code)
             else:
-                await self._close_local(sid, exc.code)
+                await self._close_local(sid, member.room_id, exc.code)
             return _refuse(exc.code)
         except Exception:
             return _refuse("room_unavailable")
@@ -258,7 +278,7 @@ class DataBusRoomIngress:
         if not isinstance(binding, Mapping):
             return False
         sid = binding.get("target_sid")
-        member = self.members.get(sid) if isinstance(sid, str) else None
+        member = self.member(sid, binding.get("room_id"))
         if member is None:
             return False  # another replica holds it, or it left the room
         queue = self._queues.setdefault(sid, deque())
@@ -279,11 +299,12 @@ class DataBusRoomIngress:
                 except asyncio.CancelledError:
                     raise
                 except DataBusRoomError as exc:
-                    member = self.members.get(sid)
+                    room_id = str((message.get("room_binding") or {}).get("room_id") or "")
+                    member = self.member(sid, room_id)
                     if member is not None and (exc.code.startswith("room_card_") or exc.code.startswith("room_page_")):
                         await self._close_room(sid, member, exc.code)
                     else:
-                        await self._close_local(sid, exc.code)
+                        await self._close_local(sid, room_id, exc.code)
                 except Exception:
                     LOGGER.warning("Data Bus room refused reason=room_delivery_unavailable")
         finally:
@@ -293,13 +314,13 @@ class DataBusRoomIngress:
 
     async def _deliver(self, sid: str, message: Mapping[str, Any]) -> None:
         binding = message["room_binding"]
-        member = self.members.get(sid)
+        member = self.member(sid, binding.get("room_id"))
         if (member is None or binding.get("room_id") != member.room_id
                 or binding.get("generation") != member.generation or binding.get("to_role") != member.role
                 or binding.get("tenant") != member.tenant or binding.get("project") != member.project):
             return
         if binding.get("close"):
-            await self._close_local(sid, str(binding.get("close")))
+            await self._close_local(sid, member.room_id, str(binding.get("close")))
             return
         if member.expires_at <= int(time.time()) or time.monotonic() - member.checked_at >= self.recheck_seconds:
             grant = await self._registry().read(tenant=member.tenant, project=member.project, room_id=member.room_id)
@@ -307,12 +328,12 @@ class DataBusRoomIngress:
                 raise DataBusRoomError("room_closed")
             member.expires_at = grant.expires_at
             await self._check_member(sid, member, grant)
-        if sid not in self.members:
+        if self.member(sid, member.room_id) is not member:
             return
         await self.handler.sio.emit(ROOM_MESSAGE_EVENT, message.get("data") or {}, room=sid, ignore_queue=True)
 
     def drop(self, sid: str) -> None:
-        """The socket disconnected: it leaves its room here; queued messages are discarded."""
+        """The socket disconnected: it leaves its rooms here; queued messages are discarded."""
         self.members.pop(sid, None)
         task = self._tasks.pop(sid, None)
         if task is not None:

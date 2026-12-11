@@ -669,6 +669,10 @@ most 16 KiB of JSON) to the other member, who receives `data_bus.room.message`
 `{room_id, generation, from, n, data}`. A member whose room ends receives
 `data_bus.room.closed` `{room_id, code}`. A new `open()` is a new room id; a
 page that joins again replaces the previous page socket of that room.
+One socket may be a member of several rooms at once (at most 32; a join
+beyond that is refused with `room_limit`): a page with two live terminals, or
+one Card socket serving several, joins each room on the same connection, and
+joining, sending to or closing one room never affects another.
 
 Each send re-reads the grant, so a closed or lapsed room stops at the next
 message. Each member's authority (Card revocation, Control narrowing, sign-out)
@@ -690,7 +694,7 @@ that one socket. The SSE relay and ordinary listeners receive none. Refusals
 and logs carry fixed codes only, including `room_disabled`, `room_closed`,
 `room_origin_missing`, `room_origin_not_allowed`, `room_token_invalid`,
 `room_member_mismatch`, `room_page_session_inactive`, `room_card_<exact code>`,
-`room_rate_limited`, `room_message_too_large` and `room_peer_absent`. Payloads
+`room_rate_limited`, `room_message_too_large`, `room_limit` and `room_peer_absent`. Payloads
 and token values are never logged or stored.
 
 Delivery is at most once. `n` is the sender's own counter, carried untouched
