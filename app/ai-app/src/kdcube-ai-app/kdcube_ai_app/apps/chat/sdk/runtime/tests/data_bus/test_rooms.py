@@ -794,3 +794,90 @@ async def test_owner_browsers_share_one_room_and_initialize_independently(world,
     assert second.handler.sio.emitted[-1][1]["n"] == 12
     assert (await second.send(sid="two", data={"room_id": grant.room_id, "owner_client_control": "leave"}))["ok"]
     assert await world.registry.read(tenant=TENANT, project=PROJECT, room_id=grant.room_id) is None
+
+
+async def _room_with_independent_browser(world):
+    signed_out = set()
+
+    async def get_session_by_id(session_id):
+        if session_id in signed_out:
+            return None
+        return SimpleNamespace(session_id=session_id, user_id=PAGE.user_id, platform_session_id=None)
+
+    world.sessions.get_session_by_id = get_session_by_id
+    opened = await world.registry.open_for_principal(
+        tenant=TENANT, project=PROJECT, bundle_id=BUNDLE, principal="card:access-a",
+        page=PAGE, owner_clients=True,
+    )
+    grant = opened.grant
+    card = world.ingress(recheck_seconds=0)
+    browser = world.ingress(recheck_seconds=0)
+    assert (await card.join(sid="card-sid", socket_session=_card_session(),
+                            data={"room_id": grant.room_id}))["ok"]
+    page = rooms.DataBusRoomPage(session_id="session-two", user_id=PAGE.user_id)
+    await world.registry.add_owner_client(grant=grant, page=page, member_id="two", token="t" * 32)
+    assert (await browser.join(sid="two", socket_session=_page_session(session_id=page.session_id),
+                               data={"room_id": grant.room_id, "member_id": "two", "token": "t" * 32}))["ok"]
+    return grant, browser, signed_out
+
+
+@pytest.mark.asyncio
+async def test_opener_signout_does_not_invalidate_another_browser(world):
+    grant, browser, signed_out = await _room_with_independent_browser(world)
+    signed_out.add(PAGE.session_id)
+    assert await browser.send(sid="two", data={
+        "room_id": grant.room_id, "owner_client_control": "snapshot_request",
+    }) == {"ok": True}
+
+
+@pytest.mark.asyncio
+async def test_owner_browser_signout_is_refused_at_its_authority_recheck(world):
+    grant, browser, signed_out = await _room_with_independent_browser(world)
+    signed_out.add("session-two")
+    assert await browser.send(sid="two", data={
+        "room_id": grant.room_id, "owner_client_control": "snapshot_request",
+    }) == {"ok": False, "error": "room_page_session_inactive"}
+    assert browser.member("two", grant.room_id) is None
+
+
+@pytest.mark.asyncio
+async def test_removed_browser_stops_receiving_at_recheck_even_if_notice_is_lost(world):
+    grant, browser, _ = await _room_with_independent_browser(world)
+    member = browser.member("two", grant.room_id)
+    member.owner_snapshot = 10
+    browser.recheck_seconds = 5
+    await world.registry.remove_owner_client(
+        grant=grant, member_id="two", generation=member.owner_client_generation,
+    )
+    queued = {
+        "room_binding": {"tenant": TENANT, "project": PROJECT, "room_id": grant.room_id,
+                         "generation": grant.generation, "to_role": "page", "target_sid": "two",
+                         "card_epoch": member.card_epoch, "owner_client_id": "two",
+                         "owner_client_generation": member.owner_client_generation},
+        "data": {"n": 11},
+    }
+    await browser._deliver("two", queued)
+    assert browser.handler.sio.emitted[-1][0] == ingress_rooms.ROOM_MESSAGE_EVENT
+    member.owner_client_checked_at -= browser.recheck_seconds
+    await browser._deliver("two", queued)
+    assert browser.handler.sio.emitted[-1][0] == ingress_rooms.ROOM_CLOSED_EVENT
+    assert browser.member("two", grant.room_id) is None
+
+
+@pytest.mark.asyncio
+async def test_browser_rejoin_closes_its_prior_socket(world):
+    grant, old_browser, _ = await _room_with_independent_browser(world)
+    old_generation = old_browser.member("two", grant.room_id).owner_client_generation
+    browser = world.ingress()
+    joined = await browser.join(
+        sid="replacement", socket_session=_page_session(session_id="session-two"),
+        data={"room_id": grant.room_id, "member_id": "two", "token": "t" * 32},
+    )
+    assert joined["ok"]
+    assert joined["member_generation"] != old_generation
+    await _flush()
+    assert old_browser.member("two", grant.room_id) is None
+    assert old_browser.handler.sio.emitted[-1][1]["code"] == "room_member_removed"
+    with pytest.raises(rooms.DataBusRoomError, match="room_member_moved"):
+        await world.registry.remove_owner_client(grant=grant, member_id="two", generation=old_generation)
+    assert browser.member("replacement", grant.room_id) is not None

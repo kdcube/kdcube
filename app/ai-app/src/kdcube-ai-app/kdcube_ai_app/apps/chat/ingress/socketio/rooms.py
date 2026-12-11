@@ -152,7 +152,8 @@ class DataBusRoomIngress:
             raise DataBusRoomError(f"room_card_{exc.code}") from None
         if member.role == "page":
             await require_current_page_session(gateway_session_manager=self._session_manager(),
-                                               tenant=grant.tenant, project=grant.project, page=grant.page)
+                                               tenant=grant.tenant, project=grant.project,
+                                               page=member.owner_page or grant.page)
         member.checked_at = time.monotonic()
 
     async def _close_room(self, socket_id: str, member: RoomMember, code: str) -> None:
@@ -213,6 +214,7 @@ class DataBusRoomIngress:
                 await self._check_member(sid, member, grant)
                 record = await self._registry().bind_owner_client(
                     grant, member_id=client_id, token=data.get("token"), sid=sid, page=member.owner_page,
+                    relay=self.handler._comm,
                 )
                 member.owner_client_id = client_id
                 member.owner_client_generation = record["generation"]
@@ -404,8 +406,9 @@ class DataBusRoomIngress:
                 )
                 return {"ok": True}
             if control == "leave":
-                closing = await registry.update_owner_client(
-                    grant, member_id=member.owner_client_id, generation=member.owner_client_generation, leave=True,
+                closing = await registry.remove_owner_client(
+                    grant=grant, member_id=member.owner_client_id, generation=member.owner_client_generation,
+                    relay=self.handler._comm,
                 )
                 if closing:
                     await self._close_room(sid, member, "room_closed")
@@ -526,6 +529,10 @@ class DataBusRoomIngress:
                 or (member.role == "card" and binding.get("card_epoch", member.card_epoch) != member.card_epoch)):
             return
         if binding.get("close"):
+            if binding.get("owner_client_id") and (
+                binding.get("owner_client_id"), binding.get("owner_client_generation")
+            ) != (member.owner_client_id, member.owner_client_generation):
+                return
             await self._close_local(sid, member.room_id, str(binding.get("close")))
             return
         owner_grant = None

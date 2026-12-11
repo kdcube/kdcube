@@ -552,22 +552,64 @@ class DataBusRoomRegistry:
         await self._mutate_owner_clients(grant, add)
 
     async def bind_owner_client(self, grant: DataBusRoomGrant, *, member_id: str,
-                                token: Any, sid: str, page: DataBusRoomPage) -> dict[str, Any]:
-        def bind(state: dict[str, Any]) -> dict[str, Any]:
+                                token: Any, sid: str, page: DataBusRoomPage,
+                                relay: Any = None) -> dict[str, Any]:
+        def bind(state: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None]:
             member = state["members"].get(member_id)
             if member is None or member["page"] != asdict(page):
                 raise DataBusRoomError("room_member_mismatch")
             if type(token) is not str or not hmac.compare_digest(token_digest(token), member["token_sha256"]):
                 raise DataBusRoomError("room_token_invalid")
+            displaced = None
             if member["sid"] != sid:
+                displaced = dict(member)
                 member.update(sid=sid, generation=secrets.token_hex(16), snapshot=None, ready=False)
-            return member
+            return member, displaced
 
-        return await self._mutate_owner_clients(grant, bind)
+        member, displaced = await self._mutate_owner_clients(grant, bind)
+        if displaced is not None:
+            await self._notify_owner_client_removed(grant, member_id, displaced, relay)
+        return member
+
+    async def remove_owner_client(self, *, grant: DataBusRoomGrant, member_id: str,
+                                  generation: str, relay: Any = None) -> bool:
+        """Remove exactly this generation and tell its socket; return whether the room is closing."""
+        def remove(state: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+            record = state["members"].get(member_id)
+            if record is None or record["generation"] != generation:
+                raise DataBusRoomError("room_member_moved")
+            del state["members"][member_id]
+            state["closing"] = not state["members"]
+            return state["closing"], record
+
+        closing, record = await self._mutate_owner_clients(grant, remove)
+        await self._notify_owner_client_removed(grant, member_id, record, relay)
+        return closing
+
+    async def _notify_owner_client_removed(self, grant: DataBusRoomGrant, member_id: str,
+                                           record: Mapping[str, Any], relay: Any) -> None:
+        sid = record["sid"]
+        if not sid or relay is None:
+            return
+        session_id = record["page"]["session_id"]
+        envelope = {
+            "room_binding": {"tenant": grant.tenant, "project": grant.project, "room_id": grant.room_id,
+                             "generation": grant.generation, "to_role": "page", "target_sid": sid,
+                             "owner_client_id": member_id, "owner_client_generation": record["generation"],
+                             "close": "room_member_removed"},
+            "session_id": session_id, "target_sid": sid, "event": ROOM_CLOSED_EVENT, "data": {},
+        }
+        try:
+            await relay.publish_guarded(
+                session_id=session_id, tenant=grant.tenant, project=grant.project, message=envelope,
+            )
+        except Exception:
+            # Final delivery rechecks authority within the existing bound even if notification is lost.
+            pass
 
     async def update_owner_client(self, grant: DataBusRoomGrant, *, member_id: str, generation: str,
                                   snapshot: int | None = None, ready: bool = False,
-                                  leave: bool = False, disconnect: bool = False,
+                                  disconnect: bool = False,
                                   expires_at: int | None = None, new_token: str | None = None) -> bool:
         """Condition lifecycle changes on the exact browser membership generation."""
         if new_token is not None and (not _text(new_token, limit=256) or len(new_token) < 32):
@@ -578,10 +620,7 @@ class DataBusRoomRegistry:
             member = members.get(member_id)
             if member is None or member["generation"] != generation:
                 raise DataBusRoomError("room_member_moved")
-            if leave:
-                del members[member_id]
-                state["closing"] = not members
-            elif disconnect or new_token is not None:
+            if disconnect or new_token is not None:
                 member.update(sid="", generation=secrets.token_hex(16), snapshot=None, ready=False)
                 if new_token is not None:
                     member["token_sha256"] = token_digest(new_token)

@@ -1590,3 +1590,11 @@ A room admits up to 16 browser memberships at a time. The room renewal
 checks the Card; each browser renews and rechecks its own sign-in
 independently, so sign-out in one browser does not end another browser's
 membership.
+
+Applications can remove an exact generation with
+`remove_owner_client(grant=..., member_id=..., generation=..., relay=...)`.
+If it returns true, the last membership has moved the room to closing and
+the application should call `close`. Remove and reconnect send a best-effort
+`room_member_removed` notice for the prior generation. That notice uses
+the same recipient queue as screen pieces. The authority recheck still
+bounds delivery if the notice is missed or overtaken.
