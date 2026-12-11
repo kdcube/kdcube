@@ -523,8 +523,9 @@ class DataBusRoomRegistry:
         return await self.close(tenant=grant.tenant, project=grant.project, room_id=grant.room_id, relay=relay)
 
     async def add_owner_client(self, *, grant: DataBusRoomGrant, page: DataBusRoomPage,
-                               member_id: str, token: str, relay: Any = None) -> dict[str, Any]:
-        """Register or recredential an authorized owner browser; exact retries preserve its generation."""
+                               member_id: str, token: str, relay: Any = None,
+                               expected_generation: str | None = None) -> dict[str, Any]:
+        """Register a browser or replace the membership generation observed by the caller."""
         if page.user_id != grant.page.user_id:
             raise DataBusRoomError("room_member_mismatch")
         if not _text(member_id, limit=128) or not _text(token, limit=256) or len(token) < 32:
@@ -546,6 +547,10 @@ class DataBusRoomRegistry:
                     raise DataBusRoomError("room_member_mismatch")
                 if current["page"] == page_record and hmac.compare_digest(current["token_sha256"], credential):
                     return current, None
+                if current["generation"] != expected_generation:
+                    raise DataBusRoomError("room_member_moved")
+            elif expected_generation is not None:
+                raise DataBusRoomError("room_member_moved")
             elif len(members) >= MAX_OWNER_CLIENTS:
                 raise DataBusRoomError("room_client_limit")
             members[member_id] = {

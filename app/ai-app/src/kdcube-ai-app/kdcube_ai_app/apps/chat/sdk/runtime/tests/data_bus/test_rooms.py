@@ -905,8 +905,15 @@ async def test_recredential_retry_and_delayed_close_preserve_the_new_browser_gen
 
     monkeypatch.setattr(world.relay, "publish_guarded", hold_notice)
     page = rooms.DataBusRoomPage(session_id="replacement-session", user_id=PAGE.user_id)
-    kwargs = dict(grant=grant, page=page, member_id="two", token="r" * 32, relay=world.relay)
+    kwargs = dict(grant=grant, page=page, member_id="two", token="r" * 32, relay=world.relay,
+                  expected_generation=old.owner_client_generation)
     credential = await world.registry.add_owner_client(**kwargs)
+    assert credential == await world.registry.add_owner_client(**kwargs)
+    with pytest.raises(rooms.DataBusRoomError, match="room_member_moved"):
+        await world.registry.add_owner_client(
+            grant=grant, page=rooms.DataBusRoomPage(session_id="session-two", user_id=PAGE.user_id),
+            member_id="two", token="t" * 32, relay=world.relay,
+        )
     assert credential == await world.registry.add_owner_client(**kwargs)
     assert len(notices) == 1
     assert notices[0]["room_binding"]["owner_client_generation"] == old.owner_client_generation
@@ -945,7 +952,8 @@ async def test_new_leader_recredentials_the_same_page_session(world):
     grant, old_browser, _ = await _room_with_independent_browser(world)
     old = old_browser.member("two", grant.room_id)
     page = rooms.DataBusRoomPage(session_id="session-two", user_id=PAGE.user_id)
-    args = dict(grant=grant, page=page, member_id="two", token="l" * 32, relay=world.relay)
+    args = dict(grant=grant, page=page, member_id="two", token="l" * 32, relay=world.relay,
+                expected_generation=old.owner_client_generation)
     credential = await world.registry.add_owner_client(**args)
     assert credential == await world.registry.add_owner_client(**args)
     assert credential["member_generation"] != old.owner_client_generation
