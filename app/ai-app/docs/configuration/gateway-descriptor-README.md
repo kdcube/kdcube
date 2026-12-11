@@ -196,19 +196,11 @@ Current resolver behavior:
 - for a `READ` endpoint a match likewise skips the throttling counters only
 - `CONNECT` traffic (and Socket.IO/SSE chat ingress) always skips them, so a
   pattern changes nothing there
-- example: let an application site's own static files (scripts, styles,
-  images) load without spending the account's request budget, while its pages
-  and operations stay counted:
-
-  ```yaml
-  bypass_throttling_patterns:
-    proc:
-      - "^/api/integrations/sites/[^/]+/(?:.*/)?[^/]+\\.(?:js|mjs|css|png|svg|ico|webp|jpe?g|gif|woff2?|map)$"
-      - "^/api/integrations/static/[^/]+/[^/]+/[^/]+/(?:.*/)?[^/]+\\.(?:js|mjs|css|png|svg|ico|webp|jpe?g|gif|woff2?|map)$"
-  ```
-
-  This is safe for `/sites/{alias}/{path}` because that route serves only
-  static files.
+- use it only for exact, known endpoints. A broad suffix rule (for example a
+  file-extension pattern over `/api/integrations/sites/`) is not a static-file
+  rule: a site path that misses a file still runs the site catalog, sign-in
+  and page logic, and public sites serve anonymous visitors, so such a rule
+  removes the rate limit from application code and from unsigned-in traffic
 
 Runtime consumer:
 - [gateway_policy.py](/Users/elenaviter/src/kdcube/kdcube-ai-app/app/ai-app/src/kdcube-ai-app/kdcube_ai_app/apps/middleware/gateway_policy.py)
