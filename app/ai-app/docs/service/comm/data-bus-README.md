@@ -646,6 +646,9 @@ from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.rooms import DataBusRoomPage, 
 rooms = DataBusRoomRegistry(redis, session_manager=session_manager)
 card = await publisher.registry.exact_route_for_message(message)   # or registry.exact_route(...)
 opened = await rooms.open(card=card, page=DataBusRoomPage(session_id=..., user_id=...))
+# or, naming the Card by its principal only:
+opened = await rooms.open_for_principal(tenant=..., project=..., bundle_id=..., principal="card:<access id>",
+                                        page=DataBusRoomPage(session_id=..., user_id=...))
 # Return opened.page_token to the page in the application's own same-origin HTTPS response.
 grant = await rooms.renew(tenant=..., project=..., room_id=opened.grant.room_id,
                           generation=opened.grant.generation)            # within ROOM_TTL_SECONDS
@@ -661,10 +664,27 @@ page sign-in's expiry, so a renewal never extends a member past its own
 credential. The stored grant holds no payload and only the SHA-256 of the page
 token; the token is returned once.
 
+A grant names the Card, not one of its sockets. The route given to `open()`
+(any live registration of the Card) supplies the Card's identity and authority;
+`open_for_principal()` takes one itself, and refuses with `room_card_absent`
+when the Card has no live registration. Until the Card joins, the room is bound
+to no socket (`card_epoch` 0): a page's send gets `room_peer_absent`, and a
+`close()` tells only the page. The Card's own join binds the socket it joins
+from, with one compare-and-set on the stored grant, so two ingress processes
+never both bind.
+
 Clients use three events. `data_bus.room.join` `{room_id, token?}`: a page
-presents the token, from an Origin on the allowlist; a Card socket is admitted
-only as the exact registration, socket, session and bundle the grant names, and
-needs no token. `data_bus.room.send` `{room_id, n?, data}` forwards `data` (at
+presents the token, from an Origin on the allowlist; a Card socket needs no
+token and is admitted when its own live registration (the one ingress recorded
+for that socket at connect) belongs to the Card the grant names, in the grant's
+app. A registration of another Card, or a registration id the socket does not
+hold, is `room_member_mismatch`. The join binds the room to that socket; when
+the Card joins again from another socket (after a reconnect, or a second relay),
+the binding moves there and the grant's `card_epoch` goes up by one. The socket
+bound before then gets `room_member_moved` on its next send and leaves the room,
+and nothing bound to it is emitted any more. The page sees no event on a
+rebind: its next messages go to the new socket. Two joins racing to bind give
+one of them `room_card_rebind_conflict`, and it may join again. `data_bus.room.send` `{room_id, n?, data}` forwards `data` (at
 most 16 KiB of JSON) to the other member, who receives `data_bus.room.message`
 `{room_id, generation, from, n, data}`. A member whose room ends receives
 `data_bus.room.closed` `{room_id, code}`. A new `open()` is a new room id; a
@@ -684,7 +704,10 @@ the room for both: the grant is removed and the other member receives
 `data_bus.room.closed` at once. A page's send also checks that the Card's
 registration is still live, so after the relay's socket disconnects (its ingress
 replica restarted, for example) the page gets `room_peer_absent`, never `ok`
-for a message nobody holds; a replica that dies without disconnecting is
+for a message nobody holds. A member whose own registration ended leaves the
+room locally, and neither case ends the room, so the Card can join again from
+its new socket; an authority or store that does not answer refuses that one
+message and ends nothing; a replica that dies without disconnecting is
 noticed when the registration's lease runs out. Each member may send 64
 messages a second with a burst of 256; each receiving socket queues at most 256
 messages in order. Envelopes carry an internal `room_binding`, cross the
@@ -693,7 +716,8 @@ listener marked as the guarded one, and are emitted with `ignore_queue=True` to
 that one socket. The SSE relay and ordinary listeners receive none. Refusals
 and logs carry fixed codes only, including `room_disabled`, `room_closed`,
 `room_origin_missing`, `room_origin_not_allowed`, `room_token_invalid`,
-`room_member_mismatch`, `room_page_session_inactive`, `room_card_<exact code>`,
+`room_member_mismatch`, `room_member_moved`, `room_card_rebind_conflict`, `room_card_absent`,
+`room_page_session_inactive`, `room_card_<exact code>`,
 `room_rate_limited`, `room_message_too_large`, `room_limit` and `room_peer_absent`. Payloads
 and token values are never logged or stored.
 

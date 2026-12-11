@@ -76,15 +76,32 @@ class FakeRedis:
     async def delete(self, key):
         return 1 if self.values.pop(key, None) is not None else 0
 
+    async def eval(self, script, numkeys, key, expected, value, ttl_ms):
+        # The room's compare-and-set: replaced only while the key still holds the value read.
+        assert script == rooms._COMPARE_AND_SET and numkeys == 1
+        if await self.get(key) != expected:
+            return 0
+        self.values[key] = (value, time.time() + int(ttl_ms) / 1000)
+        return 1
+
 
 class FakeLive:
+    """One live Card registration, as ingress recorded it at connect: socket, registration, session, principal."""
+
     def __init__(self) -> None:
         self.refuse: str | None = None
+        self.registrations = {"card-sid": ("reg-1", "card-session", "card:relay-a")}
 
     async def validate_exact(self, route, **_):
         if self.refuse:
             raise DataBusExactRouteError(self.refuse)
         return route
+
+    async def exact_route(self, *, tenant, project, bundle_id, principal, session_id, socket_id, registration_id):
+        if self.registrations.get(socket_id) != (registration_id, session_id, principal):
+            raise DataBusExactRouteError("exact_registration_mismatch")
+        return await self.validate_exact(_route(session_id=session_id, socket_id=socket_id,
+                                                registration_id=registration_id))
 
     async def exact_registered(self, route):
         return True  # the relay's socket stays connected here; P12 (the Redis suite) covers a restart
