@@ -4,6 +4,7 @@
 # infra/gateway/rate_limiter.py
 
 import hashlib
+import math
 import time
 import uuid
 import logging
@@ -20,9 +21,17 @@ logger = logging.getLogger(__name__)
 
 
 # Counts and records one request atomically. Returns
-# {admitted, burst_count, hour_count}, where the counts include this request
-# when admitted and are the counts that refused it otherwise. A limit of -1 is
-# unlimited. Nothing is written for a refused request.
+# {admitted, burst_count, hour_count, freeing_score}, where the counts include
+# this request when admitted and are the counts that refused it otherwise. A
+# limit of -1 is unlimited. Nothing is written for a refused request.
+#
+# freeing_score is set only when the burst limit refuses: the score (the
+# admission time) of the counted request whose departure from the window lets
+# this request in. With n requests counted and a limit of L, n - L + 1 of them
+# must leave, so it is the one at index n - L, oldest first. It is returned as
+# a string, because Redis truncates a Lua number to an integer reply. Reading
+# it in the same script costs no extra round trip, and an admitted request
+# never reads it.
 _ADMIT_SCRIPT = """
 local burst_key = KEYS[1]
 local hour_key = KEYS[2]
@@ -35,15 +44,57 @@ local member = ARGV[6]
 redis.call('ZREMRANGEBYSCORE', burst_key, 0, now - window)
 local burst = redis.call('ZCARD', burst_key) + 1
 local hour = tonumber(redis.call('GET', hour_key) or '0') + 1
-if (burst_limit ~= -1 and burst > burst_limit) or (hour_limit ~= -1 and hour > hour_limit) then
-  return {0, burst, hour}
+local burst_refused = burst_limit ~= -1 and burst > burst_limit
+if burst_refused or (hour_limit ~= -1 and hour > hour_limit) then
+  local freeing = ''
+  if burst_refused then
+    local index = burst - 1 - burst_limit
+    local entry = redis.call('ZRANGE', burst_key, index, index, 'WITHSCORES')
+    if entry[2] then
+      freeing = entry[2]
+    end
+  end
+  return {0, burst, hour, freeing}
 end
 redis.call('ZADD', burst_key, now, member)
 redis.call('EXPIRE', burst_key, window)
 redis.call('INCR', hour_key)
 redis.call('EXPIRE', hour_key, hour_ttl)
-return {1, burst, hour}
+return {1, burst, hour, ''}
 """
+
+
+def _seconds_until(moment: float, now: float) -> int:
+    """Whole seconds from now until moment, rounded up, at least 1."""
+
+    return max(1, math.ceil(moment - now))
+
+
+def burst_retry_after(freeing_score, burst_window: int, now: float) -> int:
+    """Seconds until the burst window frees the slot a refused request needs.
+
+    The window drops a request once ``now - burst_window`` reaches its score,
+    so the slot frees at ``freeing_score + burst_window``. Without a score (the
+    window emptied between the count and the read, or a limit of 0) the whole
+    window is the honest bound.
+    """
+
+    try:
+        score = float(freeing_score)
+    except (TypeError, ValueError):
+        return max(1, int(burst_window))
+    return _seconds_until(score + burst_window, now)
+
+
+def hourly_retry_after(now: float) -> int:
+    """Seconds until the hourly bucket of ``now`` ends and a new one starts.
+
+    The hourly count is a fixed bucket per clock hour (``now // 3600``), so the
+    budget comes back at the next hour boundary.
+    """
+
+    return _seconds_until((math.floor(now / 3600) + 1) * 3600, now)
+
 
 
 def rate_limit_subject(session: UserSession) -> str:
@@ -136,7 +187,7 @@ class RateLimiter:
         burst_key = f"{rate_key}:burst"
         hour_key = f"{rate_key}:hour:{int(current_time // 3600)}"
         member = f"{current_time:.6f}:{uuid.uuid4().hex}"
-        admitted, burst_count, hour_count = await self.redis.eval(
+        admitted, burst_count, hour_count, freeing_score = await self.redis.eval(
             _ADMIT_SCRIPT,
             2,
             burst_key,
@@ -150,6 +201,17 @@ class RateLimiter:
         )
         burst_count = int(burst_count)
         hour_count = int(hour_count)
+        if isinstance(freeing_score, bytes):
+            freeing_score = freeing_score.decode("utf-8", "replace")
+        burst_refused = config.burst_limit != -1 and burst_count > config.burst_limit
+        hour_refused = config.requests_per_hour != -1 and hour_count > config.requests_per_hour
+        # Retry-After is the exact wait until this request would be admitted:
+        # when both limits refuse, the later of the two moments.
+        hour_wait = hourly_retry_after(current_time) if hour_refused else 0
+        burst_wait = (
+            burst_retry_after(freeing_score, config.burst_window, current_time) if burst_refused else 0
+        )
+        retry_after = max(burst_wait, hour_wait)
         if not int(admitted):
             # One line per refusal, so a burst can be traced to its
             # session and path without reading tokens, cookies or bodies.
@@ -165,14 +227,14 @@ class RateLimiter:
             )
 
         # Check limits (your existing logic with monitoring)
-        if config.burst_limit != -1 and burst_count > config.burst_limit:
+        if burst_refused:
             # Record throttling event before raising error
             await self.monitor.record_throttling_event(
                 reason=ThrottlingReason.BURST_RATE_LIMIT,
                 session=session,
                 context=context,
                 endpoint=endpoint,
-                retry_after=config.burst_window,
+                retry_after=retry_after,
                 additional_data={
                     'rate_limit_stats': {
                         'burst_count': burst_count,
@@ -188,18 +250,18 @@ class RateLimiter:
             )
             raise RateLimitError(
                 f"Burst limit exceeded ({burst_count}/{config.burst_limit})",
-                config.burst_window,
+                retry_after,
                 session=session
             )
 
-        if config.requests_per_hour != -1 and hour_count > config.requests_per_hour:
+        if hour_refused:
             # Record throttling event before raising error
             await self.monitor.record_throttling_event(
                 reason=ThrottlingReason.HOURLY_RATE_LIMIT,
                 session=session,
                 context=context,
                 endpoint=endpoint,
-                retry_after=3600,
+                retry_after=retry_after,
                 additional_data={
                     'rate_limit_stats': {
                         'hour_count': hour_count,
@@ -216,6 +278,6 @@ class RateLimiter:
 
             raise RateLimitError(
                 f"Hourly limit exceeded ({hour_count}/{config.requests_per_hour})",
-                3600,
+                retry_after,
                 session=session
             )
