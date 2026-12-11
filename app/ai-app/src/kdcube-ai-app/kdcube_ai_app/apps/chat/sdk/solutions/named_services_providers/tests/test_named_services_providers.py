@@ -3545,8 +3545,83 @@ async def test_denial_fix_affordance_user_when_own_toggle_blocks():
         set_denied_named_service_entries(None)
     fix = denied_op["fix"]
     assert fix["actor"] == "user"
-    assert fix["surface"] == {"kind": "capabilities", "section": "services", "entries": ["task"]}
-    assert "Capabilities" in fix["summary"]
+    # The service row for older pickers, and the refused operation's own row.
+    assert fix["surface"] == {
+        "kind": "capabilities", "section": "services", "entries": ["task", "task/object.get"],
+    }
+    assert fix["summary"] == (
+        "You have turned off 'get_object' for the 'task' service in Capabilities. "
+        "Re-enable it there and retry."
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_denial_the_conversation_inherited_says_it_is_not_enabled_here():
+    """The conversation started with the operation off (its starting value,
+    from the Agent Card defaults) and nobody changed it. The refusal must not
+    say the user turned it off; the fix still opens the operation's row."""
+    from kdcube_ai_app.apps.chat.sdk.solutions.named_services_providers.client_tools import (
+        set_denied_named_service_entries,
+        set_inherited_named_service_denials,
+    )
+
+    props = {
+        "named_services": {
+            "namespaces": {
+                "task": {"clients": {"main": {"tools": {"allowed_operations": ["object.get", "object.action"]}}}},
+            },
+        }
+    }
+    named_service_client_tools.bind_registry({"bundle_props": props, "client_id": "main"})
+    set_denied_named_service_entries({"task": ["object.get", "object.action.close"]})
+    set_inherited_named_service_denials(None, {"task": ["object.get", "object.action.close"]})
+    try:
+        denied_op = await named_service_client_tools.get_object(namespace="task", object_ref="task:issue:ticket-1")
+        denied_action = await named_service_client_tools.object_action(
+            namespace="task", object_ref="task:issue:ticket-1", action="close",
+        )
+    finally:
+        set_denied_named_service_entries(None)
+        set_inherited_named_service_denials(None, None)
+    op_fix = denied_op["fix"]
+    assert op_fix["actor"] == "user"
+    assert op_fix["summary"] == (
+        "'get_object' is not enabled for the 'task' service in this conversation: it started "
+        "without it, from your Agent Card defaults. Turn it on in Capabilities and retry."
+    )
+    assert "turned off" not in op_fix["summary"]
+    assert op_fix["surface"]["entries"] == ["task", "task/object.get"]
+    action_fix = denied_action["fix"]
+    assert action_fix["summary"].startswith(
+        "The 'close' action is not enabled for the 'task' service in this conversation")
+    assert action_fix["surface"]["entries"] == ["task", "task/object.action.close"]
+
+
+@pytest.mark.asyncio
+async def test_a_service_the_conversation_started_without_is_not_called_turned_off():
+    from kdcube_ai_app.apps.chat.sdk.solutions.named_services_providers.client_tools import (
+        set_denied_named_service_namespaces,
+        set_inherited_named_service_denials,
+    )
+
+    props = {
+        "named_services": {
+            "namespaces": {"cnv": {"clients": {"main": {"tools": {"allowed_operations": ["object.search"]}}}}},
+        }
+    }
+    named_service_client_tools.bind_registry({"bundle_props": props, "client_id": "main"})
+    set_denied_named_service_namespaces({"cnv"})
+    set_inherited_named_service_denials({"cnv"}, None)
+    try:
+        refused = await named_service_client_tools.search_objects(namespace="cnv", query="q")
+    finally:
+        set_denied_named_service_namespaces(None)
+        set_inherited_named_service_denials(None, None)
+    assert refused["fix"]["summary"] == (
+        "The 'cnv' service is not enabled in this conversation: it started without it, from your "
+        "Agent Card defaults. Turn it on in Capabilities and retry."
+    )
+    assert refused["fix"]["surface"]["entries"] == ["cnv"]
 
 
 def _consumer_props_with_declared_exclusion() -> dict:

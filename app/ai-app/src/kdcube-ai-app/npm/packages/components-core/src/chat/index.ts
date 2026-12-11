@@ -28,7 +28,7 @@ export {
 export type { ActionableContext } from './contextPinActions.ts'
 export { buildExternalEventBatch, contextRef, isCanvasContext } from './eventBatch.ts'
 export { projectServiceEventToChatStep } from './serviceSteps.ts'
-export { connectionsConsentOpen, consentOpenForClaims, consentTiersForClaims, agentGrantConsentOpen } from './connectionsConsent.ts'
+export { connectionsConsentOpen, consentOpenForClaims, consentTiersForClaims, agentGrantConsentOpen, cardApprovalConsentOpen } from './connectionsConsent.ts'
 export type { ConnectionsConsentOpen } from '../shared/index.ts'
 export * from './capabilities.ts'
 export * from './capabilitiesSurface.ts'

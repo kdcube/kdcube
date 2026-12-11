@@ -12,20 +12,41 @@ from typing import Any, Mapping
 _core = import_module("connection_hub.mcp_consent")
 
 
+def demand_conversation_id() -> str:
+    """The conversation a hosted agent's demand is raised in, from its request context.
+
+    Empty outside a conversation and in a saved automation run, whose grants
+    belong on the Agent Card only.
+    """
+    from kdcube_ai_app.apps.chat.sdk.runtime.agent_capability_control import turn_is_automation_execution
+    from kdcube_ai_app.apps.chat.sdk.runtime.comm_ctx import get_current_request_context
+
+    routing = getattr(get_current_request_context(), "routing", None)
+    conversation_id = str(getattr(routing, "conversation_id", "") or "").strip()
+    return "" if not conversation_id or turn_is_automation_execution() else conversation_id
+
+
 def _agent_card_review(consent: Any) -> Any:
-    """Complete hosted native-tool demands with the same portable Card link."""
+    """Complete hosted native-tool demands with the same portable Card link.
+
+    The link names the conversation the demand was raised in, so the approval
+    also adds the grant to that conversation's selection.
+    """
     fields = consent.consent
     client_id = str(fields.get("agent_client_id") or "")
     if not client_id.startswith("kdcube-agent:"):
         return consent
     fields["agent_card_consent"] = True
     fields.pop("grant", None)
+    conversation_id = str(fields.get("conversation_id") or "") or demand_conversation_id()
+    if conversation_id:
+        fields["conversation_id"] = conversation_id
     if fields.get("connection_hub_url"):
         from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
         parts = urlsplit(str(fields["connection_hub_url"]))
         query = dict(parse_qsl(parts.query, keep_blank_values=True))
         query["agent_card_consent"] = "1"
-        for key in ("invocation_policy", "invocation_change_id"):
+        for key in ("invocation_policy", "invocation_change_id", "conversation_id"):
             if key not in query and fields.get(key):
                 query[key] = str(fields[key])
         fields["connection_hub_url"] = urlunsplit(parts._replace(query=urlencode(query)))
@@ -45,6 +66,7 @@ def _agent_card_review(consent: Any) -> Any:
         account_provider_id=str(fields.get("account_provider_id") or ""), agent_card_consent=True,
         invocation_policy=str(fields.get("invocation_policy") or ""),
         invocation_change_id=str(fields.get("invocation_change_id") or ""),
+        conversation_id=conversation_id,
     )
     return consent
 

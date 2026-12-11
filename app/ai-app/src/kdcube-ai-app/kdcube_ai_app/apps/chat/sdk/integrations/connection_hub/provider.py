@@ -283,6 +283,11 @@ class ConnectionsProviderBase(NamedServiceProvider):
                 selector["access_id"] = access_id
             if delegate_identity:
                 selector["delegate_identity"] = delegate_identity
+            # A call in a conversation names the conversation and its turn.
+            for key in ("conversation_id", "turn_id"):
+                value = str(payload.get(key) or "").strip()
+                if value:
+                    selector[key] = value
             state = await self.agent_grant_state(
                 ctx,
                 client_id=client_id,
@@ -334,6 +339,47 @@ class ConnectionsProviderBase(NamedServiceProvider):
             from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.capability_errors import capability_sync_failure
 
             failure = capability_sync_failure(result, code="connections_agent_capability_sync_failed")
+            return NamedServiceResponse.error_response(
+                code=failure["error"],
+                message=failure["error"],
+                status=failure["status"],
+                details=failure,
+                provider=self.provider_identity(),
+                namespace=NAMESPACE,
+            )
+        return NamedServiceResponse.ok_response(
+            provider=self.provider_identity(),
+            namespace=NAMESPACE,
+            object=result,
+        )
+
+    async def agent_capability_publish(
+        self,
+        ctx: NamedServiceContext,
+        request: NamedServiceRequest,
+    ) -> NamedServiceResponse:
+        """The application's deployment publishes one agent's shared descriptor Control."""
+
+        payload = dict(request.payload or {})
+        missing = [key for key in ("application", "agent_id", "descriptor_revision")
+                   if not str(payload.get(key) or "").strip()]
+        missing += [key for key in ("descriptor_payload", "capability_authority")
+                    if not isinstance(payload.get(key), Mapping)]
+        if missing:
+            return self._error(
+                "connections_agent_capability_args_required",
+                f"Required capability publication fields are missing or invalid: {', '.join(missing)}",
+                status=400,
+            )
+        try:
+            result = dict(await self.publish_agent_capabilities(ctx, payload=payload) or {})
+        except Exception:
+            result = {"ok": False, "error": "connections_agent_capability_publish_failed", "retryable": True,
+                      "status": 503}
+        if result.get("ok") is not True:
+            from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.capability_errors import capability_sync_failure
+
+            failure = capability_sync_failure(result, code="connections_agent_capability_publish_failed")
             return NamedServiceResponse.error_response(
                 code=failure["error"],
                 message=failure["error"],
@@ -413,6 +459,8 @@ class ConnectionsProviderBase(NamedServiceProvider):
         operation: str,
         access_id: str = "",
         delegate_identity: str = "",
+        conversation_id: str = "",
+        turn_id: str = "",
     ) -> dict[str, Any]:
         """Resolve delegated admission for one named-service invocation.
 
@@ -443,6 +491,63 @@ class ConnectionsProviderBase(NamedServiceProvider):
         return {
             "ok": False,
             "error": "agent_capability_sync_not_supported",
+            "status": 501,
+        }
+
+    # ── Conversation slices (local-only; the host binds user and app) ───
+
+    _SLICE_OPERATIONS = {
+        "turn": ("application", "agent_id", "conversation_id", "turn_id"),
+        "conversation": ("application", "agent_id", "conversation_id"),
+    }
+
+    async def _slice_operation(self, ctx: NamedServiceContext, request: NamedServiceRequest,
+                               kind: str) -> NamedServiceResponse:
+        payload = dict(request.payload or {})
+        missing = [key for key in self._SLICE_OPERATIONS[kind] if not str(payload.get(key) or "").strip()]
+        if missing:
+            return self._error("connections_agent_capability_args_required",
+                               f"Required conversation fields are missing: {', '.join(missing)}", status=400)
+        try:
+            result = dict(await self.conversation_slice_call(ctx, kind=kind, payload=payload) or {})
+        except Exception:
+            result = {"ok": False, "error": "connections_conversation_slice_failed", "retryable": True, "status": 503}
+        if result.get("ok") is not True:
+            from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.capability_errors import capability_sync_failure
+
+            failure = capability_sync_failure(result, code="connections_conversation_slice_failed")
+            return NamedServiceResponse.error_response(code=failure["error"], message=failure["error"],
+                                                       status=failure["status"], details=failure,
+                                                       provider=self.provider_identity(), namespace=NAMESPACE)
+        return NamedServiceResponse.ok_response(provider=self.provider_identity(), namespace=NAMESPACE, object=result)
+
+    async def agent_capability_turn(self, ctx: NamedServiceContext, request: NamedServiceRequest) -> NamedServiceResponse:
+        """The token naming this turn's conversation."""
+        return await self._slice_operation(ctx, request, "turn")
+
+    async def agent_capability_conversation(self, ctx: NamedServiceContext,
+                                            request: NamedServiceRequest) -> NamedServiceResponse:
+        """The conversation picker's write; it applies from the next call."""
+        return await self._slice_operation(ctx, request, "conversation")
+
+    async def conversation_slice_call(self, ctx: NamedServiceContext, *, kind: str,
+                                      payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Only the Connection Hub host keeps conversation slices."""
+        del ctx, kind, payload
+        return {"ok": False, "error": "conversation_slices_not_supported", "status": 501}
+
+    async def publish_agent_capabilities(
+        self,
+        ctx: NamedServiceContext,
+        *,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Only the Connection Hub host publishes a shared descriptor Control."""
+
+        del ctx, payload
+        return {
+            "ok": False,
+            "error": "agent_capability_publish_not_supported",
             "status": 501,
         }
 

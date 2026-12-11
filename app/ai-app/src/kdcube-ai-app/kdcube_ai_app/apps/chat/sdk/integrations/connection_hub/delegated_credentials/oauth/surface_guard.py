@@ -44,6 +44,10 @@ from connection_hub.delegated_credentials.oauth.surface_policy import (
 )
 
 from connection_hub.authority_registry import CredentialEnvelope
+from connection_hub.delegated_credentials.consent_denial import (
+    CONVERSATION_HEADER,
+    request_conversation_id as _request_conversation_id,
+)
 from connection_hub.delegated_to_kdcube.public_base import connection_hub_public_base_url
 from connection_hub.delegated_credentials.credential_view import (
     DelegatedCredentialView,
@@ -158,6 +162,37 @@ def _extract_bearer(request: Request) -> str:
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
     return ""
+
+
+TURN_TOKEN_HEADER = "x-connection-hub-turn"
+
+
+
+
+def _request_turn_token(request: Any) -> str:
+    """The turn token the SDK gateway attaches to a resident agent's call."""
+    headers = getattr(request, "headers", None)
+    try:
+        return str((headers or {}).get(TURN_TOKEN_HEADER) or "").strip()
+    except Exception:
+        return ""
+
+
+def _live_grant_refusal(reason: str) -> JSONResponse:
+    """A live-grant denial; the authority-update window answers one plain, retryable reason."""
+    from connection_hub.delegated_credentials.live_grant import (
+        AUTHORITY_UPDATE_RETRY_SECONDS, authority_update_reason,
+    )
+
+    updating = authority_update_reason(reason)
+    if updating is not None:
+        return _json_response(
+            503, "temporarily_unavailable",
+            f"The agent's permissions are being updated (up to about {AUTHORITY_UPDATE_RETRY_SECONDS // 60} "
+            "minutes); this tool is unavailable for now. Try again later.",
+            headers={"Retry-After": str(AUTHORITY_UPDATE_RETRY_SECONDS)}, reason=updating)
+    return _json_response(503, "temporarily_unavailable", "Current delegated authorization state is unavailable",
+                          reason=f"live_grant_{reason}")
 
 
 def _json_response(
@@ -478,6 +513,8 @@ def _outer_operation_consent_payload(
         # URL the client consented at, which the declared resource above is not.
         access_id=str(ret.get("access_id") or "").strip(),
         agent_card_consent=hosted_agent,
+        # A resident agent's consent also joins the conversation it was asked in.
+        conversation_id=_request_conversation_id(request) if hosted_agent else "",
     )
     consent: dict[str, Any] = {
         "kind": "delegated_agent_grant",
@@ -655,6 +692,14 @@ async def _live_grant_record(request: Any, grant_record: Optional[Dict[str, Any]
     if composition is None:
         LOGGER.info("[connection-hub.oauth.guard] registry card %s gone — binding treated as revoked", access_id)
         return None
+    # A resident agent's call in a conversation names it by the turn
+    # token; the Effective Card is narrowed by that conversation's slice (and a
+    # call outside any conversation by the Card's defaults). Every refusal is a
+    # LiveGrantCardError: the call is denied, never widened.
+    from connection_hub.delegated_credentials.slices.guard import narrow_live_composition_for_turn
+
+    composition = await narrow_live_composition_for_turn(
+        composition, card_store=card_store, turn_token=_request_turn_token(request), resolvers=resolvers)
     _store_live_card_composition(request, composition)
     card = composition.effective_card
     LOGGER.info(
@@ -1240,12 +1285,7 @@ async def _authorize_delegated_managed_request(
             effective_resource,
         )
         return (
-            _json_response(
-                503,
-                "temporarily_unavailable",
-                "Current delegated authorization state is unavailable",
-                reason=f"live_grant_{exc.reason}",
-            ),
+            _live_grant_refusal(exc.reason),
             user,
             CredentialEnvelope(),
             {},

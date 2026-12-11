@@ -62,6 +62,11 @@ class ApplicationReadinessSnapshot:
     # The pinned snapshot this process prepared and imported for the app, if any.
     prepared_source_path: str | None = None
     prepared_source_commit: str | None = None
+    # A problem found after the app became ready that leaves it ready (for
+    # example a descriptor Control that Connection Hub refused); cleared when
+    # the app is prepared again.
+    notice_code: str | None = None
+    notice_message: str | None = None
 
     @property
     def ready(self) -> bool:
@@ -100,6 +105,8 @@ class ApplicationReadinessSnapshot:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "updated_at": self.updated_at,
+            "notice_code": self.notice_code,
+            "notice_message": self.notice_message,
         }
 
 
@@ -137,6 +144,8 @@ class _ApplicationReadinessRecord:
     updated_at: str
     prepared_source_path: str | None = None
     prepared_source_commit: str | None = None
+    notice_code: str | None = None
+    notice_message: str | None = None
 
     def snapshot(self) -> ApplicationReadinessSnapshot:
         return ApplicationReadinessSnapshot(**vars(self))
@@ -268,6 +277,8 @@ class ApplicationReadinessRegistry:
                 current.prepared_source_path = None
                 current.prepared_source_commit = None
             if state is ApplicationLifecycleState.PREPARING:
+                current.notice_code = None
+                current.notice_message = None
                 current.started_at = now
                 current.finished_at = None
                 current.error_code = None
@@ -325,6 +336,25 @@ class ApplicationReadinessRegistry:
                 return False
             current.prepared_source_path = path or None
             current.prepared_source_commit = commit or None
+            return True
+
+    def record_notice(
+        self,
+        *,
+        tenant: str,
+        project: str,
+        application_id: str,
+        code: str | None,
+        message: str | None,
+    ) -> bool:
+        """Record (or clear, with ``code=None``) a problem that leaves a ready app ready."""
+        with self._lock:
+            current = self._records.get(self._key(tenant, project, application_id))
+            if current is None:
+                return False
+            current.notice_code = code or None
+            current.notice_message = _bounded_error(message) if code else None
+            current.updated_at = _utc_iso()
             return True
 
     def snapshot(

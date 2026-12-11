@@ -301,7 +301,12 @@ Add only the hooks the app needs:
 
 - `on_bundle_load(...)` prepares process-local clients or indexes. If you
   override the base entrypoint implementation, call
-  `await super().on_bundle_load(**kwargs)` first.
+  `await super().on_bundle_load(**kwargs)` first: it also schedules the
+  background publication of the app's agents' descriptor Controls. Work that
+  may wait on another app or a remote service is scheduled with
+  `start_bundle_background_task(work, name=...)`, never awaited here: the
+  loader owns the task, cancels it on reload and shutdown, and passes it a
+  scope whose `is_current()` it checks before it writes.
 - `on_app_deploy(...)` creates shared schemas, projections, catalogs, or other
   generation-scoped resources before readiness is published.
 - `on_props_changed(...)` reconciles long-lived effects when effective

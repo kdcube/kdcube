@@ -110,9 +110,12 @@ config live in
 - Switching conversations discards an unsaved draft and loads the target
   conversation's selection. Late load/save responses are ignored if their
   conversation is no longer active.
-- `capabilities.open` asks a scene host to open the full-page Agent Card
-  defaults. Conversation selection stays in the composer's popover or expanded
-  modal, preserving the persistence scope of each surface.
+- `capabilities.open` asks a scene host to open the full-page picker. Without
+  a `conversation_id` it edits the Agent Card defaults; with one (the composer's
+  expanded view, a refusal's Open Capabilities) it edits only that
+  conversation. The served picker receives the command through
+  `createCapabilitiesOpenInbox` and shows loading until it knows which scope it
+  edits ([capabilities](../../solutions/user-settings/capabilities-README.md)).
 - `submitAgentSelectionDecision(patch, {apply, cachePolicy})` is the confirm
   picker's explicit cache-cost decision, `apply` = `now` |
   `next_conversation` | `when_cold` (deferred modes park the change as

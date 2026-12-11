@@ -28,6 +28,8 @@ from kdcube_ai_app.apps.chat.sdk.solutions.named_services_providers.client_tools
     control_denied_named_service_entries,
     denied_named_service_entries,
     denied_named_service_namespaces,
+    inherited_denied_named_service_entries,
+    inherited_named_service_namespace_denied,
     named_service_namespace_client_tools_config,
     named_service_namespace_provider_configs,
     named_service_namespaces,
@@ -95,19 +97,40 @@ def _error(code: str, message: str, fix: Dict[str, Any] | None = None, **details
     return payload
 
 
-def _user_toggle_fix(namespace: str, entry_label: str | None) -> Dict[str, Any]:
-    """The caller's own selection turned the entry off — user-fixable in the
-    capability picker (Capabilities), spotlighting the service row. Without an
-    entry label the whole service is off."""
-    turned_off = (
-        f"You have turned off {entry_label} for the '{namespace}' service"
-        if entry_label
-        else f"You have turned off the '{namespace}' service"
-    )
+def _user_toggle_fix(
+    namespace: str,
+    entry_label: str | None,
+    *,
+    operation: str | None = None,
+    inherited: bool = False,
+) -> Dict[str, Any]:
+    """The caller's own selection leaves the entry off — user-fixable in the
+    capability picker (Capabilities). Without an entry label the whole service
+    is off.
+
+    ``inherited`` says the conversation started with the entry off (its
+    starting value came from the Agent Card defaults) and nobody changed it
+    here, so the summary never claims the user turned it off. The surface
+    names the service and, with ``operation``, its ``<namespace>/<operation>``
+    entry, so the picker opens that row rather than only the service card.
+    """
+    subject = entry_label or f"the '{namespace}' service"
+    service = f" for the '{namespace}' service" if entry_label else ""
+    if inherited:
+        summary = (
+            f"{subject[:1].upper()}{subject[1:]} is not enabled{service} in this conversation: "
+            "it started without it, from your Agent Card defaults. "
+            "Turn it on in Capabilities and retry."
+        )
+    else:
+        summary = f"You have turned off {subject}{service} in Capabilities. Re-enable it there and retry."
+    entries = [namespace]
+    if operation:
+        entries.append(f"{namespace}/{operation}")
     return {
         "actor": "user",
-        "summary": f"{turned_off} in Capabilities. Re-enable it there and retry.",
-        "surface": {"kind": "capabilities", "section": "services", "entries": [namespace]},
+        "summary": summary,
+        "surface": {"kind": "capabilities", "section": "services", "entries": entries},
     }
 
 
@@ -631,6 +654,30 @@ def _gate_unavailable(reason: str, namespace: str, operation: str) -> Dict[str, 
     return payload
 
 
+def _agent_call_turn(ctx: Any) -> Dict[str, str]:
+    """The conversation turn this agent call names, ``{}`` outside a conversation.
+
+    The ids come from the restored request context, in the host and in an
+    isolated runtime alike. A saved automation run names none (Card
+    defaults). A context that names a conversation but no turn is refused
+    rather than admitted with the Card's defaults.
+    """
+    from kdcube_ai_app.apps.chat.sdk.runtime.agent_capability_control import turn_is_automation_execution
+
+    routing = getattr(ctx, "routing", None)
+    conversation_id = _clean_text(getattr(routing, "conversation_id", ""))
+    turn_id = _clean_text(getattr(routing, "turn_id", ""))
+    if not conversation_id or turn_is_automation_execution():
+        return {}
+    if not turn_id:
+        raise _TurnUnnamed()
+    return {"conversation_id": conversation_id, "turn_id": turn_id}
+
+
+class _TurnUnnamed(RuntimeError):
+    code = "conversation_turn_incomplete"
+
+
 async def _agent_grant_admission(
     base_ns: str,
     operation: str,
@@ -684,11 +731,23 @@ async def _agent_grant_admission(
             )
 
         client_id = delegated_client_id_for_agent(bundle_id, agent_id)
+        try:
+            turn = _agent_call_turn(ctx)
+        except _TurnUnnamed as unnamed:
+            # A call made in a conversation is never admitted with the Card's wider defaults.
+            return None, _error(
+                unnamed.code,
+                "This call names a conversation but not its turn.",
+                namespace=base_ns,
+                operation=operation,
+                retryable=False,
+            )
         selector = native_agent_admission_selector(
             source_bundle_id=bundle_id,
             source_agent_id=agent_id,
             client_id=client_id,
             grantor_user_id=user_id,
+            **turn,
         )
         if get_current_bundle_named_service_caller() is None:
             return NamedServiceAdmission.delegated(selector=selector), None
@@ -702,6 +761,7 @@ async def _agent_grant_admission(
                     "client_id": client_id,
                     "namespace": base_ns,
                     "operation": operation,
+                    **turn,
                 },
             },
         )
@@ -713,6 +773,16 @@ async def _agent_grant_admission(
         unavailable = _clean_text(state.get("unavailable"))
         if unavailable:
             return None, _gate_unavailable(unavailable, base_ns, operation)
+        turn_error = _clean_text(state.get("turn_error"))
+        if turn_error:
+            # The conversation's narrowing could not be applied; consent cannot fix that.
+            return None, _error(
+                turn_error,
+                "This call's conversation turn could not be confirmed with Connection Hub.",
+                namespace=base_ns,
+                operation=operation,
+                retryable=state.get("retryable") is True,
+            )
         removed = state.get("removed")
         if isinstance(removed, Mapping):
             LOGGER.warning(
@@ -923,9 +993,11 @@ async def _call(
                                       and operation in denied_named_service_entries(base_ns))
         exclusion_note = {} if user_denied else _declared_exclusion_note(_policy, operation)
         if service_off:
-            fix = _user_toggle_fix(base_ns, None)
+            fix = _user_toggle_fix(base_ns, None, inherited=inherited_named_service_namespace_denied(base_ns))
         elif user_denied:
-            fix = _user_toggle_fix(base_ns, f"'{tool_name}'")
+            fix = _user_toggle_fix(
+                base_ns, f"'{tool_name}'", operation=operation,
+                inherited=operation in inherited_denied_named_service_entries(base_ns))
         elif str(exclusion_note.get("agent_hint") or "").strip():
             fix = _agent_reroute_fix(exclusion_note)
         else:
@@ -967,7 +1039,9 @@ async def _call(
             "named_service_action_not_allowed_for_client",
             f"Client {_client_id()!r} is not configured to call action {action!r} on namespace {base_ns!r}.",
             fix=(_admin_grant_fix(base_ns, action_key) if by_control
-                 else _user_toggle_fix(base_ns, f"the '{action}' action")),
+                 else _user_toggle_fix(
+                     base_ns, f"the '{action}' action", operation=action_key,
+                     inherited=action_key in inherited_denied_named_service_entries(base_ns))),
             namespace=base_ns,
             requested_namespace=ns,
             action=action,

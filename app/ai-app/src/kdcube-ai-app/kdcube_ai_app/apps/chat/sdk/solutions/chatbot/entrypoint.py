@@ -51,6 +51,7 @@ from kdcube_ai_app.infra.plugin.bundle_loader import (
     api,
     bundle_default_chat,
     on_reactive_event,
+    start_bundle_background_task,
     ui_widget,
 )
 from kdcube_ai_app.infra.service_hub.inventory import (
@@ -457,6 +458,50 @@ class BaseEntrypoint:
             "user_id": identity.get("user") or identity.get("fingerprint") or "anonymous",
             "bundle_id": bundle_id,
         }
+
+    async def _register_conversation_for_capabilities(
+        self, identity: Mapping[str, str], conversation_id: str,
+    ) -> None:
+        """Register the conversation before Connection Hub is asked to seed its slice.
+
+        A pick can precede the first message; the Hub verifies the conversation
+        (owner, application) in KDCube's registry once, when the slice is first
+        seeded. An id this user already has in another application is refused.
+        """
+        from kdcube_ai_app.apps.chat.sdk.runtime.agent_capability_control import (
+            AgentCapabilityControlUnavailable,
+            conversation_deletion_gate,
+        )
+
+        # A conversation being deleted is never registered again: its state row
+        # would outlive the deletion.
+        refused, _epoch = await conversation_deletion_gate(
+            self, user_id=str(identity.get("user_id") or ""), conversation_id=conversation_id)
+        if refused is not None:
+            raise AgentCapabilityControlUnavailable(
+                refused["error"], retryable=bool(refused.get("retryable")),
+                status=503 if refused.get("retryable") else 409)
+        client = await self.get_ctx_client()
+        if client is None:
+            raise AgentCapabilityControlUnavailable("conversation_registry_unavailable", retryable=True, status=503)
+        try:
+            row = await client.register_conversation(
+                tenant=str(identity.get("tenant") or ""),
+                project=str(identity.get("project") or ""),
+                user_id=str(identity.get("user_id") or ""),
+                conversation_id=conversation_id,
+                bundle_id=str(identity.get("bundle_id") or ""),
+            )
+        except Exception:
+            raise AgentCapabilityControlUnavailable(
+                "conversation_registry_unavailable", retryable=True, status=503,
+            ) from None
+        if not row:
+            raise AgentCapabilityControlUnavailable("conversation_registry_unavailable", retryable=True, status=503)
+        if str(row.get("bundle_id") or "") != str(identity.get("bundle_id") or ""):
+            raise AgentCapabilityControlUnavailable(
+                "conversation_application_mismatch", retryable=False, status=409,
+            )
 
     def _agent_selection_store(self, identity: Mapping[str, str]):
         from kdcube_ai_app.apps.chat.sdk.solutions.user_settings import UserAgentSelectionStore
@@ -1051,10 +1096,20 @@ class BaseEntrypoint:
             catalog = annotate_capability_states(
                 catalog,
                 capability_control.get("states"),
+                capability_control.get("card_uncovered"),
             )
             catalog["missing_capabilities"] = missing_control_capabilities(
                 capability_control
             )
+            if capability_control.get("card_uncovered"):
+                # The Agent Card the picker opens a consent for (rows marked needs_card_approval).
+                from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_mcp import (
+                    delegated_client_id_for_agent,
+                )
+
+                catalog["agent_card_client_id"] = delegated_client_id_for_agent(
+                    str(identity.get("bundle_id") or ""), agent_id
+                )
             card_projection = capability_control["projection"]
             card_revision = agent_card_revision(capability_control)
             card_disabled = disabled_from_projection(catalog, card_projection)
@@ -1451,6 +1506,17 @@ class BaseEntrypoint:
                     )
                 if conversation_id:
                     assert capability_store is not None
+                    # The conversation's slice in Connection Hub is the authority
+                    # the guard applies; write it first, so a refusal (for example
+                    # agent_authority_updating) leaves both records unchanged.
+                    from kdcube_ai_app.apps.chat.sdk.runtime.agent_capability_control import (
+                        write_conversation_capabilities,
+                    )
+
+                    await self._register_conversation_for_capabilities(identity, conversation_id)
+                    await write_conversation_capabilities(
+                        self, agent_id=agent_id, conversation_id=conversation_id,
+                        selected_capabilities=selected_capabilities)
                     conversation_selection = await capability_store.set_projection(
                         user_id=identity["user_id"],
                         bundle_id=identity["bundle_id"],
@@ -1584,7 +1650,37 @@ class BaseEntrypoint:
         await self._ensure_named_services_schema_indexes()
         await self._publish_named_services_discovery()
         await self._ensure_public_content_indexes()
+        self._schedule_descriptor_control_ensure()
         return None
+
+    def _schedule_descriptor_control_ensure(self) -> Any:
+        """Keep this application's agents' descriptor Controls current, in the background.
+
+        Scheduled, never awaited: Connection Hub's readiness must not gate
+        this application's. The loader owns the task (cancelled on reload and
+        shutdown); only processes that prepare applications register the
+        implementation (``sdk/infra/descriptor_control_ensure.py``).
+        """
+        from kdcube_ai_app.apps.chat.sdk.infra.descriptor_control_ensure import get_descriptor_control_ensure
+
+        ensure = get_descriptor_control_ensure()
+        consumer = ((dict(self.bundle_props or {}).get("surfaces") or {}).get("as_consumer")) or {}
+        agents = consumer.get("agents") if isinstance(consumer, dict) else None
+        if ensure is None or not isinstance(agents, dict) or not agents:
+            return None
+        tenant = getattr(getattr(self.comm_context, "actor", None), "tenant_id", None)
+        project = getattr(getattr(self.comm_context, "actor", None), "project_id", None)
+        bundle_id = str(getattr(getattr(self.config, "ai_bundle_spec", None), "id", "") or "")
+        if not (tenant and project and bundle_id):
+            return None
+        storage_root = self.bundle_storage_root()
+
+        async def _ensure(scope: Any) -> Any:
+            return await ensure(workflow=self, scope=scope, tenant=tenant, project=project, bundle_id=bundle_id,
+                                storage_root=storage_root, redis=self.redis, pg_pool=self.pg_pool,
+                                logger=self.logger)
+
+        return start_bundle_background_task(_ensure, name=f"descriptor-control-ensure:{bundle_id}")
 
     async def on_app_deploy(self, **kwargs) -> None:
         """Optional fleet-coordinated application deployment hook.

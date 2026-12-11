@@ -64,6 +64,34 @@ def _state_tag(state: str) -> str:
 def _base_state_tags() -> list[str]:
     return [CONV_STATE_KIND]
 
+
+def conversation_deletion_sql(alias: str, user_sql: str, conversation_sql: str) -> str:
+    """SQL for "a ledger row deletes this whole conversation", in any state.
+
+    Not limited by tags (a tag-scoped deletion removes part of a
+    conversation) and not limited to an empty bundle list (which deletes
+    nothing but still writes a row).
+    """
+    a = alias
+    return (f"({a}.scope->>'user_id') = {user_sql}"
+            f" AND ({a}.scope->>'conversation_id') = {conversation_sql}"
+            f" AND COALESCE(jsonb_array_length({a}.scope->'tags_all'), 0) = 0"
+            f" AND (NOT ({a}.scope ? 'bundle_ids') OR jsonb_array_length({a}.scope->'bundle_ids') > 0)")
+
+
+def open_conversation_deletion_sql(alias: str, user_sql: str, conversation_sql: str) -> str:
+    """SQL for "this conversation has an open deletion".
+
+    A ledger row (``conv_archive_deletions``) is an open whole-conversation
+    deletion when it is ``started`` (running, or a run that died; the row is
+    written under the retention lock before anything is deleted) or
+    ``failed``; it is not limited by tags (a tag-scoped deletion removes part
+    of a conversation); and it is not limited to an empty bundle list (which
+    deletes nothing but still writes a row). ``completed`` rows are history.
+    The predicate matches the partial index ``idx_<schema>_conv_deletions_open``.
+    """
+    return f"{alias}.state IN ('started', 'failed') AND {conversation_deletion_sql(alias, user_sql, conversation_sql)}"
+
 class ConvIndex:
     def __init__(self,
                  pool: Optional[asyncpg.Pool] = None,
@@ -186,6 +214,83 @@ class ConvIndex:
             raise FileNotFoundError(f"conversation index schema not found: {path}")
         return path.read_bytes()
 
+    async def open_conversation_deletion(self, *, user_id: str, conversation_id: str) -> Optional[Dict[str, Any]]:
+        """The conversation's open whole-conversation deletion, or None.
+
+        The deletion ledger marks a conversation that is being deleted: while
+        such a row exists the conversation is hidden and frozen (no turn token,
+        no capability seeding), and the resume job finishes the deletion. See ``open_conversation_deletion_sql`` for what counts.
+        """
+        q = f"""
+          SELECT deletion_id, state, created_at
+          FROM {self.schema}.conv_archive_deletions d
+          WHERE {open_conversation_deletion_sql("d", "$1", "$2")}
+          ORDER BY created_at DESC
+          LIMIT 1
+        """
+        async with self._pool.acquire() as con:
+            row = await con.fetchrow(q, user_id, conversation_id)
+        return dict(row) if row else None
+
+    async def conversation_deletion_since(self, *, user_id: str, conversation_id: str,
+                                          since: Optional[datetime]) -> Optional[Dict[str, Any]]:
+        """The deletion that removes a message sent at ``since`` from this conversation, or None.
+
+        That is an open whole-conversation deletion, or a completed one that
+        finished at or after ``since``: a message sent before the deletion
+        finished was meant for the deleted conversation, even when it was sent
+        while the deletion ran, and must not bring it back. A message sent
+        after a completed deletion starts a new conversation.
+        """
+        q = f"""
+          SELECT deletion_id, state, created_at
+          FROM {self.schema}.conv_archive_deletions d
+          WHERE {conversation_deletion_sql("d", "$1", "$2")}
+            AND (d.state IN ('started', 'failed')
+                 OR ($3::timestamptz IS NOT NULL AND d.state = 'completed'
+                     AND COALESCE(d.completed_at, d.created_at) >= $3::timestamptz))
+          ORDER BY created_at DESC
+          LIMIT 1
+        """
+        async with self._pool.acquire() as con:
+            row = await con.fetchrow(q, user_id, conversation_id, since)
+        return dict(row) if row else None
+
+    async def conversation_deletion_status(self, *, user_id: str, conversation_id: str) -> Dict[str, Any]:
+        """Whether the conversation is being deleted, and its deletion epoch, in one query.
+
+        ``epoch`` is the start of its latest completed whole-conversation
+        deletion in whole seconds, 0 when it was never deleted. A conversation
+        created again under a deleted conversation's id has a later epoch.
+        """
+        q = f"""
+          SELECT
+            (SELECT d.deletion_id FROM {self.schema}.conv_archive_deletions d
+              WHERE {open_conversation_deletion_sql("d", "$1", "$2")}
+              ORDER BY d.created_at DESC LIMIT 1) AS open_deletion_id,
+            (SELECT COALESCE(FLOOR(EXTRACT(EPOCH FROM MAX(d.created_at))), 0)::bigint
+               FROM {self.schema}.conv_archive_deletions d
+              WHERE d.state = 'completed' AND {conversation_deletion_sql("d", "$1", "$2")}) AS epoch
+        """
+        async with self._pool.acquire() as con:
+            row = await con.fetchrow(q, user_id, conversation_id)
+        return {"open_deletion_id": row["open_deletion_id"] if row else None,
+                "epoch": int(row["epoch"] or 0) if row else 0}
+
+    async def conversations_being_deleted(self, *, user_id: str, conversation_ids: Sequence[str]) -> set[str]:
+        """The given conversations of this user that have an open deletion (hidden from every listing)."""
+        ids = sorted({str(c) for c in conversation_ids if str(c or "").strip()})
+        if not ids:
+            return set()
+        q = f"""
+          SELECT DISTINCT d.scope->>'conversation_id' AS conversation_id
+          FROM {self.schema}.conv_archive_deletions d
+          WHERE {open_conversation_deletion_sql("d", "$1", "ANY($2::text[])")}
+        """
+        async with self._pool.acquire() as con:
+            rows = await con.fetch(q, user_id, ids)
+        return {str(r["conversation_id"]) for r in rows}
+
     async def get_conversation_state_row(
             self,
             *,
@@ -213,52 +318,6 @@ class ConvIndex:
         async with self._pool.acquire() as con:
             row = await con.fetchrow(q, *args)
         return dict(row) if row else None
-
-    async def delete_conversation(
-            self,
-            *,
-            user_id: str,
-            conversation_id: str,
-            bundle_id: Optional[str] = None,
-            bundle_ids: Optional[Sequence[str]] = None,
-    ) -> int:
-        """
-        Delete all conv_messages rows (and their edges) for a given user+conversation.
-
-        Returns:
-            Number of conv_messages rows deleted.
-        """
-        args: List[Any] = [user_id, conversation_id]
-        bundle_scope = self._bundle_scope_clause(
-            args,
-            bundle_id=bundle_id,
-            bundle_ids=bundle_ids,
-        )
-
-        q = f"""
-            WITH target AS (
-              SELECT id
-              FROM {self.schema}.conv_messages
-              WHERE user_id = $1
-                AND conversation_id = $2
-                {f"AND {bundle_scope}" if bundle_scope else ""}
-            ),
-            del_edges AS (
-              DELETE FROM {self.schema}.conv_artifact_edges
-              WHERE from_id IN (SELECT id FROM target)
-                 OR to_id   IN (SELECT id FROM target)
-            ),
-            deleted AS (
-              DELETE FROM {self.schema}.conv_messages
-              WHERE id IN (SELECT id FROM target)
-              RETURNING id
-            )
-            SELECT COUNT(*) AS n
-            FROM deleted
-        """
-        async with self._pool.acquire() as con:
-            row = await con.fetchrow(q, *args)
-        return int(row["n"] or 0)
 
     async def delete_turn(
             self,
@@ -314,6 +373,50 @@ class ConvIndex:
 
         return int(row["n"] or 0)
 
+    async def _insert_state_row(
+            self, con: Any, *, user_id: str, conversation_id: str, hosted_uri: str,
+            bundle_id: str, ts: Any, tags: List[str],
+    ) -> Optional[Any]:
+        """Insert the conversation-state row unless one exists; None when another writer has it.
+
+        No agent_id: the row is a per-conversation singleton (CAS-updated by every
+        turn regardless of agent), not an agent's output. ``ON CONFLICT DO
+        NOTHING`` names no target, so it relies on the partial unique index
+        ``idx_<schema>_conv_state_one`` (one state row per user and
+        conversation); a schema without it keeps the old behaviour.
+
+        An untargeted ``DO NOTHING`` swallows ANY unique violation, and the
+        caller then takes the CAS path as if another writer had won. That is
+        sound only while the state index is the sole unique key on
+        ``conv_messages`` besides its serial ``id``. A new unique index on this
+        table must name this conflict target (``ON CONFLICT (user_id,
+        conversation_id) WHERE ...``) instead.
+        """
+        q_ins = f"""
+          INSERT INTO {self.schema}.conv_messages
+            (user_id, conversation_id, role, text, hosted_uri, bundle_id, ts, ttl_days, user_type, tags)
+          VALUES ($1,$2,'artifact','', $3, $4, $5, 3650, 'system', $6)
+          ON CONFLICT DO NOTHING
+          RETURNING id, tags
+        """
+        return await con.fetchrow(q_ins, user_id, conversation_id, hosted_uri, bundle_id, ts, tags)
+
+    async def register_conversation_state(
+            self, *, user_id: str, conversation_id: str, bundle_id: str, hosted_uri: str, now_ts: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Register a conversation (its idle state row) before its first turn; never overwrite one.
+
+        Returns the conversation's state row: the new one, or the one that already
+        existed (another turn or picker write registered it first).
+        """
+        tags = list(dict.fromkeys(_base_state_tags() + [_state_tag("idle")]))
+        async with self._pool.acquire() as con:
+            await self._insert_state_row(
+                con, user_id=user_id, conversation_id=conversation_id, hosted_uri=hosted_uri,
+                bundle_id=bundle_id, ts=_coerce_ts(now_ts), tags=tags,
+            )
+        return await self.get_conversation_state_row(user_id=user_id, conversation_id=conversation_id)
+
     # conv_index.py (where your try_set_conversation_state_cas lives)
     async def try_set_conversation_state_cas(
             self,
@@ -354,22 +457,21 @@ class ConvIndex:
         row = await self.get_conversation_state_row(user_id=user_id, conversation_id=conversation_id)
         async with self._pool.acquire() as con:
             if row is None:
-                # INSERT
-                # No agent_id: this is a per-conversation singleton (CAS-updated by
-                # every turn regardless of agent), not an agent's output. Owning it to
-                # the first agent would freeze a stale id; the column stays NULL.
+                # INSERT; a concurrent first writer wins through the one-state-row
+                # index, and this writer then takes the CAS update below.
                 tags = list(dict.fromkeys(
                     base_tags + [new_state_tag] + ([turn_tag] if turn_tag else [])
                 ))
-                q_ins = f"""
-                  INSERT INTO {self.schema}.conv_messages
-                    (user_id, conversation_id, role, text, hosted_uri, bundle_id, ts, ttl_days, user_type, tags)
-                  VALUES ($1,$2,'artifact','', $3, $4, $5, 3650, 'system', $6)
-                  RETURNING id, tags
-                """
-                rec = await con.fetchrow(q_ins, user_id, conversation_id, hosted_uri, bundle_id, _coerce_ts(now_ts), tags)
-                st, cur_turn = _parse_tags(rec["tags"])
-                return {"ok": True, "row": {"id": rec["id"], "tags": rec["tags"]}, "state": st, "current_turn_id": cur_turn}
+                rec = await self._insert_state_row(
+                    con, user_id=user_id, conversation_id=conversation_id, hosted_uri=hosted_uri,
+                    bundle_id=bundle_id, ts=_coerce_ts(now_ts), tags=tags,
+                )
+                if rec is not None:
+                    st, cur_turn = _parse_tags(rec["tags"])
+                    return {"ok": True, "row": {"id": rec["id"], "tags": rec["tags"]}, "state": st, "current_turn_id": cur_turn}
+                row = await self.get_conversation_state_row(user_id=user_id, conversation_id=conversation_id)
+                if row is None:
+                    return {"ok": False, "row": None, "state": None, "current_turn_id": None}
 
             # 2) UPDATE with CAS; replace any old conv.state:* and conv.turn:* with new
             q_upd = f"""
@@ -2099,6 +2201,10 @@ class ConvIndex:
               {' '.join(extra)}
               AND {since_cond}
             GROUP BY m.conversation_id
+            -- A conversation registered by a capability pick before its
+            -- first message has only its state row; it is not listed until then.
+            HAVING bool_or(NOT (m.role = 'artifact'
+                                AND m.tags @> ARRAY['artifact:conversation.state']::text[]))
           ),
           starts AS (
             SELECT m.conversation_id, MIN(m.ts) AS started_at

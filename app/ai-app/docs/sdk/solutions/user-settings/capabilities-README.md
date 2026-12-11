@@ -4,7 +4,7 @@ title: "Agent Capability Control And Selection"
 summary: "How descriptor authority defines the capability ceiling, Agent Card selections define user defaults, and conversations choose within that live range."
 status: current
 tags: ["sdk", "solutions", "capabilities", "agent-selection", "control-card", "connection-hub", "picker", "widget"]
-updated_at: 2026-11-17
+updated_at: 2026-11-26
 keywords:
   [
     "agent_capabilities",
@@ -57,12 +57,14 @@ APP + AGENT DESCRIPTOR
   capability_metadata                   labels, descriptions, presentation
   delegated_catalog operation grants    service-operation -> grant vocabulary
               |
-              v  agent_capability.sync
-STABLE CREDENTIALLESS CONTROL CARD
+              v  agent_capability.publish (the app's deployment)
+STABLE CREDENTIALLESS CONTROL CARD, ONE PER AGENT
   exact resource urn:kdcube:app:<tenant>:<project>:<app>:<agent>
+  held by the application, shared by every user of the agent
   current descriptor authority; composition = AND
               |
               | linked when the user's stable Agent Card is created
+              | (agent_capability.sync reads it, never writes it)
               v
 STABLE AGENT CARD
   positive defaults explicitly selected for this user and agent
@@ -81,7 +83,8 @@ EFFECTIVE PROJECTION
               +-- picker state for the same catalog rows
 ```
 
-`agent_capability.sync` resolves the current Control Card and Agent Card. On
+`agent_capability.sync` reads the current shared Control Card and resolves the
+user's Agent Card; it never writes the Control. On
 the first materialized read for a conversation, KDCube stores the Agent Card
 selection as both provenance and the conversation's initial selection. The
 Agent Card is a default, not a second ceiling: that conversation can later
@@ -124,6 +127,59 @@ Platform system tools are outside this user-selectable boundary. Every
 descriptor capability is inside it. If the current Control authority or the
 required conversation selection cannot be resolved, selectable capabilities
 close for the turn; preference-store availability never widens that result.
+
+## Conversation choices are enforced in Connection Hub
+
+KDCube applies a conversation's selection to what the model is shown. The
+same selection is also kept in Connection Hub, as that conversation's
+**slice** of the Agent Card, so a governed call made in the conversation is
+checked against `slice ∩ Agent Card ∩ Control` at the operation boundary, not
+only hidden from the model. See
+[Delegated Access Cards, conversation slices](https://github.com/elenaviter/app-ecosystem/blob/main/docs/connection-hub/package/delegated-cards.md#conversation-slices).
+
+- **Turn token.** At turn start the runtime asks Connection Hub, with the
+  Agent Card bearer, for a token naming the conversation and turn
+  (`agent_capability.turn`). Every governed call of the turn presents it
+  beside the Card bearer. The token is not a bearer of its own; it lives about
+  ten minutes, is renewed only while the processor still runs that turn, and
+  never past a two-hour cap.
+- **Seeding.** A conversation's slice is created once, from the Agent Card's
+  defaults within the current Control, after Connection Hub checks in KDCube's
+  conversation registry that the signed-in user owns the conversation in this
+  application. A picker change before the first turn seeds it the same way.
+  A conversation with no slice yet, including one that existed before slices
+  were introduced, starts from the Card defaults; a permission it had turned
+  on beyond them is ticked again in its picker.
+- **Picker.** A picker change writes KDCube's selection and the slice; it
+  applies from the next call. While the agent's permissions are being updated
+  the write answers `agent_authority_updating` and is retried.
+- **Consent in a conversation** adds the granted permission to that
+  conversation's slice and to the Agent Card defaults in one Card transaction:
+  it works in this conversation at once and is the default for new ones; other
+  existing conversations do not get it.
+- **Calls outside a conversation.** A call with no turn token, such as an
+  automation run, uses the Agent Card's defaults, never every permission the
+  Card was ever granted. Automation runs always start in a new job
+  conversation of their own and request no turn token.
+- **A deleted conversation's id used again** never inherits the deleted
+  conversation's slice: the slice records the conversation's deletion epoch
+  (the start of its latest completed deletion, 0 when never deleted), the
+  runtime names the current epoch with each token request and picker write,
+  and a different epoch seeds the slice again from the Card defaults. A
+  conversation being deleted gets no token and no picker write
+  ([Conversation Retention](../../../runtime/harness/timeline/conversation-retention-README.md#deleting-a-conversation)).
+
+### Agent Card defaults and granted permissions
+
+The Agent Card holds two things for the user: its **defaults** (the positive
+selection new conversations and automation runs start from) and its
+**grants** (every permission the user has given the agent, which the
+conversations choose within). Saving the Agent Card in its editor or the
+full-page picker changes the defaults and keeps what was granted, so a
+conversation that chose a permission keeps it after the user unticks it on
+the Card. **Save and revoke unticked** in the Connection Hub editor also
+withdraws every unticked permission from the grants: every conversation of
+that agent loses it at once.
 
 ## Authority is data, presentation is metadata
 
@@ -176,12 +232,50 @@ The picker names that provenance in user terms:
 These labels explain where a value came from. They do not make a permitted
 row read-only.
 
+**Needs approval** marks a permitted operation the Agent Card does not hold
+yet. `allowed_unselected` says only that the selection leaves an operation out,
+and the Card may still hold its grant (a defaults Save never removes grants).
+So the mark comes from Connection Hub's `card_uncovered`, which names each such
+operation with the resource whose Card grant would cover it:
+
+- The capabilities read sets `needs_card_approval: true` and `card_resource` on
+  that row, and `agent_card_client_id` on the inventory.
+- A not-permitted row never carries the mark: only an administrator can enable
+  it.
+- A Save that turned one of these rows on opens the Agent Card consent for it
+  once the save lands (`cardApprovalsTurnedOn`, `cardApprovalConsentOpen`):
+  - a named-service operation or action opens as its `namespace` and
+    `operation`;
+  - an MCP tool of a delegated server opens as that server resource's
+    `outer_operation`, which the approval adds to the operations the Card holds
+    on it.
+
+  The consent names one row, named-service operations first; the others keep
+  their mark until they are approved.
+- The read also marks resource operations (`resource_operations`), but the
+  picker shows no row for them, so it promises no consent for them.
+- Until it is approved, a call on the operation raises the chat's grant banner,
+  as before.
+
 The unscoped served picker edits Agent Card defaults and names that state in
 the surface. Saving replaces the positive Agent Card selection within the
 Control ceiling. A picker opened from chat carries the current conversation id
 and changes only that conversation. Every open fetches its own scope; while
 that request is pending, the picker shows loading rather than presenting a
 cached Agent Card or another conversation as current.
+
+The served picker (the scene window `sdk.agent.capabilities`) learns its scope
+from the `capabilities.open` command:
+
+- It listens for the command from the moment its module loads, before its
+  config handshake (`createCapabilitiesOpenInbox`), and announces
+  `kdcube.surface.ready` (`announceCapabilitiesReady`). A scene that declares
+  message readiness for the window holds the command until then.
+- Until it knows the scope it shows loading and loads nothing. A window opened
+  without a command (from the dock) shows the Agent Card defaults after a
+  short wait.
+- A later open (another conversation, or Open Capabilities again) reloads under
+  the new scope, with loading shown meanwhile.
 
 The first materialized conversation snapshot stores both its finite positive
 starting value and the exact Agent Card revision that supplied it. The picker
@@ -218,7 +312,20 @@ and every call on it, reads included, is refused before provider dispatch with
 `named_service_tool_not_allowed_for_client`. A denied operation or action is
 refused the same way. The refusal's `fix` names the user (`actor: user`) and the
 Capabilities services row (`surface: {kind: capabilities, section: services,
-entries: [<namespace>]}`); the chat raises its Open Capabilities banner from it.
+entries: [<namespace>, <namespace>/<entry key>]}`); the chat raises its Open
+Capabilities banner from it.
+
+- **Which row opens.** The second entry names the refused operation or action
+  (for example `mem/object.upsert` or `task/object.action.close`). The picker
+  opens that service and the group holding it, and highlights the operation's
+  row. A bare `<namespace>` still highlights the service card; older pickers
+  read only that.
+- **Which words.** The summary says "You have turned off …" only when this
+  conversation changed the value. When the conversation started without it (its
+  **Starting value**, from the Agent Card defaults) and nobody changed it, the
+  summary says it "is not enabled … in this conversation: it started without
+  it, from your Agent Card defaults". The turn records that inherited part
+  beside the deny-set; it changes only the wording, never what is denied.
 The deny is per turn, in ContextVars of `named_services_providers.client_tools`.
 The tool and event subsystems load their modules from their file paths, so an
 SDK tool or event-source module imports its siblings absolutely: a relative import would load a second
@@ -248,8 +355,10 @@ narrow the ceiling further on the descriptor Control Card; see
 
 ## Creation, edits, and descriptor changes
 
-The Control Card id is deterministic for the grantor, descriptor issuer kind,
-and exact app/agent resource. The Agent Card id is deterministic for
+The Control Card id is deterministic for the application holder
+(`application-authority:<digest>` of tenant, project and application),
+descriptor issuer kind, and exact app/agent resource: one Control per agent,
+for every user. The Agent Card id is deterministic for
 the grantor and `kdcube-agent:<app>:<agent>` caller profile. Neither id includes
 the selected capability set.
 
@@ -275,18 +384,53 @@ containers. See
 [Delegated Access Cards](https://github.com/elenaviter/app-ecosystem/blob/main/docs/connection-hub/package/delegated-cards.md)
 for that Card read-model contract.
 
-The descriptor is the outer ceiling and the seed of a new Control Card, and
-nothing else. A platform administrator's Control Card save is one
-revision-checked Card update that Connection Hub stores; it writes nothing to
-the application descriptor or its bundle properties. That stored Card is the
-only place an administrator's narrowing lives, and every later descriptor
-synchronization keeps it within the refreshed ceiling. The SDK sends the
-descriptor's own authority and defaults on every synchronization and ignores
-any `agent_capability_control_overrides` entry an older write-through left in
-bundle properties, so such an entry can neither seed nor narrow a Control
-Card. Connection Hub's
-[Delegated Access Cards](https://github.com/elenaviter/app-ecosystem/blob/main/docs/connection-hub/package/delegated-cards.md)
-owns the save and refresh rules.
+The Control has three writers. The application publishes it with
+`agent_capability.publish`: when the app deploys (from the props re-read under
+the deployment's shared lock), after every load of the app in a proc process
+(the background ensure below), and, as a fallback, when a user's sync answers
+`agent_descriptor_control_not_published` or
+`agent_descriptor_control_not_current` (only when that runtime's descriptor
+equals the props authority's, then the sync runs once more). A platform
+administrator edits it (below). Connection Hub itself moves it to a new
+catalog version when another application's reload moves the catalog under an
+unchanged descriptor: a re-pin, or a re-expansion of an `object.action`
+namespace, recorded as `hub_catalog_repin` and never widening an
+administrator's list; see
+[Delegated Access Cards](https://github.com/elenaviter/app-ecosystem/blob/main/docs/connection-hub/package/delegated-cards.md). At deploy, an
+unreachable or busy Hub is retried in the background and the app becomes ready
+meanwhile; a final refusal (a non-retryable answer) keeps the app not ready,
+retrying, as a failed widget declaration does, until its descriptor is fixed.
+The app's lifecycle state then reads `descriptor_control_refused:
+application=<id> ... agent=<agent> error=<code> reason=<reason>
+status=<status>` for each refused agent; only the Hub's codes cross back,
+never its message.
+
+A platform-only restart or refresh keeps the deployment's generation, so the
+deployment publishes nothing then. Every load of an app that declares agents
+therefore schedules one background publication from the SDK's
+`on_bundle_load`, in proc processes only. The app is ready without it: it is
+scheduled, never awaited, and owned by that load, so a reload or shutdown
+cancels it and a cancelled attempt writes nothing. It takes only the app's
+publication lock, re-reads the props under it, and Connection Hub answers
+`unchanged` to every process after the first. An unreachable or busy Hub is
+retried with a capped backoff (1 s up to 60 s), logged once per change of
+state. A refusal leaves the app ready: it is recorded once on the app's
+readiness record (`notice_code: descriptor_control_refused`, with the text
+above) and not retried until the app is loaded again.
+
+A platform
+administrator edits it in the Connection Hub Card editor; the Save is one
+revision-checked Control Card update, recorded with the administrator as actor,
+and reaches every user's next governed call at once. Neither writes
+descriptor-owned bundle properties: the stored Control is the only place an
+administrator's narrowing lives, and a later publication keeps it within the
+refreshed ceiling. The SDK sends the descriptor's own authority and defaults
+and ignores any `agent_capability_control_overrides` entry an older
+write-through left in bundle properties, so such an entry can neither seed nor
+narrow the Control. A user's sync, picker save or consent never
+writes the Control; an Agent Card write is checked against the live Control and
+re-pins to it. See
+[Delegated Access Cards](https://github.com/elenaviter/app-ecosystem/blob/main/docs/connection-hub/package/delegated-cards.md#one-descriptor-control-per-agent).
 
 Both Card editors group child tools and operations beneath their tool group,
 MCP server, named service, or resource, and show declared descriptions in the
@@ -302,8 +446,9 @@ Descriptor, Agent Card, and conversation changes remain independent:
 | Descriptor adds a genuinely new capability | It becomes selectable in Agent Card and conversation pickers but remains off in existing selections until explicitly chosen. |
 | Descriptor restores a capability selected before its removal | Its preserved selection becomes effective again; scopes that had deselected it remain off. |
 | Administrator edits the Control Card | Connection Hub saves the change as one revision-checked Control Card update; the descriptor is not rewritten. A later descriptor refresh only narrows an administrator-edited Control, until **Return to descriptor** hands it back to the descriptor. |
-| User changes Agent Card defaults | A revision-checked Card update replaces the positive defaults. New conversations start from them; existing conversation selections do not change. |
-| User changes a chat picker | `agent_selection_update` replaces only that conversation's positive selection. It may select any current Control-allowed capability and never changes the Agent Card or another conversation. |
+| User changes Agent Card defaults | A revision-checked Card update replaces the positive defaults and keeps the granted permissions. New conversations and automation runs start from the defaults; existing conversation selections do not change. |
+| User saves and revokes unticked | The unticked permissions leave the Card's grants; every conversation of the agent loses them at once. |
+| User changes a chat picker | `agent_selection_update` replaces only that conversation's positive selection, in KDCube and in its Connection Hub slice, from the next call. It may select any current Control-allowed capability and never changes the Agent Card or another conversation. |
 | Labels or other metadata change | The picker can show the new presentation without treating it as authority. |
 
 The remint rule depends on the authorization representation. A static or

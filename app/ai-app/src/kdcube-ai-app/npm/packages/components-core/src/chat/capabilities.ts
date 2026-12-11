@@ -83,7 +83,15 @@ export interface AgentMissingCapability {
   reason: 'missing_from_control_card'
 }
 
-export interface AgentCapabilityToolEntry {
+/** Set by the server on a permitted operation the Agent Card's own grants do
+ *  not cover yet: turning it on asks the user to approve it on the Agent Card.
+ *  `card_resource` is the resource whose Card grant would cover it. */
+export interface AgentCardApprovalMark {
+  needs_card_approval?: boolean
+  card_resource?: string
+}
+
+export interface AgentCapabilityToolEntry extends AgentCardApprovalMark {
   name: string
   description: string
   authority_state?: AgentCapabilityAuthorityValue
@@ -147,7 +155,7 @@ export interface AgentCapabilityMcpServer {
 }
 
 /** One operation or named action inside a namespace's realm view. */
-export interface AgentCapabilityRealmEntry {
+export interface AgentCapabilityRealmEntry extends AgentCardApprovalMark {
   name: string
   /** Human title from the realm's own presentation ("Send email"); the
    *  grammar token (`name`) demotes to a hint when this is present. */
@@ -368,6 +376,9 @@ export interface AgentCapabilitiesInventory {
   /** Saved defaults retained on the Agent Card but unavailable under the
    *  current descriptor-derived Control Card. */
   missing_capabilities?: AgentMissingCapability[]
+  /** The agent's Agent Card client (`kdcube-agent:<app>:<agent>`), present when
+   *  some row needs Card approval: the picker opens that Card's consent. */
+  agent_card_client_id?: string
   /** Delegated resource families the descriptor allows: a
    *  class of user-owned resources, such as the user's own MCP connectors.
    *  A conversation may turn a family off; absent = not offered. */
@@ -475,6 +486,8 @@ export interface AgentCapabilitiesState {
   dirty: boolean
   saving: boolean
   saveError: string | null
+  /** The save is waiting because the agent's permissions are being updated. */
+  authorityUpdating: boolean
 }
 
 export const initialCapabilitiesState: AgentCapabilitiesState = {
@@ -495,6 +508,7 @@ export const initialCapabilitiesState: AgentCapabilitiesState = {
   dirty: false,
   saving: false,
   saveError: null,
+  authorityUpdating: false,
 }
 
 // ── pure selection logic ─────────────────────────────────────────────────────
@@ -749,6 +763,50 @@ export function isNamespaceEntryDisabled(
   const entry = disabled.named_services?.[namespace]
   if (entry === true) return true
   return Array.isArray(entry) && entry.includes(entryKey)
+}
+
+/** One operation the user turned on that the Agent Card does not hold yet: a
+ *  named-service operation (`namespace` and `operation`), or an MCP tool of a
+ *  delegated server (`toolOperation`, the tool's name). `resource` is the
+ *  resource whose Card grant covers it. */
+export type AgentCardApproval =
+  | { namespace: string; /** `object.get`, or `object.action.<name>`. */ operation: string; resource: string }
+  | { toolOperation: string; resource: string }
+
+/** The picker entries marked `needs_card_approval` that are on in `after` and
+ *  were off in `before`: what a Save turned on that the Agent Card must approve
+ *  before a call can use it. Named-service operations come first, then MCP
+ *  tools. */
+export function cardApprovalsTurnedOn(
+  inventory: AgentCapabilitiesInventory | null | undefined,
+  before: AgentSelectionDisabled,
+  after: AgentSelectionDisabled,
+): AgentCardApproval[] {
+  const out: AgentCardApproval[] = []
+  const needsApproval = (entry: AgentCardApprovalMark & { authority_state?: AgentCapabilityAuthorityValue }) =>
+    Boolean(entry.needs_card_approval && entry.card_resource && entry.authority_state !== 'not_allowed')
+  for (const row of inventory?.named_services ?? []) {
+    const namespace = row.namespace
+    const entries: Array<[AgentCapabilityRealmEntry, string]> = [
+      ...(row.realm?.operations ?? []).map((item): [AgentCapabilityRealmEntry, string] => [item, namespaceEntryKey('operation', item.name)]),
+      ...(row.realm?.actions ?? []).map((item): [AgentCapabilityRealmEntry, string] => [item, namespaceEntryKey('action', item.name)]),
+    ]
+    for (const [entry, key] of entries) {
+      if (!needsApproval(entry)) continue
+      if (isNamespaceEntryDisabled(after, namespace, key)) continue
+      if (!isNamespaceEntryDisabled(before, namespace, key)) continue
+      out.push({ namespace, operation: key, resource: entry.card_resource as string })
+    }
+  }
+  for (const server of inventory?.mcp ?? []) {
+    for (const tool of server.tool_entries ?? []) {
+      if (!needsApproval(tool)) continue
+      if (isMcpToolDisabled(after, server.server_id, tool.name)) continue
+      if (!isMcpToolDisabled(before, server.server_id, tool.name)) continue
+      out.push({ toolOperation: tool.name, resource: tool.card_resource as string })
+    }
+  }
+  return out
 }
 
 /** Namespace row state over its internals: `off` when the whole realm is
@@ -1014,5 +1072,50 @@ export function preferredMenuPresentation(
   const namespaceTokens = new Set(
     (inventory?.named_services ?? []).flatMap((entry) => [entry.namespace, entry.alias]).filter(Boolean),
   )
-  return targets.some((target) => namespaceTokens.has(target)) ? 'modal' : 'popover'
+  // `<namespace>/<operation>` names one operation of a service: still a
+  // service card, so the readable form.
+  return targets.some((target) => namespaceTokens.has(target.split('/')[0])) ? 'modal' : 'popover'
+}
+
+/** Service spotlight targets, as a refusal's fix names them: a bare
+ *  `<namespace>` highlights the service card; `<namespace>/<entry key>`
+ *  (for example `mem/object.upsert` or `task/object.action.close`) opens that
+ *  service and highlights the operation's own row. A service with an
+ *  operation target highlights the operation, not the card. */
+export function serviceSpotlightTargets(
+  spotlightTargets: string[] | undefined,
+): { services: Set<string>; entries: Map<string, Set<string>> } {
+  const services = new Set<string>()
+  const entries = new Map<string, Set<string>>()
+  for (const raw of spotlightTargets ?? []) {
+    const target = String(raw || '').trim()
+    if (!target) continue
+    const slash = target.indexOf('/')
+    if (slash < 0) {
+      services.add(target)
+      continue
+    }
+    const namespace = target.slice(0, slash).trim()
+    const key = target.slice(slash + 1).trim()
+    if (!namespace || !key) continue
+    const keys = entries.get(namespace) ?? new Set<string>()
+    keys.add(key)
+    entries.set(namespace, keys)
+  }
+  entries.forEach((_keys, namespace) => services.delete(namespace))
+  return { services, entries }
+}
+
+/** Whether a service's card is spotlit: a bare target names it, or an
+ *  operation target names it but matches none of its rows (a service with no
+ *  realm has none), so the card is the only thing to highlight. */
+export function serviceCardSpotlit(
+  targets: { services: Set<string>; entries: Map<string, Set<string>> },
+  entry: { namespace: string; alias?: string },
+  entryKeys: string[],
+): boolean {
+  const names = [entry.namespace, entry.alias].filter((name): name is string => Boolean(name))
+  if (names.some((name) => targets.services.has(name))) return true
+  const keys = names.map((name) => targets.entries.get(name)).find(Boolean)
+  return Boolean(keys && ![...keys].some((key) => entryKeys.includes(key)))
 }

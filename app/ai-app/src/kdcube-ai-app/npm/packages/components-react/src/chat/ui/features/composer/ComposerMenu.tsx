@@ -16,6 +16,8 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import {
   agentGrantConsentOpen,
+  cardApprovalConsentOpen,
+  cardApprovalsTurnedOn,
   chatActions,
   consentOpenForClaims,
   openCapabilitiesOnHost,
@@ -47,6 +49,8 @@ import {
   namespaceState,
   namespaceTogglePatch,
   preferredMenuPresentation,
+  serviceCardSpotlit,
+  serviceSpotlightTargets,
   mcpServerState,
   mcpServerTogglePatch,
   mcpToolTogglePatch,
@@ -127,6 +131,7 @@ function MenuRow({
   selectionScope,
   lockLabelOverride,
   scopeLocked = false,
+  needsApproval = false,
 }: {
   label: ReactNode
   sub?: string
@@ -151,6 +156,9 @@ function MenuRow({
   selectionScope?: 'agent_base' | 'conversation'
   lockLabelOverride?: string
   scopeLocked?: boolean
+  /** The Agent Card does not hold this operation yet: turning it on asks the
+   *  user to approve it on the Agent Card. */
+  needsApproval?: boolean
 }) {
   const notAllowed = authorityState === 'not_allowed'
   const editingAgentBase = selectionScope === 'agent_base'
@@ -199,6 +207,15 @@ function MenuRow({
               {editingAgentBase
                 ? inherited ? 'Current default' : 'New default'
                 : inherited ? 'Starting value' : 'This conversation'}
+            </span>
+          ) : null}
+          {needsApproval ? (
+            <span
+              className="k-menu-tag k-menu-tag-consent"
+              data-needs-card-approval="true"
+              title="Your Agent Card doesn’t allow this yet. After you save, you’ll be asked to approve it on the Agent Card."
+            >
+              Needs approval
             </span>
           ) : null}
           {aside}
@@ -771,6 +788,7 @@ function McpSection({ inventory, disabled, baseDisabled, editable, selectionScop
                     scopeLocked={!editable}
                     onToggle={() => toggle(mcpToolTogglePatch(server, disabled, tool.name))}
                     authorityState={nestedAuthorityState(server.authority_state, tool.authority_state)}
+                    needsApproval={Boolean(tool.needs_card_approval)}
                   />
                 ))
               : null}
@@ -799,6 +817,7 @@ function RealmEntryRow({
   consent,
   onConsent,
   parentAuthorityState,
+  spotlight = false,
 }: {
   namespace: string
   entryKeys: string[]
@@ -810,6 +829,7 @@ function RealmEntryRow({
     via?: string
     claims?: string[]
     authority_state?: AgentCapabilityAuthorityValue
+    needs_card_approval?: boolean
   }
   disabled: AgentSelectionDisabled
   baseDisabled: AgentSelectionDisabled
@@ -819,6 +839,7 @@ function RealmEntryRow({
   consent?: AgentCapabilityConsent
   onConsent?: (open: ConnectionsConsentOpen) => void
   parentAuthorityState?: AgentCapabilityAuthorityValue
+  spotlight?: boolean
 }) {
   const claims = (entry.claims ?? []).filter(Boolean)
   let aside: ReactNode = null
@@ -851,6 +872,8 @@ function RealmEntryRow({
       onToggle={() => toggle(namespaceEntryTogglePatch(namespace, entryKeys, disabled, entryKey))}
       aside={aside}
       authorityState={nestedAuthorityState(parentAuthorityState, entry.authority_state)}
+      spotlight={spotlight}
+      needsApproval={Boolean(entry.needs_card_approval)}
     />
   )
 }
@@ -989,6 +1012,7 @@ function RealmGroupRow({
   consent,
   onConsent,
   parentAuthorityState,
+  spotlightKeys,
 }: {
   namespace: string
   entryKeys: string[]
@@ -1001,8 +1025,14 @@ function RealmGroupRow({
   consent?: AgentCapabilityConsent
   onConsent?: (open: ConnectionsConsentOpen) => void
   parentAuthorityState?: AgentCapabilityAuthorityValue
+  /** Entry keys to highlight: the group opens to show them. */
+  spotlightKeys?: Set<string>
 }) {
-  const [open, setOpen] = useState(false)
+  const spotlit = group.keys.some((key) => spotlightKeys?.has(key))
+  const [open, setOpen] = useState(spotlit)
+  useEffect(() => {
+    if (spotlit) setOpen(true)
+  }, [spotlit])
   const authorityState = parentAuthorityState === 'not_allowed'
     || group.entries.every(({ item }) => item.authority_state === 'not_allowed')
     ? 'not_allowed'
@@ -1039,6 +1069,7 @@ function RealmGroupRow({
               consent={consent}
               onConsent={onConsent}
               parentAuthorityState={parentAuthorityState}
+              spotlight={Boolean(spotlightKeys?.has(key))}
             />
           ))
         : null}
@@ -1085,12 +1116,36 @@ function ExcludedSummary({ namespace, excluded }: { namespace: string; excluded:
 
 function ServicesSection({ inventory, disabled, baseDisabled, editable, selectionScope, toggle, namespaceStyles, spotlight, onConsent }: CapabilityRowsProps) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
+  const containerRef = useRef<HTMLDivElement | null>(null)
+  // A bare namespace highlights the service card (the consent banner's "turn
+  // off the tools"); `<namespace>/<entry key>` (a refusal's Open Capabilities)
+  // opens the service and highlights that operation's row.
+  const spotlightKey = (spotlight ?? []).join('|')
+  const targets = useMemo(
+    () => serviceSpotlightTargets(spotlight),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [spotlightKey],
+  )
+  const entrySpotlight = (entry: { namespace: string; alias?: string }) =>
+    targets.entries.get(entry.namespace) ?? (entry.alias ? targets.entries.get(entry.alias) : undefined)
+  useEffect(() => {
+    if (!targets.entries.size) return
+    setExpanded((current) => {
+      const next = { ...current }
+      for (const entry of inventory.named_services) {
+        if (entrySpotlight(entry)) next[entry.namespace] = true
+      }
+      return next
+    })
+    const timer = window.setTimeout(() => {
+      containerRef.current?.querySelector('.k-menu-row-spotlight')?.scrollIntoView({ block: 'nearest' })
+    }, 60)
+    return () => window.clearTimeout(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [targets, inventory.named_services])
   if (!inventory.named_services.length) return null
-  // The consent banner's "turn off the tools" for a named-service tool names
-  // the NAMESPACE — the entry the user sees here.
-  const spotlit = new Set((spotlight ?? []).map((item) => String(item || '').trim()).filter(Boolean))
   return (
-    <div>
+    <div ref={containerRef}>
       <SectionTitle>Services</SectionTitle>
       {inventory.named_services.map((entry) => {
         const realm = entry.realm
@@ -1114,7 +1169,7 @@ function ServicesSection({ inventory, disabled, baseDisabled, editable, selectio
               expandable
               expanded={isOpen}
               onExpand={() => setExpanded((current) => ({ ...current, [entry.namespace]: !isOpen }))}
-              spotlight={spotlit.has(entry.namespace) || spotlit.has(entry.alias)}
+              spotlight={serviceCardSpotlit(targets, entry, entryKeys)}
               aside={(
                 <ConsentAside
                   consent={entry.consent}
@@ -1156,6 +1211,7 @@ function ServicesSection({ inventory, disabled, baseDisabled, editable, selectio
                     consent={entry.consent}
                     onConsent={onConsent}
                     parentAuthorityState={entry.authority_state}
+                    spotlightKeys={entrySpotlight(entry)}
                   />
                 ))
               : null}
@@ -1476,6 +1532,32 @@ export function useCapabilityPickerBody({
 
   const capabilitiesRef = useRef(capabilities)
   capabilitiesRef.current = capabilities
+
+  /* Operations the Agent Card does not hold yet ask for its approval: a Save
+   * that turned one on opens the Card consent once the save lands. The saved
+   * selection is the draft whenever nothing is unsaved. */
+  const savedDisabledRef = useRef(capabilities.disabled)
+  if (!capabilities.dirty && !capabilities.saving) savedDisabledRef.current = capabilities.disabled
+  const approvalsRef = useRef<ReturnType<typeof cardApprovalsTurnedOn>>([])
+  const wasSavingRef = useRef(false)
+  const save = () => {
+    approvalsRef.current = cardApprovalsTurnedOn(capabilities.inventory, savedDisabledRef.current, capabilities.disabled)
+    capabilities.save()
+  }
+  useEffect(() => {
+    const finished = wasSavingRef.current && !capabilities.saving
+    wasSavingRef.current = capabilities.saving
+    if (!finished) return
+    const approvals = approvalsRef.current
+    approvalsRef.current = []
+    if (capabilities.saveError || !approvals.length || !vm.connections.available()) return
+    const consent = cardApprovalConsentOpen({
+      agentClientId: capabilities.inventory?.agent_card_client_id || '',
+      approvals,
+      conversationId: capabilities.scope?.conversation_id || undefined,
+    })
+    if (consent) vm.connections.open('capabilities-save', consent)
+  }, [capabilities.saving, capabilities.saveError, capabilities.inventory, capabilities.scope, vm.connections])
   useEffect(() => {
     if (active && loadOnActivate) {
       // Opening the menu is the moment fresh consent/grant state matters — a
@@ -1611,7 +1693,9 @@ export function useCapabilityPickerBody({
       <span className="k-menu-savebar-copy" role="status">
         {capabilities.saveError
           ? 'Changes couldn’t be saved.'
-          : capabilities.saving
+          : capabilities.authorityUpdating
+            ? 'The agent’s permissions are being updated. Applying your change…'
+            : capabilities.saving
             ? 'Saving changes…'
             : capabilities.dirty
               ? 'Unsaved changes'
@@ -1623,7 +1707,7 @@ export function useCapabilityPickerBody({
         type="button"
         className="k-btn k-sm k-primary"
         disabled={!capabilities.dirty || capabilities.saving || Boolean(confirmState)}
-        onClick={() => capabilities.save()}
+        onClick={save}
       >
         {capabilities.saving ? 'Saving…' : 'Save changes'}
       </button>
@@ -1686,19 +1770,23 @@ export function CapabilityPickerPage({
   extraSections = [],
   title = 'Capabilities',
   subtitle,
+  scopePending = false,
 }: {
   vm: ChatViewModel
   namespaceStyles?: NamespaceStyleMap
   extraSections?: ComposerMenuSectionDescriptor[]
   title?: string
   subtitle?: string
+  /** The page does not know yet whose selection it shows (a conversation's
+   *  or the Agent Card defaults): it shows loading and loads nothing. */
+  scopePending?: boolean
 }) {
   const body = useCapabilityPickerBody({
     vm,
     namespaceStyles,
     extraSections,
     close: () => {},
-    active: true,
+    active: !scopePending,
     presentation: 'page',
   })
   return (
@@ -1708,7 +1796,7 @@ export function CapabilityPickerPage({
         {subtitle ? <div className="k-menu-page-sub">{subtitle}</div> : null}
       </div>
       <div className="k-menu-expanded" role="menu" aria-label="Tools and skills">
-        {body}
+        {scopePending ? <div className="k-menu-status" data-scope-pending="true">Loading…</div> : body}
       </div>
     </div>
   )

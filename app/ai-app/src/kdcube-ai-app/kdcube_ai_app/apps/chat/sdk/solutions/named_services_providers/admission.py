@@ -50,6 +50,12 @@ class NamedServiceAdmissionSelector:
     It contains non-secret identity needed to resolve current authority in the
     target runtime. It never contains a card snapshot, catalog, account binding,
     bearer token, or provider credential.
+
+    An agent's call made in a conversation also names its ``conversation_id``
+    and ``turn_id``. They are identifiers, not proof: Connection Hub checks
+    them against KDCube's conversation registry on every call (the
+    conversation is the user's, of this application, and the turn is its live
+    turn) before it narrows the agent's Card to that conversation.
     """
 
     mode: str
@@ -62,6 +68,8 @@ class NamedServiceAdmissionSelector:
     expires_at: int = 0
     source_bundle_id: str = ""
     source_agent_id: str = ""
+    conversation_id: str = ""
+    turn_id: str = ""
 
     def __post_init__(self) -> None:
         mode = _clean(self.mode)
@@ -92,6 +100,12 @@ class NamedServiceAdmissionSelector:
         object.__setattr__(self, "source_bundle_id", _clean(self.source_bundle_id))
         object.__setattr__(self, "source_agent_id", _clean(self.source_agent_id))
         object.__setattr__(self, "expires_at", int(self.expires_at or 0))
+        object.__setattr__(self, "conversation_id", _clean(self.conversation_id))
+        object.__setattr__(self, "turn_id", _clean(self.turn_id))
+        if (self.conversation_id or self.turn_id) and not (
+            delegated_kind == DELEGATED_SELECTOR_AGENT and self.conversation_id and self.turn_id
+        ):
+            raise ValueError("Only an agent's own call names a conversation turn, and then both its ids")
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> "NamedServiceAdmissionSelector":
@@ -107,6 +121,8 @@ class NamedServiceAdmissionSelector:
             expires_at=int(data.get("expires_at") or 0),
             source_bundle_id=data.get("source_bundle_id") or "",
             source_agent_id=data.get("source_agent_id") or "",
+            conversation_id=data.get("conversation_id") or "",
+            turn_id=data.get("turn_id") or "",
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -121,6 +137,8 @@ class NamedServiceAdmissionSelector:
             "expires_at": self.expires_at,
             "source_bundle_id": self.source_bundle_id,
             "source_agent_id": self.source_agent_id,
+            "conversation_id": self.conversation_id,
+            "turn_id": self.turn_id,
         }
         return {key: value for key, value in values.items() if value not in ("", 0, None)}
 

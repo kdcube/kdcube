@@ -109,6 +109,8 @@ export function agentGrantConsentOpen(args: {
   accountId?: string
   accountClaim?: string
   accountProviderId?: string
+  /** The conversation the demand was raised in (never the UI's current one). */
+  conversationId?: string
   url?: string
 }): ConnectionsConsentOpen {
   const url = String(args.url || '').trim()
@@ -148,6 +150,8 @@ export function agentGrantConsentOpen(args: {
   if (accountClaim) params.account_claim = accountClaim
   const accountProvider = String(args.accountProviderId || '').trim()
   if (accountProvider) params.account_provider_id = accountProvider
+  const conversationId = String(args.conversationId || '').trim()
+  if (conversationId) params.conversation_id = conversationId
   return { tab: 'delegated_by_kdcube', params, url }
 }
 
@@ -183,4 +187,32 @@ export function connectionsConsentOpen(args: {
   const accountId = String(args.accountId || '').trim()
   if (accountId) params.account_id = accountId
   return { tab: 'provider_connections', params, url }
+}
+
+/** The Agent Card consent for operations a Save turned on that the Card does
+ *  not hold yet. The panel seeds its picker from one operation, so this names
+ *  the first; the others keep their "Needs approval" mark until approved. A
+ *  named-service operation goes as `namespace` and `operation`; an MCP tool as
+ *  the resource's `outer_operation`, which the approval adds to the operations
+ *  the Card holds on that resource. */
+export function cardApprovalConsentOpen(args: {
+  agentClientId: string
+  approvals: Array<
+    | { namespace: string; operation: string; resource: string }
+    | { toolOperation: string; resource: string }
+  >
+  conversationId?: string
+}): ConnectionsConsentOpen | null {
+  const client = String(args.agentClientId || '').trim()
+  const first = args.approvals[0]
+  if (!client || !first) return null
+  return agentGrantConsentOpen({
+    agentClientId: client,
+    resource: first.resource,
+    claims: [],
+    ...('toolOperation' in first
+      ? { outerOperation: first.toolOperation }
+      : { namespace: first.namespace, operation: first.operation }),
+    conversationId: args.conversationId,
+  })
 }

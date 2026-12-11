@@ -112,6 +112,28 @@ def test_stale_generation_completion_cannot_make_desired_state_ready() -> None:
     assert raised.value.snapshot.ready_generation == "generation-a"
 
 
+def test_a_notice_leaves_a_ready_application_ready_until_it_is_prepared_again() -> None:
+    registry = ApplicationReadinessRegistry()
+    scope = {"tenant": "tenant-a", "project": "project-a"}
+    registry.replace_desired(**scope, applications={"app": _desired("generation-a")})
+    registry.transition(**scope, application_id="app", generation="generation-a",
+                        state=ApplicationLifecycleState.READY, attempt=1)
+
+    assert registry.record_notice(**scope, application_id="app", code="descriptor_control_refused",
+                                  message="descriptor_control_refused: application=app agent=main error=x")
+    snapshot = registry.snapshot(**scope, application_id="app")
+    assert snapshot.ready
+    assert snapshot.diagnostic_payload()["notice_code"] == "descriptor_control_refused"
+    assert "agent=main" in snapshot.diagnostic_payload()["notice_message"]
+    registry.require_ready(**scope, application_id="app")  # still admitted
+
+    registry.transition(**scope, application_id="app", generation="generation-a",
+                        state=ApplicationLifecycleState.PREPARING, attempt=2)
+    snapshot = registry.snapshot(**scope, application_id="app")
+    assert snapshot.notice_code is None and snapshot.notice_message is None
+    assert not registry.record_notice(**scope, application_id="unknown", code="x", message="y")
+
+
 def test_only_required_applications_block_aggregate_readiness() -> None:
     registry = ApplicationReadinessRegistry()
     registry.replace_desired(

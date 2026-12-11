@@ -12,6 +12,7 @@ import sys
 import inspect
 import types
 import asyncio
+import contextvars
 import copy
 import functools
 import hashlib
@@ -25,7 +26,7 @@ import time
 import dataclasses
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional, Tuple, Any, Dict, List, Mapping
+from typing import Awaitable, Callable, Optional, Tuple, Any, Dict, List, Mapping
 
 from kdcube_ai_app.apps.chat.sdk.application_operations import (
     api_application_operation_id,
@@ -2013,6 +2014,152 @@ def _raise_if_singleton_base_workflow(target: Any, *, spec: BundleSpec) -> None:
     )
 
 
+# --------------------------------------------------------------------------------------
+# Background work owned by one load of an application
+# --------------------------------------------------------------------------------------
+#
+# ``on_bundle_load`` is awaited during preparation, so work that may wait on
+# something outside the application (another application, a remote service)
+# must not be awaited there. An application schedules it with
+# :func:`start_bundle_background_task` instead: the loader holds a strong
+# reference to the task, keyed by the load it belongs to, logs how it ended,
+# and cancels it when that load is evicted (``evict_bundle_scope``, a reload)
+# or the process shuts down (:func:`cancel_bundle_background_tasks`).
+#
+# A cancellation is a request, not a guarantee that the task has stopped: a
+# task may be inside a call when its load is evicted. The task therefore
+# receives its :class:`BundleBackgroundScope` and checks ``scope.is_current()``
+# before each attempt and again right before it writes anything shared.
+# Eviction cancels only these tasks and the load task it already cancels;
+# never a caller awaiting the load.
+
+
+@dataclass(frozen=True)
+class BundleBackgroundScope:
+    """The load a background task belongs to.
+
+    ``is_current()`` stays true until that load is evicted or the loader's
+    caches are cleared; a task whose scope is no longer current must end
+    without writing.
+    """
+
+    cache_key: str
+    load_key: str
+    generation: int
+
+    def is_current(self) -> bool:
+        return _bundle_scope_generations.get(self.cache_key, 0) == self.generation
+
+
+_bundle_scope_generations: dict[str, int] = {}
+_bundle_background_tasks: dict[str, set[asyncio.Task]] = {}
+_current_bundle_load_scope: contextvars.ContextVar[BundleBackgroundScope | None] = contextvars.ContextVar(
+    "kdcube_current_bundle_load_scope", default=None
+)
+
+
+def _bundle_load_scope(spec: BundleSpec, comm_context: ExternalEventPayload) -> BundleBackgroundScope:
+    cache_key = _cache_key(spec)
+    return BundleBackgroundScope(
+        cache_key=cache_key,
+        load_key=_bundle_load_key(spec, comm_context),
+        # Recorded, so a clear of every app's caches advances a scope that no
+        # eviction has advanced yet.
+        generation=_bundle_scope_generations.setdefault(cache_key, 0),
+    )
+
+
+def _advance_bundle_scope_generation(cache_key: str) -> None:
+    _bundle_scope_generations[cache_key] = _bundle_scope_generations.get(cache_key, 0) + 1
+
+
+def current_bundle_load_scope() -> BundleBackgroundScope | None:
+    """The load whose ``on_bundle_load`` is running in this context, if any."""
+    return _current_bundle_load_scope.get()
+
+
+def _forget_bundle_background_task(load_key: str, task: asyncio.Task, name: str) -> None:
+    owned = _bundle_background_tasks.get(load_key)
+    if owned is not None:
+        owned.discard(task)
+        if not owned:
+            _bundle_background_tasks.pop(load_key, None)
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logging.getLogger("bundle.background").error(
+            "[bundle.background] task failed: name=%s load=%s error=%s: %s",
+            name, load_key, type(exc).__name__, exc,
+        )
+
+
+def start_bundle_background_task(
+    work: Callable[[BundleBackgroundScope], Awaitable[Any]],
+    *,
+    name: str,
+    scope: BundleBackgroundScope | None = None,
+) -> asyncio.Task | None:
+    """Run ``work(scope)`` in the background, owned by the current application load.
+
+    Call it from ``on_bundle_load`` (or pass the ``scope`` explicitly). It
+    returns ``None`` and starts nothing when there is no load in context, or
+    when that load was evicted before the task could start, so a task never
+    outlives the load that scheduled it. ``on_bundle_load`` must not await the
+    returned task.
+    """
+    scope = scope or current_bundle_load_scope()
+    if scope is None or not scope.is_current():
+        return None
+    task = asyncio.get_running_loop().create_task(work(scope), name=f"bundle-background:{name}")
+    _bundle_background_tasks.setdefault(scope.load_key, set()).add(task)
+    task.add_done_callback(lambda done: _forget_bundle_background_task(scope.load_key, done, name))
+    return task
+
+
+def bundle_background_task_count(load_key: str | None = None) -> int:
+    """How many background tasks are registered (for one load, or in all)."""
+    if load_key is not None:
+        return len(_bundle_background_tasks.get(load_key, ()))
+    return sum(len(tasks) for tasks in _bundle_background_tasks.values())
+
+
+def _cancel_bundle_background_tasks_where(match: Callable[[str], bool]) -> list[asyncio.Task]:
+    cancelled: list[asyncio.Task] = []
+    for load_key in tuple(_bundle_background_tasks):
+        if not match(load_key):
+            continue
+        for task in tuple(_bundle_background_tasks.get(load_key, ())):
+            if not task.done():
+                task.cancel()
+                cancelled.append(task)
+    return cancelled
+
+
+async def cancel_bundle_background_tasks(
+    *,
+    tenant: str | None = None,
+    project: str | None = None,
+    timeout_seconds: float = 5.0,
+) -> int:
+    """Cancel the background tasks of every load (or of one tenant/project) and wait for them.
+
+    Waits at most ``timeout_seconds``; a task still running then is logged by
+    name and left to the event loop's own teardown. Returns how many tasks
+    were cancelled.
+    """
+    suffix = f"::{tenant or 'default'}::{project or 'default'}" if tenant or project else ""
+    tasks = _cancel_bundle_background_tasks_where(lambda load_key: not suffix or load_key.endswith(suffix))
+    if not tasks:
+        return 0
+    _done, pending = await asyncio.wait(tasks, timeout=max(0.0, float(timeout_seconds)))
+    for task in pending:
+        logging.getLogger("bundle.background").warning(
+            "[bundle.background] task still running after cancellation: %s", task.get_name(),
+        )
+    return len(tasks)
+
+
 async def _cleanup_bundle_load_task(load_key: str, task: asyncio.Task) -> None:
     succeeded = False
     try:
@@ -2331,7 +2478,13 @@ async def _run_bundle_on_load_hook(
     )
     if not inspect.iscoroutinefunction(hook):
         raise TypeError("bundle on_bundle_load hook must be declared with async def")
-    await hook(**call_kwargs)
+    # Background work the hook schedules belongs to this load: the scope is
+    # captured when the hook starts, so an eviction during the hook makes it stale.
+    scope_token = _current_bundle_load_scope.set(_bundle_load_scope(spec, comm_context))
+    try:
+        await hook(**call_kwargs)
+    finally:
+        _current_bundle_load_scope.reset(scope_token)
     logger.log(
         f"[bundle.on_load] done: bundle={bundle_id} tenant={tenant} project={project}",
         level="INFO",
@@ -3341,6 +3494,12 @@ def clear_bundle_loader_caches() -> None:
     for task in tuple(_bundle_load_tasks.values()):
         _cancel_task_if_pending(task)
     _bundle_load_tasks.clear()
+    # A load key is "<cache key>::<tenant>::<project>"; every scope's cache key
+    # is also recorded when the scope is made.
+    for cache_key in set(_bundle_scope_generations) | {
+            item.rsplit("::", 2)[0] for item in _bundle_background_tasks}:
+        _advance_bundle_scope_generation(cache_key)
+    _cancel_bundle_background_tasks_where(lambda _load_key: True)
     _bundle_static_entrypoint_load_done.clear()
     for task in tuple(_bundle_static_entrypoint_load_tasks.values()):
         _cancel_task_if_pending(task)
@@ -3565,6 +3724,9 @@ def evict_bundle_scope(spec: BundleSpec, *, drop_sys_modules: bool = True) -> Di
     for item in tuple(_bundle_load_tasks):
         if item.startswith(f"{key}::"):
             _cancel_task_if_pending(_bundle_load_tasks.pop(item, None))
+    # The evicted load's background work: stale from now on, and cancelled.
+    _advance_bundle_scope_generation(key)
+    _cancel_bundle_background_tasks_where(lambda load_key: load_key.startswith(f"{key}::"))
 
     if drop_sys_modules:
         virtual_roots: set[str] = set()

@@ -689,6 +689,41 @@ def test_three_state_annotation_keeps_not_allowed_distinct_from_unselected() -> 
     assert annotated["capability_states"] == states
 
 
+def test_an_operation_the_card_does_not_hold_is_marked_for_card_approval() -> None:
+    """``allowed_unselected`` does not say the Card lacks the grant; ``card_uncovered`` does."""
+    catalog = _catalog()
+    catalog["resources"] = [{"resource_id": "mcp://example/resource-a", "tools": [{"operation": "read"}]}]
+    states = {
+        "named_services": {"work": CAPABILITY_ALLOWED_SELECTED},
+        "named_service_operations": {
+            "work/object.search": CAPABILITY_ALLOWED_UNSELECTED,
+            "work/object.delete": CAPABILITY_NOT_ALLOWED,
+            "work/object.action.review.accept": CAPABILITY_ALLOWED_UNSELECTED,
+        },
+        "resource_operations": {"mcp%3A%2F%2Fexample%2Fresource-a/read": CAPABILITY_ALLOWED_UNSELECTED},
+    }
+    uncovered = {
+        "named_service_operations": {
+            "work/object.action.review.accept": "https://hub.example/named_services",
+            "work/object.delete": "https://hub.example/named_services",
+        },
+        "resource_operations": {"mcp%3A%2F%2Fexample%2Fresource-a/read": "mcp://example/resource-a"},
+    }
+
+    annotated = annotate_capability_states(catalog, states, uncovered)
+
+    realm = annotated["named_services"][0]["realm"]
+    assert "needs_card_approval" not in realm["operations"][0], "unselected, but the Card holds it"
+    assert "needs_card_approval" not in realm["operations"][1], "not permitted is the administrator's"
+    assert realm["actions"][0]["needs_card_approval"] is True
+    assert realm["actions"][0]["card_resource"] == "https://hub.example/named_services"
+    assert annotated["resources"][0]["tools"][0]["needs_card_approval"] is True
+    assert annotated["resources"][0]["tools"][0]["card_resource"] == "mcp://example/resource-a"
+    # An older Hub sends no ``card_uncovered``: nothing is marked.
+    plain = annotate_capability_states(catalog, states)
+    assert "needs_card_approval" not in plain["named_services"][0]["realm"]["actions"][0]
+
+
 def test_unavailable_state_marks_every_descriptor_capability_not_allowed() -> None:
     catalog = _catalog()
 

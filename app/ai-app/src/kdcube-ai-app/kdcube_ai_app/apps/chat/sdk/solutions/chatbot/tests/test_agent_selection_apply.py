@@ -411,6 +411,40 @@ async def test_saved_selection_narrows_and_sets_namespace_deny():
 
 
 @pytest.mark.asyncio
+async def test_the_turn_records_what_the_conversation_started_without(monkeypatch):
+    """The refusal's wording ("not enabled in this conversation" against "you
+    have turned off") reads which denials the conversation inherited from its
+    starting value. The turn binds them from the conversation's base, beside
+    the deny-set, and resets them on the next turn."""
+    from kdcube_ai_app.apps.chat.sdk.solutions.named_services_providers.client_tools import (
+        inherited_denied_named_service_entries,
+        inherited_named_service_namespace_denied,
+    )
+
+    base = {"test_disabled": {"named_services": {"task": ["object.get"], "cnv": True}}}
+    current = {"test_disabled": {"named_services": {"task": ["object.get", "object.search"], "cnv": True}}}
+    monkeypatch.setattr(
+        agent_capability_control,
+        "conversation_capability_projections",
+        lambda _authority, _card, _selection: (base, current),
+    )
+    stub = _workflow_stub(pg_pool=_FakePool())
+    await BaseWorkflow.apply_user_agent_selection(stub, _tool_cfg(), AgentSkillConfig())
+
+    assert inherited_denied_named_service_entries("task") == frozenset({"object.get"})
+    assert inherited_named_service_namespace_denied("cnv") is True
+
+    monkeypatch.setattr(
+        agent_capability_control,
+        "conversation_capability_projections",
+        lambda _authority, card, _selection: (card, card),
+    )
+    await BaseWorkflow.apply_user_agent_selection(stub, _tool_cfg(), AgentSkillConfig())
+    assert inherited_denied_named_service_entries("task") == frozenset()
+    assert inherited_named_service_namespace_denied("cnv") is False
+
+
+@pytest.mark.asyncio
 async def test_apply_resets_stale_namespace_deny():
     set_denied_named_service_namespaces({"mem"})
     stub = _workflow_stub(pg_pool=_FakePool())

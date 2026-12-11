@@ -45,7 +45,7 @@ const SOURCE = readFileSync(
 test('one body renders into every shell (shared interaction state)', () => {
   // The body node comes from useCapabilityPickerBody above the shells:
   // popover, in-chat modal, and the served full-page widget.
-  const bodyRenders = SOURCE.match(/\{body\}/g) ?? []
+  const bodyRenders = SOURCE.match(/\{body\}|: body\}/g) ?? []
   assert.equal(bodyRenders.length, 3, 'the same {body} mounts in the popover, the modal, and the page')
   // ...and the confirm picker re-anchors when the presentation switches.
   assert.match(SOURCE, /\[confirmState, presentation\]/)
@@ -102,7 +102,10 @@ test('the full-page shell reuses the shared picker body', () => {
   const pageStart = SOURCE.indexOf('export function CapabilityPickerPage')
   const pageBlock = SOURCE.slice(pageStart, SOURCE.indexOf('export function ComposerMenu'))
   assert.match(pageBlock, /useCapabilityPickerBody\(/)
-  assert.match(pageBlock, /active: true/)
+  // Active once its scope is known: a served page waiting for its open
+  // command loads nothing and shows loading, never the wrong selection.
+  assert.match(pageBlock, /active: !scopePending/)
+  assert.match(pageBlock, /scopePending \? <div className="k-menu-status" data-scope-pending="true">Loading…<\/div> : body/)
   assert.match(pageBlock, /k-menu-expanded/)
   assert.match(pageBlock, /k-menu-page/)
 })
@@ -144,3 +147,66 @@ for (const sheet of STYLESHEETS) {
     assert.doesNotMatch(css, /^@plugin|^@theme|^@source/m)
   })
 }
+
+// Open Capabilities from a refusal names the refused operation
+// (`<namespace>/<entry key>`): the picker opens that service and highlights
+// the operation's row, not only the service card.
+
+test('an operation target opens the readable form and highlights the operation, not the card', async () => {
+  const { serviceSpotlightTargets } = await import('../../components-core/dist/chat/index.js')
+  assert.equal(preferredMenuPresentation(['mail/object.upsert'], INVENTORY), 'modal')
+  const targets = serviceSpotlightTargets(['mail', 'mail/object.upsert', 'slack', 'task/object.action.close', 'x/'])
+  assert.deepEqual([...targets.services], ['slack'])
+  assert.deepEqual([...targets.entries.get('mail')], ['object.upsert'])
+  assert.deepEqual([...targets.entries.get('task')], ['object.action.close'])
+  assert.equal(targets.entries.has('x'), false)
+})
+
+test('a service card is spotlit when it is named, or when its operation target matches none of its rows', async () => {
+  const { serviceCardSpotlit, serviceSpotlightTargets } = await import('../../components-core/dist/chat/index.js')
+  const targets = serviceSpotlightTargets(['slack', 'mail/object.upsert', 'bare/object.get'])
+  assert.equal(serviceCardSpotlit(targets, { namespace: 'slack' }, []), true)
+  assert.equal(serviceCardSpotlit(targets, { namespace: 'chat', alias: 'slack' }, []), true)
+  // The operation has its own row: that row is spotlit, not the card.
+  assert.equal(serviceCardSpotlit(targets, { namespace: 'mail' }, ['object.get', 'object.upsert']), false)
+  // A service with no realm has no rows: the card is the only thing to show.
+  assert.equal(serviceCardSpotlit(targets, { namespace: 'bare' }, []), true)
+  assert.equal(serviceCardSpotlit(targets, { namespace: 'other' }, ['object.get']), false)
+})
+
+test('the services section opens the service and group of a spotlighted operation', () => {
+  const menu = readFileSync(new URL('../src/chat/ui/features/composer/ComposerMenu.tsx', import.meta.url), 'utf8')
+  const services = menu.slice(menu.indexOf('function ServicesSection'), menu.indexOf('function HelperAgentsSection'))
+  assert.match(services, /serviceSpotlightTargets\(spotlight\)/)
+  assert.match(services, /spotlight=\{serviceCardSpotlit\(targets, entry, entryKeys\)\}/)
+  assert.match(services, /if \(entrySpotlight\(entry\)\) next\[entry\.namespace\] = true/)
+  assert.match(services, /spotlightKeys=\{entrySpotlight\(entry\)\}/)
+  const group = menu.slice(menu.indexOf('function RealmGroupRow'), menu.indexOf('function ServicesSection'))
+  assert.match(group, /const spotlit = group\.keys\.some\(\(key\) => spotlightKeys\?\.has\(key\)\)/)
+  assert.match(group, /spotlight=\{Boolean\(spotlightKeys\?\.has\(key\)\)\}/)
+})
+
+// An operation the Agent Card does not hold yet is marked "Needs approval",
+// and a Save that turned one on opens the Card consent once the save lands.
+
+test('rows the Card does not hold carry the needs-approval tag', () => {
+  const menu = readFileSync(new URL('../src/chat/ui/features/composer/ComposerMenu.tsx', import.meta.url), 'utf8')
+  const start = menu.indexOf('function MenuRow')
+  const row = menu.slice(start, menu.indexOf('\nfunction ', start + 1))
+  assert.match(row, /needsApproval \? \(\s*<span\s+className="k-menu-tag k-menu-tag-consent"\s+data-needs-card-approval="true"/)
+  // The tag sits in the unlocked branch: a not-permitted row is the administrator's.
+  assert.ok(row.indexOf('data-needs-card-approval') > row.indexOf('{locked ? ('))
+  const entry = menu.slice(menu.indexOf('function RealmEntryRow'), menu.indexOf('function ServiceCardLine'))
+  assert.match(entry, /needsApproval=\{Boolean\(entry\.needs_card_approval\)\}/)
+  assert.match(menu, /needsApproval=\{Boolean\(tool\.needs_card_approval\)\}/)
+})
+
+test('a Save that turned on an operation the Card lacks opens the Card consent after it lands', () => {
+  const menu = readFileSync(new URL('../src/chat/ui/features/composer/ComposerMenu.tsx', import.meta.url), 'utf8')
+  const body = menu.slice(menu.indexOf('export function useCapabilityPickerBody'))
+  assert.match(body, /if \(!capabilities\.dirty && !capabilities\.saving\) savedDisabledRef\.current = capabilities\.disabled/)
+  assert.match(body, /approvalsRef\.current = cardApprovalsTurnedOn\(capabilities\.inventory, savedDisabledRef\.current, capabilities\.disabled\)/)
+  assert.match(body, /if \(capabilities\.saveError \|\| !approvals\.length \|\| !vm\.connections\.available\(\)\) return/)
+  assert.match(body, /vm\.connections\.open\('capabilities-save', consent\)/)
+  assert.match(body, /onClick=\{save\}/)
+})
