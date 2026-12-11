@@ -504,6 +504,15 @@ class DataBusLiveSessionRegistry:
             return False
         tenant = str(record.get("tenant") or "")
         project = str(record.get("project") or "")
+        return await self._card_authority(
+            tenant=tenant, project=project, access_id=access_id, resource=resource,
+            client_id=str(authorization.get("client_id") or "").strip(),
+            grantor=str(authorization.get("grantor_user_id") or "").strip(),
+            delegate=str(authorization.get("delegate_identity") or "").strip(),
+        )
+
+    async def _card_authority(self, *, tenant: str, project: str, access_id: str, resource: str,
+                              client_id: str, grantor: str, delegate: str) -> bool | None:
         try:
             # A record written before the grantor was kept resolves without
             # the store; a missing projection then reads as unknown, not
@@ -513,15 +522,9 @@ class DataBusLiveSessionRegistry:
                 tenant=tenant,
                 project=project,
                 access_id=access_id,
-                expected_client_id=str(
-                    authorization.get("client_id") or ""
-                ).strip(),
-                expected_grantor_subject=str(
-                    authorization.get("grantor_user_id") or ""
-                ).strip(),
-                expected_delegate_subject=str(
-                    authorization.get("delegate_identity") or ""
-                ).strip(),
+                expected_client_id=client_id,
+                expected_grantor_subject=grantor,
+                expected_delegate_subject=delegate,
                 card_store=delegated_card_store(tenant=tenant, project=project),
             )
         except LiveGrantCardError:
@@ -531,6 +534,19 @@ class DataBusLiveSessionRegistry:
         if card is None:
             return False
         return live_grants_for_resource(card, resource) is not None
+
+    async def validate_room_card_authority(self, route: DataBusExactRoute) -> None:
+        """Check the grant's recorded Card without requiring a current transport socket."""
+        if route.expires_at <= int(time.time()):
+            raise DataBusExactRouteError("exact_credential_session_expired")
+        live = await self._card_authority(
+            tenant=route.tenant, project=route.project, access_id=route.access_id, resource=route.resource,
+            client_id=route.client_id, grantor=route.grantor_user_id, delegate=route.delegate_identity,
+        )
+        if live is not True:
+            raise DataBusExactRouteError("exact_card_authority_unavailable" if live is None
+                                         else "exact_card_authority_refused")
+        await require_current_credential_session(route)
 
     async def connected(self, **scope: Any) -> bool:
         return bool(await self.sessions(**scope))

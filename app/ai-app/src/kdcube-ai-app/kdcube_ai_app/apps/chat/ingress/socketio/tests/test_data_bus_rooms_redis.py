@@ -27,7 +27,9 @@ from kdcube_ai_app.apps.chat.emitters import ChatRelayCommunicator
 from kdcube_ai_app.apps.chat.ingress.socketio.chat import SocketIOChatHandler
 from kdcube_ai_app.apps.chat.ingress.socketio.live_lease import DataBusSocketLeases
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.live_sessions import DataBusLiveSessionRegistry
-from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.rooms import DataBusRoomPage, DataBusRoomRegistry
+from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.rooms import (
+    DataBusRoomPage, DataBusRoomRegistry, card_socket_key, page_socket_key, room_key,
+)
 from kdcube_ai_app.apps.chat.sdk.runtime.tests.data_bus.two_lanes_support import (  # noqa: F401
     contains,
     descriptor,
@@ -69,12 +71,12 @@ def authority(monkeypatch):
     async def read(session_id):
         return state
 
-    async def live(self, *, socket_id, raw_record=None):
+    async def live(self, **kwargs):
         return control.card
 
     monkeypatch.setattr(session_runtime, "bundle_session_store_for",
                         lambda **kwargs: SimpleNamespace(get_validation_state=read))
-    monkeypatch.setattr(DataBusLiveSessionRegistry, "_live_authority", live)
+    monkeypatch.setattr(DataBusLiveSessionRegistry, "_card_authority", live)
     return control
 
 
@@ -223,13 +225,10 @@ class World:
         self.clients.append(made)
         return made
 
-    async def open(self, card: Client):
-        live = card.replica.registrations[card.sid]
-        route = await DataBusLiveSessionRegistry(self.redis).exact_route(
+    async def open(self):
+        return await self.registry.open_for_principal(
             tenant=self.tenant, project=PROJECT, bundle_id=BUNDLE, principal="card:relay-a",
-            session_id=card.session_id, socket_id=card.sid, registration_id=live.registration_id)
-        return await self.registry.open(card=route, page=DataBusRoomPage(session_id="page-session",
-                                                                         user_id="person-a"))
+            page=DataBusRoomPage(session_id="page-session", user_id="person-a"))
 
     def relay(self) -> ChatRelayCommunicator:
         relay = ChatRelayCommunicator(redis_url=redis_url(), channel="chat.events")
@@ -282,7 +281,7 @@ async def _joined(world):
     page_replica, card_replica = await world.replica(), await world.replica()
     page = await world.client("page", "page-session", page_replica)
     card = await world.client("card", "card-session", card_replica)
-    opened = await world.open(card)
+    opened = await world.open()
     assert (await card.join(opened.grant.room_id))["ok"] is True
     assert (await page.join(opened.grant.room_id, opened.page_token))["ok"] is True
     return opened, page, card
@@ -291,7 +290,7 @@ async def _joined(world):
 @pytest.mark.asyncio
 async def test_p1_a_thousand_room_messages_cross_replicas_and_nothing_is_stored(world):
     """P1: keystrokes and screens reach the other member across two replicas; Redis holds no stream entry and
-    no key with any of their bytes, only the grant and the page's socket, both with a TTL."""
+    no key with any of their bytes. The grant and both socket bindings have a TTL."""
     opened, page, card = await _joined(world)
     room_id = opened.grant.room_id
     await asyncio.gather(_paced(page, room_id, 500, "keys"), _paced(card, room_id, 500, "screen"))
@@ -304,9 +303,8 @@ async def test_p1_a_thousand_room_messages_cross_replicas_and_nothing_is_stored(
     assert not contains(everything, MARKER), "no Redis key holds any payload byte"
     streams = [key for key, (kind, _) in everything.items() if kind == "stream" and world.tenant in key]
     assert streams == [], "a room writes no Data Bus stream entry"
-    room_keys = [key for key in everything if key.startswith(f"kdcube:data-bus-room:{world.tenant}:")]
-    assert room_keys, "the grant is the only room state"
-    for key in room_keys:
+    for key in (room_key(world.tenant, PROJECT, room_id), page_socket_key(world.tenant, PROJECT, room_id),
+                card_socket_key(world.tenant, PROJECT, room_id)):
         assert await world.redis.ttl(key) > 0, f"{key} carries a TTL"
 
 
@@ -326,8 +324,7 @@ async def test_p3b_closing_with_the_relay_stops_both_replicas_within_1_s(world):
 
 @pytest.mark.asyncio
 async def test_p12_the_room_comes_back_after_an_ingress_restart_without_a_person(world):
-    """P12: the relay's replica restarts; the page is told the peer is absent (never a silent loss), the board
-    re-grants for the relay's new registration, and messages flow again within 10 s."""
+    """P12: a new Card registration binds the existing room after an ingress restart."""
     opened, page, card = await _joined(world)
     room_id = opened.grant.room_id
     assert (await page.send(room_id, {"keys": "before"}, 0)) == {"ok": True}
@@ -341,11 +338,11 @@ async def test_p12_the_room_comes_back_after_an_ingress_restart_without_a_person
     assert absent == {"ok": False, "error": "room_peer_absent"}, "the old room's peer is gone; the page is told"
 
     regranted_at = time.monotonic()
-    reopened = await world.open(card2)
-    assert (await card2.join(reopened.grant.room_id))["ok"] is True
-    assert (await page.join(reopened.grant.room_id, reopened.page_token))["ok"] is True
-    assert await page.send(reopened.grant.room_id, {"keys": "after"}, 0) == {"ok": True}
-    assert await card2.send(reopened.grant.room_id, {"screen": "after"}, 0) == {"ok": True}
+    await world.registry.renew(tenant=world.tenant, project=PROJECT, room_id=room_id,
+                               generation=opened.grant.generation)
+    assert (await card2.join(room_id))["ok"] is True
+    assert await page.send(room_id, {"keys": "after"}, 0) == {"ok": True}
+    assert await card2.send(room_id, {"screen": "after"}, 0) == {"ok": True}
     assert await _until(lambda: card2.messages and len(page.messages) >= 1, 10)
     assert time.monotonic() - regranted_at < 10
     assert not any(MARKER in str(m) for m in card2.messages), "nothing sent to the absent peer arrives later"

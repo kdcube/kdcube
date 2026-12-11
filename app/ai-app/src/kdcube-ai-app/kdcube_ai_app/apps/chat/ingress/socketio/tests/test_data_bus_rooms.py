@@ -76,15 +76,50 @@ class FakeRedis:
     async def delete(self, key):
         return 1 if self.values.pop(key, None) is not None else 0
 
+    async def mget(self, *keys):
+        return [await self.get(key) for key in keys]
+
+    async def eval(self, script, numkeys, grant_key, key, *args):
+        assert numkeys == 2
+        if await self.get(grant_key) is None:
+            return -1
+        if script == rooms._RENEW_CARD:
+            value, ttl_ms = args
+            expires_at = time.time() + int(ttl_ms) / 1000
+            self.values[grant_key] = (value, expires_at)
+            if await self.get(key) is not None:
+                self.values[key] = (self.values[key][0], expires_at)
+            return 1
+        assert script == rooms._BIND_CARD
+        expected, value = args
+        if (await self.get(key) or "") != expected:
+            return 0
+        self.values[key] = (value, self.values[grant_key][1])
+        return 1
+
+
 
 class FakeLive:
+    """One live Card registration, as ingress recorded it at connect: socket, registration, session, principal."""
+
     def __init__(self) -> None:
         self.refuse: str | None = None
+        self.registrations = {"card-sid": ("reg-1", "card-session", "card:relay-a")}
 
     async def validate_exact(self, route, **_):
         if self.refuse:
             raise DataBusExactRouteError(self.refuse)
         return route
+
+    async def validate_room_card_authority(self, route):
+        if self.refuse:
+            raise DataBusExactRouteError(self.refuse)
+
+    async def exact_route(self, *, tenant, project, bundle_id, principal, session_id, socket_id, registration_id):
+        if self.registrations.get(socket_id) != (registration_id, session_id, principal):
+            raise DataBusExactRouteError("exact_registration_mismatch")
+        return await self.validate_exact(_route(session_id=session_id, socket_id=socket_id,
+                                                registration_id=registration_id))
 
     async def exact_registered(self, route):
         return True  # the relay's socket stays connected here; P12 (the Redis suite) covers a restart
