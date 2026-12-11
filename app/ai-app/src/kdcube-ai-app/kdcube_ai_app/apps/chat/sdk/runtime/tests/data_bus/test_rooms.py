@@ -64,15 +64,20 @@ class FakeRedis:
         return [await self.get(key) for key in keys]
 
     async def eval(self, script, numkeys, grant_key, key, *args):
-        assert numkeys == 2
+        membership_key = None
+        if numkeys == 3 and script == rooms._RENEW_CARD:
+            membership_key, *args = args
+        else:
+            assert numkeys == 2
         if await self.get(grant_key) is None:
             return -1
         if script == rooms._RENEW_CARD:
             value, ttl_ms = args
             expires_at = time.time() + int(ttl_ms) / 1000
             self.values[grant_key] = (value, expires_at)
-            if await self.get(key) is not None:
-                self.values[key] = (self.values[key][0], expires_at)
+            for touched in (key, membership_key):
+                if touched is not None and await self.get(touched) is not None:
+                    self.values[touched] = (self.values[touched][0], expires_at)
             return 1
         assert script == rooms._BIND_CARD
         if self.before_swap is not None:
@@ -717,3 +722,65 @@ async def test_room_renewal_does_not_replace_a_concurrent_card_binding(world, mo
     assert current.card_epoch == 1
     assert current.card.same_binding(route)
     assert current.generation == grant.generation
+
+
+@pytest.mark.asyncio
+async def test_owner_browsers_share_one_room_and_initialize_independently(world):
+    opened = await world.registry.open_for_principal(
+        tenant=TENANT, project=PROJECT, bundle_id=BUNDLE, principal="card:access-a",
+        page=PAGE, owner_clients=True,
+    )
+    grant = opened.grant
+    card, first, second = world.ingress(), world.ingress(), world.ingress()
+
+    async def join(ingress, member_id, session_id):
+        page = rooms.DataBusRoomPage(session_id=session_id, user_id=PAGE.user_id)
+        token = member_id * 32
+        await world.registry.add_owner_client(grant=grant, page=page, member_id=member_id, token=token)
+        await world.registry.add_owner_client(grant=grant, page=page, member_id=member_id, token=token)
+        result = await ingress.join(
+            sid=member_id, socket_session=_page_session(session_id=session_id),
+            data={"room_id": grant.room_id, "member_id": member_id, "token": token},
+        )
+        assert result["ok"]
+        return result["member_generation"]
+
+    assert (await card.join(sid="card-sid", socket_session=_card_session(),
+                            data={"room_id": grant.room_id}))["ok"]
+    first_generation = await join(first, "one", "session-one")
+    second_generation = await join(second, "two", "session-two")
+    assert await first.send(sid="one", data={"room_id": grant.room_id, "data": "key"}) == {
+        "ok": False, "error": "room_snapshot_required",
+    }
+
+    for browser, member_id, generation in (
+        (first, "one", first_generation), (second, "two", second_generation),
+    ):
+        assert (await browser.send(sid=member_id, data={
+            "room_id": grant.room_id, "owner_client_control": "snapshot_request",
+        }))["ok"]
+        await _flush()
+        assert card.handler.sio.emitted[-1][1]["member_generation"] == generation
+        assert (await card.send(sid="card-sid", data={
+            "room_id": grant.room_id, "snapshot_member": member_id,
+            "snapshot_generation": generation, "n": 10, "data": "snapshot",
+        }))["ok"]
+        await _flush()
+        assert browser.handler.sio.emitted[-1][1]["snapshot"] is True
+        assert await browser.send(sid=member_id, data={
+            "room_id": grant.room_id, "owner_client_control": "ready", "n": 9,
+        }) == {"ok": False, "error": "room_snapshot_required"}
+        assert (await browser.send(sid=member_id, data={
+            "room_id": grant.room_id, "owner_client_control": "ready", "n": 10,
+        }))["ok"]
+        assert (await browser.send(sid=member_id, data={"room_id": grant.room_id, "data": "key"}))["ok"]
+
+    assert (await card.send(sid="card-sid", data={"room_id": grant.room_id, "n": 11, "data": "screen"}))["ok"]
+    await _flush()
+    assert [first.handler.sio.emitted[-1][1]["n"], second.handler.sio.emitted[-1][1]["n"]] == [11, 11]
+    assert (await first.send(sid="one", data={"room_id": grant.room_id, "owner_client_control": "leave"}))["ok"]
+    assert (await card.send(sid="card-sid", data={"room_id": grant.room_id, "n": 12, "data": "screen"}))["ok"]
+    await _flush()
+    assert second.handler.sio.emitted[-1][1]["n"] == 12
+    assert (await second.send(sid="two", data={"room_id": grant.room_id, "owner_client_control": "leave"}))["ok"]
+    assert await world.registry.read(tenant=TENANT, project=PROJECT, room_id=grant.room_id) is None

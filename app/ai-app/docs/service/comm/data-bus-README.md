@@ -1538,3 +1538,51 @@ Regression tests should prove:
   fanout remain unchanged;
 - ReAct timeline behavior changes only when a bundle explicitly bridges a Data
   Bus result into conversation events.
+
+### One room with multiple clients of the same owner
+
+Applications that own a canonical terminal can open its room with
+`open_for_principal(..., owner_clients=True)`. The first page in the grant
+identifies the owner. Each independently authenticated browser uses
+`add_owner_client(grant=..., page=..., member_id=..., token=...)` before
+joining. The application supplies an opaque browser membership ID and a
+random credential of at least 32 characters through its authorized HTTPS
+path. Retrying an add with the same ID, page and credential is idempotent.
+A different session needs its own membership. Other callers can continue
+to use the original single-page API.
+
+A browser includes `member_id` and `token` in its room join. Its windows
+and tabs share that connection locally. The join returns
+`member_generation`, which changes when that browser reconnects. Browser
+control messages use `data_bus.room.send` with `owner_client_control`:
+
+| Control | Effect |
+| --- | --- |
+| `snapshot_request` | Ask the Card for a snapshot for the requesting member and generation. |
+| `ready` | Acknowledge the applied snapshot sequence in `n` and enable input for that member. |
+| `renew` | Renew that membership after checking the page session. |
+| `leave` | Remove that membership. The last explicit leave closes the room. |
+
+The Card answers a snapshot request with a room send that includes
+`snapshot_member`, `snapshot_generation` and the snapshot boundary in
+`n`. The client applies the snapshot before acknowledging the boundary,
+and buffers any subsequent ordered messages it received in the meantime.
+The relay supplies the sequence from its single ordered terminal stream.
+The Card publishes each ordinary screen piece once with its sequence in
+`n`; the platform delivers it to each eligible connected browser. The
+application can call `close_owner_room_if_empty` when reconciling expired
+memberships. An ordinary disconnect clears only the departing socket,
+leaving that membership eligible to reconnect until expiry.
+
+Member records and the room grant share a Redis hash slot. Membership
+mutations compare the observed state atomically; grant renewal extends
+the membership key's lifetime without overwriting its contents. A send
+reads the grant, binding and memberships together and publishes once per
+recipient. Final delivery checks the current browser generation, including
+the originating browser for queued Card input. This adds one authoritative
+read per recipient and one socket delivery. Window and tab count do not
+affect server membership or delivery. Terminal payloads are transient.
+A room admits up to 16 browser memberships at a time. The room renewal
+checks the Card; each browser renews and rechecks its own sign-in
+independently, so sign-out in one browser does not end another browser's
+membership.
