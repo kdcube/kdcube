@@ -56,16 +56,40 @@ except Exception:  # pragma: no cover
 # helpers for generic CV blob
 # ---------------------------
 
-def _decode_value(value: Any) -> Any:
+_LEGACY_ENVELOPE_KINDS = frozenset({"json", "pickle_b64", "repr"})
+
+
+
+def _mark_named_service_denials_unavailable() -> None:
+    """The conversation's named-service denials did not reach this runtime."""
+    try:
+        from kdcube_ai_app.apps.chat.sdk.solutions.named_services_providers.client_tools import (
+            mark_named_service_denials_unavailable,
+        )
+        mark_named_service_denials_unavailable()
+    except Exception:
+        print("named-service denials could not be marked unavailable", file=sys.stderr)
+
+def _decode_value(packed: Any) -> Any:
     """The inverse of ``snapshot._encode_value``, which stores a value as plain JSON.
 
     The snapshot writes primitives, lists and dicts as they are, so the value is
-    restored as it is. An earlier packed form ``{"kind": ..., "data": ...}`` has no
-    producer left; reading a plain dict through it returned ``dict.get("data")``, so
-    every dict-valued ContextVar (the request trace among them) came back as ``None``,
-    and a string or list value raised and was dropped.
+    restored as it is. An older writer wrapped values as ``{"kind": ..., "data": ...}``;
+    only that exact shape is unwrapped. Reading every dict through it returned
+    ``dict.get("data")``, so every dict-valued ContextVar (the request trace and the
+    bundle call context among them) came back as ``None``.
     """
-    return value
+    if (
+        isinstance(packed, dict)
+        and set(packed) == {"kind", "data"}
+        and packed.get("kind") in _LEGACY_ENVELOPE_KINDS
+    ):
+        kind = packed["kind"]
+        data = packed["data"]
+        if kind == "pickle_b64" and cloudpickle is not None:
+            return cloudpickle.loads(base64.b64decode(data.encode("ascii")))
+        return data
+    return packed
 
 
 # ContextVars that bootstrap restores through their own module's restore
@@ -428,7 +452,26 @@ def bootstrap_bind_all(spec_json: str, *,
         except Exception:
             print("apply_env failed", file=sys.stderr)
 
-    # 2) run_ctx/accounting CVs
+    # 2) Best-effort generic ContextVar snapshot first. The dedicated pockets
+    #    below (run_ctx, accounting, comm_ctx) restore after it, so they keep
+    #    the last word on the ContextVars they own.
+    if spec.cv_snapshot:
+        try:
+            for e in (spec.cv_snapshot or {}).get("entries", []):
+                mod = (e or {}).get("module")
+                if mod:
+                    try:
+                        importlib.import_module(mod)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        try:
+            restore_all_contextvars(spec.cv_snapshot)
+        except Exception:
+            print("generic CV restore failed", file=sys.stderr)
+
+    # 3) run_ctx/accounting CVs
     try:
         from kdcube_ai_app.apps.chat.sdk.runtime import run_ctx as _run_ctx
         if hasattr(_run_ctx, "restore_ctxvars_from_env"):
@@ -452,23 +495,7 @@ def bootstrap_bind_all(spec_json: str, *,
             _comm_ctx.restore_ctxvars(spec.contextvars["comm_ctx"])
     except Exception:
         print("comm_ctx restore failed", file=sys.stderr)
-
-    # 3) generic CV snapshot (best-effort)
-    if spec.cv_snapshot:
-        try:
-            for e in (spec.cv_snapshot or {}).get("entries", []):
-                mod = (e or {}).get("module")
-                if mod:
-                    try:
-                        importlib.import_module(mod)
-                    except Exception:
-                        pass
-        except Exception:
-            pass
-        try:
-            restore_all_contextvars(spec.cv_snapshot)
-        except Exception:
-            print("generic CV restore failed", file=sys.stderr)
+        _mark_named_service_denials_unavailable()
 
     # 4) make services/registry once
     try:
@@ -559,7 +586,29 @@ def bootstrap_from_spec(spec_json: str, *, tool_module, bootstrap_env: bool = Fa
         except Exception:
             print(f"apply_env failed {traceback.format_exc()}", file=sys.stderr)
 
-    # 2) Module-specific ContextVars restoration
+    # 2) Best-effort generic ContextVar snapshot first. The dedicated pockets
+    #    below (run_ctx, accounting, comm_ctx) restore after it, so they keep
+    #    the last word on the ContextVars they own.
+    if spec.cv_snapshot:
+        # Preload declaring modules to improve attr-based resolution
+        try:
+            for e in (spec.cv_snapshot or {}).get("entries", []):
+                mod = (e or {}).get("module")
+                if mod:
+                    try:
+                        importlib.import_module(mod)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        try:
+            stats = restore_all_contextvars(spec.cv_snapshot)
+            # optional debug:
+            # logger.debug("Generic CV restore: %s", stats)
+        except Exception:
+            print("generic CV restore failed", file=sys.stderr)
+
+    # 3) Module-specific ContextVars restoration
     #    2.1 run_ctx: fallback from env → OUTDIR_CV/WORKDIR_CV, then restore snapshot
     try:
         from kdcube_ai_app.apps.chat.sdk.runtime import run_ctx as _run_ctx
@@ -591,26 +640,7 @@ def bootstrap_from_spec(spec_json: str, *, tool_module, bootstrap_env: bool = Fa
             print(f"comm_ctx restore done")
     except Exception:
         print(f"comm_ctx restore failed {traceback.format_exc()}", file=sys.stderr)
-
-    # 3) Best-effort generic CV snapshot restore (for any other ContextVars)
-    if spec.cv_snapshot:
-        # Preload declaring modules to improve attr-based resolution
-        try:
-            for e in (spec.cv_snapshot or {}).get("entries", []):
-                mod = (e or {}).get("module")
-                if mod:
-                    try:
-                        importlib.import_module(mod)
-                    except Exception:
-                        pass
-        except Exception:
-            pass
-        try:
-            stats = restore_all_contextvars(spec.cv_snapshot)
-            # optional debug:
-            # logger.debug("Generic CV restore: %s", stats)
-        except Exception:
-            print("generic CV restore failed", file=sys.stderr)
+        _mark_named_service_denials_unavailable()
 
     # 4) Build services/registry/integrations; bind into tool module
     try:
