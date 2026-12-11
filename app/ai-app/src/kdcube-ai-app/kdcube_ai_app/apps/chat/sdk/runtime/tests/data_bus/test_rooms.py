@@ -725,7 +725,7 @@ async def test_room_renewal_does_not_replace_a_concurrent_card_binding(world, mo
 
 
 @pytest.mark.asyncio
-async def test_owner_browsers_share_one_room_and_initialize_independently(world):
+async def test_owner_browsers_share_one_room_and_initialize_independently(world, monkeypatch):
     opened = await world.registry.open_for_principal(
         tenant=TENANT, project=PROJECT, bundle_id=BUNDLE, principal="card:access-a",
         page=PAGE, owner_clients=True,
@@ -775,9 +775,19 @@ async def test_owner_browsers_share_one_room_and_initialize_independently(world)
         }))["ok"]
         assert (await browser.send(sid=member_id, data={"room_id": grant.room_id, "data": "key"}))["ok"]
 
+    await _flush()  # Drain the authoritative Card delivery of the last key before counting screen reads.
+    reads = []
+    read_owner_room = rooms.DataBusRoomRegistry.read_owner_room
+
+    async def counting_read(self, **kwargs):
+        reads.append(kwargs["room_id"])
+        return await read_owner_room(self, **kwargs)
+
+    monkeypatch.setattr(rooms.DataBusRoomRegistry, "read_owner_room", counting_read)
     assert (await card.send(sid="card-sid", data={"room_id": grant.room_id, "n": 11, "data": "screen"}))["ok"]
     await _flush()
     assert [first.handler.sio.emitted[-1][1]["n"], second.handler.sio.emitted[-1][1]["n"]] == [11, 11]
+    assert reads == [grant.room_id]  # One audience read at send; neither browser reads on this frame.
     assert (await first.send(sid="one", data={"room_id": grant.room_id, "owner_client_control": "leave"}))["ok"]
     assert (await card.send(sid="card-sid", data={"room_id": grant.room_id, "n": 12, "data": "screen"}))["ok"]
     await _flush()

@@ -77,6 +77,9 @@ class RoomMember:
     owner_client_id: str = ""
     owner_client_generation: str = ""
     owner_page: DataBusRoomPage | None = None
+    owner_client_expires_at: int = 0
+    owner_client_checked_at: float = 0.0
+    owner_snapshot: int | None = None
     tokens: float = float(ROOM_RATE_BURST)
     filled_at: float = field(default_factory=time.monotonic)
 
@@ -213,6 +216,12 @@ class DataBusRoomIngress:
                 )
                 member.owner_client_id = client_id
                 member.owner_client_generation = record["generation"]
+                member.owner_client_expires_at = record["expires_at"]
+                member.owner_client_checked_at = time.monotonic()
+                incumbent = self.member(sid, room_id)
+                if (incumbent is not None
+                        and incumbent.owner_client_generation == member.owner_client_generation):
+                    member.owner_snapshot = incumbent.owner_snapshot
             else:
                 await self._check_member(sid, member, grant)
             if role == "page" and not grant.owner_clients:
@@ -520,10 +529,41 @@ class DataBusRoomIngress:
             await self._close_local(sid, member.room_id, str(binding.get("close")))
             return
         owner_grant = None
+        now = int(time.time())
+        recheck = member.expires_at <= now or time.monotonic() - member.checked_at >= self.recheck_seconds
         if member.owner_clients:
-            owner_grant = await self._owner_delivery_grant(sid, member, binding, message.get("data") or {})
-            if owner_grant is None:
-                return
+            data = message.get("data") or {}
+            if member.role == "card":
+                owner_grant, _ = await self._owner_delivery_state(sid, member, binding)
+                if owner_grant is None:
+                    return
+            else:
+                if (binding.get("owner_client_id"), binding.get("owner_client_generation")) != (
+                        member.owner_client_id, member.owner_client_generation):
+                    return
+                epoch = binding.get("card_epoch", 1)
+                if type(epoch) is not int or epoch < member.card_epoch:
+                    return
+                owner_recheck = (member.owner_client_expires_at <= now
+                                 or time.monotonic() - member.owner_client_checked_at >= self.recheck_seconds)
+                if recheck or owner_recheck or binding.get("snapshot"):
+                    owner_grant, client = await self._owner_delivery_state(sid, member, binding)
+                    if owner_grant is None or client is None:
+                        await self._close_local(sid, member.room_id, "room_member_moved")
+                        return
+                    await self._check_member(sid, member, owner_grant)
+                    member.expires_at = owner_grant.expires_at
+                    member.owner_client_expires_at = client["expires_at"]
+                    member.owner_client_checked_at = time.monotonic()
+                    if binding.get("snapshot"):
+                        if data.get("n") != client["snapshot"]:
+                            return
+                        member.owner_snapshot = client["snapshot"]
+                    recheck = False
+                if not binding.get("snapshot"):
+                    n = data.get("n")
+                    if type(n) is not int or member.owner_snapshot is None or n <= member.owner_snapshot:
+                        return
         if member.role == "card":
             # Input for the Card: one authoritative read per delivery. The sender may have queued this envelope
             # before another ingress moved the binding, and a stale receiver and a stale envelope can agree with
@@ -538,7 +578,7 @@ class DataBusRoomIngress:
             # Legacy publishers predate rebinding and can only speak for the first binding.
             if binding.get("card_epoch", 1) != grant.card_epoch:
                 return
-            if member.expires_at <= int(time.time()) or time.monotonic() - member.checked_at >= self.recheck_seconds:
+            if recheck:
                 await self._check_member(sid, member, grant)
             member.expires_at = grant.expires_at
         else:
@@ -550,8 +590,8 @@ class DataBusRoomIngress:
             if type(epoch) is not int or epoch < member.card_epoch:
                 return
             member.card_epoch = epoch
-            if member.expires_at <= int(time.time()) or time.monotonic() - member.checked_at >= self.recheck_seconds:
-                grant = owner_grant or await self._registry().read(
+            if recheck:
+                grant = await self._registry().read(
                     tenant=member.tenant, project=member.project, room_id=member.room_id,
                 )
                 if grant is None or grant.generation != member.generation:
@@ -562,30 +602,23 @@ class DataBusRoomIngress:
             return
         await self.handler.sio.emit(ROOM_MESSAGE_EVENT, message.get("data") or {}, room=sid, ignore_queue=True)
 
-    async def _owner_delivery_grant(self, sid: str, member: RoomMember, binding: Mapping[str, Any],
-                                    data: Mapping[str, Any]) -> DataBusRoomGrant | None:
+    async def _owner_delivery_state(self, sid: str, member: RoomMember, binding: Mapping[str, Any]
+                                    ) -> tuple[DataBusRoomGrant | None, dict[str, Any] | None]:
         client_id = binding.get("owner_client_id")
         generation = binding.get("owner_client_generation")
         if not isinstance(client_id, str) or not isinstance(generation, str):
-            return None
-        if member.role == "page" and (client_id, generation) != (
-                member.owner_client_id, member.owner_client_generation):
-            return None
+            return None, None
         grant, state = await self._registry().read_owner_room(
             tenant=member.tenant, project=member.project, room_id=member.room_id,
         )
         if grant is None or grant.generation != member.generation:
-            return None
+            return None, None
         record = self._current_owner_client(state, client_id, generation, sid if member.role == "page" else None)
         if record is None:
-            return None
-        if member.role == "card":
-            return grant if record["ready"] or binding.get("snapshot_request") is True else None
-        if binding.get("snapshot"):
-            return grant if data.get("n") == record["snapshot"] else None
-        # The browser can buffer pieces received after the snapshot boundary while it applies the snapshot.
-        n = data.get("n")
-        return grant if type(n) is int and record["snapshot"] is not None and n > record["snapshot"] else None
+            return None, None
+        if member.role == "card" and not record["ready"] and binding.get("snapshot_request") is not True:
+            return None, None
+        return grant, record
 
     async def disconnect_owner_clients(self, sid: str) -> None:
         """Invalidate a departing socket without deleting the membership it can reconnect to."""

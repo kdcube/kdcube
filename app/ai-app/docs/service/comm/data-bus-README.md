@@ -1578,9 +1578,13 @@ Member records and the room grant share a Redis hash slot. Membership
 mutations compare the observed state atomically; grant renewal extends
 the membership key's lifetime without overwriting its contents. A send
 reads the grant, binding and memberships together and publishes once per
-recipient. Final delivery checks the current browser generation, including
-the originating browser for queued Card input. This adds one authoritative
-read per recipient and one socket delivery. Window and tab count do not
+recipient. Final Card delivery reads the authoritative Card binding and
+the input's originating browser generation. Screen delivery compares the
+local browser generation and rechecks its authoritative membership on
+snapshot, expiry or the existing authority recheck bound. Within that
+bound there is no Redis read per screen piece at final delivery. An
+already-queued piece may reach a removed member before this bound; new
+pieces exclude it as soon as the audience read observes removal. Window and tab count do not
 affect server membership or delivery. Terminal payloads are transient.
 A room admits up to 16 browser memberships at a time. The room renewal
 checks the Card; each browser renews and rechecks its own sign-in
