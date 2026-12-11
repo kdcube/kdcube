@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import contextlib
+import fcntl
 import inspect
 import json
 import logging
@@ -133,38 +135,143 @@ def _lock_is_past_ttl(lock_path: pathlib.Path, *, lock_ttl_seconds: float) -> bo
         return True
 
 
-def _break_lock(lock_path: pathlib.Path, *, expected_token: Optional[str]) -> bool:
-    """Take a dead holder's lock away; True when the lock is gone.
+_GUARD_SUFFIX = ".guard"
+_GUARD_THREAD_LOCKS: dict[str, threading.Lock] = {}
+_GUARD_THREAD_LOCKS_GUARD = threading.Lock()
 
-    The lock directory is renamed to a unique tombstone first, so of several
-    waiters that judge the same holder dead only one moves it. When the waiter
-    observed the holder's token, it moves the lock only while that token is
-    still in place, and puts back a lock that turns out to be newer.
+# Test seam: called with a step name at fixed points of an ownership change
+# (for example "release:guarded" once the guard is held). None in production.
+_TRANSITION_HOOK: Optional[Callable[[str, pathlib.Path], None]] = None
+
+
+def _transition(step: str, lock_path: pathlib.Path) -> None:
+    hook = _TRANSITION_HOOK
+    if hook is not None:
+        hook(step, lock_path)
+
+
+def _guard_path(lock_path: pathlib.Path) -> pathlib.Path:
+    return lock_path.with_name(f"{lock_path.name}{_GUARD_SUFFIX}")
+
+
+@contextlib.contextmanager
+def _ownership_guard(lock_path: pathlib.Path):
+    """Serialise every change of a once-lock's ownership.
+
+    Acquiring, releasing and breaking the lock each check its token and change
+    the lock directory while holding this guard: an exclusive POSIX record lock
+    (``fcntl.lockf``) on ``<operation>.lock.guard`` beside the lock directory.
+    The guard file is created once and never removed. The guard is held only
+    for the check and the change; the long-held lock stays the directory with
+    its token and heartbeat.
+
+    POSIX record locks exclude other processes, on a local disk and on NFSv4
+    mounts such as EFS, where the server keeps the lock. They don't exclude
+    threads of one process (a process owns its record locks), so a per-path
+    thread lock serialises this process's own callers first.
     """
 
-    if expected_token is not None and _read_lock_owner(lock_path).get("token") != expected_token:
-        return False
-    tombstone = lock_path.with_name(f"{lock_path.name}.broken.{os.getpid()}.{uuid.uuid4().hex}")
-    try:
-        os.rename(lock_path, tombstone)
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False
-    if expected_token is not None and _read_lock_owner(tombstone).get("token") != expected_token:
+    guard_path = _guard_path(lock_path)
+    key = str(guard_path)
+    with _GUARD_THREAD_LOCKS_GUARD:
+        thread_lock = _GUARD_THREAD_LOCKS.setdefault(key, threading.Lock())
+    with thread_lock:
+        guard_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(guard_path, os.O_RDWR | os.O_CREAT, 0o644)
         try:
-            os.rename(tombstone, lock_path)
+            fcntl.lockf(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.lockf(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _tombstone_path(lock_path: pathlib.Path) -> pathlib.Path:
+    return lock_path.with_name(f"{lock_path.name}.broken.{os.getpid()}.{uuid.uuid4().hex}")
+
+
+def _try_acquire_lock(lock_path: pathlib.Path, owner: dict[str, Any]) -> bool:
+    """Create the lock with its owner record and first beat, under the guard.
+
+    A waiter that checks a token under the guard therefore never sees a lock
+    without one.
+    """
+
+    with _ownership_guard(lock_path):
+        _transition("acquire:guarded", lock_path)
+        try:
+            lock_path.mkdir(parents=True, exist_ok=False)
+        except FileExistsError:
             return False
-        except OSError:
-            pass
+        try:
+            (lock_path / _LOCK_OWNER_FILE).write_text(json.dumps(owner, sort_keys=True), encoding="utf-8")
+            _touch_lock_heartbeat(lock_path)
+        except Exception:
+            shutil.rmtree(lock_path, ignore_errors=True)
+            raise
+        with _HELD_LOCKS_GUARD:
+            _HELD_LOCKS[lock_path] = str(owner.get("token") or "")
+        return True
+
+
+def _break_lock(
+    lock_path: pathlib.Path,
+    *,
+    expected_token: Optional[str],
+    still_breakable: Optional[Callable[[], bool]] = None,
+) -> bool:
+    """Take a dead holder's lock away; True when no lock is left at the path.
+
+    Under the guard, the lock is moved aside only while its token is still
+    ``expected_token`` (None meaning "no token": a holder that wrote none) and
+    ``still_breakable`` still holds. A lock with another token is a newer
+    owner's and is left untouched.
+    """
+
+    tombstone: Optional[pathlib.Path] = None
+    with _ownership_guard(lock_path):
+        _transition("break:guarded", lock_path)
+        if not lock_path.exists():
+            return True
+        if _read_lock_owner(lock_path).get("token") != expected_token:
+            return False
+        if still_breakable is not None and not still_breakable():
+            return False
+        tombstone = _tombstone_path(lock_path)
+        os.rename(lock_path, tombstone)
     shutil.rmtree(tombstone, ignore_errors=True)
     return True
 
 
-def _remove_stale_lock(lock_path: pathlib.Path, *, lock_ttl_seconds: float) -> bool:
-    if not _lock_is_past_ttl(lock_path, lock_ttl_seconds=lock_ttl_seconds):
+def _declares_heartbeat(owner: dict[str, Any]) -> bool:
+    try:
+        return float(owner.get("dead_after_seconds")) > 0
+    except (TypeError, ValueError):
         return False
-    return _break_lock(lock_path, expected_token=None)
+
+
+def _remove_stale_lock(
+    lock_path: pathlib.Path, *, lock_ttl_seconds: float, expected_token: Optional[str]
+) -> bool:
+    """The TTL path: only for a holder that declared no heartbeat.
+
+    A holder that declares one is judged by its heartbeat alone, so a late beat
+    never lets the TTL take a live lock. The TTL and the token are checked
+    again under the guard before the lock is moved.
+    """
+
+    owner = _read_lock_owner(lock_path)
+    if _declares_heartbeat(owner) or not _lock_is_past_ttl(lock_path, lock_ttl_seconds=lock_ttl_seconds):
+        return False
+
+    def _still_legacy_and_stale() -> bool:
+        return not _declares_heartbeat(_read_lock_owner(lock_path)) and _lock_is_past_ttl(
+            lock_path, lock_ttl_seconds=lock_ttl_seconds
+        )
+
+    return _break_lock(lock_path, expected_token=expected_token, still_breakable=_still_legacy_and_stale)
 
 
 def _boot_id() -> Optional[str]:
@@ -318,16 +425,21 @@ class _HeartbeatThread:
 def _release_lock(lock_path: pathlib.Path, token: str) -> None:
     """Remove the lock if this holder still owns it.
 
-    A lock that waiters broke and someone else took since is left alone.
-    Synchronous, so it completes even while the event loop is shutting down.
+    Under the guard, and only while the lock's token is this holder's: a lock
+    that waiters broke and someone else took since is left alone. Synchronous,
+    so it completes even while the event loop is shutting down.
     """
 
     with _HELD_LOCKS_GUARD:
         _HELD_LOCKS.pop(lock_path, None)
-    owner_token = _read_lock_owner(lock_path).get("token")
-    if owner_token not in (None, token):
-        return
-    shutil.rmtree(lock_path, ignore_errors=True)
+    tombstone: Optional[pathlib.Path] = None
+    with _ownership_guard(lock_path):
+        _transition("release:guarded", lock_path)
+        if not lock_path.exists() or _read_lock_owner(lock_path).get("token") != token:
+            return
+        tombstone = _tombstone_path(lock_path)
+        os.rename(lock_path, tombstone)
+    shutil.rmtree(tombstone, ignore_errors=True)
 
 
 @atexit.register
@@ -405,8 +517,10 @@ async def run_once_for_shared_bundle_storage(
     otherwise when the holder's heartbeat, written by a thread every
     ``lock_heartbeat_interval_seconds``, has not changed for the dead-after
     time the holder declared (three intervals, at least 15 seconds), measured
-    on the waiter's own clock. ``lock_ttl_seconds`` stays the last resort for
-    a lock whose holder declared nothing.
+    on the waiter's own clock. ``lock_ttl_seconds`` applies only to a lock
+    whose holder declared no heartbeat. Every change of ownership (acquire,
+    release, break) checks the lock's token under one cross-process guard, so
+    none of them removes a lock a newer holder took.
     """
     root, sig_path = await asyncio.to_thread(
         lambda: (
@@ -440,94 +554,82 @@ async def run_once_for_shared_bundle_storage(
             _logger_log(logger, f"{log_prefix} skipped: became current op={op} storage={root}", "INFO")
             return SharedStorageOnceResult("became_current", root, op, lock_path, sig_path, ran=False)
 
-        try:
-            await asyncio.to_thread(lock_path.mkdir, parents=True, exist_ok=False)
+        owner = dict(owner_metadata or {})
+        owner.update(
+            {
+                "pid": os.getpid(),
+                "pid_start": _process_start_token(os.getpid()),
+                "boot_id": _boot_id(),
+                "pid_ns": _pid_namespace(),
+                "host": socket.gethostname(),
+                "created_at": time.time(),
+                "operation": op,
+                "signature": signature,
+                "token": owner_token,
+                "heartbeat_interval_seconds": heartbeat_interval,
+                "dead_after_seconds": dead_after,
+            }
+        )
+        if await asyncio.to_thread(_try_acquire_lock, lock_path, owner):
             lock_acquired = True
-            owner = dict(owner_metadata or {})
-            owner.update(
-                {
-                    "pid": os.getpid(),
-                    "pid_start": _process_start_token(os.getpid()),
-                    "boot_id": _boot_id(),
-                    "pid_ns": _pid_namespace(),
-                    "host": socket.gethostname(),
-                    "created_at": time.time(),
-                    "operation": op,
-                    "signature": signature,
-                    "token": owner_token,
-                    "heartbeat_interval_seconds": heartbeat_interval,
-                    "dead_after_seconds": dead_after,
-                }
-            )
-            with _HELD_LOCKS_GUARD:
-                _HELD_LOCKS[lock_path] = owner_token
-            try:
-                await asyncio.to_thread(
-                    (lock_path / _LOCK_OWNER_FILE).write_text,
-                    json.dumps(owner, sort_keys=True),
-                    encoding="utf-8",
-                )
-                await asyncio.to_thread(_touch_lock_heartbeat, lock_path)
-            except Exception:
-                pass
             _logger_log(logger, f"{log_prefix} lock acquired op={op} storage={root}", "INFO")
             break
-        except FileExistsError:
-            owner_summary = await asyncio.to_thread(_lock_owner_summary, lock_path)
-            dead_reason, dead_token = await asyncio.to_thread(holder_watch.dead_reason, lock_path)
-            if dead_reason is not None:
-                broken = await asyncio.to_thread(_break_lock, lock_path, expected_token=dead_token)
-                if broken:
-                    _logger_log(
-                        logger,
-                        f"{log_prefix} broke lock of a dead holder ({dead_reason}) "
-                        f"op={op} storage={root} {owner_summary}",
-                        "WARNING",
-                    )
-                    holder_watch = _HolderWatch()
-                    continue
-            removed_stale = await asyncio.to_thread(
-                _remove_stale_lock,
-                lock_path,
-                lock_ttl_seconds=float(lock_ttl_seconds),
-            )
-            if removed_stale:
+        owner_summary = await asyncio.to_thread(_lock_owner_summary, lock_path)
+        dead_reason, dead_token = await asyncio.to_thread(holder_watch.dead_reason, lock_path)
+        if dead_reason is not None:
+            broken = await asyncio.to_thread(_break_lock, lock_path, expected_token=dead_token)
+            if broken:
                 _logger_log(
                     logger,
-                    f"{log_prefix} removed stale lock op={op} storage={root} {owner_summary}",
+                    f"{log_prefix} broke lock of a dead holder ({dead_reason}) "
+                    f"op={op} storage={root} {owner_summary}",
                     "WARNING",
                 )
+                holder_watch = _HolderWatch()
                 continue
-            if allow_existing_while_locked and await _run_ready(ready):
-                age = await asyncio.to_thread(_lock_age_seconds, lock_path)
-                age_part = f" lock_age_sec={age:.1f}" if age is not None else ""
+        removed_stale = await asyncio.to_thread(
+            _remove_stale_lock,
+            lock_path,
+            lock_ttl_seconds=float(lock_ttl_seconds),
+            expected_token=dead_token,
+        )
+        if removed_stale:
+            _logger_log(
+                logger,
+                f"{log_prefix} removed stale lock op={op} storage={root} {owner_summary}",
+                "WARNING",
+            )
+            continue
+        if allow_existing_while_locked and await _run_ready(ready):
+            age = await asyncio.to_thread(_lock_age_seconds, lock_path)
+            age_part = f" lock_age_sec={age:.1f}" if age is not None else ""
+            _logger_log(
+                logger,
+                f"{log_prefix} lock held; using existing output op={op} storage={root}{age_part} {owner_summary}",
+                "WARNING",
+            )
+            return SharedStorageOnceResult("lock_existing", root, op, lock_path, sig_path, ran=False)
+        if time.time() >= deadline:
+            if allow_existing_on_timeout and await _run_ready(ready):
                 _logger_log(
                     logger,
-                    f"{log_prefix} lock held; using existing output op={op} storage={root}{age_part} {owner_summary}",
+                    f"{log_prefix} lock wait timed out; using existing output "
+                    f"op={op} storage={root} {owner_summary}",
                     "WARNING",
                 )
-                return SharedStorageOnceResult("lock_existing", root, op, lock_path, sig_path, ran=False)
-            if time.time() >= deadline:
-                if allow_existing_on_timeout and await _run_ready(ready):
-                    _logger_log(
-                        logger,
-                        f"{log_prefix} lock wait timed out; using existing output "
-                        f"op={op} storage={root} {owner_summary}",
-                        "WARNING",
-                    )
-                    return SharedStorageOnceResult("lock_timeout_existing", root, op, lock_path, sig_path, ran=False)
-                raise SharedStorageOnceTimeout(f"{op} lock wait timed out for storage={root}")
-            now = time.time()
-            if last_wait_log_at <= 0.0 or (now - last_wait_log_at) >= 5.0:
-                age = await asyncio.to_thread(_lock_age_seconds, lock_path)
-                age_part = f" lock_age_sec={age:.1f}" if age is not None else ""
-                _logger_log(
-                    logger,
-                    f"{log_prefix} waiting for lock op={op} storage={root}{age_part} {owner_summary}",
-                    "WARNING",
-                )
-                last_wait_log_at = now
-            await asyncio.sleep(max(0.01, float(poll_interval_seconds)))
+                return SharedStorageOnceResult("lock_timeout_existing", root, op, lock_path, sig_path, ran=False)
+            raise SharedStorageOnceTimeout(f"{op} lock wait timed out for storage={root}")
+        now = time.time()
+        if last_wait_log_at <= 0.0 or (now - last_wait_log_at) >= 5.0:
+            age = await asyncio.to_thread(_lock_age_seconds, lock_path)
+            age_part = f" lock_age_sec={age:.1f}" if age is not None else ""
+            _logger_log(
+                logger,
+                f"{log_prefix} waiting for lock op={op} storage={root}{age_part} {owner_summary}",
+                "WARNING",
+            )
+            last_wait_log_at = now
+        await asyncio.sleep(max(0.01, float(poll_interval_seconds)))
 
     heartbeat: _HeartbeatThread | None = None
     try:
