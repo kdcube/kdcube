@@ -1,15 +1,27 @@
 platform:
   repo: "kdcube-ai-app"
-  ref: "2026.12.11.0344"
+  ref: "2026.12.11.0436"
   description: |
-    Platform and kdcube-cli 2026.12.11.0344 follow 2026.12.10.2140.
+    Platform and kdcube-cli 2026.12.11.0436 follow 2026.12.11.0344.
 
-    Data Bus rooms. One socket may be a member of several rooms at once (at
-    most 32; a join beyond that is refused with room_limit). A page with two
-    live terminals, or one Card socket serving several, joins each room on the
-    same connection, and joining, sending to or closing one room never affects
-    another. Before, a second join on the same socket replaced the first room,
-    whose sends were then refused with room_not_joined.
+    Data Bus rooms, the Card's binding. A room opened with
+    open_for_principal() names the Card, not one of its sockets: the Card's
+    own join binds the socket it joins from, in a separate expiring key in
+    the grant's Redis hash slot, written by one atomic compare-and-set.
+    While the bound registration is live, another registration of the same
+    Card is refused with room_card_bound; once it is gone, a new one takes
+    the room and the Card epoch advances while the room generation stays.
+    Sends and deliveries from or to a replaced socket are refused with
+    room_member_moved. Renewal never rewrites the binding. Rooms opened
+    with open() keep their route as before.
+
+    Data Bus rooms, several browsers of one owner. A room opened with
+    open_for_principal(..., owner_clients=True) admits up to 16 browser
+    memberships of the same person (add_owner_client), each with its own
+    credential, generation and sign-in check, sharing one terminal: a
+    browser takes a snapshot, acknowledges it, then receives the live
+    stream. Sign-out in one browser ends only that membership. The
+    single-page API is unchanged.
 
     The platform image requirement files consume connection-hub from
     2026.12.09.0425 and app-foundation from the 2026.12.03 family, below
@@ -17,4 +29,4 @@ platform:
     recorded at publication.
 
 config:
-  version: "2026.12.11.0344"
+  version: "2026.12.11.0436"
