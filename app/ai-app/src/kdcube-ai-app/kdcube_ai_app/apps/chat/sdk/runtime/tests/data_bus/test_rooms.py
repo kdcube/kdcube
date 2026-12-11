@@ -199,6 +199,51 @@ async def test_the_two_members_exchange_messages_and_nothing_else_receives_them(
 
 
 @pytest.mark.asyncio
+async def test_one_socket_is_a_member_of_several_rooms_and_joining_one_never_ends_another(world):
+    # A page with two live terminals, and one Card socket serving both: each room keeps its messages and its close.
+    first, first_token = await _opened(world)
+    second, second_token = await _opened(world)
+    card_ingress, page_ingress = world.ingress(), world.ingress()
+    for grant, token in ((first, first_token), (second, second_token)):
+        assert (await card_ingress.join(sid="card-sid", socket_session=_card_session(),
+                                        data={"room_id": grant.room_id}))["ok"] is True
+        assert (await page_ingress.join(sid="page-sid", socket_session=_page_session(),
+                                        data={"room_id": grant.room_id, "token": token}))["ok"] is True
+    for n, grant in enumerate((first, second, first), start=1):
+        assert await page_ingress.send(sid="page-sid", data={"room_id": grant.room_id, "n": n,
+                                                              "data": {"keys": n}}) == {"ok": True}
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert [(data["room_id"], data["n"]) for _event, data, _sid in card_ingress.handler.sio.emitted] == [
+        (first.room_id, 1), (second.room_id, 2), (first.room_id, 3)]
+    # closing one room leaves the other on the same sockets
+    await world.registry.close(tenant=TENANT, project=PROJECT, room_id=first.room_id, code="room_closed")
+    assert (await page_ingress.send(sid="page-sid", data={"room_id": first.room_id, "data": {}}))["ok"] is False
+    assert await page_ingress.send(sid="page-sid", data={"room_id": second.room_id, "n": 4,
+                                                          "data": {}}) == {"ok": True}
+    assert page_ingress.member("page-sid", first.room_id) is None
+    assert page_ingress.member("page-sid", second.room_id) is not None
+    # a socket's rooms are bounded; leaving the socket drops every room it held
+    page_ingress.drop("page-sid")
+    assert page_ingress.member("page-sid", second.room_id) is None
+
+
+@pytest.mark.asyncio
+async def test_a_socket_joins_at_most_the_room_limit(world, monkeypatch):
+    monkeypatch.setattr(ingress_rooms, "MAX_ROOMS_PER_SOCKET", 2)
+    page_ingress = world.ingress()
+    opened = [await _opened(world) for _ in range(3)]
+    answers = [await page_ingress.join(sid="page-sid", socket_session=_page_session(),
+                                       data={"room_id": grant.room_id, "token": token}) for grant, token in opened]
+    assert [answer["ok"] for answer in answers] == [True, True, False]
+    assert answers[2]["error"] == "room_limit"
+    # joining a room it already holds again is not a new room
+    grant, token = opened[0]
+    assert (await page_ingress.join(sid="page-sid", socket_session=_page_session(),
+                                    data={"room_id": grant.room_id, "token": token}))["ok"] is True
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("session, data, code", [
     (_page_session(origin=""), {"token": "T"}, "room_origin_missing"),
     (_page_session(origin="https://other.example"), {"token": "T"}, "room_origin_not_allowed"),
@@ -294,7 +339,7 @@ async def test_size_and_rate_are_capped_per_member(world):
     world.ingress()
     await page_ingress.join(sid="page-sid", socket_session=_page_session(), data={"room_id": grant.room_id,
                                                                                     "token": token})
-    page_ingress.members["page-sid"].tokens = 2
+    page_ingress.member("page-sid", grant.room_id).tokens = 2
     too_big = {"room_id": grant.room_id, "data": "x" * (rooms.ROOM_MESSAGE_MAX_BYTES + 1)}
     assert await page_ingress.send(sid="page-sid", data=too_big) == {"ok": False, "error": "room_message_too_large"}
     # the refused oversize message spent one token; the second goes through; the third is over the burst
