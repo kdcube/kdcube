@@ -382,18 +382,38 @@ class DataBusRoomIngress:
         if binding.get("close"):
             await self._close_local(sid, member.room_id, str(binding.get("close")))
             return
-        # The sender may have queued this envelope before a different ingress changed the binding.
-        grant = await self._registry().read(tenant=member.tenant, project=member.project, room_id=member.room_id)
-        if grant is None or grant.generation != member.generation:
-            raise DataBusRoomError("room_closed")
-        if member.role == "card" and (grant.card_epoch != member.card_epoch or grant.card.socket_id != sid):
-            raise DataBusRoomError("room_member_moved")
-        # Legacy publishers predate rebinding and can only speak for the first binding.
-        if binding.get("card_epoch", 1) != grant.card_epoch:
-            return
-        if member.expires_at <= int(time.time()) or time.monotonic() - member.checked_at >= self.recheck_seconds:
-            await self._check_member(sid, member, grant)
-        member.expires_at = grant.expires_at
+        if member.role == "card":
+            # Input for the Card: one authoritative read per delivery. The sender may have queued this envelope
+            # before another ingress moved the binding, and a stale receiver and a stale envelope can agree with
+            # each other, but not with Redis.
+            grant = await self._registry().read(tenant=member.tenant, project=member.project,
+                                                room_id=member.room_id)
+            if grant is None or grant.generation != member.generation:
+                raise DataBusRoomError("room_closed")
+            if grant.card_epoch != member.card_epoch or grant.card.socket_id != sid:
+                raise DataBusRoomError("room_member_moved")
+            # Legacy publishers predate rebinding and can only speak for the first binding.
+            if binding.get("card_epoch", 1) != grant.card_epoch:
+                return
+            if member.expires_at <= int(time.time()) or time.monotonic() - member.checked_at >= self.recheck_seconds:
+                await self._check_member(sid, member, grant)
+            member.expires_at = grant.expires_at
+        else:
+            # Output for the page (high rate): the newest Card epoch seen only moves forward. A frame from a newer
+            # binding is accepted at once (the first screen after a reconnect is never dropped); a frame from an
+            # older one, once a newer one was seen, is not. A frame queued at a valid send may still reach this
+            # same authorized page before it sees the newer epoch. Authority is rechecked on the amortized bound.
+            epoch = binding.get("card_epoch", 1)
+            if type(epoch) is not int or epoch < member.card_epoch:
+                return
+            member.card_epoch = epoch
+            if member.expires_at <= int(time.time()) or time.monotonic() - member.checked_at >= self.recheck_seconds:
+                grant = await self._registry().read(tenant=member.tenant, project=member.project,
+                                                    room_id=member.room_id)
+                if grant is None or grant.generation != member.generation:
+                    raise DataBusRoomError("room_closed")
+                await self._check_member(sid, member, grant)
+                member.expires_at = grant.expires_at
         if self.member(sid, member.room_id) is not member:
             return
         await self.handler.sio.emit(ROOM_MESSAGE_EVENT, message.get("data") or {}, room=sid, ignore_queue=True)

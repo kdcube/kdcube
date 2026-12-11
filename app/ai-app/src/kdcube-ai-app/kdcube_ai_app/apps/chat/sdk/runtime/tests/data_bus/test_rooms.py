@@ -538,6 +538,53 @@ async def test_a_rejoin_from_a_new_socket_moves_the_binding_and_the_old_socket_c
 
 
 @pytest.mark.asyncio
+async def test_the_page_takes_the_first_frame_of_a_new_binding_at_once_and_never_an_older_one_after(world, monkeypatch):
+    world.live.registrations["card-sid-2"] = ("reg-2", "card-session-2", "card:access-a")
+    grant, token = await _opened(world)
+    old_ingress, new_ingress, page_ingress = world.ingress(), world.ingress(), world.ingress()
+    assert (await old_ingress.join(sid="card-sid", socket_session=_card_session(),
+                                   data={"room_id": grant.room_id}))["ok"] is True
+    assert (await page_ingress.join(sid="page-sid", socket_session=_page_session(),
+                                    data={"room_id": grant.room_id, "token": token}))["ok"] is True
+    assert page_ingress.member("page-sid", grant.room_id).card_epoch == 1
+    del world.live.registrations["card-sid"]
+    assert (await new_ingress.join(sid="card-sid-2", socket_session=_card_session_on("reg-2", "card-session-2"),
+                                   data={"room_id": grant.room_id}))["ok"] is True
+    reads = []
+    original_read = rooms.DataBusRoomRegistry.read
+
+    async def counting_read(self, **kwargs):
+        reads.append(kwargs["room_id"])
+        return await original_read(self, **kwargs)
+
+    monkeypatch.setattr(rooms.DataBusRoomRegistry, "read", counting_read)
+    # The first screen after the reconnect: epoch 2, which the page has not seen yet, is shown at once.
+    page_ingress.submit({"room_binding": {"tenant": TENANT, "project": PROJECT, "room_id": grant.room_id,
+                                          "generation": 1, "to_role": "page", "target_sid": "page-sid",
+                                          "card_epoch": 2}, "data": {"n": 1}})
+    # A frame queued by the old binding, arriving later, is not.
+    page_ingress.submit({"room_binding": {"tenant": TENANT, "project": PROJECT, "room_id": grant.room_id,
+                                          "generation": 1, "to_role": "page", "target_sid": "page-sid",
+                                          "card_epoch": 1}, "data": {"n": 2}})
+    page_ingress.submit({"room_binding": {"tenant": TENANT, "project": PROJECT, "room_id": grant.room_id,
+                                          "generation": 1, "to_role": "page", "target_sid": "page-sid",
+                                          "card_epoch": 2}, "data": {"n": 3}})
+    await _flush()
+    assert [data["n"] for event, data, _sid in page_ingress.handler.sio.emitted
+            if event == ingress_rooms.ROOM_MESSAGE_EVENT] == [1, 3]
+    member = page_ingress.member("page-sid", grant.room_id)
+    assert (member.card_epoch, member.generation) == (2, 1)
+    # Page output inside the recheck bound reads no grant; Card input always does.
+    assert reads == []
+    new_ingress.submit({"room_binding": {"tenant": TENANT, "project": PROJECT, "room_id": grant.room_id,
+                                         "generation": 1, "to_role": "card", "target_sid": "card-sid-2",
+                                         "card_epoch": 2}, "data": {"n": 4}})
+    await _flush()
+    assert reads == [grant.room_id]
+    assert [data["n"] for _e, data, _sid in new_ingress.handler.sio.emitted] == [4]
+
+
+@pytest.mark.asyncio
 async def test_another_cards_socket_or_credential_never_binds_the_room(world):
     world.live.registrations["other-sid"] = ("reg-9", "other-session", "card:access-b")
     grant, _token = await _opened(world)

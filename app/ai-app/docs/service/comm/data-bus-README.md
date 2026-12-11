@@ -689,8 +689,15 @@ beyond that is refused with `room_limit`): a page with two live terminals, or
 one Card socket serving several, joins each room on the same connection, and
 joining, sending to or closing one room never affects another.
 
-Each send and final delivery reads the grant and Card binding together in one
-Redis request. A closed or lapsed room stops at the next message. Each member's authority (Card revocation, Control narrowing, sign-out)
+Each send, and each final delivery to the Card, reads the grant and Card
+binding together in one Redis request. Output to the page (the high-rate
+side) reads neither per frame: the page member keeps the newest Card epoch it
+has seen, which only moves forward. A frame from a newer binding is shown at
+once, so the first screen after the Card reconnects is never dropped, and a
+frame from an older binding is dropped once a newer one has been seen. A frame
+that was valid when sent may still reach the same authorized page before it
+sees the newer epoch. A closed or lapsed room stops at the next send, and at
+the receiving replica's next authority check. Each member's authority (Card revocation, Control narrowing, sign-out)
 is re-read at least every 5 seconds while the room is used, on the sending side
 and on the receiving replica before it emits: that is the bound within which a
 revocation ends a room without an explicit `close()`. The Card's authority is
