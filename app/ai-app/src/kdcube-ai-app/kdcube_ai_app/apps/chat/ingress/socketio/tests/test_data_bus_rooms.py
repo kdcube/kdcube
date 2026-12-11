@@ -398,7 +398,7 @@ async def test_p5_16_kib_each_way_at_the_boundary(world):
 
 
 @pytest.mark.asyncio
-async def test_p5_64_a_second_with_a_burst_of_256_and_nothing_dropped_silently(world):
+async def test_p5_64_a_second_with_a_burst_of_256_and_nothing_dropped_silently(world, monkeypatch):
     """P5: a typing burst of 256 passes, the next is refused with room_rate_limited, and every accepted
     message reaches the other member; after a second about 64 more pass."""
     assert (rooms.ROOM_RATE_PER_SECOND, rooms.ROOM_RATE_BURST) == (64, 256)
@@ -410,12 +410,17 @@ async def test_p5_64_a_second_with_a_burst_of_256_and_nothing_dropped_silently(w
         assert all(ack == {"ok": True} or ack == {"ok": False, "error": "room_rate_limited"} for ack in acks)
         return sum(ack["ok"] for ack in acks)
 
-    started = time.monotonic()
+    # The fake pipeline queues the entire burst before its consumer can run.
+    # Advance only the ingress clock so CPU time cannot refill tokens mid-burst.
+    now = time.monotonic()
+    monkeypatch.setattr(ingress_rooms, "time", SimpleNamespace(time=time.time, monotonic=lambda: now))
+    page_side.member("page-sid", room_id).filled_at = now
     first = await burst(300, 0)
-    assert 256 <= first <= 256 + int((time.monotonic() - started) * 64) + 1
-    await asyncio.sleep(1.0)
+    assert first == 256
+    await _settle()
+    now += 1
     second = await burst(100, 300)
-    assert 64 <= second <= 64 + 8
+    assert second == 64
     for _ in range(200):
         await asyncio.sleep(0.005)
         if len(card_side.handler.sio.to("card-sid", MESSAGE)) >= first + second:
