@@ -57,7 +57,7 @@ class _Redis:
         self.last_pipeline = _Pipeline()
         for key in args[:key_count]:
             self.last_pipeline._record(key)
-        return [1, 1, 1]
+        return [1, 1, 1, ""]
 
 
 class _SessionRedis:

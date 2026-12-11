@@ -129,6 +129,25 @@ graph LR
   B -->|rejected| R503
 ```
 
+### What `Retry-After` means on a rate-limit 429
+
+A 429 from the rate limiter carries `Retry-After`: the whole seconds, rounded
+up and at least 1, until this subject's next request would be admitted.
+
+- **Burst limit.** The burst window is sliding: a request stops counting
+  `burst_window` seconds after it was admitted. `Retry-After` is the time until
+  enough counted requests have left the window for one more to fit, normally
+  until the oldest one leaves. It is not the whole window.
+- **Hourly limit.** The hourly count is a fixed bucket per clock hour, so
+  `Retry-After` is the time until the current hour ends.
+- **Both refuse.** The later of the two moments.
+
+The throttling event records the same value.
+The limiter reads it in the same Redis call that counts the request, so an
+admitted request costs no extra call. A refused request is never recorded, so
+retrying at `Retry-After` is admitted unless other requests took the slot
+first.
+
 **Note:** Non‑ingress REST endpoints still pass through **rate limiting**, but **bypass backpressure**.
 You can explicitly **skip rate limiting** for public endpoints (e.g., Stripe webhooks) via
 `bypass_throttling_patterns` in the effective gateway config.
