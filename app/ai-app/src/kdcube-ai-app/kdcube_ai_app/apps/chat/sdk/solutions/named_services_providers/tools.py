@@ -8,7 +8,7 @@ import logging
 import mimetypes
 import pathlib
 import sys
-from typing import Annotated, Any, Dict, Mapping
+from typing import Annotated, Any, Dict, Iterable, Mapping
 from urllib.parse import unquote, urlparse
 
 from kdcube_ai_app.apps.chat.sdk.event_identity import DEFAULT_REACT_AGENT_ID, normalize_agent_id
@@ -25,6 +25,7 @@ from kdcube_ai_app.apps.chat.sdk.solutions.widgets.named_service_search import N
 # of each sibling with its own module state, such as the per-turn deny ContextVars
 # that BaseWorkflow sets on the canonical client_tools.
 from kdcube_ai_app.apps.chat.sdk.solutions.named_services_providers.client_tools import (
+    control_denied_named_service_entries,
     denied_named_service_entries,
     denied_named_service_namespaces,
     named_service_namespace_client_tools_config,
@@ -402,7 +403,29 @@ def _operation_allowed(namespace: str, operation: str) -> bool:
         return False
     policy = _client_namespace_policy(namespace)
     allowed = _allowed_values(policy.get("allowed_operations"), _DEFAULT_READ_OPERATIONS)
-    return "*" in allowed or operation in allowed
+    if "*" in allowed or operation in allowed:
+        return True
+    # A namespace that lists exact actions without the parent still takes
+    # the action call; `_descriptor_action_list` then admits only those actions.
+    return operation == OBJECT_ACTION and any(
+        value.startswith(f"{OBJECT_ACTION}.") for value in allowed
+    )
+
+
+def _descriptor_action_list(namespace: str) -> frozenset[str] | None:
+    """The actions an agent's configuration lists for a namespace.
+
+    ``None`` when the configuration allows every action: ``*`` or the parent
+    ``object.action``, with or without exact actions beside it. Otherwise the
+    listed ``object.action.<name>`` names are the agent's ceiling.
+    """
+    policy = _client_namespace_policy(namespace)
+    allowed = _allowed_values(policy.get("allowed_operations"), _DEFAULT_READ_OPERATIONS)
+    if "*" in allowed or OBJECT_ACTION in allowed:
+        return None
+    prefix = f"{OBJECT_ACTION}."
+    listed = {value[len(prefix):] for value in allowed if value.startswith(prefix)}
+    return frozenset(listed) if listed else None
 
 
 def _operation_applicable_namespaces(namespaces: list[str], operation: str) -> list[str]:
@@ -582,6 +605,17 @@ def _clean_text(value: Any) -> str:
     return str(value or "").strip()
 
 
+def _ceiling_allows(ceiling: Iterable[str], operation: str) -> bool:
+    """The configuration ceiling's answer for one operation, by the gate's rule.
+
+    Listed ``object.action.<name>`` entries imply the action call itself.
+    """
+    values = set(ceiling)
+    if "*" in values or operation in values:
+        return True
+    return operation == OBJECT_ACTION and any(str(value).startswith(f"{OBJECT_ACTION}.") for value in values)
+
+
 def _gate_unavailable(reason: str, namespace: str, operation: str) -> Dict[str, Any]:
     """Current authority could not be established: refuse, retryably.
 
@@ -709,6 +743,19 @@ async def _agent_grant_admission(
         missing_claims = [str(c) for c in (state.get("missing_claims") or [])] or gate_claims
         not_granted = state.get("not_granted")
         if isinstance(not_granted, Mapping):
+            recovery = ((not_granted.get("ret") or {}).get("recovery") or {}) if isinstance(
+                not_granted.get("ret"), Mapping) else {}
+            if isinstance(recovery, Mapping) and recovery.get("request_user_consent") is False:
+                # Connection Hub attributes the refusal to a card no user
+                # consent can change (the agent's Control). Announcing a consent
+                # demand would put an unsatisfiable "Review agent access" banner
+                # in the chat; the refusal goes back as the Hub wrote it.
+                LOGGER.warning(
+                    "Named-service agent gate: operation blocked by a card consent cannot change\n"
+                    "  namespace: %s\n  operation: %s\n  tool: %s\n  agent_client: %s",
+                    base_ns, operation, tool_name, client_id,
+                )
+                return None, dict(not_granted)
             # Claims are held; only the card's own boundary excludes the
             # operation. The demand names it, and approval grants that one.
             from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.mcp_consent import (
@@ -855,9 +902,13 @@ async def _call(
         # AGENT to the alternative path; otherwise the admin change is the fix.
         _policy = _client_namespace_policy(base_ns)
         _ceiling = _allowed_values(_policy.get("allowed_operations"), _DEFAULT_READ_OPERATIONS)
-        config_allows = "*" in _ceiling or operation in _ceiling
-        service_off = _namespace_denied(base_ns)
-        user_denied = service_off or (config_allows and operation in denied_named_service_entries(base_ns))
+        config_allows = _ceiling_allows(_ceiling, operation)
+        # The Control's denial is the administrator's to fix, and wins over the user's own,
+        # a service the user switched off in Capabilities included.
+        control_denied = operation in control_denied_named_service_entries(base_ns)
+        service_off = not control_denied and _namespace_denied(base_ns)
+        user_denied = service_off or (config_allows and not control_denied
+                                      and operation in denied_named_service_entries(base_ns))
         exclusion_note = {} if user_denied else _declared_exclusion_note(_policy, operation)
         if service_off:
             fix = _user_toggle_fix(base_ns, None)
@@ -882,13 +933,29 @@ async def _call(
             tool=tool_name,
             client_id=_client_id(),
         )
-    if action and not _action_allowed(base_ns, action):
-        # Action-name denies exist only in the per-user selection (config
-        # expresses operations), so this one is always the user's own toggle.
+    listed_actions = _descriptor_action_list(base_ns) if operation == OBJECT_ACTION else None
+    if action and listed_actions is not None and str(action).strip() not in listed_actions:
+        # The agent's configuration lists its actions; this one is not among
+        # them, so the fix is the app admin's, not the user's toggle.
         return _error(
             "named_service_action_not_allowed_for_client",
             f"Client {_client_id()!r} is not configured to call action {action!r} on namespace {base_ns!r}.",
-            fix=_user_toggle_fix(base_ns, f"the '{action}' action"),
+            fix=_admin_grant_fix(base_ns, f"{OBJECT_ACTION}.{str(action).strip()}"),
+            namespace=base_ns,
+            requested_namespace=ns,
+            action=action,
+            client_id=_client_id(),
+        )
+    if action and not _action_allowed(base_ns, action):
+        # The deny-set carries both the user's own toggles and the agent's
+        # Control narrowing; the fix follows the source, the Control's first.
+        action_key = f"{OBJECT_ACTION}.{str(action).strip()}"
+        by_control = action_key in control_denied_named_service_entries(base_ns)
+        return _error(
+            "named_service_action_not_allowed_for_client",
+            f"Client {_client_id()!r} is not configured to call action {action!r} on namespace {base_ns!r}.",
+            fix=(_admin_grant_fix(base_ns, action_key) if by_control
+                 else _user_toggle_fix(base_ns, f"the '{action}' action")),
             namespace=base_ns,
             requested_namespace=ns,
             action=action,
