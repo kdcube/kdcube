@@ -1538,3 +1538,73 @@ Regression tests should prove:
   fanout remain unchanged;
 - ReAct timeline behavior changes only when a bundle explicitly bridges a Data
   Bus result into conversation events.
+
+### One room with multiple clients of the same owner
+
+Applications that own a canonical terminal can open its room with
+`open_for_principal(..., owner_clients=True)`. The first page in the grant
+identifies the owner. Each independently authenticated browser uses
+`add_owner_client(grant=..., page=..., member_id=..., token=...)` before
+joining. The application supplies an opaque browser membership ID and a
+random credential of at least 32 characters through its authorized HTTPS
+path. Retrying an add with the same ID, page and credential is idempotent.
+The result includes the ID, member generation and expiry. The board may
+keep the same member ID and supply fresh credentials when the same
+owner's browser reloads or changes leader. This advances its generation,
+clears the old socket and readiness, and optionally sends a close notice
+through the supplied relay. A distinct browser uses a distinct member ID.
+Other callers can continue to use the original single-page API.
+
+A browser includes `member_id` and `token` in its room join. Its windows
+and tabs share that connection locally. The join returns
+`member_generation`, which changes when that browser reconnects. Browser
+control messages use `data_bus.room.send` with `owner_client_control`:
+
+| Control | Effect |
+| --- | --- |
+| `snapshot_request` | Ask the Card for a snapshot for the requesting member and generation. |
+| `ready` | Acknowledge the applied snapshot sequence in `n` and enable input for that member. |
+| `renew` | Renew that membership after checking the page session. |
+| `leave` | Remove that membership. The last explicit leave closes the room. |
+
+The Card answers a snapshot request with a room send that includes
+`snapshot_member`, `snapshot_generation` and the snapshot boundary in
+`n`. The client applies the snapshot before acknowledging the boundary,
+and buffers any subsequent ordered messages it received in the meantime.
+The relay supplies the sequence from its single ordered terminal stream.
+The Card publishes each ordinary screen piece once with its sequence in
+`n`; the platform delivers it to each eligible connected browser. The
+application can call `close_owner_room_if_empty` when reconciling expired
+memberships. An ordinary disconnect clears only the departing socket,
+leaving that membership eligible to reconnect until expiry.
+
+Member records and the room grant share a Redis hash slot. Membership
+mutations compare the observed state atomically; grant renewal extends
+the membership key's lifetime without overwriting its contents. A send
+reads the grant, binding and memberships together and publishes once per
+recipient. Final Card delivery reads the authoritative Card binding and
+the input's originating browser generation. Screen delivery compares the
+local browser generation and rechecks its authoritative membership on
+snapshot, expiry or the existing authority recheck bound. Within that
+bound there is no Redis read per screen piece at final delivery. An
+already-queued piece may reach a removed member before this bound; new
+pieces exclude it as soon as the audience read observes removal. Window and tab count do not
+affect server membership or delivery. Terminal payloads are transient.
+A room admits up to 16 browser memberships at a time. The room renewal
+checks the Card; each browser renews and rechecks its own sign-in
+independently, so sign-out in one browser does not end another browser's
+membership.
+
+Applications can remove an exact generation with
+`remove_owner_client(grant=..., member_id=..., generation=..., relay=...)`.
+If it returns true, the last membership has moved the room to closing and
+the application should call `close`. Remove and reconnect send a best-effort
+`room_member_removed` notice for the prior generation. That notice uses
+the same recipient queue as screen pieces. The authority recheck still
+bounds delivery if the notice is missed or overtaken.
+
+An add beyond the membership cap is refused with `room_client_limit`.
+Expired slots are reclaimable. After four unsuccessful state comparisons,
+a competing membership mutation returns `room_members_changed`. Owner-client
+rooms require tenant and project keys without Redis hash-tag braces so all
+keys in a room mutation share one slot.

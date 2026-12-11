@@ -346,3 +346,49 @@ async def test_p12_the_room_comes_back_after_an_ingress_restart_without_a_person
     assert await _until(lambda: card2.messages and len(page.messages) >= 1, 10)
     assert time.monotonic() - regranted_at < 10
     assert not any(MARKER in str(m) for m in card2.messages), "nothing sent to the absent peer arrives later"
+
+
+@pytest.mark.asyncio
+async def test_two_owner_browser_members_receive_one_stream_across_replicas(world):
+    page_replica, card_replica = await world.replica(), await world.replica()
+    one = await world.client("page", "page-one", page_replica)
+    two = await world.client("page", "page-two", card_replica)
+    card = await world.client("card", "card-session", card_replica)
+    opened = await world.registry.open_for_principal(
+        tenant=world.tenant, project=PROJECT, bundle_id=BUNDLE, principal="card:relay-a",
+        page=DataBusRoomPage(session_id="page-one", user_id="person-a"), owner_clients=True,
+    )
+    grant = opened.grant
+    room_id = grant.room_id
+    assert (await card.join(room_id))["ok"]
+
+    for browser, member_id, session_id in ((one, "one", "page-one"), (two, "two", "page-two")):
+        token = member_id * 32
+        await world.registry.add_owner_client(
+            grant=grant, page=DataBusRoomPage(session_id=session_id, user_id="person-a"),
+            member_id=member_id, token=token,
+        )
+        reply = await browser.sio.call("data_bus.room.join", {
+            "room_id": room_id, "member_id": member_id, "token": token,
+        })
+        assert reply["ok"]
+        assert (await card.sio.call("data_bus.room.send", {
+            "room_id": room_id, "n": 0, "data": {"screen": MARKER},
+            "snapshot_member": member_id, "snapshot_generation": reply["member_generation"],
+        }))["ok"]
+        assert await _until(lambda: len(browser.messages) == 1, 5)
+        assert (await browser.sio.call("data_bus.room.send", {
+            "room_id": room_id, "n": 0, "owner_client_control": "ready",
+        }))["ok"]
+
+    assert (await card.send(room_id, {"screen": MARKER}, 1))["ok"]
+    assert await _until(lambda: len(one.messages) == len(two.messages) == 2, 5)
+    assert (await two.send(room_id, {"key": "x"}))["ok"]
+    assert await _until(lambda: len(card.messages) == 1, 5)
+    assert (await one.sio.call("data_bus.room.send", {
+        "room_id": room_id, "owner_client_control": "leave",
+    }))["ok"]
+    assert (await card.send(room_id, {"screen": MARKER}, 2))["ok"]
+    assert await _until(lambda: len(two.messages) == 3, 5)
+    assert len(one.messages) == 2
+    assert not contains(await dump_redis(world.redis, "*"), MARKER)

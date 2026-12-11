@@ -646,7 +646,7 @@ class SocketIOChatHandler:
     async def _handle_disconnect(self, sid):
         logger.info("Chat client disconnected: %s", sid)
         if getattr(self, "_rooms", None) is not None:
-            self._rooms.drop(sid)
+            await self._rooms.disconnect_owner_clients(sid)
         registration_id = None
         if getattr(self, "_live_leases", None) is not None:
             registration_id = self._live_leases.registration_id(sid)

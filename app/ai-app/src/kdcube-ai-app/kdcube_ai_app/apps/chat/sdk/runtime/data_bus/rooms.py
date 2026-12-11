@@ -66,8 +66,11 @@ return 1
 _RENEW_CARD = """
 if not redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2], 'XX') then return 0 end
 redis.call('PEXPIRE', KEYS[2], ARGV[2])
+if KEYS[3] then redis.call('PEXPIRE', KEYS[3], ARGV[2]) end
 return 1
 """
+MAX_OWNER_CLIENTS = 16
+_OWNER_CLIENT_RETRIES = 4
 _ROLES = ("page", "card")
 
 
@@ -98,6 +101,10 @@ def page_socket_key(tenant: str, project: str, room_id: str) -> str:
 def card_socket_key(tenant: str, project: str, room_id: str) -> str:
     """The socket binding, colocated with the grant for atomic Redis operations."""
     return f"{{{room_key(tenant, project, room_id)}}}:card-socket"
+
+
+def owner_clients_key(tenant: str, project: str, room_id: str) -> str:
+    return f"{{{room_key(tenant, project, room_id)}}}:owner-clients"
 
 
 def token_digest(token: str) -> str:
@@ -143,11 +150,14 @@ class DataBusRoomGrant:
     sent to its socket. Each join of the Card from another live registration binds ``card`` to that socket and
     adds one, so a socket bound before cannot send."""
 
+    owner_clients: bool = False
+
     def to_dict(self) -> dict[str, Any]:
         return {"schema": ROOM_SCHEMA, "tenant": self.tenant, "project": self.project,
                 "bundle_id": self.bundle_id, "room_id": self.room_id, "generation": self.generation,
                 "expires_at": self.expires_at, "token_sha256": self.token_sha256,
-                "page": asdict(self.page), "card": self.card.to_dict(), "card_epoch": self.card_epoch}
+                "page": asdict(self.page), "card": self.card.to_dict(), "card_epoch": self.card_epoch,
+                **({"owner_clients": True} if self.owner_clients else {})}
 
     def same_card(self, route: DataBusExactRoute) -> bool:
         """Whether a route is a registration of the Card this grant names (never which socket)."""
@@ -170,12 +180,14 @@ class DataBusRoomGrant:
                 card=DataBusExactRoute.from_mapping(value.get("card")),
                 # A grant written before card_epoch existed named one socket, which its Card joined from.
                 card_epoch=value.get("card_epoch", 1),
+                owner_clients=value.get("owner_clients", False),
             )
         except (DataBusRoomError, DataBusExactRouteError, KeyError, TypeError):
             raise DataBusRoomError("room_grant_invalid") from None
         if (not all(_text(getattr(grant, name)) for name in ("tenant", "project", "bundle_id", "room_id"))
                 or type(grant.generation) is not int or grant.generation <= 0
                 or type(grant.expires_at) is not int or grant.expires_at <= 0
+                or type(grant.owner_clients) is not bool
                 or type(grant.card_epoch) is not int or grant.card_epoch < 0
                 or type(grant.token_sha256) is not str or len(grant.token_sha256) != 64
                 or (grant.card.tenant, grant.card.project, grant.card.bundle_id)
@@ -256,7 +268,7 @@ class DataBusRoomRegistry:
             live_registry = DataBusLiveSessionRegistry(redis)
         self.live = live_registry
 
-    async def _members_expiry(self, *, card: DataBusExactRoute, page: DataBusRoomPage,
+    async def _members_expiry(self, *, card: DataBusExactRoute, page: DataBusRoomPage | None,
                               opening: bool = False) -> int:
         """Both members are current now; the grant never outlives either credential."""
         if not data_bus_rooms_enabled():
@@ -270,7 +282,7 @@ class DataBusRoomRegistry:
         except DataBusExactRouteError as exc:
             raise DataBusRoomError(f"room_card_{exc.code}") from None
         caps = [int(time.time()) + self.ttl_seconds, card.expires_at]
-        if self.session_manager is not None:
+        if self.session_manager is not None and page is not None:
             page_expiry = await require_current_page_session(
                 gateway_session_manager=self.session_manager, tenant=card.tenant, project=card.project, page=page)
             if page_expiry:
@@ -282,22 +294,31 @@ class DataBusRoomRegistry:
         return await self._open(card=card, page=page, card_epoch=1)
 
     async def _open(self, *, card: DataBusExactRoute, page: DataBusRoomPage,
-                    card_epoch: int) -> DataBusRoomOpened:
-        expires_at = await self._members_expiry(card=card, page=page, opening=True)
+                    card_epoch: int, owner_clients: bool = False) -> DataBusRoomOpened:
+        expires_at = await self._members_expiry(card=card, page=None if owner_clients else page, opening=True)
+        if owner_clients:
+            if self.session_manager is None:
+                raise DataBusRoomError("room_page_authority_unavailable")
+            await require_current_page_session(
+                gateway_session_manager=self.session_manager, tenant=card.tenant, project=card.project, page=page,
+            )
         token = secrets.token_urlsafe(32)
         grant = DataBusRoomGrant(tenant=card.tenant, project=card.project, bundle_id=card.bundle_id,
                                  room_id=uuid.uuid4().hex, generation=1, expires_at=expires_at,
-                                 token_sha256=token_digest(token), page=page, card=card, card_epoch=card_epoch)
+                                 token_sha256=token_digest(token), page=page, card=card, card_epoch=card_epoch,
+                                 owner_clients=owner_clients)
         await self._write(grant, create=True)
         return DataBusRoomOpened(grant=grant, page_token=token)
 
     async def open_for_principal(self, *, tenant: str, project: str, bundle_id: str, principal: str,
-                                 page: DataBusRoomPage) -> DataBusRoomOpened:
+                                 page: DataBusRoomPage, owner_clients: bool = False) -> DataBusRoomOpened:
         """``open`` naming the Card by its principal alone: any live registration of it serves as its authority.
 
         No socket is chosen here; the Card's join binds one. ``room_card_absent`` when the Card has no live
         registration in this scope.
         """
+        if owner_clients and any("{" in value or "}" in value for value in (tenant, project)):
+            raise DataBusRoomError("room_scope_invalid")
         try:
             routes = await self.live.exact_routes(tenant=tenant, project=project, bundle_id=bundle_id,
                                                   principal=principal)
@@ -305,7 +326,7 @@ class DataBusRoomRegistry:
             raise DataBusRoomError(f"room_card_{exc.code}") from None
         if not routes:
             raise DataBusRoomError("room_card_absent")
-        return await self._open(card=routes[0], page=page, card_epoch=0)
+        return await self._open(card=routes[0], page=page, card_epoch=0, owner_clients=owner_clients)
 
     async def bind_card(self, *, grant: DataBusRoomGrant, route: DataBusExactRoute) -> DataBusRoomGrant:
         """Bind a live registration if the Card has no live incumbent."""
@@ -340,7 +361,7 @@ class DataBusRoomRegistry:
             raise DataBusRoomError("room_closed")
         if grant.generation != generation:
             raise DataBusRoomError("room_generation_stale")
-        expires_at = await self._members_expiry(card=grant.card, page=grant.page)
+        expires_at = await self._members_expiry(card=grant.card, page=None if grant.owner_clients else grant.page)
         # Only the grant's expiry writer runs here. It never writes the Card binding.
         await self._write(replace(original, expires_at=expires_at), create=False)
         return replace(grant, expires_at=expires_at)
@@ -352,15 +373,23 @@ class DataBusRoomRegistry:
         Without a relay, members stop at their next message or authority re-check.
         """
         grant = await self.read(tenant=tenant, project=project, room_id=room_id)
+        clients = await self.read_owner_clients(grant) if grant is not None and grant.owner_clients else None
         raw = await self.redis.get(page_socket_key(tenant, project, room_id))
         page_sid = (raw.decode() if isinstance(raw, bytes) else raw) or ""
         removed = bool(await self.redis.delete(room_key(tenant, project, room_id)))
         await self.redis.delete(page_socket_key(tenant, project, room_id))
         await self.redis.delete(card_socket_key(tenant, project, room_id))
+        if clients is not None:
+            await self.redis.delete(owner_clients_key(tenant, project, room_id))
         if grant is None or relay is None:
             return removed
         targets = [("card", grant.card.session_id, grant.card.socket_id)] if grant.card_epoch > 0 else []
-        if page_sid:
+        if clients is not None:
+            targets.extend(
+                ("page", record["page"]["session_id"], record["sid"])
+                for record in clients["members"].values() if record["sid"]
+            )
+        elif page_sid:
             targets.append(("page", grant.page.session_id, page_sid))
         for role, session_id, target_sid in targets:
             envelope = {
@@ -381,6 +410,11 @@ class DataBusRoomRegistry:
         raw, binding = await self.redis.mget(room_key(tenant, project, room_id),
                                             card_socket_key(tenant, project, room_id))
         grant = self._decode_grant(raw, tenant=tenant, project=project, room_id=room_id)
+        return self._apply_card_binding(grant, binding)
+
+    @staticmethod
+    def _apply_card_binding(grant: DataBusRoomGrant | None, binding: str | bytes | None
+                            ) -> tuple[DataBusRoomGrant | None, str | bytes | None, DataBusRoomGrant | None]:
         if grant is None or binding is None:
             return grant, binding, grant
         try:
@@ -414,7 +448,207 @@ class DataBusRoomRegistry:
         if create:
             if not await self.redis.set(key, value, px=ttl_ms, nx=True):
                 raise DataBusRoomError("room_conflict")
-        elif not await self.redis.eval(_RENEW_CARD, 2, key,
-                                       card_socket_key(grant.tenant, grant.project, grant.room_id),
-                                       value, ttl_ms):
-            raise DataBusRoomError("room_closed")
+        else:
+            binding_keys = [key, card_socket_key(grant.tenant, grant.project, grant.room_id)]
+            if grant.owner_clients:
+                binding_keys.append(owner_clients_key(grant.tenant, grant.project, grant.room_id))
+            if not await self.redis.eval(_RENEW_CARD, len(binding_keys), *binding_keys, value, ttl_ms):
+                raise DataBusRoomError("room_closed")
+
+    async def read_owner_room(self, *, tenant: str, project: str, room_id: str
+                              ) -> tuple[DataBusRoomGrant | None, dict[str, Any]]:
+        raw, binding, clients = await self.redis.mget(
+            room_key(tenant, project, room_id), card_socket_key(tenant, project, room_id),
+            owner_clients_key(tenant, project, room_id),
+        )
+        grant = self._decode_grant(raw, tenant=tenant, project=project, room_id=room_id)
+        if grant is not None and not grant.owner_clients:
+            raise DataBusRoomError("room_owner_clients_required")
+        current, _, _ = self._apply_card_binding(grant, binding)
+        return current, self._decode_owner_clients(clients)
+
+    async def read_owner_clients(self, grant: DataBusRoomGrant) -> dict[str, Any]:
+        state, _ = await self._read_owner_clients(grant)
+        return state
+
+    async def _read_owner_clients(self, grant: DataBusRoomGrant) -> tuple[dict[str, Any], str | bytes | None]:
+        if not grant.owner_clients:
+            raise DataBusRoomError("room_owner_clients_required")
+        raw = await self.redis.get(owner_clients_key(grant.tenant, grant.project, grant.room_id))
+        return self._decode_owner_clients(raw), raw
+
+    @staticmethod
+    def _decode_owner_clients(raw: str | bytes | None) -> dict[str, Any]:
+        if raw is None:
+            return {"closing": False, "members": {}}
+        try:
+            state = json.loads(raw)
+            if type(state["closing"]) is not bool or not isinstance(state["members"], dict):
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            raise DataBusRoomError("room_members_invalid") from None
+        return state
+
+    async def _mutate_owner_clients(self, grant: DataBusRoomGrant, change: Any) -> Any:
+        key = room_key(grant.tenant, grant.project, grant.room_id)
+        members_key = owner_clients_key(grant.tenant, grant.project, grant.room_id)
+        for _ in range(_OWNER_CLIENT_RETRIES):
+            state, raw = await self._read_owner_clients(grant)
+            if state["closing"]:
+                raise DataBusRoomError("room_closed")
+            now = int(time.time())
+            state["members"] = {
+                member_id: member for member_id, member in state["members"].items()
+                if member["expires_at"] > now
+            }
+            result = change(state)
+            updated = await self.redis.eval(
+                _BIND_CARD, 2, key, members_key, raw or "",
+                json.dumps(state, separators=(",", ":"), sort_keys=True),
+            )
+            if updated == -1:
+                raise DataBusRoomError("room_closed")
+            if updated == 1:
+                return result
+        raise DataBusRoomError("room_members_changed")
+
+    async def close_owner_room_if_empty(self, *, grant: DataBusRoomGrant, relay: Any = None) -> bool:
+        """Close a shared room after all browser memberships have expired or left."""
+        def mark_empty(state: dict[str, Any]) -> bool:
+            state["closing"] = not state["members"]
+            return state["closing"]
+
+        if not await self._mutate_owner_clients(grant, mark_empty):
+            return False
+        return await self.close(tenant=grant.tenant, project=grant.project, room_id=grant.room_id, relay=relay)
+
+    async def add_owner_client(self, *, grant: DataBusRoomGrant, page: DataBusRoomPage,
+                               member_id: str, token: str, relay: Any = None,
+                               expected_generation: str | None = None) -> dict[str, Any]:
+        """Register a browser or replace the membership generation observed by the caller."""
+        if page.user_id != grant.page.user_id:
+            raise DataBusRoomError("room_member_mismatch")
+        if not _text(member_id, limit=128) or not _text(token, limit=256) or len(token) < 32:
+            raise DataBusRoomError("room_request_invalid")
+        if self.session_manager is None:
+            raise DataBusRoomError("room_page_authority_unavailable")
+        expiry = await require_current_page_session(
+            gateway_session_manager=self.session_manager, tenant=grant.tenant, project=grant.project, page=page,
+        )
+        expires_at = min(int(time.time()) + self.ttl_seconds, expiry or 2**62)
+        credential = token_digest(token)
+
+        def add(state: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None]:
+            members = state["members"]
+            current = members.get(member_id)
+            page_record = asdict(page)
+            if current is not None:
+                if current["page"]["user_id"] != page.user_id:
+                    raise DataBusRoomError("room_member_mismatch")
+                if current["page"] == page_record and hmac.compare_digest(current["token_sha256"], credential):
+                    return current, None
+                if current["generation"] != expected_generation:
+                    raise DataBusRoomError("room_member_moved")
+            elif expected_generation is not None:
+                raise DataBusRoomError("room_member_moved")
+            elif len(members) >= MAX_OWNER_CLIENTS:
+                raise DataBusRoomError("room_client_limit")
+            members[member_id] = {
+                "page": page_record, "token_sha256": credential, "expires_at": expires_at,
+                "generation": secrets.token_hex(16), "sid": "", "snapshot": None, "ready": False,
+            }
+            return members[member_id], current
+
+        member, displaced = await self._mutate_owner_clients(grant, add)
+        if displaced is not None:
+            await self._notify_owner_client_removed(grant, member_id, displaced, relay)
+        return {"member_id": member_id, "member_generation": member["generation"],
+                "expires_at": member["expires_at"]}
+
+    async def bind_owner_client(self, grant: DataBusRoomGrant, *, member_id: str,
+                                token: Any, sid: str, page: DataBusRoomPage,
+                                relay: Any = None) -> dict[str, Any]:
+        def bind(state: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None]:
+            member = state["members"].get(member_id)
+            if member is None or member["page"] != asdict(page):
+                raise DataBusRoomError("room_member_mismatch")
+            if type(token) is not str or not hmac.compare_digest(token_digest(token), member["token_sha256"]):
+                raise DataBusRoomError("room_token_invalid")
+            displaced = None
+            if member["sid"] != sid:
+                displaced = dict(member)
+                member.update(sid=sid, generation=secrets.token_hex(16), snapshot=None, ready=False)
+            return member, displaced
+
+        member, displaced = await self._mutate_owner_clients(grant, bind)
+        if displaced is not None:
+            await self._notify_owner_client_removed(grant, member_id, displaced, relay)
+        return member
+
+    async def remove_owner_client(self, *, grant: DataBusRoomGrant, member_id: str,
+                                  generation: str, relay: Any = None) -> bool:
+        """Remove exactly this generation and tell its socket; return whether the room is closing."""
+        def remove(state: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+            record = state["members"].get(member_id)
+            if record is None or record["generation"] != generation:
+                raise DataBusRoomError("room_member_moved")
+            del state["members"][member_id]
+            state["closing"] = not state["members"]
+            return state["closing"], record
+
+        closing, record = await self._mutate_owner_clients(grant, remove)
+        await self._notify_owner_client_removed(grant, member_id, record, relay)
+        return closing
+
+    async def _notify_owner_client_removed(self, grant: DataBusRoomGrant, member_id: str,
+                                           record: Mapping[str, Any], relay: Any) -> None:
+        sid = record["sid"]
+        if not sid or relay is None:
+            return
+        session_id = record["page"]["session_id"]
+        envelope = {
+            "room_binding": {"tenant": grant.tenant, "project": grant.project, "room_id": grant.room_id,
+                             "generation": grant.generation, "to_role": "page", "target_sid": sid,
+                             "owner_client_id": member_id, "owner_client_generation": record["generation"],
+                             "close": "room_member_removed"},
+            "session_id": session_id, "target_sid": sid, "event": ROOM_CLOSED_EVENT, "data": {},
+        }
+        try:
+            await relay.publish_guarded(
+                session_id=session_id, tenant=grant.tenant, project=grant.project, message=envelope,
+            )
+        except Exception:
+            # Final delivery rechecks authority within the existing bound even if notification is lost.
+            pass
+
+    async def update_owner_client(self, grant: DataBusRoomGrant, *, member_id: str, generation: str,
+                                  snapshot: int | None = None, ready: bool = False,
+                                  disconnect: bool = False,
+                                  expires_at: int | None = None, new_token: str | None = None) -> bool:
+        """Condition lifecycle changes on the exact browser membership generation."""
+        if new_token is not None and (not _text(new_token, limit=256) or len(new_token) < 32):
+            raise DataBusRoomError("room_request_invalid")
+
+        def update(state: dict[str, Any]) -> bool:
+            members = state["members"]
+            member = members.get(member_id)
+            if member is None or member["generation"] != generation:
+                raise DataBusRoomError("room_member_moved")
+            if disconnect or new_token is not None:
+                member.update(sid="", generation=secrets.token_hex(16), snapshot=None, ready=False)
+                if new_token is not None:
+                    member["token_sha256"] = token_digest(new_token)
+            elif ready:
+                if snapshot is None or member["snapshot"] != snapshot:
+                    raise DataBusRoomError("room_snapshot_required")
+                member["ready"] = True
+            elif snapshot is not None:
+                if member["snapshot"] is not None and snapshot < member["snapshot"]:
+                    raise DataBusRoomError("room_snapshot_stale")
+                if snapshot != member["snapshot"]:
+                    member.update(snapshot=snapshot, ready=False)
+            elif expires_at is not None:
+                member["expires_at"] = expires_at
+            return state["closing"]
+
+        return await self._mutate_owner_clients(grant, update)
