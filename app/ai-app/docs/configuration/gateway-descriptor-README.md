@@ -188,9 +188,27 @@ What it does:
 
 Current resolver behavior:
 
-- the bypass is applied only when the endpoint is already classified as
-  `READ` or `CONNECT`
-- it does not turn a guarded `CHAT_INGRESS` endpoint into bypassed traffic
+- the bypass is checked against the full path and each of its suffixes (the
+  URL path only, never the query string)
+- for a REST `CHAT_INGRESS` endpoint (in `proc`, every `/api/integrations/`
+  path) a match skips the throttling counters only: session resolution, the
+  gate and backpressure still apply
+- for a `READ` endpoint a match likewise skips the throttling counters only
+- `CONNECT` traffic (and Socket.IO/SSE chat ingress) always skips them, so a
+  pattern changes nothing there
+- example: let an application site's own static files (scripts, styles,
+  images) load without spending the account's request budget, while its pages
+  and operations stay counted:
+
+  ```yaml
+  bypass_throttling_patterns:
+    proc:
+      - "^/api/integrations/sites/[^/]+/(?:.*/)?[^/]+\\.(?:js|mjs|css|png|svg|ico|webp|jpe?g|gif|woff2?|map)$"
+      - "^/api/integrations/static/[^/]+/[^/]+/[^/]+/(?:.*/)?[^/]+\\.(?:js|mjs|css|png|svg|ico|webp|jpe?g|gif|woff2?|map)$"
+  ```
+
+  This is safe for `/sites/{alias}/{path}` because that route serves only
+  static files.
 
 Runtime consumer:
 - [gateway_policy.py](/Users/elenaviter/src/kdcube/kdcube-ai-app/app/ai-app/src/kdcube-ai-app/kdcube_ai_app/apps/middleware/gateway_policy.py)
