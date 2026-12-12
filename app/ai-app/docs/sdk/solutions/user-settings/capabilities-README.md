@@ -84,7 +84,15 @@ EFFECTIVE PROJECTION
 ```
 
 `agent_capability.sync` reads the current shared Control Card and resolves the
-user's Agent Card; it never writes the Control. On
+user's Agent Card; it never writes the Control. When the Hub answers that the
+agent's descriptor revision is not published yet, the runtime may publish the
+descriptor Control itself, seeded with the descriptor's defaults, but only
+when its descriptor is the props authority's. The descriptor's tools and MCP
+entries come from the capability catalog, which a turn builds from the props
+of the instance that runs it; an instance that started before a reload still
+holds the older props. So the check rebuilds the catalog from this runtime's
+props and from the authority's, and publishes only when both give the same
+descriptor revision: an older instance never overwrites a newer Control. On
 the first materialized read for a conversation, KDCube stores the Agent Card
 selection as both provenance and the conversation's initial selection. The
 Agent Card is a default, not a second ceiling: that conversation can later

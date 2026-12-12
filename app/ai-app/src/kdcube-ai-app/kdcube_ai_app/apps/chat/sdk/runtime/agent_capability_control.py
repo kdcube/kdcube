@@ -1649,20 +1649,43 @@ def _merge_props(entrypoint: Any, base: Mapping[str, Any], override: Mapping[str
 async def _descriptor_matches_authority(
     entrypoint: Any, payload: Mapping[str, Any], *, catalog: Mapping[str, Any], identity: Mapping[str, str],
 ) -> bool:
-    """Whether this runtime's descriptor for the agent is the props authority's right now."""
+    """Whether this runtime's descriptor for the agent is the props authority's right now.
+
+    The descriptor's tools and MCP entries come from the capability catalog, which a turn builds from the props of
+    the instance that runs it. An instance that started before a reload therefore brings an older catalog, and a
+    revision computed with that catalog matches the authority's props even when the authority changed a tool or an
+    MCP entry. So the catalog is rebuilt from each side's props, this runtime's and the authority's, and both
+    revisions must agree, besides the payload's own revision against the authority's props.
+    """
+    from kdcube_ai_app.apps.chat.sdk.runtime.agent_inventory import agent_capabilities_catalog
     from kdcube_ai_app.infra.plugin.bundle_store import get_bundle_props_from_authority
 
     tenant, project = _text(identity.get("tenant")), _text(identity.get("project"))
     application = _text(identity.get("bundle_id"))
+    agent_id = _text(payload.get("agent_id"))
     try:
         authority = await get_bundle_props_from_authority(tenant=tenant, project=project, bundle_id=application) or {}
         defaults = getattr(entrypoint, "bundle_props_defaults", None) or {}
+        authority_props = _merge_props(entrypoint, defaults, authority)
         current = descriptor_capability_payload(
-            bundle_props=_merge_props(entrypoint, defaults, authority), catalog=catalog, tenant=tenant,
-            project=project, application=application, agent_id=_text(payload.get("agent_id")))
+            bundle_props=authority_props, catalog=catalog, tenant=tenant,
+            project=project, application=application, agent_id=agent_id)
+        if current.get("descriptor_revision") != payload.get("descriptor_revision"):
+            return False
+        resolver = getattr(entrypoint, "bundle_root", None)
+        bundle_root = resolver() if callable(resolver) else resolver
+
+        def rebuilt(props: Mapping[str, Any]) -> Any:
+            return descriptor_capability_payload(
+                bundle_props=props,
+                catalog=agent_capabilities_catalog(props, agent_id, bundle_root=bundle_root),
+                tenant=tenant, project=project, application=application, agent_id=agent_id,
+            ).get("descriptor_revision")
+
+        own_props = getattr(entrypoint, "bundle_props", None) or {}
+        return rebuilt(own_props) == rebuilt(authority_props)
     except Exception:
         return False
-    return current.get("descriptor_revision") == payload.get("descriptor_revision")
 
 
 async def publish_agent_capability_control(
