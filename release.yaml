@@ -1,32 +1,41 @@
 platform:
   repo: "kdcube-ai-app"
-  ref: "2026.12.11.0436"
+  ref: "2026.12.12.1408"
   description: |
-    Platform and kdcube-cli 2026.12.11.0436 follow 2026.12.11.0344.
+    Platform and kdcube-cli 2026.12.12.1408 follow 2026.12.11.0436. The
+    source is exactly 141b0d257, the platform dev-main runs and tested.
 
-    Data Bus rooms, the Card's binding. A room opened with
-    open_for_principal() names the Card, not one of its sockets: the Card's
-    own join binds the socket it joins from, in a separate expiring key in
-    the grant's Redis hash slot, written by one atomic compare-and-set.
-    While the bound registration is live, another registration of the same
-    Card is refused with room_card_bound; once it is gone, a new one takes
-    the room and the Card epoch advances while the room generation stays.
-    Sends and deliveries from or to a replaced socket are refused with
-    room_member_moved. Renewal never rewrites the binding. Rooms opened
-    with open() keep their route as before.
+    Shared descriptor Controls are published at load and kept current in the
+    background, with the migration of per-user copies (a dry run, then the
+    apply).
 
-    Data Bus rooms, several browsers of one owner. A room opened with
-    open_for_principal(..., owner_clients=True) admits up to 16 browser
-    memberships of the same person (add_owner_client), each with its own
-    credential, generation and sign-in check, sharing one terminal: a
-    browser takes a snapshot, acknowledges it, then receives the live
-    stream. Sign-out in one browser ends only that membership. The
-    single-page API is unchanged.
+    SDK conversation slices: a deleted conversation stays deleted under
+    concurrent messages and picks; the conversation deletion gate is public
+    (conversation_deletion_gate) (#510).
 
-    The platform image requirement files consume connection-hub from
-    2026.12.09.0425 and app-foundation from the 2026.12.03 family, below
-    2027. Installed package versions and immutable image identities are
-    recorded at publication.
+    Named services: an agent whose descriptor lists exact object.action keys
+    without the parent can call those actions, and only those (#458).
+    Conversation denials for named services apply in process and in isolated
+    runtimes; SDK code imports by absolute name only (#459).
+
+    The default install's lg-react reads memory through the named-services
+    mem namespace, one identity scope per resident agent (#461).
+
+    Chat picker: Expand keeps the conversation and its draft; a conversation
+    can turn the user's own MCP connectors off (#464).
+
+    Gateway: a rate-limit 429 carries the exact Retry-After until the next
+    request would be admitted (#573).
+
+    Shared once-locks: a stopped holder no longer keeps waiters for the TTL
+    (#574).
+
+    Known gap: deployments whose descriptor still gives lg-react the separate
+    memories tool need that descriptor edited (W262).
+
+    The platform image requirement files consume connection-hub and
+    app-foundation[mcp] from 2026.12.11.1837. Installed package versions and
+    immutable image identities are recorded at publication.
 
 config:
-  version: "2026.12.11.0436"
+  version: "2026.12.12.1408"
