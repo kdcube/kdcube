@@ -77,9 +77,19 @@ matching patterns, and denies:
   `<video>`, and the animation elements;
 - any `on*` event attribute;
 - a `javascript:`, `vbscript:` or `data:text/html` URI in any attribute;
-- an external `href` or `src`. This one is about disclosure rather than
-  execution: drawing the image would become a request from the reader's browser
-  to whoever hosts that URL, revealing who opened the document and when;
+- an external reference. This one is about disclosure rather than execution:
+  drawing the image would become a request from the reader's browser to whoever
+  hosts that URL, revealing who opened the document and when. Anything other
+  than a `#fragment` or inline `data:` counts as external, whether it is
+  absolute, relative or `file:`, and in any of the forms a browser fetches:
+  an `href` or `src`; a CSS `url()` in a `<style>` sheet, a `style` attribute
+  or a presentation attribute such as `fill` or `filter`; `@import`; and
+  `image-set()`. CSS comments and escapes are undone first, so a disguised
+  `u\72l(` is read as `url(`;
+- a processing instruction other than the XML declaration, such as a
+  document-level `<?xml-stylesheet href=...?>`. The default XML tree drops
+  them, so they are refused while parsing;
+- `xml:base`, which would re-root a `#fragment` at another address;
 - a declared `DOCTYPE` or entity, which is the shape of an XXE read;
 - anything that does not parse as well-formed XML, rather than guessing.
 
