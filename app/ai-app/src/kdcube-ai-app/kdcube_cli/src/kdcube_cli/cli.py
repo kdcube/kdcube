@@ -34,7 +34,7 @@ from kdcube_cli.authority_cutover import (
     run_authority_command,
 )
 from kdcube_cli.banner import print_cli_banner
-from kdcube_cli import secret_records
+from kdcube_cli import bundle_config_edit, secret_records
 from kdcube_cli import window_lock
 from kdcube_cli.bundle_delete_transaction import (
     advance_bundle_delete_transaction,
@@ -4804,17 +4804,6 @@ def _get_nested(data: dict | None, *keys: str):
     return cur
 
 
-def _parse_yaml_scalar(raw: str) -> object:
-    """Parse a CLI string value into a typed YAML scalar (bool, int, float, str, None)."""
-    try:
-        val = yaml.safe_load(raw)
-        if isinstance(val, (bool, int, float, str)) or val is None:
-            return val
-    except Exception:
-        pass
-    return raw
-
-
 def _nested_key_exists(dct: dict, keys: list) -> bool:
     """True when ``keys`` names a node; nothing lies beneath a secret record (``_secret: v1``)."""
     cur: object = dct
@@ -6360,7 +6349,7 @@ def main() -> None:
     _sp.add_argument(
         "--dry-run",
         action="store_true",
-        help="With `bundle config apply`, show what would change without staging files",
+        help="Preview `bundle config apply` or standalone --set-config and --del-config edits without writing",
     )
     _sp.add_argument(
         "--reload",
@@ -7478,9 +7467,9 @@ def main() -> None:
                 )
             if args.live_status:
                 raise SystemExit("--live is only supported with `kdcube bundle status <bundle_id>`.")
-            if args.descriptors_location or args.dry_run or args.reload_changed:
+            if args.descriptors_location or args.reload_changed:
                 raise SystemExit(
-                    "--descriptors-location, --dry-run, and --reload are only supported with "
+                    "--descriptors-location and --reload are only supported with "
                     "`kdcube bundle config apply`."
                 )
             if (_purge_data or _force_retire) and not args.delete:
@@ -7524,6 +7513,33 @@ def main() -> None:
 
             if _git_subdir is not None and _git_repo is None:
                 raise SystemExit("--git-subdir can only be used together with --git-repo.")
+
+            _property_only = (_has_config_op or _has_secret_op) and not (
+                _has_source_op or _has_identity_op or _delete
+            )
+            if args.dry_run and not (_property_only and _has_config_op and not _has_secret_op):
+                raise SystemExit("--dry-run previews standalone --set-config and --del-config edits only.")
+
+            if _property_only:
+                try:
+                    _updated = bundle_config_edit.apply_property_edits(
+                        _config_dir, _bundle_id, _set_config_ops, _del_config_ops,
+                        _set_secret_ops, _del_secret_ops, dry_run=bool(args.dry_run),
+                    )
+                except secret_records.SecretRecordError as exc:
+                    raise SystemExit(f"Cannot change the bundle secret record: {exc}") from None
+                except (KeyError, TypeError, ValueError, yaml.YAMLError):
+                    # YAML exceptions can include a source line containing a secret.
+                    raise SystemExit(
+                        "Cannot edit bundle properties in place. Check the bundle ID, "
+                        "keys, and descriptor YAML layout. No edit was planned."
+                    ) from None
+                if not args.dry_run:
+                    for _path in _updated:
+                        console.print(f"[green]Updated:[/green] {_path}")
+                    if _updated:
+                        _print_bundle_apply_hint(console, _bundle_id, _resolved)
+                return
 
             if _delete and any([_has_source_op, _has_identity_op, _has_config_op, _has_secret_op]):
                 raise SystemExit("--delete cannot be combined with other flags.")
@@ -7625,7 +7641,7 @@ def main() -> None:
                         _cfg = {}
                         _b_item["config"] = _cfg
                     for _key, _raw in _set_config_ops:
-                        _val = _parse_yaml_scalar(_raw)
+                        _val = bundle_config_edit.parse_value(_raw, structured=True)
                         installer_mod._set_nested(_cfg, _key.split("."), _val)
                         console.print(f"[dim]set config[/dim] {_key} = {_val!r}")
                     for _key in _del_config_ops:
@@ -7665,7 +7681,7 @@ def main() -> None:
                     _bs_item["secrets"] = _sec
                 try:
                     for _key, _raw in _set_secret_ops:
-                        _val = _parse_yaml_scalar(_raw)
+                        _val = bundle_config_edit.parse_value(_raw, structured=False)
                         installer_mod._set_nested(_sec, _key.split("."), _val)
                         console.print(f"[dim]set secret[/dim] {_key}")
                     for _key in _del_secret_ops:
