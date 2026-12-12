@@ -188,9 +188,19 @@ What it does:
 
 Current resolver behavior:
 
-- the bypass is applied only when the endpoint is already classified as
-  `READ` or `CONNECT`
-- it does not turn a guarded `CHAT_INGRESS` endpoint into bypassed traffic
+- the bypass is checked against the full path and each of its suffixes (the
+  URL path only, never the query string)
+- for a REST `CHAT_INGRESS` endpoint (in `proc`, every `/api/integrations/`
+  path) a match skips the throttling counters only: session resolution, the
+  gate and backpressure still apply
+- for a `READ` endpoint a match likewise skips the throttling counters only
+- `CONNECT` traffic (and Socket.IO/SSE chat ingress) always skips them, so a
+  pattern changes nothing there
+- use it only for exact, known endpoints. A broad suffix rule (for example a
+  file-extension pattern over `/api/integrations/sites/`) is not a static-file
+  rule: a site path that misses a file still runs the site catalog, sign-in
+  and page logic, and public sites serve anonymous visitors, so such a rule
+  removes the rate limit from application code and from unsigned-in traffic
 
 Runtime consumer:
 - [gateway_policy.py](/Users/elenaviter/src/kdcube/kdcube-ai-app/app/ai-app/src/kdcube-ai-app/kdcube_ai_app/apps/middleware/gateway_policy.py)
