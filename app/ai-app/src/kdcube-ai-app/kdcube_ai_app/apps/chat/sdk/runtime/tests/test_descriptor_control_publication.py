@@ -22,6 +22,7 @@ from kdcube_ai_app.apps.chat.sdk.infra.bundle_operations import (
     bind_bundle_named_service_caller,
 )
 from kdcube_ai_app.apps.chat.sdk.runtime.agent_capability_control import (
+    LOADED_GENERATION_IS_CURRENT,
     AgentCapabilityControlUnavailable,
     publish_agent_capability_control,
     selected_capabilities_from_disabled,
@@ -143,6 +144,39 @@ async def test_a_runtime_whose_catalog_matches_the_authority_still_publishes(aut
     calls, call = _hub("agent_descriptor_control_not_published", "ok", "ok")
     with bind_bundle_named_service_caller(call):
         result = await sync_agent_capability_projection(_owner(props), catalog=_catalog(), agent_id=AGENT)
+
+    assert result["ok"] is True
+    assert [c["operation"] for c in calls] == [SYNC, PUBLISH, SYNC]
+
+
+def _owner_of_generation(current: bool, props=None):
+    """An entrypoint whose class the deployment marked with its loaded generation."""
+    async def is_current() -> bool:
+        return current
+
+    owner = _owner(props)
+    setattr(owner, LOADED_GENERATION_IS_CURRENT, is_current)
+    return owner
+
+
+@pytest.mark.asyncio
+async def test_an_instance_a_reload_superseded_never_publishes_even_with_equal_props(authority) -> None:
+    # Only code changed (a skill under the app folder, a function in a tool module): props are equal on both sides,
+    # so only the loaded generation tells this instance it is the older one.
+    calls, call = _hub("agent_descriptor_control_not_published")
+    with bind_bundle_named_service_caller(call):
+        with pytest.raises(AgentCapabilityControlUnavailable) as caught:
+            await sync_agent_capability_projection(_owner_of_generation(False), catalog=_catalog(), agent_id=AGENT)
+
+    assert caught.value.code == "agent_descriptor_control_not_published"
+    assert [c["operation"] for c in calls] == [SYNC]
+
+
+@pytest.mark.asyncio
+async def test_the_current_generation_still_publishes(authority) -> None:
+    calls, call = _hub("agent_descriptor_control_not_published", "ok", "ok")
+    with bind_bundle_named_service_caller(call):
+        result = await sync_agent_capability_projection(_owner_of_generation(True), catalog=_catalog(), agent_id=AGENT)
 
     assert result["ok"] is True
     assert [c["operation"] for c in calls] == [SYNC, PUBLISH, SYNC]

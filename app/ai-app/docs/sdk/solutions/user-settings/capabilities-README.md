@@ -90,9 +90,12 @@ descriptor Control itself, seeded with the descriptor's defaults, but only
 when its descriptor is the props authority's. The descriptor's tools and MCP
 entries come from the capability catalog, which a turn builds from the props
 of the instance that runs it; an instance that started before a reload still
-holds the older props. So the check rebuilds the catalog from this runtime's
-props and from the authority's, and publishes only when both give the same
-descriptor revision: an older instance never overwrites a newer Control. On
+holds the older props and code. So the runtime publishes only when the app
+generation its entrypoint was loaded at is still the app's current one (the
+deployment's shared resource signature; a reload is a new generation even when
+only code changed), and when the catalog rebuilt from this runtime's props and
+from the authority's gives the same descriptor revision: an older instance
+never overwrites a newer Control. On
 the first materialized read for a conversation, KDCube stores the Agent Card
 selection as both provenance and the conversation's initial selection. The
 Agent Card is a default, not a second ceiling: that conversation can later

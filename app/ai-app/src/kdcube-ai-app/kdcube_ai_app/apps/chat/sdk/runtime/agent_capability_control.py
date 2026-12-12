@@ -1646,6 +1646,24 @@ def _merge_props(entrypoint: Any, base: Mapping[str, Any], override: Mapping[str
     return out
 
 
+# Set by the app deployment on an app's entrypoint class: an async callable
+# answering whether the generation that class was loaded at is still the app's
+# current one (the shared resource signature).
+LOADED_GENERATION_IS_CURRENT = "_kdcube_loaded_generation_is_current"
+
+
+async def _loaded_generation_is_current(entrypoint: Any) -> bool:
+    """False when this instance's app generation was superseded by a reload. An entrypoint the deployment didn't mark
+    (a test double, an app loaded outside the lifecycle) answers True: the props comparison still applies."""
+    check = getattr(entrypoint, LOADED_GENERATION_IS_CURRENT, None)
+    if not callable(check):
+        return True
+    try:
+        return bool(await check())
+    except Exception:
+        return False
+
+
 async def _descriptor_matches_authority(
     entrypoint: Any, payload: Mapping[str, Any], *, catalog: Mapping[str, Any], identity: Mapping[str, str],
 ) -> bool:
@@ -1655,11 +1673,16 @@ async def _descriptor_matches_authority(
     the instance that runs it. An instance that started before a reload therefore brings an older catalog, and a
     revision computed with that catalog matches the authority's props even when the authority changed a tool or an
     MCP entry. So the catalog is rebuilt from each side's props, this runtime's and the authority's, and both
-    revisions must agree, besides the payload's own revision against the authority's props.
+    revisions must agree, besides the payload's own revision against the authority's props. Code-side inputs (tool
+    modules, skills under the bundle root) are covered by the loaded-generation check first.
     """
     from kdcube_ai_app.apps.chat.sdk.runtime.agent_inventory import agent_capabilities_catalog
     from kdcube_ai_app.infra.plugin.bundle_store import get_bundle_props_from_authority
 
+    # Part of the catalog comes from the instance's code (tool modules, skills under its bundle root), which no props
+    # comparison sees: an instance a reload superseded never publishes.
+    if not await _loaded_generation_is_current(entrypoint):
+        return False
     tenant, project = _text(identity.get("tenant")), _text(identity.get("project"))
     application = _text(identity.get("bundle_id"))
     agent_id = _text(payload.get("agent_id"))
