@@ -35,6 +35,7 @@ from kdcube_ai_app.apps.chat.proc.app_deployment.storage import (
     write_deployment_manifest,
 )
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
+from kdcube_ai_app.apps.chat.sdk.runtime.agent_capability_control import LOADED_GENERATION_IS_CURRENT
 from kdcube_ai_app.infra.plugin.bundle_loader import (
     BundleSpec,
     apply_bundle_overrides,
@@ -134,6 +135,30 @@ def _app_source_fingerprint_sync(spec: Any) -> str:
         sha.update(str(stat.st_mtime_ns).encode("ascii"))
         sha.update(b"\n")
     return sha.hexdigest()
+
+
+def mark_loaded_generation(workflow: Any, *, signature_path: pathlib.Path, generation: str) -> None:
+    """Let the app's code ask whether it is still the current generation.
+
+    The shared resource signature holds the generation the app's latest
+    deployment reconciled. A reload imports the app's modules again, so its
+    entrypoint is a new class; the mark is set on the class, which every
+    instance of this generation shares and the next generation doesn't. An
+    instance that outlived a reload (a turn still running on it) then answers
+    False, even when only code changed and its props equal the authority's.
+    """
+
+    async def is_current() -> bool:
+        try:
+            current = await asyncio.to_thread(signature_path.read_text, encoding="utf-8")
+        except OSError:
+            return False
+        return current.strip() == generation
+
+    try:
+        setattr(type(workflow), LOADED_GENERATION_IS_CURRENT, staticmethod(is_current))
+    except (AttributeError, TypeError):
+        pass  # a class that refuses attributes keeps the props comparison only
 
 
 async def app_source_fingerprint(spec: Any) -> str:
@@ -386,6 +411,8 @@ async def deploy_loaded_bundle_app_resources(
             }
         ).encode("utf-8")
     ).hexdigest()
+    mark_loaded_generation(
+        workflow, signature_path=app_resources_signature_path(storage_root), generation=resource_generation)
     settings = get_settings()
     lock_ttl = max(
         900,

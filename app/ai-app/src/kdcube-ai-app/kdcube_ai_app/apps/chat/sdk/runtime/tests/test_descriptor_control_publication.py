@@ -22,6 +22,7 @@ from kdcube_ai_app.apps.chat.sdk.infra.bundle_operations import (
     bind_bundle_named_service_caller,
 )
 from kdcube_ai_app.apps.chat.sdk.runtime.agent_capability_control import (
+    LOADED_GENERATION_IS_CURRENT,
     AgentCapabilityControlUnavailable,
     publish_agent_capability_control,
     selected_capabilities_from_disabled,
@@ -111,6 +112,74 @@ async def test_a_runtime_with_props_older_than_the_authority_never_publishes(aut
 
     assert caught.value.code == "agent_descriptor_control_not_current"
     assert [c["operation"] for c in calls] == [SYNC]
+
+
+def _with_mcp_door(props: dict, name: str) -> dict:
+    """The props with one more MCP entry on the agent's tools: a change that lives in the capability catalog."""
+    props = copy.deepcopy(props)
+    agent = props.setdefault("surfaces", {}).setdefault("as_consumer", {}).setdefault("agents", {}).setdefault(AGENT, {})
+    agent.setdefault("tools", []).append({"kind": "mcp", "name": name, "allowed": ["search"]})
+    return props
+
+
+@pytest.mark.asyncio
+async def test_a_runtime_whose_catalog_is_older_than_the_authority_never_publishes(authority) -> None:
+    # A reload added an MCP entry to the agent; a turn of the instance that started before it still runs the older
+    # props and the catalog built from them. The descriptor's tools and MCP entries come from that catalog, so a
+    # revision computed with it would equal the authority's props: the guard rebuilds the catalog from each side.
+    authority["props"] = _with_mcp_door(_props(), "knowledge")
+    calls, call = _hub("agent_descriptor_control_not_current")
+    with bind_bundle_named_service_caller(call):
+        with pytest.raises(AgentCapabilityControlUnavailable) as caught:
+            await sync_agent_capability_projection(_owner(), catalog=_catalog(), agent_id=AGENT)
+
+    assert caught.value.code == "agent_descriptor_control_not_current"
+    assert [c["operation"] for c in calls] == [SYNC]
+
+
+@pytest.mark.asyncio
+async def test_a_runtime_whose_catalog_matches_the_authority_still_publishes(authority) -> None:
+    props = _with_mcp_door(_props(), "knowledge")
+    authority["props"] = props
+    calls, call = _hub("agent_descriptor_control_not_published", "ok", "ok")
+    with bind_bundle_named_service_caller(call):
+        result = await sync_agent_capability_projection(_owner(props), catalog=_catalog(), agent_id=AGENT)
+
+    assert result["ok"] is True
+    assert [c["operation"] for c in calls] == [SYNC, PUBLISH, SYNC]
+
+
+def _owner_of_generation(current: bool, props=None):
+    """An entrypoint whose class the deployment marked with its loaded generation."""
+    async def is_current() -> bool:
+        return current
+
+    owner = _owner(props)
+    setattr(owner, LOADED_GENERATION_IS_CURRENT, is_current)
+    return owner
+
+
+@pytest.mark.asyncio
+async def test_an_instance_a_reload_superseded_never_publishes_even_with_equal_props(authority) -> None:
+    # Only code changed (a skill under the app folder, a function in a tool module): props are equal on both sides,
+    # so only the loaded generation tells this instance it is the older one.
+    calls, call = _hub("agent_descriptor_control_not_published")
+    with bind_bundle_named_service_caller(call):
+        with pytest.raises(AgentCapabilityControlUnavailable) as caught:
+            await sync_agent_capability_projection(_owner_of_generation(False), catalog=_catalog(), agent_id=AGENT)
+
+    assert caught.value.code == "agent_descriptor_control_not_published"
+    assert [c["operation"] for c in calls] == [SYNC]
+
+
+@pytest.mark.asyncio
+async def test_the_current_generation_still_publishes(authority) -> None:
+    calls, call = _hub("agent_descriptor_control_not_published", "ok", "ok")
+    with bind_bundle_named_service_caller(call):
+        result = await sync_agent_capability_projection(_owner_of_generation(True), catalog=_catalog(), agent_id=AGENT)
+
+    assert result["ok"] is True
+    assert [c["operation"] for c in calls] == [SYNC, PUBLISH, SYNC]
 
 
 @pytest.mark.asyncio
