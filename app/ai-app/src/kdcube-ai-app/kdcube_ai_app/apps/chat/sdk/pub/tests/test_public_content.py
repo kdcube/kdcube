@@ -326,6 +326,17 @@ def test_generated_header_gets_baseline_style():
     assert "article>h1{" not in authored
 
 
+def test_generated_header_page_fits_media_to_the_column():
+    """A picture or video wider than the reading column is scaled to it, not
+    left overflowing: authored bodies often embed full-size screenshots."""
+    item = _item(body_html="<p><img src='picture.png' alt='x'></p>")
+    head = render_item_page(
+        item, config=PublicContentAliasConfig(alias="news", enabled=True)
+    ).split("</head>", 1)[0]
+    assert "article :is(img,video,svg,canvas,iframe,embed,object){max-width:100%}" in head
+    assert "article :is(img,video){height:auto}" in head
+
+
 def test_gone_page_is_noindex():
     page = render_gone_page("kdcube/journal/lane")
     assert '<meta name="robots" content="noindex" />' in page
