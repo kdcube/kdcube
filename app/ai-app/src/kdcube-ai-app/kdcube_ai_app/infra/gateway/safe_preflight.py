@@ -363,7 +363,19 @@ def preflight_svg(data: bytes, cfg: PreflightConfig) -> PreflightResult:
     # entities and encoding, and the parser is what the renderer will use.
     import xml.etree.ElementTree as ElementTree
 
-    parser = ElementTree.XMLParser()
+    # The default tree builder drops processing instructions, so a document-level
+    # <?xml-stylesheet href="https://..."?> would never reach the walk below and
+    # its sheet would be fetched by a browser opening the SVG. They are recorded
+    # here and refused: a drawing needs none (the XML declaration is not one).
+    class _Builder(ElementTree.TreeBuilder):
+        instructions: List[str] = []
+
+        def pi(self, target, data=None):  # noqa: D401 - parser callback
+            self.instructions.append(str(target or ""))
+
+    builder = _Builder()
+    builder.instructions = []
+    parser = ElementTree.XMLParser(target=builder)
     try:
         # Entity declarations are how an XML document reads local files and
         # expands until it exhausts memory. The stdlib parser does not expand
@@ -378,6 +390,9 @@ def preflight_svg(data: bytes, cfg: PreflightConfig) -> PreflightResult:
     def local(tag: str) -> str:
         return tag.rsplit("}", 1)[-1].lower()
 
+    if builder.instructions:
+        return r.deny(f"SVG contains the processing instruction <?{builder.instructions[0]}?>")
+
     if local(root.tag) != "svg":
         return r.deny(f"Root element is {local(root.tag)}, not svg")
 
@@ -389,6 +404,10 @@ def preflight_svg(data: bytes, cfg: PreflightConfig) -> PreflightResult:
             r.deny(f"SVG contains <{name}>")
         for raw_attr, value in node.attrib.items():
             attr = local(raw_attr)
+            # xml:base re-roots every relative reference below it, a #fragment
+            # included, at another address; refused, so a fragment stays local.
+            if raw_attr == "{http://www.w3.org/XML/1998/namespace}base":
+                r.deny("SVG sets xml:base")
             if attr.startswith(_SVG_FORBIDDEN_ATTR_PREFIXES) and len(attr) > 2:
                 r.deny(f"SVG contains the event attribute {attr}")
             lowered = str(value or "").strip().lower().replace(" ", "")

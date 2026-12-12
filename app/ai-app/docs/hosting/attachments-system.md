@@ -86,6 +86,10 @@ matching patterns, and denies:
   or a presentation attribute such as `fill` or `filter`; `@import`; and
   `image-set()`. CSS comments and escapes are undone first, so a disguised
   `u\72l(` is read as `url(`;
+- a processing instruction other than the XML declaration, such as a
+  document-level `<?xml-stylesheet href=...?>`. The default XML tree drops
+  them, so they are refused while parsing;
+- `xml:base`, which would re-root a `#fragment` at another address;
 - a declared `DOCTYPE` or entity, which is the shape of an XXE read;
 - anything that does not parse as well-formed XML, rather than guessing.
 

@@ -161,3 +161,31 @@ def test_references_inside_the_picture_stay_allowed():
     )
     result = _check(drawing)
     assert result.allowed, list(result.reasons)
+
+
+def test_a_document_level_style_sheet_instruction_is_refused():
+    """The default XML tree drops processing instructions, so they are refused at parsing."""
+
+    for instruction in (
+        b'<?xml-stylesheet type="text/css" href="https://t.example/a.css"?>',
+        b'<?xml-stylesheet href="local.css"?>',
+        b"<?php echo 1 ?>",
+    ):
+        result = _check(b'<?xml version="1.0" encoding="UTF-8"?>' + instruction + DRAWING)
+        assert not result.allowed, instruction
+        assert any("processing instruction" in reason for reason in result.reasons)
+    inner = _check(DRAWING.replace(b"<rect", b'<?xml-stylesheet href="https://t.example/a.css"?><rect', 1))
+    assert not inner.allowed
+
+
+def test_the_xml_declaration_alone_is_not_an_instruction():
+    result = _check(b'<?xml version="1.0" encoding="UTF-8"?>' + DRAWING)
+    assert result.allowed, list(result.reasons)
+
+
+def test_xml_base_is_refused_so_a_fragment_stays_local():
+    """xml:base would turn url(#g) and href="#m" into requests to another address."""
+
+    result = _check(DRAWING.replace(b"<svg ", b'<svg xml:base="https://t.example/" ', 1).replace(b'fill="#fff"', b'fill="url(#g)"', 1))
+    assert not result.allowed
+    assert any("xml:base" in reason for reason in result.reasons)
