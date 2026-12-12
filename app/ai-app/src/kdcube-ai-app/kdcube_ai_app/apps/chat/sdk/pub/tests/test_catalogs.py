@@ -320,6 +320,17 @@ def test_item_under_catalog_gets_chrome_and_rail(tmp_path):
     assert "application/ld+json" in page
 
 
+def test_item_card_fits_media_to_its_width(tmp_path):
+    """The article card clips its content (overflow:hidden), so a picture at
+    its natural width (a 1280 px screenshot on a 390 px phone) would be cut.
+    Media inside the card are scaled to the card instead."""
+    _seed(tmp_path)
+    page = _serve(tmp_path, "news/kdcube/blogs/2026-07-02-beta").content.decode("utf-8")
+    head = page.split("</head>", 1)[0]
+    assert ".kdcpub-article-card :is(img,video,svg,canvas,iframe,embed,object){max-width:100%}" in head
+    assert ".kdcpub-article-card :is(img,video){height:auto}" in head
+
+
 def test_item_outside_catalogs_stays_plain(tmp_path):
     _seed(tmp_path)
     page = _serve(tmp_path, "news/industry/ai/2026-07-05-eps").content.decode("utf-8")

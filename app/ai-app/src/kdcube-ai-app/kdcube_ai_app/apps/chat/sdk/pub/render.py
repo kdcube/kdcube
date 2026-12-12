@@ -50,6 +50,8 @@ _HEADER_BASE_STYLE = (
     "font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"
     "'Segoe UI',Roboto,sans-serif;line-height:1.56}"
     "article{max-width:920px;margin:0 auto}"
+    "article :is(img,video,svg,canvas,iframe,embed,object){max-width:100%}"
+    "article :is(img,video){height:auto}"
     "article>h1{margin:0 0 8px;padding:0 4px;font-size:26px;line-height:1.22;"
     "font-weight:700;letter-spacing:-0.01em}"
     "article>h1+p{margin:0 0 18px;padding:0 4px;color:#3A5672;font-size:15px;"

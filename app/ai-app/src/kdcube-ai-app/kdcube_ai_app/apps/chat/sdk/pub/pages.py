@@ -332,6 +332,9 @@ _RAIL_CSS = """
   #kdcpub-show-rail{display:none}
   body.kdcpub-rail-hidden-body #kdcpub-show-rail{display:inline-flex}
   .kdcpub-article-card{background:#fff;border:1px solid var(--kdcpub-border);border-radius:14px;overflow:hidden}
+  /* media in the article fit the card: it clips (overflow:hidden), so a wider picture would be cut */
+  .kdcpub-article-card :is(img,video,svg,canvas,iframe,embed,object){max-width:100%}
+  .kdcpub-article-card :is(img,video){height:auto}
   @media (max-width: 900px){
     .kdcpub-layout{grid-template-columns:minmax(0,1fr)}
     .kdcpub-rail{display:none}
