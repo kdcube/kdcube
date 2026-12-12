@@ -297,6 +297,53 @@ _SVG_FORBIDDEN_ELEMENTS = (
 _SVG_FORBIDDEN_ATTR_PREFIXES = ("on",)          # onload, onclick, onbegin, ...
 _SVG_FORBIDDEN_URI_SCHEMES = ("javascript:", "vbscript:", "data:text/html")
 
+# CSS reaches the network too: url(...) in a <style> sheet, in style="...", or in a
+# presentation attribute (fill="url(...)") is fetched by a browser that opens the
+# SVG as a document, and @import loads a whole sheet. CSS escapes (\75rl, u\72l)
+# and comments are undone first, so a disguised reference reads as what the
+# browser will read.
+_CSS_COMMENT = re.compile(r"/\*.*?\*/", re.S)
+_CSS_ESCAPE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})[ \t\r\n\f]?|(.))", re.S)
+_CSS_URL = re.compile(r"url\(\s*(?:\"([^\"]*)\"|'([^']*)'|([^)]*?))\s*\)", re.S)
+# Functions that take a bare string as an address, besides url().
+_CSS_STRING_FETCH = re.compile(r"(?:-webkit-)?image-set\(|(?<![a-z-])image\(|@import", re.S)
+
+
+def _css_plain(text: str) -> str:
+    """CSS text as the browser tokenizes it: comments dropped, escapes decoded, lower case."""
+
+    def unescape(match: re.Match) -> str:
+        if match.group(1):
+            code = int(match.group(1), 16)
+            return chr(code) if 0 < code <= 0x10FFFF else "\ufffd"
+        return match.group(2)
+
+    return _CSS_ESCAPE.sub(unescape, _CSS_COMMENT.sub("", text)).lower()
+
+
+def _local_reference(target: str) -> bool:
+    """A reference that stays inside the picture: a #fragment, or inline data."""
+
+    target = target.strip()
+    return target.startswith("#") or (target.startswith("data:") and not target.startswith("data:text/html"))
+
+
+def _css_external_reference(text: str) -> Optional[str]:
+    """What in this CSS makes the browser fetch from elsewhere, or None."""
+
+    plain = _css_plain(text)
+    fetch = _CSS_STRING_FETCH.search(plain)
+    if fetch:
+        return fetch.group(0).rstrip("(")
+    matches = list(_CSS_URL.finditer(plain))
+    for match in matches:
+        target = next(group for group in match.groups() if group is not None)
+        if not _local_reference(target):
+            return "url()"
+    if plain.count("url(") > len(matches):
+        return "url()"  # an unterminated url( is refused rather than guessed at
+    return None
+
 
 def preflight_svg(data: bytes, cfg: PreflightConfig) -> PreflightResult:
     """Accept an SVG only when it is a drawing, and say which construct refused it."""
@@ -349,8 +396,19 @@ def preflight_svg(data: bytes, cfg: PreflightConfig) -> PreflightResult:
                 r.deny(f"SVG references a script URI in {attr}")
             # An external reference makes rendering the image a network request
             # from the reader's browser, which leaks who opened it and when.
-            if attr in ("href", "src") and lowered.startswith(("http://", "https://", "//")):
+            # Any scheme or path other than a #fragment or inline data counts:
+            # a relative path or file: is fetched just as https: is.
+            if attr in ("href", "src") and value and not _local_reference(str(value)):
                 r.deny(f"SVG references an external resource in {attr}")
+            # The same reference written as CSS: style="...", or a presentation
+            # attribute such as fill, stroke, filter, mask, clip-path or marker.
+            css = _css_external_reference(str(value or ""))
+            if css:
+                r.deny(f"SVG references an external resource through CSS {css} in {attr}")
+        if name == "style":
+            css = _css_external_reference("".join(node.itertext()))
+            if css:
+                r.deny(f"SVG references an external resource through CSS {css} in <style>")
 
     r.meta["elements"] = elements
     return r
