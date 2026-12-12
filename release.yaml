@@ -34,7 +34,8 @@ platform:
     memories tool need that descriptor edited.
 
     The platform image requirement files consume connection-hub and
-    app-foundation[mcp] from 2026.12.11.1837. Installed package versions and
+    app-foundation from 2026.12.12.1500, released from the App Ecosystem
+    source the platform was tested with. Installed package versions and
     immutable image identities are recorded at publication.
 
 config:
