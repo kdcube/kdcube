@@ -137,6 +137,11 @@ from .platform import telegram as telegram_ingress
 
 LOGGER = logging.getLogger("kdcube.ported_langgraph_agents")
 
+# Third-party types the agents keep in checkpoint state, rebuilt by the strict
+# checkpointer; everything else in the state is messages, primitives and dicts.
+# LangMem's RunningSummary carries lg-solution's summary across turns.
+CHECKPOINT_ALLOWED_TYPES = (("langmem.short_term.summarization", "RunningSummary"),)
+
 BUNDLE_ID = "ported-langgraph-agents@2026-07-13"
 
 # The agent the app dispatches to when a turn declares no agent_id (both ingresses,
@@ -874,11 +879,12 @@ class LGPortedAgentsBundle(BaseEntrypointWithEconomics):
             if existing is not None:
                 return existing
             try:
-                from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+                from kdcube_ai_app.apps.chat.sdk.frameworks.langgraph import open_postgres_checkpointer
 
-                cm = AsyncPostgresSaver.from_conn_string(database_url)
+                # Strict deserialization: LangGraph's built-in safe types plus
+                # the few third-party types the agents keep in their state.
+                cm = open_postgres_checkpointer(database_url, allowed_types=CHECKPOINT_ALLOWED_TYPES)
                 checkpointer = await cm.__aenter__()
-                await checkpointer.setup()
                 self._checkpointer_cms[agent_id] = cm
                 self._checkpointers[agent_id] = checkpointer
                 LOGGER.info(
@@ -889,7 +895,7 @@ class LGPortedAgentsBundle(BaseEntrypointWithEconomics):
             except Exception:
                 # NOT cached: the next per-turn rebuild retries Postgres, so a
                 # transient outage self-heals on a later turn.
-                from langgraph.checkpoint.memory import MemorySaver
+                from kdcube_ai_app.apps.chat.sdk.frameworks.langgraph import memory_checkpointer
 
                 LOGGER.warning(
                     "[ported-langgraph] %s checkpointer FELL BACK to in-memory — cross-turn "
@@ -899,7 +905,7 @@ class LGPortedAgentsBundle(BaseEntrypointWithEconomics):
                     agent_id,
                     exc_info=True,
                 )
-                return MemorySaver()
+                return memory_checkpointer(allowed_types=CHECKPOINT_ALLOWED_TYPES)
 
     # ── lg-solution model/embedding edge ──────────────────────────────────────
 

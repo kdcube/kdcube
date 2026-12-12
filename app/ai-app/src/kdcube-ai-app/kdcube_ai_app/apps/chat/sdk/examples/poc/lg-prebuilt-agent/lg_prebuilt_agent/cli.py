@@ -78,6 +78,17 @@ async def _run_turn(graph, thread_id: str, question: str) -> None:
     print("\n", flush=True)
 
 
+# LangMem's RunningSummary is the one third-party type the agent keeps in its state.
+_ALLOWED_TYPES = (("langmem.short_term.summarization", "RunningSummary"),)
+
+
+def _strict_serde(*allowed):
+    """LangGraph's strict checkpoint serializer: its built-in safe types plus ``allowed``, no pickle."""
+    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+    return JsonPlusSerializer(pickle_fallback=False, allowed_msgpack_modules=tuple(allowed) or None)
+
+
 @contextlib.asynccontextmanager
 async def _open_graph():
     """Compile the agent with a Postgres checkpointer keyed by thread_id, falling
@@ -87,7 +98,7 @@ async def _open_graph():
     try:
         from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
-        cm = AsyncPostgresSaver.from_conn_string(config.database_url)
+        cm = AsyncPostgresSaver.from_conn_string(config.database_url, serde=_strict_serde(*_ALLOWED_TYPES))
         checkpointer = await cm.__aenter__()
         await checkpointer.setup()
         try:
@@ -101,7 +112,7 @@ async def _open_graph():
 
     from langgraph.checkpoint.memory import MemorySaver
 
-    yield build_agent(config, checkpointer=MemorySaver())
+    yield build_agent(config, checkpointer=MemorySaver(serde=_strict_serde(*_ALLOWED_TYPES)))
 
 
 async def _repl(user_id: str) -> None:

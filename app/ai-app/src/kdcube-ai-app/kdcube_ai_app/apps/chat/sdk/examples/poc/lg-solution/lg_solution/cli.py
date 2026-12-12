@@ -52,6 +52,23 @@ async def _run_turn(graph, user_id: str, thread_id: str, question: str) -> None:
     print("\n", flush=True)
 
 
+# The types this graph keeps in its state beyond LangGraph's safe set: its own
+# retrieval hits (a standalone package, so a stable module name) and LangMem's
+# RunningSummary.
+_ALLOWED_TYPES = (
+    ("lg_solution.knowledge", "KBHit"),
+    ("lg_solution.memory", "MemoryHit"),
+    ("langmem.short_term.summarization", "RunningSummary"),
+)
+
+
+def _strict_serde(*allowed):
+    """LangGraph's strict checkpoint serializer: its built-in safe types plus ``allowed``, no pickle."""
+    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+    return JsonPlusSerializer(pickle_fallback=False, allowed_msgpack_modules=tuple(allowed) or None)
+
+
 @contextlib.asynccontextmanager
 async def _open_graph(deps):
     """Compile the graph with a Postgres checkpointer keyed by thread_id.
@@ -62,7 +79,7 @@ async def _open_graph(deps):
     try:
         from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
-        cm = AsyncPostgresSaver.from_conn_string(deps.config.database_url)
+        cm = AsyncPostgresSaver.from_conn_string(deps.config.database_url, serde=_strict_serde(*_ALLOWED_TYPES))
         checkpointer = await cm.__aenter__()
         await checkpointer.setup()
         try:
@@ -80,7 +97,7 @@ async def _open_graph(deps):
 
     with contextlib.suppress(Exception):
         deps.knowledge.seed()
-    yield build_graph(deps, checkpointer=MemorySaver())
+    yield build_graph(deps, checkpointer=MemorySaver(serde=_strict_serde(*_ALLOWED_TYPES)))
 
 
 async def _repl(user_id: str) -> None:

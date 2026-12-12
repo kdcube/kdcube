@@ -6,6 +6,8 @@ fastapi==0.116.1
 sse-starlette==3.0.3
 uvicorn==0.35.0
 httpx
+# Pinned as in the chat images.
+httpx2==2.12.0
 aiohttp==3.14.5
 requests==2.32.5
 python-dotenv==1.1.1
