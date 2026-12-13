@@ -647,7 +647,7 @@ class DataBusRoomRegistry:
 
     async def bind_owner_client(self, grant: DataBusRoomGrant, *, member_id: str,
                                 token: Any, sid: str, page: DataBusRoomPage,
-                                relay: Any = None) -> dict[str, Any]:
+                                relay: Any = None, peer_epoch: bool = False) -> dict[str, Any]:
         def bind(state: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None]:
             member = state["members"].get(member_id)
             if member is None or member["page"] != asdict(page):
@@ -657,7 +657,11 @@ class DataBusRoomRegistry:
             displaced = None
             if member["sid"] != sid:
                 displaced = dict(member)
-                member.update(sid=sid, generation=secrets.token_hex(16), snapshot=None, ready=False)
+                member.update(sid=sid, generation=secrets.token_hex(16), snapshot=None, ready=False,
+                              peer_epoch=peer_epoch)
+                member.pop("snapshot_card_epoch", None)
+            elif peer_epoch:
+                member["peer_epoch"] = True
             return member, displaced
 
         member, displaced = await self._mutate_owner_clients(grant, bind)
@@ -729,7 +733,8 @@ class DataBusRoomRegistry:
                 if same_epoch and member["snapshot"] is not None and snapshot < member["snapshot"]:
                     raise DataBusRoomError("room_snapshot_stale")
                 if not same_epoch or snapshot != member["snapshot"]:
-                    member.update(snapshot=snapshot, snapshot_card_epoch=grant.card_epoch, ready=False)
+                    member.update(snapshot=snapshot, ready=False)
+                member["snapshot_card_epoch"] = grant.card_epoch
             elif expires_at is not None:
                 member["expires_at"] = expires_at
             return state["closing"]

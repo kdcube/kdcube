@@ -1655,6 +1655,18 @@ binding that has yet to send, or a Card that is no longer registered
 returns `room_peer_absent`. Controls without these fields use the original
 owner-client protocol.
 
+For a page that supports a new baseline when the Card binding changes,
+send `peer_epoch: true` in the browser join. An ingress that supports the
+extension echoes `peer_epoch: true`. The current browser member receives
+a readiness event when a newer Card binding sends for the first time.
+Apply and acknowledge a snapshot for the new epoch before sending input
+again. Page input carries `card_epoch` and `member_generation` in the
+send envelope. Input before the new baseline is applied returns
+`room_snapshot_required`. Card messages carry their `card_epoch` so
+the browser can associate messages and acknowledgments with its current
+baseline. A page using the original join shape keeps its previous
+input and output protocol.
+
 The Card answers a snapshot request with a room send that includes
 `snapshot_member`, `snapshot_generation` and the snapshot boundary in
 `n`. Ingress adds `card_epoch` for the Card binding that sent the
