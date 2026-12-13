@@ -234,6 +234,64 @@ async def test_case3_an_open_room_refuses_a_binding_for_another_registration_at_
 
 
 @pytest.mark.asyncio
+async def test_owner_room_renewal_preserves_peer_readiness_and_the_applied_snapshot(world, credentials):
+    page_replica, card_replica = await world.replica(), await world.replica()
+    page = await world.client("page", "page-session", page_replica)
+    card = await world.client("card", "card-session", card_replica)
+    owner = DataBusRoomPage(session_id="page-session", user_id="person-a")
+    grant = (await world.registry.open_for_principal(
+        tenant=world.tenant, project=PROJECT, bundle_id=BUNDLE, principal="card:relay-a",
+        page=owner, owner_clients=True,
+    )).grant
+    room_id = grant.room_id
+    token = "browser" * 10
+    await world.registry.add_owner_client(grant=grant, page=owner, member_id="one", token=token)
+    joined = await page.sio.call("data_bus.room.join", {"room_id": room_id, "member_id": "one", "token": token})
+    assert joined["ok"]
+    assert (await card.join(room_id))["ok"]
+    assert (await card.send(room_id, {"screen": "initial"}, 1))["ok"]
+    assert await _until(lambda: len(page.ready_peers) == 1, 5)
+    initial = await _binding(world, room_id)
+    assert initial["ready"] is True
+    generation = joined["member_generation"]
+    binding = {"room_id": room_id, "card_epoch": initial["epoch"], "member_generation": generation}
+    assert (await card.sio.call("data_bus.room.send", {
+        "room_id": room_id, "n": 2, "data": {"screen": "baseline"},
+        "snapshot_member": "one", "snapshot_generation": generation,
+    }))["ok"]
+    assert await _until(lambda: page.messages, 5)
+    assert (await page.sio.call("data_bus.room.send", {
+        **binding, "n": 2, "owner_client_control": "ready",
+    }))["ok"]
+    assert (await page.send(room_id, {"keys": "before"}, 1))["ok"]
+
+    sid = card.sid
+    assert (await _renew(card))["ok"]
+    credentials.active.discard(CARD["credential_session_id"])
+    renewed = await _binding(world, room_id)
+    assert renewed["ready"] is True
+    assert renewed["epoch"] == initial["epoch"]
+    assert renewed["card"]["credential_session_id"] == NEW_SESSION
+    assert card.sid == sid
+    assert (await page.send(room_id, {"keys": "after"}, 2))["ok"]
+    assert await _until(lambda: len(card.messages) == 2, 5)
+    assert [message["n"] for message in card.messages] == [1, 2]
+    assert (await card.send(room_id, {"screen": "after"}, 3))["ok"]
+    assert await _until(lambda: len(page.messages) == 2, 5)
+    assert len(page.ready_peers) == 1
+
+    late = await world.client("page", "page-late", page_replica)
+    await world.registry.add_owner_client(
+        grant=grant, page=DataBusRoomPage(session_id="page-late", user_id="person-a"),
+        member_id="late", token=token,
+    )
+    late_join = await late.sio.call("data_bus.room.join", {
+        "room_id": room_id, "member_id": "late", "token": token,
+    })
+    assert late_join["card_ready_epoch"] == initial["epoch"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("bearer, resource, code", [
     ("fresh:tenant=t-other", None, "renew_scope_mismatch"),
     ("fresh:project=p-other", None, "renew_scope_mismatch"),

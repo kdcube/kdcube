@@ -1635,6 +1635,9 @@ current connected member awaiting its snapshot. The event names the
 `card_epoch`. The receiver verifies the current member and Card binding
 before delivering it. A browser can request the snapshot once for that
 member generation and Card epoch, using either the join reply or the event.
+An in-place credential renewal keeps the ready epoch and the browser's
+applied snapshot. A new Card registration waits for that binding's first
+authorized send.
 
 Browser control messages use `data_bus.room.send` with `owner_client_control`:
 

@@ -361,8 +361,7 @@ class DataBusRoomRegistry:
                                   route: DataBusExactRoute) -> DataBusRoomGrant:
         """Point the binding at the same registration's renewed credential.
 
-        An in-place renewal keeps the socket and registration, so ``card_epoch``
-        stays: messages already addressed to this binding are still delivered.
+        An in-place renewal keeps the socket, registration, epoch and readiness.
         Only a binding that still names ``previous`` (this socket and
         registration) moves; any other state is ``room_card_rebind_conflict``.
         """
@@ -371,42 +370,51 @@ class DataBusRoomRegistry:
             raise DataBusRoomError("room_card_rebind_conflict")
         key = room_key(grant.tenant, grant.project, grant.room_id)
         binding_key = card_socket_key(grant.tenant, grant.project, grant.room_id)
-        current, raw_binding, _ = await self._read_with_binding(
-            tenant=grant.tenant, project=grant.project, room_id=grant.room_id)
-        if current is None:
-            raise DataBusRoomError("room_closed")
-        if current.generation != grant.generation:
-            raise DataBusRoomError("room_generation_stale")
-        if not current.same_card(route):
-            raise DataBusRoomError("room_member_mismatch")
-        if current.card_epoch <= 0:
-            raise DataBusRoomError("room_card_rebind_conflict")
-        if current.card.same_binding(route):
-            return current
-        if not current.card.same_binding(previous):
-            raise DataBusRoomError("room_card_rebind_conflict")
-        bound = replace(current, card=route)
-        value = json.dumps({"card": route.to_dict(), "epoch": bound.card_epoch}, separators=(",", ":"), sort_keys=True)
-        changed = await self.redis.eval(_BIND_CARD, 2, key, binding_key, raw_binding or "", value)
-        if changed == -1:
-            raise DataBusRoomError("room_closed")
-        if changed != 1:
-            raise DataBusRoomError("room_card_rebind_conflict")
-        return bound
+        # A concurrent first send can set readiness once for this epoch.
+        for _ in range(2):
+            current, raw_binding, _ = await self._read_with_binding(
+                tenant=grant.tenant, project=grant.project, room_id=grant.room_id)
+            if current is None:
+                raise DataBusRoomError("room_closed")
+            if current.generation != grant.generation:
+                raise DataBusRoomError("room_generation_stale")
+            if not current.same_card(route):
+                raise DataBusRoomError("room_member_mismatch")
+            if current.card_epoch <= 0 or current.card_epoch != grant.card_epoch:
+                raise DataBusRoomError("room_card_rebind_conflict")
+            if current.card.same_binding(route):
+                return current
+            if not current.card.same_binding(previous):
+                raise DataBusRoomError("room_card_rebind_conflict")
+            bound = replace(current, card=route)
+            row = {"card": route.to_dict(), "epoch": bound.card_epoch}
+            if bound.card_ready:
+                row["ready"] = True
+            value = json.dumps(row, separators=(",", ":"), sort_keys=True)
+            changed = await self.redis.eval(_BIND_CARD, 2, key, binding_key, raw_binding or "", value)
+            if changed == -1:
+                raise DataBusRoomError("room_closed")
+            if changed == 1:
+                return bound
+        raise DataBusRoomError("room_card_rebind_conflict")
 
     async def mark_owner_card_ready(self, grant: DataBusRoomGrant) -> bool:
         """Mark the live owner-room binding once, under the same CAS and expiry as the binding."""
         key = room_key(grant.tenant, grant.project, grant.room_id)
         binding_key = card_socket_key(grant.tenant, grant.project, grant.room_id)
-        current, binding, _ = await self._read_with_binding(
-            tenant=grant.tenant, project=grant.project, room_id=grant.room_id,
-        )
-        if (current is None or not current.owner_clients or not binding or current.card_ready
-                or current.generation != grant.generation or current.card_epoch != grant.card_epoch
-                or not current.card.same_binding(grant.card)):
-            return False
-        value = json.dumps({**json.loads(binding), "ready": True}, separators=(",", ":"), sort_keys=True)
-        return await self.redis.eval(_BIND_CARD, 2, key, binding_key, binding, value) == 1
+        for _ in range(2):
+            current, binding, _ = await self._read_with_binding(
+                tenant=grant.tenant, project=grant.project, room_id=grant.room_id,
+            )
+            if (current is None or not current.owner_clients or not binding or current.card_ready
+                    or current.generation != grant.generation or current.card_epoch != grant.card_epoch
+                    or not grant.card.same_registration(current.card)):
+                return False
+            value = json.dumps({**json.loads(binding), "ready": True}, separators=(",", ":"), sort_keys=True)
+            changed = await self.redis.eval(_BIND_CARD, 2, key, binding_key, binding, value)
+            if changed != 0:
+                return changed == 1
+        return False
 
     async def renew(self, *, tenant: str, project: str, room_id: str, generation: int) -> DataBusRoomGrant:
         """Extend a live grant after the application re-authorized; both members are checked again."""
@@ -561,7 +569,7 @@ class DataBusRoomRegistry:
                 )
                 if current is None or current.generation != grant.generation:
                     raise DataBusRoomError("room_closed")
-                if not binding or current.card_epoch != grant.card_epoch or not current.card.same_binding(grant.card):
+                if not binding or current.card_epoch != grant.card_epoch or not grant.card.same_registration(current.card):
                     raise DataBusRoomError("room_snapshot_stale")
                 keys.append(card_socket_key(grant.tenant, grant.project, grant.room_id))
                 binding_args.append(binding)
