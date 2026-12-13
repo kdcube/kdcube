@@ -4,7 +4,7 @@ title: "Data Bus"
 summary: "Runtime contract for bundle-scoped Data Bus messages, delegated-Card admission, handlers, correlated results, live-session fanout, exact socket delivery and two-member rooms."
 status: active
 tags: ["service", "comm", "data-bus", "socketio", "sse", "redis-streams", "bundle-runtime"]
-updated_at: 2026-12-09
+updated_at: 2026-12-13
 keywords:
   [
     "data bus",
@@ -1623,8 +1623,20 @@ Other callers can continue to use the original single-page API.
 
 A browser includes `member_id` and `token` in its room join. Its windows
 and tabs share that connection locally. The join returns
-`member_generation`, which changes when that browser reconnects. Browser
-control messages use `data_bus.room.send` with `owner_client_control`:
+`member_generation`, which changes when that browser reconnects.
+
+An ingress that supports peer readiness returns `peer_readiness: true`
+on the browser join. If the current Card binding has already sent an
+authorized room message, the reply includes its `card_ready_epoch`.
+Otherwise the binding's first authorized send after its join marks that
+epoch ready. The ingress then sends `data_bus.room.peer_ready` to each
+current connected member awaiting its snapshot. The event names the
+`room_id`, room `generation`, `member_id`, `member_generation`, and
+`card_epoch`. The receiver verifies the current member and Card binding
+before delivering it. A browser can request the snapshot once for that
+member generation and Card epoch, using either the join reply or the event.
+
+Browser control messages use `data_bus.room.send` with `owner_client_control`:
 
 | Control | Effect |
 | --- | --- |
@@ -1633,9 +1645,18 @@ control messages use `data_bus.room.send` with `owner_client_control`:
 | `renew` | Renew that membership after checking the page session. |
 | `leave` | Remove that membership. The last explicit leave closes the room. |
 
+With peer readiness, `snapshot_request` and `ready` also carry the
+`card_epoch` and `member_generation` in the send envelope. An outdated
+member generation returns `room_member_moved`. A stale epoch, a Card
+binding that has yet to send, or a Card that is no longer registered
+returns `room_peer_absent`. Controls without these fields use the original
+owner-client protocol.
+
 The Card answers a snapshot request with a room send that includes
 `snapshot_member`, `snapshot_generation` and the snapshot boundary in
-`n`. The client applies the snapshot before acknowledging the boundary,
+`n`. Ingress adds `card_epoch` for the Card binding that sent the
+snapshot and delivers it to the named member generation. The client
+applies that snapshot before acknowledging the boundary in the same epoch,
 and buffers any subsequent ordered messages it received in the meantime.
 The relay supplies the sequence from its single ordered terminal stream.
 The Card publishes each ordinary screen piece once with its sequence in
