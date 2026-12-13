@@ -33,6 +33,7 @@ from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.live_session_lease import (
     prune_missing_member,
     register_lease,
     release_lease,
+    renew_credential_lease,
     renew_lease,
     routing_member,
 )
@@ -199,6 +200,27 @@ class DataBusLiveSessionRegistry:
             seen_key=seen_key(tenant=tenant, project=project, bundle_id=bundle_id,
                               principal=session.principal),
             seen_ttl=self.seen_ttl_seconds,
+        )
+
+    async def renew_credential(
+        self, *, tenant: str, project: str, bundle_id: str, session: DataBusLiveSession,
+        expires_at: int, authorization: Mapping[str, Any],
+    ) -> str | None:
+        """Renew this registration's credential in place; None when applied, else the reason.
+
+        The socket, routing member and registration id stay, so room bindings and
+        exact routes keep naming the same registration. Only the credential's expiry
+        and credential session move, and only while the old credential is still in
+        force and the Card binding is unchanged; a refusal changes nothing.
+        """
+        return await renew_credential_lease(
+            self.redis, socket_key=self._socket_key(session.socket_id),
+            index_key=self._index_key(tenant=tenant, project=project,
+                                      bundle_id=bundle_id, principal=session.principal),
+            member=routing_member(session_id=session.session_id, socket_id=session.socket_id),
+            registration_id=session.registration_id, now=int(time.time()),
+            expires_at=int(expires_at), authorization=authorization,
+            lease_seconds=self.lease_seconds, index_ttl=LIVE_SESSION_INDEX_TTL_SECONDS,
         )
 
     async def unregister(self, *, socket_id: str, registration_id: str | None = None) -> None:
@@ -698,7 +720,23 @@ class DataBusLiveSessionRegistry:
             if exc.code in {"exact_registration_mismatch", "exact_transport_lease_expired"}:
                 return False
             raise
-        return route.same_binding(current)
+        # A credential renewed in place keeps the registration live.
+        return route.same_registration(current)
+
+    async def registered_route(
+        self, *, tenant: str, project: str, bundle_id: str, principal: str,
+        session_id: str, socket_id: str, registration_id: str,
+    ) -> DataBusExactRoute:
+        """The registration's current route as ingress recorded it, without the Card's authority.
+
+        For ingress's own in-place renewal, which checks the new
+        credential itself and must name the binding it replaces even when the
+        old credential session has just been retired. Never for delivery.
+        """
+        return await self._exact_record(
+            tenant=tenant, project=project, bundle_id=bundle_id, principal=principal,
+            session_id=session_id, socket_id=socket_id, registration_id=registration_id,
+        )
 
     async def validate_exact(
         self, route: DataBusExactRoute, *, tenant: str, project: str,

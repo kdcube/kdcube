@@ -14,6 +14,7 @@ Batches are Pub/Sub only; nothing is stored.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 import math
@@ -62,6 +63,19 @@ class DataBusSocketLeases:
     def registration_id(self, sid: str) -> str | None:
         session = self._sessions.get(sid)
         return session.registration_id if session is not None else None
+
+    def session(self, sid: str) -> DataBusLiveSession | None:
+        return self._sessions.get(sid)
+
+    def credential_renewed(self, sid: str, *, expires_at: int) -> None:
+        """Record an in-place credential renewal for this socket's renewal task.
+
+        The task keeps the same registration; the Redis record already carries the
+        new expiry, so the next lease renewal extends past the old one.
+        """
+        session = self._sessions.get(sid)
+        if session is not None:
+            self._sessions[sid] = dataclasses.replace(session, expires_at=int(expires_at))
 
     @property
     def lease_seconds(self) -> int:

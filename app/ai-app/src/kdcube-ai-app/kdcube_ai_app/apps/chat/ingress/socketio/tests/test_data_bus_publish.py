@@ -1074,6 +1074,9 @@ async def test_socketio_connect_uses_card_bearer_directly_for_data_bus():
     }
     assert "card-bearer-secret" not in json.dumps(saved)
     assert handler._sid_to_session_id["socket-card-1"] == "session-card-worker-a"
+    # A delegated-Card socket is told it may renew its credential in place.
+    info = [data for event, data, *_ in handler.sio.emitted if event == "session_info"]
+    assert info and info[-1]["capabilities"] == ["data_bus.credential_renew.v1"]
 
 
 @pytest.mark.asyncio

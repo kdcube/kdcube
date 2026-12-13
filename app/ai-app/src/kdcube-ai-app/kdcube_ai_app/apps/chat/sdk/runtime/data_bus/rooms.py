@@ -354,6 +354,43 @@ class DataBusRoomRegistry:
             raise DataBusRoomError("room_card_rebind_conflict")
         return bound
 
+    async def rebind_renewed_card(self, *, grant: DataBusRoomGrant, previous: DataBusExactRoute,
+                                  route: DataBusExactRoute) -> DataBusRoomGrant:
+        """Point the binding at the same registration's renewed credential.
+
+        An in-place renewal keeps the socket and registration, so ``card_epoch``
+        stays: messages already addressed to this binding are still delivered.
+        Only a binding that still names ``previous`` (this socket and
+        registration) moves; any other state is ``room_card_rebind_conflict``.
+        """
+        if (route.socket_id, route.registration_id, route.session_id) != (
+                previous.socket_id, previous.registration_id, previous.session_id):
+            raise DataBusRoomError("room_card_rebind_conflict")
+        key = room_key(grant.tenant, grant.project, grant.room_id)
+        binding_key = card_socket_key(grant.tenant, grant.project, grant.room_id)
+        current, raw_binding, _ = await self._read_with_binding(
+            tenant=grant.tenant, project=grant.project, room_id=grant.room_id)
+        if current is None:
+            raise DataBusRoomError("room_closed")
+        if current.generation != grant.generation:
+            raise DataBusRoomError("room_generation_stale")
+        if not current.same_card(route):
+            raise DataBusRoomError("room_member_mismatch")
+        if current.card_epoch <= 0:
+            raise DataBusRoomError("room_card_rebind_conflict")
+        if current.card.same_binding(route):
+            return current
+        if not current.card.same_binding(previous):
+            raise DataBusRoomError("room_card_rebind_conflict")
+        bound = replace(current, card=route)
+        value = json.dumps({"card": route.to_dict(), "epoch": bound.card_epoch}, separators=(",", ":"), sort_keys=True)
+        changed = await self.redis.eval(_BIND_CARD, 2, key, binding_key, raw_binding or "", value)
+        if changed == -1:
+            raise DataBusRoomError("room_closed")
+        if changed != 1:
+            raise DataBusRoomError("room_card_rebind_conflict")
+        return bound
+
     async def renew(self, *, tenant: str, project: str, room_id: str, generation: int) -> DataBusRoomGrant:
         """Extend a live grant after the application re-authorized; both members are checked again."""
         grant, _, original = await self._read_with_binding(tenant=tenant, project=project, room_id=room_id)
@@ -421,7 +458,13 @@ class DataBusRoomRegistry:
             row = json.loads(binding)
             route = DataBusExactRoute.from_mapping(row["card"])
             epoch = row["epoch"]
-            if not grant.same_card(route) or type(epoch) is not int or epoch <= grant.card_epoch:
+            if not grant.same_card(route) or type(epoch) is not int or epoch < grant.card_epoch:
+                raise DataBusRoomError("room_grant_invalid")
+            # A binding at the declaration's own epoch is an in-place renewal of the
+            # declared registration (``rebind_renewed_card`` on an ``open()`` room,
+            # declared at epoch 1). Any other registration, a rejoin included, must
+            # still exceed the declaration's epoch, so old joins stay fenced.
+            if epoch == grant.card_epoch and not (grant.card_epoch > 0 and grant.card.same_registration(route)):
                 raise DataBusRoomError("room_grant_invalid")
         except (ValueError, TypeError, KeyError, DataBusExactRouteError):
             raise DataBusRoomError("room_grant_invalid") from None

@@ -263,6 +263,68 @@ Host clients use `app_foundation.data_bus.DelegatedCardCredential` to produce
 this handshake shape. Credential custody remains with Connection Hub; callers
 resolve the bearer only when opening the socket.
 
+#### Renewing the credential on the live socket
+
+Ingress honours a delegated-Card socket only until the bearer it was admitted
+with expires, although the Card itself stays active. A client renews before
+then. It does not have to reconnect: the socket keeps its SID, its rooms, its
+room binding (`card_epoch`) and the members' sequence, so an open terminal loses
+no input.
+
+- **Capability.** `session_info.capabilities` lists
+  `data_bus.credential_renew.v1` on a delegated-Card socket. A client that does
+  not see it renews by opening the replacement socket before it closes the old
+  one.
+- **Request.** `data_bus.credential.renew` with
+  `{"delegated_bearer_token": "<new card-bearer>", "delegated_resource": "<the same resource>"}`.
+  The acknowledgment is `{"ok": true, "expires_at": <epoch seconds>}`, or
+  `{"ok": false, "code": "<code>"}`. It carries no credential material.
+- **What must match.** The binding comes from what ingress recorded at connect,
+  never from the request:
+  - the tenant, project and app;
+  - the resource;
+  - the Card principal and access id, the client, the grantor and the delegate;
+  - the user session and the transport registration.
+
+  The new bearer is admitted exactly as at connect, and its credential session
+  must be active.
+- **What changes.** Only then do the registration's credential expiry and
+  credential session move, in one Redis script. Each room the socket holds as
+  the Card is then re-bound to the renewed route, at the same `card_epoch`. That
+  holds for a room opened either way. With `open_for_principal`, the Card's join
+  wrote a binding above the room's declaration. With `open(card=route)`, the
+  declaration itself names this route at epoch 1, so the renewal writes the first
+  binding at that epoch. A binding at the declaration's own epoch is accepted only
+  when it names the declared registration, renewed. While that runs, the socket's
+  own room sends and deliveries wait (at most 2 s), so none of them sees the two
+  disagree.
+- **Refusals change nothing.** The old, still-valid credential stays in force
+  until its own expiry. The codes:
+  - `renew_request_invalid`
+  - `renew_not_supported`: not a delegated-Card socket.
+  - `renew_scope_mismatch`: another tenant, project, app, resource, Card
+    principal, access id or delegate.
+  - `renew_session_changed`: the new bearer resolves to another user session;
+    renew by a new socket instead.
+  - `renew_registration_mismatch`: the socket's registration is no longer the
+    one it connected with.
+  - `renew_credential_refused`
+  - `renew_credential_expired`
+  - `renew_credential_earlier`: the new credential lapses before the one in
+    force. A renewal never shortens it, so the renewed route stays the same
+    registration for rooms and held exact routes. Ingress checks this before
+    anything is written, and again in the same Redis script that applies the
+    renewal, against the live record.
+  - `renew_authority_unavailable`: a store did not answer; try again before
+    the expiry.
+  - `renew_in_progress`
+- **Exact routes stay valid.** An application that holds this socket's exact
+  route keeps it: the registration is the same, and a renewed credential counts
+  as the same registration. A genuine reconnect is a new socket and
+  registration, which is still fenced: messages addressed to the old join
+  (`card_epoch`) never reach the new one, and the page is told
+  `room_peer_absent` meanwhile.
+
 ### Federated Session Tokens
 
 Clients that do not have a platform browser session can connect to Data Bus
@@ -1516,6 +1578,10 @@ Core tests should cover:
   read by `last_seen_many` in one `MGET` per 64 principals;
 - the descriptor ping settings reaching Socket.IO, and renewal refused with
   `pong_stale`;
+- a delegated Card's in-place credential renewal keeping the socket, its room,
+  `card_epoch` and every key typed during it, within 400 ms; a credential for any
+  other binding refused with the old one still in force; and a genuine rejoin
+  fenced from the old join (`test_data_bus_credential_renewal_redis.py`);
 - heard batches once per period per opted-in app, an empty list included,
   nothing without the property or the gate, nothing stored;
 - publishing to a session returning the receiver count;
