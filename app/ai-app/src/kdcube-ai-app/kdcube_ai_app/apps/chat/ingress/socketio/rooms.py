@@ -13,6 +13,10 @@ Events (client to ingress):
 Events (ingress to client): ``data_bus.room.message`` ``{room_id, generation, from, n, data}``
 and ``data_bus.room.closed`` ``{room_id, code}``.
 
+Owner-browser joins advertise peer readiness. A Card's first authorized send
+marks its current binding ready and signals waiting members. A browser that
+joins later learns the current ready epoch in its join response.
+
 Each send reads the grant (so a closed room stops at once), caps size and rate,
 and re-reads the sender's authority at least every
 ``ROOM_AUTHORITY_RECHECK_SECONDS``. The holding replica of the receiver checks
@@ -46,7 +50,7 @@ from typing import Any, Mapping
 
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.exact_route import DataBusExactRouteError
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.rooms import (
-    ROOM_AUTHORITY_RECHECK_SECONDS, ROOM_CLOSED_EVENT, ROOM_MESSAGE_EVENT, ROOM_MESSAGE_MAX_BYTES,
+    ROOM_AUTHORITY_RECHECK_SECONDS, ROOM_CLOSED_EVENT, ROOM_MESSAGE_EVENT, ROOM_MESSAGE_MAX_BYTES, ROOM_PEER_READY_EVENT,
     ROOM_RATE_BURST, ROOM_RATE_PER_SECOND, DataBusRoomError, DataBusRoomGrant, DataBusRoomPage, DataBusRoomRegistry,
     data_bus_rooms_enabled, page_socket_key, require_current_page_session,
 )
@@ -289,8 +293,20 @@ class DataBusRoomIngress:
         except Exception:
             return _refuse("room_unavailable")
         self.members.setdefault(sid, {})[room_id] = member
+        ready = {}
+        if member.owner_client_id:
+            ready = {"peer_readiness": True}
+            # Install locally first. A concurrent Card send can now find this member, or this read sees its marker.
+            try:
+                registry = self._registry()
+                current = await registry.read(tenant=tenant, project=project, room_id=room_id)
+                if (current is not None and current.generation == member.generation and current.card_ready
+                        and await registry.live.exact_registered(current.card)):
+                    ready["card_ready_epoch"] = current.card_epoch
+            except Exception:
+                LOGGER.warning("Data Bus room peer readiness unavailable at join")
         return {"ok": True, "room_id": room_id, "role": role, "generation": grant.generation,
-                "expires_at": grant.expires_at,
+                "expires_at": grant.expires_at, **ready,
                 **({"member_id": member.owner_client_id, "member_generation": member.owner_client_generation}
                    if member.owner_client_id else {})}
 
@@ -455,6 +471,12 @@ class DataBusRoomIngress:
             if record is None:
                 return _refuse("room_member_moved")
             control = data.get("owner_client_control")
+            if control in ("snapshot_request", "ready") and "card_epoch" in data:
+                if data.get("member_generation") != member.owner_client_generation:
+                    return _refuse("room_member_moved")
+                if (type(data["card_epoch"]) is not int or data["card_epoch"] != grant.card_epoch
+                        or not grant.card_ready or not await registry.live.exact_registered(grant.card)):
+                    return _refuse("room_peer_absent")
             if control == "ready" and n is not None:
                 await registry.update_owner_client(
                     grant, member_id=member.owner_client_id, generation=member.owner_client_generation,
@@ -510,6 +532,8 @@ class DataBusRoomIngress:
                     for client_id, record in state["members"].items()
                     if record["sid"] and record["expires_at"] > int(time.time())
                 )
+            if not grant.card_ready:
+                await self._signal_owner_card_ready(sid, member, grant)
         delivered = False
         for role, session_id, target_sid, client_id, client_generation in targets:
             envelope = {
@@ -525,7 +549,7 @@ class DataBusRoomIngress:
                          "data": body, "member_id": client_id, "member_generation": client_generation,
                          **({"owner_client_control": "snapshot_request"}
                             if member.role == "page" and data.get("owner_client_control") == "snapshot_request" else {}),
-                         **({"snapshot": True}
+                         **({"snapshot": True, "card_epoch": grant.card_epoch}
                             if member.role == "card" and data.get("snapshot_member") is not None else {})},
             }
             receivers = await self.handler._comm.publish_guarded(
@@ -533,6 +557,33 @@ class DataBusRoomIngress:
             )
             delivered = delivered or bool(receivers)
         return {"ok": True} if delivered else _refuse("room_peer_absent")
+
+    async def _signal_owner_card_ready(self, sid: str, member: RoomMember, grant: DataBusRoomGrant) -> None:
+        # A registered Card can be admitted before its application handles the join acknowledgment.
+        # Its first valid send proves the application has progressed past that boundary.
+        registry = self._registry()
+        await self._check_member(sid, member, grant)
+        if self.member(sid, member.room_id) is not member or not await registry.mark_owner_card_ready(grant):
+            return
+        state = await registry.read_owner_clients(grant)
+        for client_id, record in state["members"].items():
+            generation, target_sid = record["generation"], record["sid"]
+            if (not target_sid or record["ready"]
+                    or self._current_owner_client(state, client_id, generation, target_sid) is None):
+                continue
+            session_id = record["page"]["session_id"]
+            envelope = {
+                "room_binding": {"tenant": member.tenant, "project": member.project, "room_id": member.room_id,
+                                 "generation": member.generation, "to_role": "page", "target_sid": target_sid,
+                                 "card_epoch": grant.card_epoch, "owner_client_id": client_id,
+                                 "owner_client_generation": generation, "peer_ready": True},
+                "session_id": session_id, "target_sid": target_sid, "event": ROOM_PEER_READY_EVENT,
+                "data": {"room_id": member.room_id, "generation": member.generation, "card_epoch": grant.card_epoch,
+                         "member_id": client_id, "member_generation": generation},
+            }
+            await self.handler._comm.publish_guarded(
+                session_id=session_id, tenant=member.tenant, project=member.project, message=envelope,
+            )
 
     # ---------- final delivery on the receiver's replica ----------
 
@@ -592,6 +643,23 @@ class DataBusRoomIngress:
                 return
             await self._close_local(sid, member.room_id, str(binding.get("close")))
             return
+        if binding.get("peer_ready") is True:
+            if member.role != "page" or not member.owner_clients:
+                return
+            if (binding.get("owner_client_id"), binding.get("owner_client_generation")) != (
+                    member.owner_client_id, member.owner_client_generation):
+                return
+            registry = self._registry()
+            grant, client = await self._owner_delivery_state(sid, member, binding)
+            if (grant is None or client is None or client["ready"] or not grant.card_ready
+                    or grant.card_epoch != binding.get("card_epoch") or grant.card_epoch < member.card_epoch
+                    or not await registry.live.exact_registered(grant.card)):
+                return
+            await self._check_member(sid, member, grant)
+            if self.member(sid, member.room_id) is member:
+                member.card_epoch = grant.card_epoch
+                await self.handler.sio.emit(ROOM_PEER_READY_EVENT, message["data"], room=sid, ignore_queue=True)
+            return
         owner_grant = None
         now = int(time.time())
         recheck = member.expires_at <= now or time.monotonic() - member.checked_at >= self.recheck_seconds
@@ -615,12 +683,15 @@ class DataBusRoomIngress:
                     if owner_grant is None or client is None:
                         await self._close_local(sid, member.room_id, "room_member_moved")
                         return
+                    if binding.get("snapshot") and epoch != owner_grant.card_epoch:
+                        return
                     await self._check_member(sid, member, owner_grant)
                     member.expires_at = owner_grant.expires_at
                     member.owner_client_expires_at = client["expires_at"]
                     member.owner_client_checked_at = time.monotonic()
                     if binding.get("snapshot"):
-                        if data.get("n") != client["snapshot"]:
+                        if (data.get("n") != client["snapshot"]
+                                or client.get("snapshot_card_epoch", epoch) != epoch):
                             return
                         member.owner_snapshot = client["snapshot"]
                     recheck = False
