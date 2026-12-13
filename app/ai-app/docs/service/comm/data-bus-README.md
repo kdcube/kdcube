@@ -290,7 +290,12 @@ no input.
   must be active.
 - **What changes.** Only then do the registration's credential expiry and
   credential session move, in one Redis script. Each room the socket holds as
-  the Card is then re-bound to the renewed route. While that runs, the socket's
+  the Card is then re-bound to the renewed route, at the same `card_epoch`. That
+  holds for a room opened either way. With `open_for_principal`, the Card's join
+  wrote a binding above the room's declaration. With `open(card=route)`, the
+  declaration itself names this route at epoch 1, so the renewal writes the first
+  binding at that epoch. A binding at the declaration's own epoch is accepted only
+  when it names the declared registration, renewed. While that runs, the socket's
   own room sends and deliveries wait (at most 2 s), so none of them sees the two
   disagree.
 - **Refusals change nothing.** The old, still-valid credential stays in force

@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -31,7 +32,7 @@ from kdcube_ai_app.apps.chat.ingress.socketio.tests.test_data_bus_rooms_redis im
     BUNDLE, CARD, PROJECT, ROOMS_ON, World, _paced, _until,
 )
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.live_sessions import DataBusLiveSessionRegistry
-from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.rooms import card_socket_key
+from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.rooms import DataBusRoomError, DataBusRoomPage, card_socket_key
 from kdcube_ai_app.apps.chat.sdk.runtime.tests.data_bus.two_lanes_support import (  # noqa: F401
     descriptor,
     redis_db,
@@ -124,11 +125,26 @@ async def world(redis_db, descriptor, credentials):
         await made.close()
 
 
-async def _joined(world):
+OPENED_BY = pytest.mark.parametrize("opened_by", ["principal", "route"])
+"""Both ways a room is opened: ``open_for_principal`` declares the Card at epoch 0 and the
+Card's join binds it at epoch 1; ``open(card=route)`` declares the exact route at epoch 1 and
+the join writes no binding, so a renewal is the first binding, at the declaration's epoch.
+Reported on #583 by the peer-ready patch's author (13 Dec 2026): only the first was tested."""
+
+
+async def _open_by_route(world, card):
+    registered = await _record(world, card.sid)
+    route = await world.registry.live.exact_route(
+        tenant=world.tenant, project=PROJECT, bundle_id=BUNDLE, principal="card:relay-a",
+        session_id="card-session", socket_id=card.sid, registration_id=registered["registration_id"])
+    return await world.registry.open(card=route, page=DataBusRoomPage(session_id="page-session", user_id="person-a"))
+
+
+async def _joined(world, opened_by="principal"):
     page_replica, card_replica = await world.replica(), await world.replica()
     page = await world.client("page", "page-session", page_replica)
     card = await world.client("card", "card-session", card_replica)
-    opened = await world.open()
+    opened = await (world.open() if opened_by == "principal" else _open_by_route(world, card))
     assert (await card.join(opened.grant.room_id))["ok"] is True
     assert (await page.join(opened.grant.room_id, opened.page_token))["ok"] is True
     return opened, page, card
@@ -144,18 +160,24 @@ async def _binding(world, room_id):
     return json.loads(raw)
 
 
+async def _card_epoch(world, room_id):
+    """The epoch the room holds its Card at: the binding's, else the declaration's (an ``open()`` room)."""
+    return (await world.registry.read(tenant=world.tenant, project=PROJECT, room_id=room_id)).card_epoch
+
+
 async def _renew(card, bearer="fresh", resource=None):
     return await card.sio.call(RENEW, {"delegated_bearer_token": bearer,
                                        "delegated_resource": resource or CARD["resource"]}, timeout=10)
 
 
 @pytest.mark.asyncio
-async def test_case1_renewal_on_the_live_socket_keeps_the_room_and_every_key(world):
+@OPENED_BY
+async def test_case1_renewal_on_the_live_socket_keeps_the_room_and_every_key(world, opened_by):
     """Keys typed while the Card renews all arrive, in order, once; the socket, its room and epoch stay."""
-    opened, page, card = await _joined(world)
+    opened, page, card = await _joined(world, opened_by)
     room_id = opened.grant.room_id
     sid, before = card.sid, await _record(world, card.sid)
-    epoch_before = (await _binding(world, room_id))["epoch"]
+    epoch_before = await _card_epoch(world, room_id)
 
     typing = asyncio.create_task(_paced(page, room_id, 300, "keys"))
     await _until(lambda: len(card.messages) >= 100, 10)
@@ -182,8 +204,9 @@ async def test_case1_renewal_on_the_live_socket_keeps_the_room_and_every_key(wor
 
 
 @pytest.mark.asyncio
-async def test_case1_after_the_old_session_is_retired_the_room_still_holds(world, credentials):
-    opened, page, card = await _joined(world)
+@OPENED_BY
+async def test_case1_after_the_old_session_is_retired_the_room_still_holds(world, credentials, opened_by):
+    opened, page, card = await _joined(world, opened_by)
     room_id = opened.grant.room_id
     assert (await _renew(card))["ok"] is True
     credentials.active.discard(CARD["credential_session_id"])   # the Hub retires the old credential session
@@ -195,6 +218,18 @@ async def test_case1_after_the_old_session_is_retired_the_room_still_holds(world
     assert await card.send(room_id, {"screen": "y"}, 0) == {"ok": True}
     assert await _until(lambda: card.messages and page.messages, 5)
     assert not card.closed and not page.closed
+
+
+@pytest.mark.asyncio
+async def test_case3_an_open_room_refuses_a_binding_for_another_registration_at_its_own_epoch(world):
+    """The equal-epoch binding an ``open()`` room accepts is only its declared registration, renewed."""
+    opened, page, card = await _joined(world, "route")
+    grant, room_id = opened.grant, opened.grant.room_id
+    other = replace(grant.card, registration_id="another-registration")
+    await world.redis.set(card_socket_key(world.tenant, PROJECT, room_id),
+                          json.dumps({"card": other.to_dict(), "epoch": grant.card_epoch}))
+    with pytest.raises(DataBusRoomError, match="room_grant_invalid"):
+        await world.registry.read(tenant=world.tenant, project=PROJECT, room_id=room_id)
 
 
 @pytest.mark.asyncio

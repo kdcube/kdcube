@@ -458,7 +458,13 @@ class DataBusRoomRegistry:
             row = json.loads(binding)
             route = DataBusExactRoute.from_mapping(row["card"])
             epoch = row["epoch"]
-            if not grant.same_card(route) or type(epoch) is not int or epoch <= grant.card_epoch:
+            if not grant.same_card(route) or type(epoch) is not int or epoch < grant.card_epoch:
+                raise DataBusRoomError("room_grant_invalid")
+            # A binding at the declaration's own epoch is an in-place renewal of the
+            # declared registration (``rebind_renewed_card`` on an ``open()`` room,
+            # declared at epoch 1). Any other registration, a rejoin included, must
+            # still exceed the declaration's epoch, so old joins stay fenced (W294).
+            if epoch == grant.card_epoch and not (grant.card_epoch > 0 and grant.card.same_registration(route)):
                 raise DataBusRoomError("room_grant_invalid")
         except (ValueError, TypeError, KeyError, DataBusExactRouteError):
             raise DataBusRoomError("room_grant_invalid") from None
