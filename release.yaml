@@ -1,42 +1,26 @@
 platform:
   repo: "kdcube-ai-app"
-  ref: "2026.12.12.1408"
+  ref: "2026.12.13.0930"
   description: |
-    Platform and kdcube-cli 2026.12.12.1408 follow 2026.12.11.0436. The
-    source is exactly 141b0d257, the commit the platform was tested on.
+    Platform and kdcube-cli 2026.12.13.0930 follow 2026.12.12.1408.
 
-    Shared descriptor Controls are published at load and kept current in the
-    background, with the migration of per-user copies (a dry run, then the
-    apply).
+    SDK artifact streams: when a caller stops reading a bundle artifact
+    stream, the storage backend's stream is closed at once instead of
+    waiting for garbage collection (#580).
 
-    SDK conversation slices: a deleted conversation stays deleted under
-    concurrent messages and picks; the conversation deletion gate is public
-    (conversation_deletion_gate) (#510).
+    Capability control: only the current app generation, with matching
+    props, publishes an app's descriptor Control (#578).
 
-    Named services: an agent whose descriptor lists exact object.action keys
-    without the parent can call those actions, and only those (#458).
-    Conversation denials for named services apply in process and in isolated
-    runtimes; SDK code imports by absolute name only (#459).
+    Gateway: SVG preflight refuses external references written as CSS
+    (#575).
 
-    The default install's lg-react reads memory through the named-services
-    mem namespace, one identity scope per resident agent (#461).
+    Public pages: pictures and other media fit the article width (#579).
 
-    Chat picker: Expand keeps the conversation and its draft; a conversation
-    can turn the user's own MCP connectors off (#464).
-
-    Gateway: a rate-limit 429 carries the exact Retry-After until the next
-    request would be admitted (#573).
-
-    Shared once-locks: a stopped holder no longer keeps waiters for the TTL
-    (#574).
-
-    Known gap: deployments whose descriptor still gives lg-react the separate
-    memories tool need that descriptor edited.
+    The kdcube-builder plugin pins the released platform (#577).
 
     The platform image requirement files consume connection-hub and
-    app-foundation from 2026.12.12.1500, released from the App Ecosystem
-    source the platform was tested with. Installed package versions and
-    immutable image identities are recorded at publication.
+    app-foundation from 2026.12.12.1500, unchanged. Installed package
+    versions and immutable image identities are recorded at publication.
 
 config:
-  version: "2026.12.12.1408"
+  version: "2026.12.13.0930"
