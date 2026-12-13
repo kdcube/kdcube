@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Elena Viter
 
-"""In-place renewal of a delegated Card's credential on a live Data Bus socket (W294).
+"""In-place renewal of a delegated Card's credential on a live Data Bus socket.
 
 Event (client to ingress): ``data_bus.credential.renew``
 ``{delegated_bearer_token, delegated_resource}``, acknowledged with

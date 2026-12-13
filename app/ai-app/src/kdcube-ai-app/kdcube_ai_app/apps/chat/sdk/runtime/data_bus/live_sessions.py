@@ -206,7 +206,7 @@ class DataBusLiveSessionRegistry:
         self, *, tenant: str, project: str, bundle_id: str, session: DataBusLiveSession,
         expires_at: int, authorization: Mapping[str, Any],
     ) -> str | None:
-        """Renew this registration's credential in place (W294); None when applied, else the reason.
+        """Renew this registration's credential in place; None when applied, else the reason.
 
         The socket, routing member and registration id stay, so room bindings and
         exact routes keep naming the same registration. Only the credential's expiry
@@ -720,7 +720,7 @@ class DataBusLiveSessionRegistry:
             if exc.code in {"exact_registration_mismatch", "exact_transport_lease_expired"}:
                 return False
             raise
-        # A credential renewed in place keeps the registration live (W294).
+        # A credential renewed in place keeps the registration live.
         return route.same_registration(current)
 
     async def registered_route(
@@ -729,7 +729,7 @@ class DataBusLiveSessionRegistry:
     ) -> DataBusExactRoute:
         """The registration's current route as ingress recorded it, without the Card's authority.
 
-        For ingress's own in-place renewal (W294), which checks the new
+        For ingress's own in-place renewal, which checks the new
         credential itself and must name the binding it replaces even when the
         old credential session has just been retired. Never for delivery.
         """

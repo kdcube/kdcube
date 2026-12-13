@@ -356,7 +356,7 @@ class DataBusRoomRegistry:
 
     async def rebind_renewed_card(self, *, grant: DataBusRoomGrant, previous: DataBusExactRoute,
                                   route: DataBusExactRoute) -> DataBusRoomGrant:
-        """Point the binding at the same registration's renewed credential (W294).
+        """Point the binding at the same registration's renewed credential.
 
         An in-place renewal keeps the socket and registration, so ``card_epoch``
         stays: messages already addressed to this binding are still delivered.
@@ -463,7 +463,7 @@ class DataBusRoomRegistry:
             # A binding at the declaration's own epoch is an in-place renewal of the
             # declared registration (``rebind_renewed_card`` on an ``open()`` room,
             # declared at epoch 1). Any other registration, a rejoin included, must
-            # still exceed the declaration's epoch, so old joins stay fenced (W294).
+            # still exceed the declaration's epoch, so old joins stay fenced.
             if epoch == grant.card_epoch and not (grant.card_epoch > 0 and grant.card.same_registration(route)):
                 raise DataBusRoomError("room_grant_invalid")
         except (ValueError, TypeError, KeyError, DataBusExactRouteError):

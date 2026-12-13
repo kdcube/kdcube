@@ -1,4 +1,4 @@
-"""W294: a delegated Card renews its credential on the live socket, and an open terminal loses nothing.
+"""A delegated Card renews its credential on the live socket, and an open terminal loses nothing.
 
 Origin (13 Dec 2026): the relay renewed a Card's credential by dropping its
 Data Bus socket and reconnecting with the new one, so an open terminal went

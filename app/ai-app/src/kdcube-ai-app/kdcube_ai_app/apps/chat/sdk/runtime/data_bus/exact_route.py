@@ -88,7 +88,7 @@ class DataBusExactRoute:
                    for name in self.__dataclass_fields__ if name != "lease_expires_at")
 
     def same_registration(self, other: DataBusExactRoute) -> bool:
-        """The same live registration, allowing an in-place credential renewal of it (W294).
+        """The same live registration, allowing an in-place credential renewal of it.
 
         Everything but the credential's expiry and credential session must match,
         and the other route's credential may only be the same or later. A

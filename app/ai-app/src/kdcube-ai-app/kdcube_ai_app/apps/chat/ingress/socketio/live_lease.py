@@ -68,7 +68,7 @@ class DataBusSocketLeases:
         return self._sessions.get(sid)
 
     def credential_renewed(self, sid: str, *, expires_at: int) -> None:
-        """Record an in-place credential renewal (W294) for this socket's renewal task.
+        """Record an in-place credential renewal for this socket's renewal task.
 
         The task keeps the same registration; the Redis record already carries the
         new expiry, so the next lease renewal extends past the old one.

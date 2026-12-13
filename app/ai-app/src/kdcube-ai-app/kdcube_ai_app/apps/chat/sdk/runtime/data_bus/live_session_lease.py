@@ -97,7 +97,7 @@ redis.call('DEL', KEYS[1])
 return 1
 """
 
-# In-place credential renewal of one live registration (W294). The socket,
+# In-place credential renewal of one live registration. The socket,
 # its routing member and its registration id stay; only the credential's
 # expiry and credential session move, and only while the old credential is
 # still in force. The Card binding (kind, access id, resource, client,

@@ -55,7 +55,7 @@ LOGGER = logging.getLogger("kdcube.data_bus.rooms")
 PAGE_SOCKET_TTL_MS = 3600 * 1000
 _MAX_PENDING_PER_SOCKET = 256
 MAX_ROOMS_PER_SOCKET = 32
-# How long a send or delivery of a socket waits for its in-place credential renewal (W294) to finish.
+# How long a send or delivery of a socket waits for its in-place credential renewal to finish.
 RENEWAL_WAIT_SECONDS = 2.0
 # The member's registration ended (a reconnect, an ended lease): the room stays for the Card's next join.
 _REGISTRATION_GONE = frozenset({"room_card_exact_registration_mismatch", "room_card_exact_transport_lease_expired"})
@@ -114,7 +114,7 @@ class DataBusRoomIngress:
         self.members: dict[str, dict[str, RoomMember]] = {}
         self._queues: dict[str, deque] = {}
         self._tasks: dict[str, asyncio.Task] = {}
-        # socket id -> set while an in-place credential renewal of that socket runs (W294)
+        # socket id -> set while an in-place credential renewal of that socket runs
         self._renewing: dict[str, asyncio.Event] = {}
 
     # ---------- shared helpers ----------
@@ -142,7 +142,7 @@ class DataBusRoomIngress:
     def _session_manager(self) -> Any:
         return self.handler.gateway_adapter.gateway.session_manager
 
-    # ---------- in-place credential renewal (W294) ----------
+    # ---------- in-place credential renewal ----------
 
     def begin_renewal(self, sid: str) -> None:
         """Hold this socket's sends and deliveries while its registration and room bindings move together."""

@@ -615,7 +615,7 @@ class SocketIOChatHandler:
                 "project": project,
                 "tenant": tenant,
                 "client_role": client_role,
-                # What this ingress supports on the socket; a delegated-Card socket may renew in place (W294).
+                # What this ingress supports on the socket; a delegated-Card socket may renew in place.
                 "capabilities": (
                     ["data_bus.credential_renew.v1"]
                     if isinstance(data_bus_scope, Mapping)
