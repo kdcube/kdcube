@@ -415,6 +415,95 @@ async def test_owner_browser_gets_peer_readiness_from_post_join_card_send_across
 
 
 @pytest.mark.asyncio
+async def test_ready_owner_browser_rebaselines_on_card_replacement_across_replicas(world):
+    page_replica = await world.replica()
+    browser = await world.client("page", "page-one", page_replica)
+    legacy = await world.client("page", "page-two", page_replica)
+    card_replica = await world.replica()
+    card = await world.client("card", "card-session", card_replica)
+    page = DataBusRoomPage(session_id="page-one", user_id="person-a")
+    grant = (await world.registry.open_for_principal(
+        tenant=world.tenant, project=PROJECT, bundle_id=BUNDLE, principal="card:relay-a",
+        page=page, owner_clients=True,
+    )).grant
+    room_id, token = grant.room_id, "browser" * 10
+    await world.registry.add_owner_client(grant=grant, page=page, member_id="one", token=token)
+    await world.registry.add_owner_client(
+        grant=grant, page=DataBusRoomPage(session_id="page-two", user_id="person-a"),
+        member_id="two", token=token,
+    )
+    reply = await browser.sio.call("data_bus.room.join", {
+        "room_id": room_id, "member_id": "one", "token": token, "peer_epoch": True,
+    })
+    assert reply["ok"]
+    member = reply["member_generation"]
+    legacy_reply = await legacy.sio.call("data_bus.room.join", {"room_id": room_id, "member_id": "two", "token": token})
+    assert legacy_reply["ok"] and "peer_epoch" not in legacy_reply
+    binding = {"room_id": room_id, "card_epoch": 1, "member_generation": member}
+    assert (await card.join(room_id))["ok"]
+    assert (await card.send(room_id, {"screen": MARKER}, 1))["ok"]
+    assert await _until(lambda: len(browser.ready_peers) == 1, 5)
+    assert (await card.sio.call("data_bus.room.send", {
+        "room_id": room_id, "n": 20, "data": {"screen": "old"},
+        "snapshot_member": "one", "snapshot_generation": member,
+    }))["ok"]
+    assert await _until(lambda: len(browser.messages) == 1, 5)
+    assert (await browser.sio.call("data_bus.room.send", {
+        **binding, "n": 20, "owner_client_control": "ready",
+    }))["ok"]
+    assert (await card.sio.call("data_bus.room.send", {
+        "room_id": room_id, "n": 21, "data": {"screen": "legacy baseline"},
+        "snapshot_member": "two", "snapshot_generation": legacy_reply["member_generation"],
+    }))["ok"]
+    assert await _until(lambda: len(legacy.messages) == 1, 5)
+    assert (await legacy.sio.call("data_bus.room.send", {
+        "room_id": room_id, "n": 21, "owner_client_control": "ready",
+    }))["ok"]
+
+    incumbent = await world.registry.read(tenant=world.tenant, project=PROJECT, room_id=room_id)
+    await card.sio.disconnect()
+    async with asyncio.timeout(5):
+        while await world.registry.live.exact_registered(incumbent.card):
+            await asyncio.sleep(0.01)
+    replacement = await world.client("card", "card-session-two", card_replica)
+    assert (await replacement.join(room_id))["ok"]
+    key = {**binding, "n": 1, "data": {"key": "fixture"}}
+    assert await browser.sio.call("data_bus.room.send", key) == {"ok": False, "error": "room_peer_absent"}
+
+    assert (await replacement.send(room_id, {"screen": "new without baseline"}, 1))["ok"]
+    assert await _until(lambda: len(browser.ready_peers) == 2, 5)
+    assert browser.ready_peers[-1]["card_epoch"] == 2
+    assert browser.ready_peers[-1]["member_generation"] == member
+    new_binding = {**binding, "card_epoch": 2}
+    assert await browser.sio.call("data_bus.room.send", {**key, **new_binding}) == {
+        "ok": False, "error": "room_snapshot_required",
+    }
+    assert await browser.sio.call("data_bus.room.send", {
+        **binding, "n": 20, "owner_client_control": "ready",
+    }) == {"ok": False, "error": "room_peer_absent"}
+    assert (await browser.sio.call("data_bus.room.send", {
+        **new_binding, "owner_client_control": "snapshot_request", "data": {"screen": "requested"},
+    }))["ok"]
+    assert await _until(lambda: len(replacement.messages) == 1, 5)
+    assert (await replacement.sio.call("data_bus.room.send", {
+        "room_id": room_id, "n": 2, "data": {"screen": "replacement"},
+        "snapshot_member": "one", "snapshot_generation": member,
+    }))["ok"]
+    assert await _until(lambda: len(browser.messages) == 2, 5)
+    assert [message["data"]["screen"] for message in browser.messages] == ["old", "replacement"]
+    assert (await browser.sio.call("data_bus.room.send", {
+        **new_binding, "n": 2, "owner_client_control": "ready",
+    }))["ok"]
+    assert (await browser.sio.call("data_bus.room.send", {**key, **new_binding}))["ok"]
+    assert await _until(lambda: len(replacement.messages) == 2, 5)
+    assert replacement.messages[-1]["data"] == key["data"]
+    assert (await replacement.send(room_id, {"screen": "new after baseline"}, 22))["ok"]
+    assert await _until(lambda: len(legacy.messages) == 2, 5)
+    assert len(legacy.ready_peers) == 1
+    assert len(browser.ready_peers) == 2
+
+
+@pytest.mark.asyncio
 async def test_two_owner_browser_members_receive_one_stream_across_replicas(world):
     page_replica, card_replica = await world.replica(), await world.replica()
     one = await world.client("page", "page-one", page_replica)
