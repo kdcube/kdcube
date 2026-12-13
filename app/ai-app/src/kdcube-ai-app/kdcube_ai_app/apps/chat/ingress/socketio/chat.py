@@ -232,6 +232,18 @@ class SocketIOChatHandler:
         async def _on_data_bus_room_send(sid, data):
             return await self._data_bus_rooms().send(sid=sid, data=data)
 
+        @self.sio.on("data_bus.credential.renew")
+        async def _on_data_bus_credential_renew(sid, data):
+            return await self._credential_renewal().renew(sid, data)
+
+    def _credential_renewal(self):
+        renewal = getattr(self, "_card_credential_renewal", None)
+        if renewal is None:
+            from kdcube_ai_app.apps.chat.ingress.socketio.credential_renewal import CardCredentialRenewal
+
+            renewal = self._card_credential_renewal = CardCredentialRenewal(self)
+        return renewal
+
     def _data_bus_rooms(self):
         rooms = getattr(self, "_rooms", None)
         if rooms is None:
@@ -603,6 +615,13 @@ class SocketIOChatHandler:
                 "project": project,
                 "tenant": tenant,
                 "client_role": client_role,
+                # What this ingress supports on the socket; a delegated-Card socket may renew in place (W294).
+                "capabilities": (
+                    ["data_bus.credential_renew.v1"]
+                    if isinstance(data_bus_scope, Mapping)
+                    and data_bus_scope.get("credential_kind") == "delegated_card"
+                    else []
+                ),
                 "connected_at": datetime.utcnow().isoformat() + "Z"
             }, to=sid)
 

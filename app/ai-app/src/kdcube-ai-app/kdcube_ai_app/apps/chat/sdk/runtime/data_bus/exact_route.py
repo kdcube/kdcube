@@ -87,6 +87,18 @@ class DataBusExactRoute:
         return all(getattr(self, name) == getattr(other, name)
                    for name in self.__dataclass_fields__ if name != "lease_expires_at")
 
+    def same_registration(self, other: DataBusExactRoute) -> bool:
+        """The same live registration, allowing an in-place credential renewal of it (W294).
+
+        Everything but the credential's expiry and credential session must match,
+        and the other route's credential may only be the same or later. A
+        reconnect is a new socket and registration id, so it never matches.
+        """
+        renewable = {"lease_expires_at", "expires_at", "credential_session_id"}
+        return (all(getattr(self, name) == getattr(other, name)
+                    for name in self.__dataclass_fields__ if name not in renewable)
+                and other.expires_at >= self.expires_at)
+
 
 async def require_current_credential_session(route: DataBusExactRoute) -> None:
     """Read scoped authoritative metadata; no bearer, signing key or projection.

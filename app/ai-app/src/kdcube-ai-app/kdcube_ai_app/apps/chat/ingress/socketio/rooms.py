@@ -55,6 +55,8 @@ LOGGER = logging.getLogger("kdcube.data_bus.rooms")
 PAGE_SOCKET_TTL_MS = 3600 * 1000
 _MAX_PENDING_PER_SOCKET = 256
 MAX_ROOMS_PER_SOCKET = 32
+# How long a send or delivery of a socket waits for its in-place credential renewal (W294) to finish.
+RENEWAL_WAIT_SECONDS = 2.0
 # The member's registration ended (a reconnect, an ended lease): the room stays for the Card's next join.
 _REGISTRATION_GONE = frozenset({"room_card_exact_registration_mismatch", "room_card_exact_transport_lease_expired"})
 # An authority or store that did not answer: nothing ends, the member may try again.
@@ -112,6 +114,8 @@ class DataBusRoomIngress:
         self.members: dict[str, dict[str, RoomMember]] = {}
         self._queues: dict[str, deque] = {}
         self._tasks: dict[str, asyncio.Task] = {}
+        # socket id -> set while an in-place credential renewal of that socket runs (W294)
+        self._renewing: dict[str, asyncio.Event] = {}
 
     # ---------- shared helpers ----------
 
@@ -137,6 +141,57 @@ class DataBusRoomIngress:
 
     def _session_manager(self) -> Any:
         return self.handler.gateway_adapter.gateway.session_manager
+
+    # ---------- in-place credential renewal (W294) ----------
+
+    def begin_renewal(self, sid: str) -> None:
+        """Hold this socket's sends and deliveries while its registration and room bindings move together."""
+        self._renewing.setdefault(sid, asyncio.Event())
+
+    def end_renewal(self, sid: str) -> None:
+        event = self._renewing.pop(sid, None)
+        if event is not None:
+            event.set()
+
+    async def _await_renewal(self, sid: str) -> None:
+        """A send or delivery of a socket being renewed waits for the switch, never longer than the bound."""
+        event = self._renewing.get(sid)
+        if event is None:
+            return
+        try:
+            await asyncio.wait_for(event.wait(), timeout=RENEWAL_WAIT_SECONDS)
+        except asyncio.TimeoutError:
+            LOGGER.warning("Data Bus room renewal wait exceeded reason=room_renewal_slow")
+
+    async def credential_renewed(self, sid: str, *, previous: Any, route: Any) -> int:
+        """Re-bind every room this socket holds as the Card to the same registration's renewed route.
+
+        Membership, generation, ``card_epoch`` and the senders' sequence stay. A
+        room the socket no longer holds is left as it is; a closed room is left
+        here. Returns how many bindings moved.
+        """
+        moved = 0
+        for room_id, member in tuple(self.members.get(sid, {}).items()):
+            if member.role != "card":
+                continue
+            registry = self._registry()
+            try:
+                grant = await registry.read(tenant=member.tenant, project=member.project, room_id=room_id)
+                if grant is None or grant.generation != member.generation:
+                    await self._close_local(sid, room_id, "room_closed")
+                    continue
+                if grant.card_epoch != member.card_epoch or grant.card.socket_id != sid:
+                    continue
+                await registry.rebind_renewed_card(grant=grant, previous=previous, route=route)
+            except DataBusRoomError as exc:
+                LOGGER.warning("Data Bus room renewal rebind refused reason=%s", exc.code)
+                continue
+            except Exception:
+                LOGGER.warning("Data Bus room renewal rebind unavailable")
+                continue
+            member.checked_at = time.monotonic()
+            moved += 1
+        return moved
 
     async def _check_member(self, socket_id: str, member: RoomMember, grant: DataBusRoomGrant) -> None:
         """The room's authority, fresh: the Card's (its registration, session and authority) on either member's
@@ -307,6 +362,7 @@ class DataBusRoomIngress:
     # ---------- send ----------
 
     async def send(self, *, sid: str, data: Any) -> dict[str, Any]:
+        await self._await_renewal(sid)
         member = self.member(sid, data.get("room_id")) if isinstance(data, Mapping) else None
         if member is None:
             return _refuse("room_not_joined")
@@ -521,6 +577,7 @@ class DataBusRoomIngress:
             self._tasks.pop(sid, None)
 
     async def _deliver(self, sid: str, message: Mapping[str, Any]) -> None:
+        await self._await_renewal(sid)
         binding = message["room_binding"]
         member = self.member(sid, binding.get("room_id"))
         if (member is None or binding.get("room_id") != member.room_id
@@ -650,6 +707,7 @@ class DataBusRoomIngress:
     def drop(self, sid: str) -> None:
         """The socket disconnected: it leaves its rooms here; queued messages are discarded."""
         self.members.pop(sid, None)
+        self.end_renewal(sid)
         task = self._tasks.pop(sid, None)
         if task is not None:
             task.cancel()

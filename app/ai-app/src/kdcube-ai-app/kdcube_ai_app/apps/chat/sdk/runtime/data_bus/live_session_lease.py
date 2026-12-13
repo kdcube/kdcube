@@ -97,6 +97,62 @@ redis.call('DEL', KEYS[1])
 return 1
 """
 
+# In-place credential renewal of one live registration (W294). The socket,
+# its routing member and its registration id stay; only the credential's
+# expiry and credential session move, and only while the old credential is
+# still in force. The Card binding (kind, access id, resource, client,
+# grantor, delegate) must be unchanged, checked here as well as by the caller.
+# Returns 1 applied, 0 registration gone or replaced, -1 old credential
+# already expired, -2 binding mismatch, -3 new expiry not in the future.
+RENEW_CREDENTIAL = """
+-- data_bus.renew_transport_credential.v1
+local socket_type = redis.call('TYPE', KEYS[1]).ok
+local index_type = redis.call('TYPE', KEYS[2]).ok
+if socket_type ~= 'string' then return 0 end
+if index_type ~= 'none' and index_type ~= 'zset' then return 0 end
+local raw = redis.call('GET', KEYS[1])
+if not raw then return 0 end
+local ok, record = pcall(cjson.decode, raw)
+if not ok or type(record) ~= 'table' then return 0 end
+if record.registration_id ~= ARGV[1] then return 0 end
+if record.lease_index_key ~= KEYS[2] or record.lease_member ~= ARGV[3] then return 0 end
+local now = tonumber(ARGV[2])
+local credential_expiry = tonumber(record.expires_at)
+if not credential_expiry or credential_expiry <= now then return -1 end
+local new_expiry = tonumber(ARGV[4])
+if not new_expiry or new_expiry <= now then return -3 end
+local auth = record.authorization
+local ok2, renewed = pcall(cjson.decode, ARGV[5])
+if type(auth) ~= 'table' or not ok2 or type(renewed) ~= 'table' then return -2 end
+for _, name in ipairs({'credential_kind', 'access_id', 'resource', 'client_id', 'grantor_user_id', 'delegate_identity'}) do
+  if auth[name] ~= renewed[name] then return -2 end
+end
+if auth.credential_kind ~= 'delegated_card' then return -2 end
+if renewed.credential_session_id and renewed.credential_session_id ~= '' then
+  auth.credential_session_id = renewed.credential_session_id
+else
+  auth.credential_session_id = nil
+end
+record.authorization = auth
+record.expires_at = new_expiry
+local expiry = math.min(new_expiry, now + tonumber(ARGV[6]))
+local ttl = expiry - now
+if ttl <= 0 then return -3 end
+record.lease_expires_at = expiry
+redis.call('SETEX', KEYS[1], ttl, cjson.encode(record))
+redis.call('ZADD', KEYS[2], expiry, ARGV[3])
+redis.call('EXPIRE', KEYS[2], ARGV[7])
+return 1
+"""
+
+RENEW_CREDENTIAL_RESULTS = {
+    1: None,
+    0: "registration_gone",
+    -1: "credential_expired",
+    -2: "binding_mismatch",
+    -3: "expiry_invalid",
+}
+
 PRUNE_MISSING_MEMBER = """
 -- data_bus.prune_missing_transport_member.v1
 if redis.call('EXISTS', KEYS[1]) ~= 0 then return 0 end
@@ -158,6 +214,25 @@ async def renew_lease(
         registration_id, now, member, now + lease_seconds,
         max(index_ttl, lease_seconds), *seen_ttls,
     ))
+
+
+async def renew_credential_lease(
+    redis: Any, *, socket_key: str, index_key: str, member: str, registration_id: str,
+    now: int, expires_at: int, authorization: Mapping[str, Any], lease_seconds: int, index_ttl: int,
+) -> str | None:
+    """Apply an in-place credential renewal; None when applied, else the refusal reason."""
+    if lease_seconds <= 0:
+        raise ValueError("A live transport lease must have a positive duration.")
+    raw_auth = json.dumps(dict(authorization), ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    result = await redis.eval(
+        RENEW_CREDENTIAL, 2, socket_key, index_key,
+        registration_id, now, member, int(expires_at), raw_auth, lease_seconds,
+        max(index_ttl, lease_seconds),
+    )
+    try:
+        return RENEW_CREDENTIAL_RESULTS[int(result)]
+    except (KeyError, TypeError, ValueError):
+        return "registration_gone"
 
 
 async def release_lease(
