@@ -103,7 +103,8 @@ return 1
 # still in force. The Card binding (kind, access id, resource, client,
 # grantor, delegate) must be unchanged, checked here as well as by the caller.
 # Returns 1 applied, 0 registration gone or replaced, -1 old credential
-# already expired, -2 binding mismatch, -3 new expiry not in the future.
+# already expired, -2 binding mismatch, -3 new expiry not in the future,
+# -4 new expiry earlier than the credential in force (a renewal never shortens it).
 RENEW_CREDENTIAL = """
 -- data_bus.renew_transport_credential.v1
 local socket_type = redis.call('TYPE', KEYS[1]).ok
@@ -121,6 +122,7 @@ local credential_expiry = tonumber(record.expires_at)
 if not credential_expiry or credential_expiry <= now then return -1 end
 local new_expiry = tonumber(ARGV[4])
 if not new_expiry or new_expiry <= now then return -3 end
+if new_expiry < credential_expiry then return -4 end
 local auth = record.authorization
 local ok2, renewed = pcall(cjson.decode, ARGV[5])
 if type(auth) ~= 'table' or not ok2 or type(renewed) ~= 'table' then return -2 end
@@ -151,6 +153,7 @@ RENEW_CREDENTIAL_RESULTS = {
     -1: "credential_expired",
     -2: "binding_mismatch",
     -3: "expiry_invalid",
+    -4: "expiry_earlier",
 }
 
 PRUNE_MISSING_MEMBER = """

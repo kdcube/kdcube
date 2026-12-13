@@ -310,6 +310,11 @@ no input.
     one it connected with.
   - `renew_credential_refused`
   - `renew_credential_expired`
+  - `renew_credential_earlier`: the new credential lapses before the one in
+    force. A renewal never shortens it, so the renewed route stays the same
+    registration for rooms and held exact routes. Ingress checks this before
+    anything is written, and again in the same Redis script that applies the
+    renewal, against the live record.
   - `renew_authority_unavailable`: a store did not answer; try again before
     the expiry.
   - `renew_in_progress`

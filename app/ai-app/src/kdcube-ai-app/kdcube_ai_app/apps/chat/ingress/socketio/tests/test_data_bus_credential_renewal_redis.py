@@ -32,6 +32,7 @@ from kdcube_ai_app.apps.chat.ingress.socketio.tests.test_data_bus_rooms_redis im
     BUNDLE, CARD, PROJECT, ROOMS_ON, World, _paced, _until,
 )
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.live_sessions import DataBusLiveSessionRegistry
+from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.live_session_lease import renew_credential_lease
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.rooms import DataBusRoomError, DataBusRoomPage, card_socket_key
 from kdcube_ai_app.apps.chat.sdk.runtime.tests.data_bus.two_lanes_support import (  # noqa: F401
     descriptor,
@@ -258,6 +259,44 @@ async def test_case2_a_credential_for_another_binding_is_refused_and_the_old_one
     assert await _binding(world, room_id) == binding_before
     assert await page.send(room_id, {"keys": "still"}, 0) == {"ok": True}, "the old authority stays in force"
     assert await _until(lambda: card.messages, 5) and card.sio.connected
+
+
+@pytest.mark.asyncio
+@OPENED_BY
+async def test_case2_a_credential_expiring_earlier_is_refused_and_the_room_holds(world, opened_by):
+    """A renewal never shortens the credential in force (reported on #583 by the peer-ready patch's author).
+
+    The renewed route has to stay the same registration (``same_registration``: expiry the same or
+    later), which a room opened by exact route checks on every read; a shorter credential was
+    committed, and the page's next send closed the room.
+    """
+    opened, page, card = await _joined(world, opened_by)
+    room_id = opened.grant.room_id
+    before = await _record(world, card.sid)
+    assert (await page.send(room_id, {"keys": "before"}, 0))["ok"]
+    earlier = int(time.time()) + 600
+    assert earlier < before["expires_at"]
+
+    assert await _renew(card, f"fresh:expires_at={earlier}") == {"ok": False, "code": "renew_credential_earlier"}
+
+    after = await _record(world, card.sid)
+    assert (after["expires_at"], after["authorization"]) == (before["expires_at"], before["authorization"])
+    assert await page.send(room_id, {"keys": "after"}, 1) == {"ok": True}, "the old authority stays in force"
+    assert not page.closed and not card.closed
+
+
+@pytest.mark.asyncio
+async def test_case2_the_lease_script_refuses_an_earlier_expiry_against_the_live_record(world):
+    """The same rule, atomically in the lease script: a check that raced the handler's still cannot shorten it."""
+    _, _, card = await _joined(world)
+    key = f"kdcube:data-bus-live:socket:{card.sid}"
+    before = await _record(world, card.sid)
+    reason = await renew_credential_lease(
+        world.redis, socket_key=key, index_key=before["lease_index_key"], member=before["lease_member"],
+        registration_id=before["registration_id"], now=int(time.time()), expires_at=before["expires_at"] - 60,
+        authorization=before["authorization"], lease_seconds=60, index_ttl=60)
+    assert reason == "expiry_earlier"
+    assert (await _record(world, card.sid))["expires_at"] == before["expires_at"]
 
 
 @pytest.mark.asyncio

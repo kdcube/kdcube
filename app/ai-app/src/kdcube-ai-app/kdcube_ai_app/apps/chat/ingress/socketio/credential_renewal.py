@@ -52,6 +52,7 @@ _LEASE_REASONS = {
     "credential_expired": "renew_credential_expired",
     "binding_mismatch": "renew_scope_mismatch",
     "expiry_invalid": "renew_credential_expired",
+    "expiry_earlier": "renew_credential_earlier",
 }
 
 
@@ -162,6 +163,11 @@ class CardCredentialRenewal:
                 else "renew_registration_mismatch") from None
         prospective = dataclasses.replace(
             previous, credential_session_id=str(renewed.get("credential_session_id") or ""), expires_at=expires_at)
+        if expires_at < previous.expires_at:
+            # A renewal never shortens the credential in force: the renewed route must stay the same
+            # registration (``same_registration``), which rooms and held exact routes rely on. The
+            # lease script checks it again atomically against the live record.
+            raise CredentialRenewalError("renew_credential_earlier")
         try:
             await require_current_credential_session(prospective)
         except DataBusExactRouteError as exc:
