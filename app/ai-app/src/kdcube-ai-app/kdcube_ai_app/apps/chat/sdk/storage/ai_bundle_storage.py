@@ -4,6 +4,7 @@
 # chatbot/storage/ai_bundle_storage.py
 
 import mimetypes
+from contextlib import aclosing
 from typing import AsyncIterator, Optional, List, Dict, Any, Union
 from urllib.parse import urlparse
 
@@ -154,8 +155,9 @@ class BundleArtifactStorage:
 
     async def iter_bytes(self, key: str, *, chunk_size: int = 1024 * 1024) -> AsyncIterator[bytes]:
         rel = self._join(self._bundle_root, self._normalize_key(key))
-        async for chunk in self.backend.iter_bytes_a(rel, chunk_size=chunk_size):
-            yield chunk
+        async with aclosing(self.backend.iter_bytes_a(rel, chunk_size=chunk_size)) as chunks:
+            async for chunk in chunks:
+                yield chunk
 
     def list(self, prefix: str = "") -> List[str]:
         """
