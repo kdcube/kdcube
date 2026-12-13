@@ -179,14 +179,19 @@ class Client:
         self.sio = socketio.AsyncClient(logger=False, engineio_logger=False, reconnection=False)
         self.messages: list[dict] = []
         self.closed: list[dict] = []
+        self.ready_peers: list[dict] = []
         self.sio.on("data_bus.room.message", self._message)
         self.sio.on("data_bus.room.closed", self._closed)
+        self.sio.on("data_bus.room.peer_ready", self._peer_ready)
 
     async def _message(self, data):
         self.messages.append(data)
 
     async def _closed(self, data):
         self.closed.append(data)
+
+    async def _peer_ready(self, data):
+        self.ready_peers.append(data)
 
     async def connect(self, replica: Replica):
         await self.sio.connect(replica.url, transports=["websocket"], headers={"Origin": ORIGIN},
@@ -346,6 +351,67 @@ async def test_p12_the_room_comes_back_after_an_ingress_restart_without_a_person
     assert await _until(lambda: card2.messages and len(page.messages) >= 1, 10)
     assert time.monotonic() - regranted_at < 10
     assert not any(MARKER in str(m) for m in card2.messages), "nothing sent to the absent peer arrives later"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("card_first", [False, True])
+async def test_owner_browser_gets_peer_readiness_from_post_join_card_send_across_replicas(world, card_first):
+    browser = await world.client("page", "page-one", await world.replica())
+    card = await world.client("card", "card-session", await world.replica())
+    page = DataBusRoomPage(session_id="page-one", user_id="person-a")
+    grant = (await world.registry.open_for_principal(
+        tenant=world.tenant, project=PROJECT, bundle_id=BUNDLE, principal="card:relay-a",
+        page=page, owner_clients=True,
+    )).grant
+    token = "browser" * 10
+    await world.registry.add_owner_client(grant=grant, page=page, member_id="one", token=token)
+    if card_first:
+        assert (await card.join(grant.room_id))["ok"]
+        await card.send(grant.room_id, {"screen": MARKER}, 1)
+
+    reply = await browser.sio.call("data_bus.room.join", {
+        "room_id": grant.room_id, "member_id": "one", "token": token,
+    })
+    assert reply["peer_readiness"] is True
+    if card_first:
+        assert reply["card_ready_epoch"] == 1
+    else:
+        assert "card_ready_epoch" not in reply
+        assert (await card.join(grant.room_id))["ok"]
+        # A browser can join after the Card socket joins, before the application finishes adopting that join.
+        assert not browser.ready_peers
+        again = await browser.sio.call("data_bus.room.join", {
+            "room_id": grant.room_id, "member_id": "one", "token": token,
+        })
+        assert "card_ready_epoch" not in again
+        reply = again
+        assert (await card.send(grant.room_id, {"screen": MARKER}, 1))["ok"]
+        assert await _until(lambda: browser.ready_peers, 5)
+        assert browser.ready_peers == [{
+            "room_id": grant.room_id, "generation": grant.generation, "card_epoch": 1,
+            "member_id": "one", "member_generation": reply["member_generation"],
+        }]
+    assert browser.messages == [], "a waiting page receives only readiness until its targeted screen"
+    await card.send(grant.room_id, {"screen": MARKER}, 2)
+
+    request = {
+        "room_id": grant.room_id, "owner_client_control": "snapshot_request",
+        "card_epoch": 1, "member_generation": reply["member_generation"], "data": {"screen": "requested"},
+    }
+    revoked = await browser.sio.call("data_bus.room.send", {**request, "card_epoch": 2})
+    assert revoked == {"ok": False, "error": "room_peer_absent"}
+    moved = await browser.sio.call("data_bus.room.send", {**request, "member_generation": "outdated"})
+    assert moved == {"ok": False, "error": "room_member_moved"}
+    assert (await browser.sio.call("data_bus.room.send", request))["ok"]
+    assert await _until(lambda: card.messages, 5)
+    assert [message["data"] for message in card.messages] == [request["data"]]
+    assert (await card.sio.call("data_bus.room.send", {
+        "room_id": grant.room_id, "n": 3, "data": {"screen": MARKER},
+        "snapshot_member": "one", "snapshot_generation": reply["member_generation"],
+    }))["ok"]
+    assert await _until(lambda: browser.messages, 5)
+    assert browser.messages[0]["card_epoch"] == 1
+    assert len(browser.ready_peers) == (0 if card_first else 1)
 
 
 @pytest.mark.asyncio

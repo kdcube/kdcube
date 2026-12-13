@@ -65,8 +65,11 @@ class FakeRedis:
 
     async def eval(self, script, numkeys, grant_key, key, *args):
         membership_key = None
+        binding_key = None
         if numkeys == 3 and script == rooms._RENEW_CARD:
             membership_key, *args = args
+        elif numkeys == 3 and script == rooms._BIND_CARD:
+            binding_key, *args = args
         else:
             assert numkeys == 2
         if await self.get(grant_key) is None:
@@ -83,8 +86,10 @@ class FakeRedis:
         if self.before_swap is not None:
             hook, self.before_swap = self.before_swap, None
             await hook()
-        expected, value = args
+        expected, value, *binding = args
         if (await self.get(key) or "") != expected:
+            return 0
+        if binding_key is not None and await self.get(binding_key) != binding[0]:
             return 0
         self.values[key] = (value, self.values[grant_key][1])
         return 1

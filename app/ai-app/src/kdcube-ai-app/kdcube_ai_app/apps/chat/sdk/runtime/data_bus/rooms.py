@@ -51,6 +51,7 @@ ROOM_RATE_PER_SECOND = 64
 ROOM_RATE_BURST = 256
 ROOM_MESSAGE_EVENT = "data_bus.room.message"
 ROOM_CLOSED_EVENT = "data_bus.room.closed"
+ROOM_PEER_READY_EVENT = "data_bus.room.peer_ready"
 """Per member: sustained messages a second, and the burst above it."""
 
 _KEY_PREFIX = "kdcube:data-bus-room"
@@ -60,6 +61,7 @@ local ttl = redis.call('PTTL', KEYS[1])
 if ttl <= 0 then return -1 end
 local current = redis.call('GET', KEYS[2]) or ''
 if current ~= ARGV[1] then return 0 end
+if KEYS[3] and redis.call('GET', KEYS[3]) ~= ARGV[3] then return 0 end
 redis.call('SET', KEYS[2], ARGV[2], 'PX', ttl)
 return 1
 """
@@ -151,6 +153,7 @@ class DataBusRoomGrant:
     adds one, so a socket bound before cannot send."""
 
     owner_clients: bool = False
+    card_ready: bool = False  # Stored on the exact Card binding after its first authorized room send.
 
     def to_dict(self) -> dict[str, Any]:
         return {"schema": ROOM_SCHEMA, "tenant": self.tenant, "project": self.project,
@@ -345,7 +348,7 @@ class DataBusRoomRegistry:
                 return current
             if await self.live.exact_registered(current.card):
                 raise DataBusRoomError("room_card_bound")
-        bound = replace(current, card=route, card_epoch=current.card_epoch + 1)
+        bound = replace(current, card=route, card_epoch=current.card_epoch + 1, card_ready=False)
         value = json.dumps({"card": route.to_dict(), "epoch": bound.card_epoch}, separators=(",", ":"), sort_keys=True)
         changed = await self.redis.eval(_BIND_CARD, 2, key, binding_key, raw_binding or "", value)
         if changed == -1:
@@ -390,6 +393,20 @@ class DataBusRoomRegistry:
         if changed != 1:
             raise DataBusRoomError("room_card_rebind_conflict")
         return bound
+
+    async def mark_owner_card_ready(self, grant: DataBusRoomGrant) -> bool:
+        """Mark the live owner-room binding once, under the same CAS and expiry as the binding."""
+        key = room_key(grant.tenant, grant.project, grant.room_id)
+        binding_key = card_socket_key(grant.tenant, grant.project, grant.room_id)
+        current, binding, _ = await self._read_with_binding(
+            tenant=grant.tenant, project=grant.project, room_id=grant.room_id,
+        )
+        if (current is None or not current.owner_clients or not binding or current.card_ready
+                or current.generation != grant.generation or current.card_epoch != grant.card_epoch
+                or not current.card.same_binding(grant.card)):
+            return False
+        value = json.dumps({**json.loads(binding), "ready": True}, separators=(",", ":"), sort_keys=True)
+        return await self.redis.eval(_BIND_CARD, 2, key, binding_key, binding, value) == 1
 
     async def renew(self, *, tenant: str, project: str, room_id: str, generation: int) -> DataBusRoomGrant:
         """Extend a live grant after the application re-authorized; both members are checked again."""
@@ -468,7 +485,7 @@ class DataBusRoomRegistry:
                 raise DataBusRoomError("room_grant_invalid")
         except (ValueError, TypeError, KeyError, DataBusExactRouteError):
             raise DataBusRoomError("room_grant_invalid") from None
-        return replace(grant, card=route, card_epoch=epoch), binding, grant
+        return replace(grant, card=route, card_epoch=epoch, card_ready=row.get("ready") is True), binding, grant
 
     @staticmethod
     def _decode_grant(raw: Any, *, tenant: str, project: str, room_id: str) -> DataBusRoomGrant | None:
@@ -532,10 +549,22 @@ class DataBusRoomRegistry:
             raise DataBusRoomError("room_members_invalid") from None
         return state
 
-    async def _mutate_owner_clients(self, grant: DataBusRoomGrant, change: Any) -> Any:
+    async def _mutate_owner_clients(self, grant: DataBusRoomGrant, change: Any, *, fence_card: bool = False) -> Any:
         key = room_key(grant.tenant, grant.project, grant.room_id)
         members_key = owner_clients_key(grant.tenant, grant.project, grant.room_id)
         for _ in range(_OWNER_CLIENT_RETRIES):
+            keys = [key, members_key]
+            binding_args = []
+            if fence_card:
+                current, binding, _ = await self._read_with_binding(
+                    tenant=grant.tenant, project=grant.project, room_id=grant.room_id,
+                )
+                if current is None or current.generation != grant.generation:
+                    raise DataBusRoomError("room_closed")
+                if not binding or current.card_epoch != grant.card_epoch or not current.card.same_binding(grant.card):
+                    raise DataBusRoomError("room_snapshot_stale")
+                keys.append(card_socket_key(grant.tenant, grant.project, grant.room_id))
+                binding_args.append(binding)
             state, raw = await self._read_owner_clients(grant)
             if state["closing"]:
                 raise DataBusRoomError("room_closed")
@@ -546,8 +575,8 @@ class DataBusRoomRegistry:
             }
             result = change(state)
             updated = await self.redis.eval(
-                _BIND_CARD, 2, key, members_key, raw or "",
-                json.dumps(state, separators=(",", ":"), sort_keys=True),
+                _BIND_CARD, len(keys), *keys, raw or "",
+                json.dumps(state, separators=(",", ":"), sort_keys=True), *binding_args,
             )
             if updated == -1:
                 raise DataBusRoomError("room_closed")
@@ -679,19 +708,22 @@ class DataBusRoomRegistry:
                 raise DataBusRoomError("room_member_moved")
             if disconnect or new_token is not None:
                 member.update(sid="", generation=secrets.token_hex(16), snapshot=None, ready=False)
+                member.pop("snapshot_card_epoch", None)
                 if new_token is not None:
                     member["token_sha256"] = token_digest(new_token)
             elif ready:
-                if snapshot is None or member["snapshot"] != snapshot:
+                if (snapshot is None or member["snapshot"] != snapshot
+                        or member.get("snapshot_card_epoch", grant.card_epoch) != grant.card_epoch):
                     raise DataBusRoomError("room_snapshot_required")
                 member["ready"] = True
             elif snapshot is not None:
-                if member["snapshot"] is not None and snapshot < member["snapshot"]:
+                same_epoch = member.get("snapshot_card_epoch", grant.card_epoch) == grant.card_epoch
+                if same_epoch and member["snapshot"] is not None and snapshot < member["snapshot"]:
                     raise DataBusRoomError("room_snapshot_stale")
-                if snapshot != member["snapshot"]:
-                    member.update(snapshot=snapshot, ready=False)
+                if not same_epoch or snapshot != member["snapshot"]:
+                    member.update(snapshot=snapshot, snapshot_card_epoch=grant.card_epoch, ready=False)
             elif expires_at is not None:
                 member["expires_at"] = expires_at
             return state["closing"]
 
-        return await self._mutate_owner_clients(grant, update)
+        return await self._mutate_owner_clients(grant, update, fence_card=snapshot is not None and grant.card_epoch > 0)
