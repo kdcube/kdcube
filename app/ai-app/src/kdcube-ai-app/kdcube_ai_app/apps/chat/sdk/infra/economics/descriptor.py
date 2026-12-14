@@ -37,6 +37,7 @@ from typing import Any, Dict, Iterable, Mapping, Optional
 import yaml
 
 from kdcube_ai_app.apps.chat.sdk.config_scopes import _descriptor_path
+from kdcube_ai_app.apps.chat.sdk.infra.economics.subscription import jsonb_mapping
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +83,40 @@ def _read_existing(path: Path) -> Dict[str, Any]:
     return {}
 
 
+def _plan_metadata(value: Any) -> Optional[Dict[str, Any]]:
+    """A plan's metadata as a mapping, or None (see `jsonb_mapping`)."""
+    return jsonb_mapping(value) if not isinstance(value, Mapping) else (dict(value) or None)
+
+
+def _plan_entry(plan: Any, previous: Any) -> Dict[str, Any]:
+    """One `plans.<plan_id>` entry for the written descriptor.
+
+    The database owns provider, price, active state, the Stripe price id and the
+    metadata, so those come from the row. Any other key the file already carries
+    for this plan (a note, a key a newer release reads) is kept, since the
+    database does not hold it. Metadata the row lacks is kept from the file as
+    well: a seed with `enforce: false` never updates an existing row, so the
+    file can be the only place that still declares it.
+    """
+    entry: Dict[str, Any] = dict(previous) if isinstance(previous, Mapping) else {}
+    entry["provider"] = plan.provider
+    entry["monthly_price_cents"] = int(plan.monthly_price_cents or 0)
+    entry["active"] = bool(plan.active)
+    stripe_price_id = getattr(plan, "stripe_price_id", None)
+    if stripe_price_id:
+        entry["stripe_price_id"] = stripe_price_id
+    else:
+        entry.pop("stripe_price_id", None)
+    metadata = _plan_metadata(getattr(plan, "metadata", None))
+    if metadata is None:
+        metadata = _plan_metadata(entry.get("metadata"))
+    if metadata is not None:
+        entry["metadata"] = metadata
+    else:
+        entry.pop("metadata", None)
+    return entry
+
+
 async def build_economics_descriptor(
     cp_manager,
     *,
@@ -107,16 +142,13 @@ async def build_economics_descriptor(
     plan_rows = await cp_manager.subscription_mgr.list_plans(
         tenant=tenant, project=project, active_only=False, limit=5000
     )
-    plans: Dict[str, Any] = {}
-    for pl in plan_rows:
-        entry = {
-            "provider": pl.provider,
-            "monthly_price_cents": int(pl.monthly_price_cents or 0),
-            "active": bool(pl.active),
-        }
-        if getattr(pl, "stripe_price_id", None):
-            entry["stripe_price_id"] = pl.stripe_price_id
-        plans[pl.plan_id] = entry
+    existing_for_plans = existing if existing is not None else {}
+    existing_plans = existing_for_plans.get("plans")
+    if not isinstance(existing_plans, dict):
+        existing_plans = {}
+    plans: Dict[str, Any] = {
+        pl.plan_id: _plan_entry(pl, existing_plans.get(pl.plan_id)) for pl in plan_rows
+    }
 
     # Overdraft limit lives in tenant_project_budget; the balance is intentionally
     # never part of the descriptor.
