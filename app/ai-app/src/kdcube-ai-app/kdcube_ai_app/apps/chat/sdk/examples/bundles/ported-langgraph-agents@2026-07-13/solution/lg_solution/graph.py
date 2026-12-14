@@ -30,8 +30,7 @@ from langgraph.graph.message import add_messages
 
 from .context import build_history_summary
 from .deps import Deps, build_deps
-from .knowledge import KBHit
-from .memory import MemoryHit
+from .knowledge import state_record
 from .subagent import build_subagent
 
 
@@ -39,8 +38,9 @@ class AgentState(TypedDict):
     messages: Annotated[list, add_messages]
     user_id: str
     question: str
-    kb_hits: List[KBHit]
-    memories: List[MemoryHit]
+    # Plain dicts (title/text/score, text/score): see knowledge.state_record.
+    kb_hits: List[dict]
+    memories: List[dict]
     plan: str
     needs_subagent: bool
     sub_question: str
@@ -102,11 +102,14 @@ def build_graph(deps: Deps | None = None, checkpointer=None):
         except Exception as e:  # noqa: BLE001
             print(f"  [retrieve] memory unavailable: {e}", file=__import__("sys").stderr)
             memories = []
-        return {"kb_hits": kb_hits, "memories": memories}
+        return {"kb_hits": [state_record(h) for h in kb_hits],
+                "memories": [state_record(m) for m in memories]}
 
     async def plan(state: AgentState) -> dict:
-        kb = "\n".join(f"- {h.title}: {h.text[:160]}" for h in state["kb_hits"]) or "(none)"
-        mem = "\n".join(f"- {m.text}" for m in state["memories"]) or "(none)"
+        hits = [state_record(h) for h in state["kb_hits"]]
+        memories = [state_record(m) for m in state["memories"]]
+        kb = "\n".join(f"- {h['title']}: {h['text'][:160]}" for h in hits) or "(none)"
+        mem = "\n".join(f"- {m['text']}" for m in memories) or "(none)"
         system = (
             "You are the planner for a research assistant. Given the question, KB "
             "excerpts and user memories, decide whether a deeper scoped sub-question "
@@ -127,8 +130,10 @@ def build_graph(deps: Deps | None = None, checkpointer=None):
         return {"sub_finding": result.get("finding", "")}
 
     async def answer(state: AgentState) -> dict:
-        kb = "\n\n".join(f"[{h.title}] {h.text}" for h in state["kb_hits"]) or "(no KB matches)"
-        mem = "\n".join(f"- {m.text}" for m in state["memories"]) or "(no stored memories)"
+        hits = [state_record(h) for h in state["kb_hits"]]
+        memories = [state_record(m) for m in state["memories"]]
+        kb = "\n\n".join(f"[{h['title']}] {h['text']}" for h in hits) or "(no KB matches)"
+        mem = "\n".join(f"- {m['text']}" for m in memories) or "(no stored memories)"
         sub = state.get("sub_finding") or "(subagent not used)"
         history = (state.get("history_summary") or "").strip() or "(no earlier conversation)"
         system = (

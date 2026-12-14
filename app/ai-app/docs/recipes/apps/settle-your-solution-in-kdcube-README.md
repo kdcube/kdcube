@@ -269,6 +269,10 @@ so `execute_core` **rebuilds that bound graph for every turn** from shared state
 - Reuse only true **connections** — a DB pool, a checkpointer connection opened once
   (worked instance: `_open_checkpointer`, idempotent) — because a connection is not
   rebuildable per-turn state.
+- Open the checkpointer with strict deserialization and keep the graph state to
+  messages, primitives, dicts and lists: an app's own class is stored under its
+  install-dependent module name. See
+  [Checkpoint state](../../sdk/agents/langgraph/langgraph-agent-README.md#checkpoint-state).
 - Keep nothing per-turn on `self`; every mutable byte lives in shared storage keyed
   by (user, conversation).
 
