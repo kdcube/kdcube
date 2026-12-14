@@ -29,6 +29,7 @@ write fails.
 from __future__ import annotations
 
 import fcntl
+import json
 import logging
 import os
 from pathlib import Path
@@ -82,6 +83,52 @@ def _read_existing(path: Path) -> Dict[str, Any]:
     return {}
 
 
+def _plan_metadata(value: Any) -> Optional[Dict[str, Any]]:
+    """A plan row's metadata as a mapping, or None.
+
+    The column is JSONB. A pool without a JSON codec returns it as text, and a
+    value encoded twice reads back as a JSON string holding JSON, so text is
+    decoded until it is no longer a string.
+    """
+    for _ in range(3):
+        if not isinstance(value, str):
+            break
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return None
+    return dict(value) if isinstance(value, Mapping) and value else None
+
+
+def _plan_entry(plan: Any, previous: Any) -> Dict[str, Any]:
+    """One `plans.<plan_id>` entry for the written descriptor.
+
+    The database owns provider, price, active state, the Stripe price id and the
+    metadata, so those come from the row. Any other key the file already carries
+    for this plan (a note, a key a newer release reads) is kept, since the
+    database does not hold it. Metadata the row lacks is kept from the file as
+    well: a seed with `enforce: false` never updates an existing row, so the
+    file can be the only place that still declares it.
+    """
+    entry: Dict[str, Any] = dict(previous) if isinstance(previous, Mapping) else {}
+    entry["provider"] = plan.provider
+    entry["monthly_price_cents"] = int(plan.monthly_price_cents or 0)
+    entry["active"] = bool(plan.active)
+    stripe_price_id = getattr(plan, "stripe_price_id", None)
+    if stripe_price_id:
+        entry["stripe_price_id"] = stripe_price_id
+    else:
+        entry.pop("stripe_price_id", None)
+    metadata = _plan_metadata(getattr(plan, "metadata", None))
+    if metadata is None:
+        metadata = _plan_metadata(entry.get("metadata"))
+    if metadata is not None:
+        entry["metadata"] = metadata
+    else:
+        entry.pop("metadata", None)
+    return entry
+
+
 async def build_economics_descriptor(
     cp_manager,
     *,
@@ -107,16 +154,13 @@ async def build_economics_descriptor(
     plan_rows = await cp_manager.subscription_mgr.list_plans(
         tenant=tenant, project=project, active_only=False, limit=5000
     )
-    plans: Dict[str, Any] = {}
-    for pl in plan_rows:
-        entry = {
-            "provider": pl.provider,
-            "monthly_price_cents": int(pl.monthly_price_cents or 0),
-            "active": bool(pl.active),
-        }
-        if getattr(pl, "stripe_price_id", None):
-            entry["stripe_price_id"] = pl.stripe_price_id
-        plans[pl.plan_id] = entry
+    existing_for_plans = existing if existing is not None else {}
+    existing_plans = existing_for_plans.get("plans")
+    if not isinstance(existing_plans, dict):
+        existing_plans = {}
+    plans: Dict[str, Any] = {
+        pl.plan_id: _plan_entry(pl, existing_plans.get(pl.plan_id)) for pl in plan_rows
+    }
 
     # Overdraft limit lives in tenant_project_budget; the balance is intentionally
     # never part of the descriptor.

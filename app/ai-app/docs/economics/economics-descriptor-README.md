@@ -280,7 +280,15 @@ change.
 
 - Rebuilds `quota_policies`, `budget_policies`, `plans`, and
   `project_budget.overdraft_limit_usd` from the database; **preserves** the
-  `reservation` and `price_tables` sections (which are never stored in the database).
+  `reservation`, `price_tables` and `llm_reference_service` sections (which are
+  never stored in the database).
+- Writes each plan's `provider`, `monthly_price_cents`, `active`,
+  `stripe_price_id` and `metadata` from its database row, and keeps any other key
+  the file already carries for that plan. A plan's `metadata` is where an app keeps
+  its own per-plan settings, so the next seed restores the plan whole. Metadata a
+  row lacks is kept from the file: with `enforce: false` a seed never updates an
+  existing row, so the file can be the only place that declares it.
+- Comments in the file are not kept: it is written as plain YAML.
 - Writes atomically (temp file + `os.replace`) under an exclusive `flock`, so
   concurrent writes do not lose the reservation section.
 - Best-effort: a write failure logs a warning and never fails the originating
