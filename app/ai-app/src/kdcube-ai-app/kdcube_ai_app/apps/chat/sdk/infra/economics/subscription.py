@@ -14,6 +14,24 @@ from kdcube_ai_app.apps.chat.sdk.infra.economics.subscription_budget import Subs
 from kdcube_ai_app.apps.chat.sdk.infra.economics.project_budget import ProjectBudgetLimiter
 from kdcube_ai_app.ops.deployment.sql.db_deployment import project_schema as _project_schema
 
+
+def jsonb_mapping(value: Any) -> Optional[Dict[str, Any]]:
+    """A JSONB value read back as a mapping, or None.
+
+    How asyncpg returns JSONB depends on the pool: a pool with a JSON codec
+    returns the decoded value, one without returns text. A value that was
+    encoded twice reads back as a JSON string holding JSON. Text is therefore
+    decoded until it is no longer a string.
+    """
+    for _ in range(3):
+        if not isinstance(value, str):
+            break
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return None
+    return dict(value) if isinstance(value, dict) and value else None
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -222,7 +240,9 @@ class SubscriptionManager:
         return Subscription(**dict(row))
 
     def _plan_from_row(self, row: asyncpg.Record) -> SubscriptionPlan:
-        return SubscriptionPlan(**dict(row))
+        data = dict(row)
+        data["metadata"] = jsonb_mapping(data.get("metadata"))
+        return SubscriptionPlan(**data)
 
     async def get_plan(
         self,
@@ -338,7 +358,7 @@ class SubscriptionManager:
             ) VALUES (
               $1,$2,$3,
               $4,$5,$6,
-              $7,$8,$9,$10
+              $7,($8::text)::jsonb,$9,$10
             )
             ON CONFLICT (tenant, project, plan_id)
             DO UPDATE SET
@@ -815,11 +835,11 @@ class SubscriptionManager:
               'internal', $2, $1,
               $3, $4, $5,
               $6, NULL, 'usd',
-              'pending', NULL, $7
+              'pending', NULL, ($7::text)::jsonb
             )
             ON CONFLICT (source, kind, external_id) DO NOTHING
             RETURNING TRUE
-        """, external_id, kind, tenant, project, user_id, int(amount_cents), metadata)
+        """, external_id, kind, tenant, project, user_id, int(amount_cents), json.dumps(metadata))
 
         was_created = bool(res)
 

@@ -29,7 +29,6 @@ write fails.
 from __future__ import annotations
 
 import fcntl
-import json
 import logging
 import os
 from pathlib import Path
@@ -38,6 +37,7 @@ from typing import Any, Dict, Iterable, Mapping, Optional
 import yaml
 
 from kdcube_ai_app.apps.chat.sdk.config_scopes import _descriptor_path
+from kdcube_ai_app.apps.chat.sdk.infra.economics.subscription import jsonb_mapping
 
 logger = logging.getLogger(__name__)
 
@@ -84,20 +84,8 @@ def _read_existing(path: Path) -> Dict[str, Any]:
 
 
 def _plan_metadata(value: Any) -> Optional[Dict[str, Any]]:
-    """A plan row's metadata as a mapping, or None.
-
-    The column is JSONB. A pool without a JSON codec returns it as text, and a
-    value encoded twice reads back as a JSON string holding JSON, so text is
-    decoded until it is no longer a string.
-    """
-    for _ in range(3):
-        if not isinstance(value, str):
-            break
-        try:
-            value = json.loads(value)
-        except (TypeError, ValueError):
-            return None
-    return dict(value) if isinstance(value, Mapping) and value else None
+    """A plan's metadata as a mapping, or None (see `jsonb_mapping`)."""
+    return jsonb_mapping(value) if not isinstance(value, Mapping) else (dict(value) or None)
 
 
 def _plan_entry(plan: Any, previous: Any) -> Dict[str, Any]:

@@ -1392,10 +1392,10 @@ class StripeEconomicsAdminService:
     ) -> None:
         await conn.execute(f"""
             UPDATE {_project_schema(tenant, project)}.external_economics_events
-            SET metadata = COALESCE(metadata, '{{}}'::jsonb) || $3,
+            SET metadata = COALESCE(metadata, '{{}}'::jsonb) || ($3::text)::jsonb,
                 updated_at = NOW()
             WHERE source='internal' AND kind=$1 AND external_id=$2
-        """, kind, external_id, metadata)
+        """, kind, external_id, json.dumps(metadata))
 
     async def _mark_internal_event_applied(self, conn: asyncpg.Connection, *, tenant: str, project: str, kind: str, external_id: str) -> None:
         await conn.execute(f"""
