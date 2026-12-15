@@ -39,8 +39,9 @@ Every POST must come from this origin (its ``Origin`` header), is bound to the
 attempt cookie where it continues a sign-in, and is throttled per client
 address and per account. When the deployment turns Cloudflare Turnstile on
 (``auth.turnstile``), the password and reset steps also need the widget's
-token, checked with Siteverify after the origin and the throttle and before
-the authenticator is asked (``kdcube_ai_app.auth.bundle.turnstile``); the
+token, checked with Siteverify after the origin and the per-address throttle,
+before the per-account throttle counts the request and before the
+authenticator is asked (``kdcube_ai_app.auth.bundle.turnstile``); the
 attempt JSON and the platform's page carry the site key. Answers are JSON: ``signed_in`` with the session
 cookie set, ``challenge`` with the next step's state, or ``error`` with a
 reason that never says whether an account exists.
@@ -429,13 +430,17 @@ def create_platform_session_router(
         body = await _json_body(request)
         state = str(body.get("state") or "")
         email = str(body.get("email") or "").strip()
-        if not await limiter().allow(address=address(request), email=email):
+        if not await limiter().allow_address(address(request)):
             # Refused before the attempt is touched: the same state stays usable.
             return _error("try_later", state=state, status_code=429)
         refused = await turnstile_refusal(request, body)
         if refused is not None:
             # Refused before the authenticator is asked; the attempt stays usable.
             return _error(refused.reason, state=state, status_code=refused.status_code)
+        # The account is counted only after the Turnstile check, so requests
+        # without a valid token cannot use up a person's sign-in attempts.
+        if not await limiter().allow_account(email):
+            return _error("try_later", state=state, status_code=429)
         binding = request.cookies.get(flow.cookies.clear_attempt_cookie().name)
         return await _password_result(flow, lambda: flow.password_sign_in(
             state, email, str(body.get("password") or ""), attempt_binding=binding,
@@ -463,12 +468,14 @@ def create_platform_session_router(
         email = str(body.get("email") or "").strip()
         if not email:
             return _error("email_missing")
-        if not await limiter().allow(address=address(request), email=email, reset=True):
+        if not await limiter().allow_address(address(request)):
             return _error("try_later", status_code=429)
         refused = await turnstile_refusal(request, body)
         if refused is not None:
             # Says nothing about the account: it is refused before Cognito is asked.
             return _error(refused.reason, status_code=refused.status_code)
+        if not await limiter().allow_account(email, reset=True):
+            return _error("try_later", status_code=429)
         try:
             await flow.request_password_reset(email)
         except PasswordRejected as exc:

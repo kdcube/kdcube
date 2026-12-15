@@ -117,10 +117,24 @@ class SignInThrottle:
 
     async def allow(self, *, address: str, email: str = "", reset: bool = False) -> bool:
         """Count one attempt; ``False`` when the address or the account is past its limit."""
-        over = await self._over("address", address or "unknown")
+        over = not await self.allow_address(address)
         if email:
-            over = await self._over("reset" if reset else "account", account_key(email)) or over
+            over = not await self.allow_account(email, reset=reset) or over
         return not over
+
+    async def allow_address(self, address: str) -> bool:
+        """Count one attempt from a client address; ``False`` past its limit."""
+        return not await self._over("address", address or "unknown")
+
+    async def allow_account(self, email: str, *, reset: bool = False) -> bool:
+        """Count one attempt on an account (or one reset); ``False`` past its limit.
+
+        Counted only for requests that already passed the step's other checks,
+        so a script that cannot pass them cannot use up a person's attempts.
+        """
+        if not email:
+            return True
+        return not await self._over("reset" if reset else "account", account_key(email))
 
 
 _DEFAULT: SignInThrottle | None = None

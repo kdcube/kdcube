@@ -508,7 +508,8 @@ auth:
 - **CSP.** The page allows `https://challenges.cloudflare.com` in `script-src`, `frame-src` and `connect-src`. The platform's own page does this itself when Turnstile is on.
 
 **The check.** Ingress checks a step's token with Cloudflare's Siteverify:
-- after the origin check and the sign-in throttle;
+- after the origin check and the per-address sign-in throttle;
+- before the per-account (and per-reset) throttle counts the request, so requests without a valid token cannot use up a person's attempts;
 - before the authenticator is asked, so a refused step never reaches Cognito.
 
 **Refusals.** They come in the usual error shape, `{"status": "error", "reason": …, "state": …}`, with the attempt's `state` kept so the page can resubmit:
@@ -517,7 +518,7 @@ auth:
 |---|---|---|
 | `turnstile_missing` | 400 | No token, or a token longer than Cloudflare's maximum. |
 | `turnstile_failed` | 400 | Siteverify says the token is not valid (bad, expired or already used), or its hostname or action is not the configured one. |
-| `turnstile_unavailable` | 503 | Siteverify did not answer in time or did not give a verdict, or the secret is not set. |
+| `turnstile_unavailable` | 503 | Siteverify did not answer in time, did not give a verdict or reported its own `internal-error`, or the secret is not set. |
 
 **Turnstile fails closed, deliberately.** When Siteverify cannot be reached or the secret is missing, password sign-in and reset are refused (`turnstile_unavailable`) rather than let through unchecked: a deployment that turned Turnstile on must never silently lose it. Social sign-in is unaffected. To sign in without Turnstile during an outage, an operator empties `site_key`.
 
