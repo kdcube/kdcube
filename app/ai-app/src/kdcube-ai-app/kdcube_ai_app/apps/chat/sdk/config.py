@@ -1398,6 +1398,7 @@ class Settings(PLATFORM_CONFIG):
                     f"{svc_p}.data_bus_exact_delivery_enabled", False),
                 DATA_BUS_ROOMS_ENABLED=_load_assembly_plain(f"{svc_p}.data_bus_rooms_enabled") is True,
                 DATA_BUS_ROOM_ALLOWED_ORIGINS=_room_origins(_load_assembly_plain(f"{svc_p}.data_bus_room_allowed_origins")),
+                DATA_BUS_ROOM_TIMING_ENABLED=_load_assembly_plain(f"{svc_p}.data_bus_room_timing_enabled") is True,
                 **redis_pool_policy,
                 UVICORN_RELOAD=self._resolve_bool("UVICORN_RELOAD", f"{svc_p}.uvicorn_reload", False),
                 HEARTBEAT_INTERVAL=self._resolve_int("HEARTBEAT_INTERVAL", f"{svc_p}.heartbeat_interval", 5),

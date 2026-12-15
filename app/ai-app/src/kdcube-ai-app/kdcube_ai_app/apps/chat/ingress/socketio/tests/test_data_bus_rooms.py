@@ -470,22 +470,64 @@ async def test_p8_with_stock_descriptors_open_join_and_send_are_refused(descript
     assert redis.values == {}, "nothing is written while rooms are off"
 
 
-# ---------- send timing (W311) ----------
+# ---------- room timing (W311) ----------
 
-def _timing_lines(caplog) -> list[str]:
-    return [record.getMessage() for record in caplog.records
-            if record.getMessage().startswith("Data Bus room send timing ")]
+TIMING_ON = services(ingress={"data_bus_rooms_enabled": True, "data_bus_room_allowed_origins": [ORIGIN],
+                              "data_bus_room_timing_enabled": True},
+                     proc={"data_bus_rooms_enabled": True})
+SEND_FIELDS = ["room_id", "from", "result", "send_ms", "renewal_wait_ms", "recheck_ms", "redis_ms", "publish_ms",
+               "loop_lag_ms"]
+DELIVER_FIELDS = ["room_id", "to", "result", "pubsub_ms", "queue_ms", "deliver_ms", "loop_lag_ms"]
+
+
+@pytest.fixture
+def timed(world, descriptor):
+    descriptor(TIMING_ON, component="ingress")
+    return world
+
+
+def _timing_lines(caplog, side: str = "send") -> list[str]:
+    head = f"Data Bus room {side} timing "
+    return [record.getMessage() for record in caplog.records if record.getMessage().startswith(head)]
 
 
 def _timing_fields(line: str) -> dict[str, str]:
     return dict(part.split("=", 1) for part in line.split()[5:])
 
 
+def _stop_probes(*replicas) -> None:
+    for replica in replicas:
+        replica._loop_lag.stop()
+
+
 @pytest.mark.asyncio
-async def test_w311_one_timing_line_per_room_per_sample_window(world, caplog, monkeypatch):
-    """At most one timing line per room per 10 s, whoever sends; the next window logs again."""
-    caplog.set_level(logging.INFO, logger="kdcube.data_bus.rooms")
+async def test_w311_off_by_default_no_line_no_stamp_no_probe(world, caplog):
+    """Without the descriptor key: no timing line, no publish stamp in the envelope, and no probe task."""
+    caplog.set_level(logging.DEBUG)
     opened, card_side, page_side = await _joined_pair(world)
+    room_id = opened.grant.room_id
+    published = []
+    relay_publish = world.relay.publish_guarded
+
+    async def spy(**kwargs):
+        published.append(kwargs["message"])
+        return await relay_publish(**kwargs)
+
+    world.relay.publish_guarded = spy
+    assert await _send(page_side, "page-sid", room_id, {"keys": MARKER}) == {"ok": True}
+    assert await _send(card_side, "card-sid", room_id, {"screen": MARKER}) == {"ok": True}
+    await _settle()
+    assert _timing_lines(caplog, "send") == [] and _timing_lines(caplog, "deliver") == []
+    assert published and all(ingress_rooms._SENT_AT not in message for message in published)
+    assert card_side._loop_lag._task is None and page_side._loop_lag._task is None
+    assert card_side._timing_logged == {} and page_side._timing_logged == {}
+
+
+@pytest.mark.asyncio
+async def test_w311_one_send_line_per_room_per_sample_window(timed, caplog, monkeypatch):
+    """At most one send line per room per 10 s, whoever sends; the next window logs again."""
+    caplog.set_level(logging.INFO, logger="kdcube.data_bus.rooms")
+    opened, card_side, page_side = await _joined_pair(timed)
     room_id = opened.grant.room_id
     assert card_side.timing_sample_seconds == ingress_rooms.ROOM_TIMING_SAMPLE_SECONDS == 10.0
     clock = [time.monotonic()]
@@ -500,79 +542,136 @@ async def test_w311_one_timing_line_per_room_per_sample_window(world, caplog, mo
     lines = _timing_lines(caplog)
     assert len(lines) == 3, lines  # the page's second window and the card's replica's first
     assert [_timing_fields(line)["from"] for line in lines] == ["page", "page", "card"]
+    _stop_probes(card_side, page_side)
 
 
 @pytest.mark.asyncio
-async def test_w311_the_line_has_the_fields_and_never_the_data(world, caplog):
-    """The fields Quickstart asked for, with numbers; no message data, token or digest."""
+async def test_w311_the_send_line_has_the_fields_and_never_the_data(timed, caplog):
+    """The send fields, with numbers; no message data, token or digest anywhere in the log."""
     caplog.set_level(logging.DEBUG)
-    opened, card_side, page_side = await _joined_pair(world)
+    opened, card_side, page_side = await _joined_pair(timed)
     room_id = opened.grant.room_id
     assert await _send(page_side, "page-sid", room_id, {"keys": MARKER}) == {"ok": True}
+    await _settle()
     (line,) = _timing_lines(caplog)
     fields = _timing_fields(line)
-    assert list(fields) == ["room_id", "from", "result", "total_ms", "renewal_wait_ms", "recheck_ms", "redis_ms",
-                            "pubsub_ms", "loop_lag_ms"]
+    assert list(fields) == SEND_FIELDS
     assert fields["room_id"] == room_id and fields["from"] == "page" and fields["result"] == "ok"
     timings = {key: float(value) for key, value in fields.items() if key.endswith("_ms")}
     assert all(value >= 0 for value in timings.values())
     assert timings["recheck_ms"] == 0.0  # joined just now: no re-check due
-    assert timings["total_ms"] >= timings["redis_ms"] + timings["pubsub_ms"]
+    assert timings["send_ms"] >= timings["redis_ms"] + timings["publish_ms"]
     text = "\n".join(f"{record.getMessage()} {record.args!r}" for record in caplog.records)
     assert MARKER not in text and opened.page_token not in text
+    assert rooms.token_digest(opened.page_token) not in text
     assert "data=" not in line and "keys" not in line
+    _stop_probes(card_side, page_side)
 
 
 @pytest.mark.asyncio
-async def test_w311_a_refused_message_logs_its_code(world, caplog):
+async def test_w311_a_refused_message_logs_its_code(timed, caplog):
     """A send refused after the member is known logs the refusal code in its sampled line."""
     caplog.set_level(logging.INFO, logger="kdcube.data_bus.rooms")
-    opened, card_side, page_side = await _joined_pair(world)
+    opened, card_side, page_side = await _joined_pair(timed)
     assert await _send(page_side, "page-sid", opened.grant.room_id, MARKER * 2000) == {
         "ok": False, "error": "room_message_too_large"}
     (line,) = _timing_lines(caplog)
     assert _timing_fields(line)["result"] == "room_message_too_large"
     assert MARKER not in line
+    _stop_probes(card_side, page_side)
 
 
 @pytest.mark.asyncio
-async def test_w311_a_due_recheck_is_timed_and_a_stranger_logs_no_line(world, caplog, monkeypatch):
+async def test_w311_a_due_recheck_is_timed_and_a_stranger_logs_no_line(timed, caplog, monkeypatch):
     """The 5 s authority re-check shows in recheck_ms; a socket that is no member logs nothing and keeps no key."""
     caplog.set_level(logging.INFO, logger="kdcube.data_bus.rooms")
-    opened, card_side, page_side = await _joined_pair(world)
+    opened, card_side, page_side = await _joined_pair(timed)
     room_id = opened.grant.room_id
-    slow = world.live.validate_room_card_authority
+    slow = timed.live.validate_room_card_authority
 
     async def slow_check(route):
         await asyncio.sleep(0.02)
         return await slow(route)
 
-    monkeypatch.setattr(world.live, "validate_room_card_authority", slow_check)
+    monkeypatch.setattr(timed.live, "validate_room_card_authority", slow_check)
     page_side.members["page-sid"][room_id].checked_at -= page_side.recheck_seconds
     assert await _send(page_side, "page-sid", room_id, {"keys": MARKER}) == {"ok": True}
     (line,) = _timing_lines(caplog)
-    assert float(_timing_fields(line)["recheck_ms"]) >= 15.0
+    fields = _timing_fields(line)
+    assert float(fields["recheck_ms"]) >= 15.0 and float(fields["send_ms"]) >= float(fields["recheck_ms"])
     assert await _send(page_side, "stranger-sid", "made-up-room", {"keys": MARKER}) == {
         "ok": False, "error": "room_not_joined"}
     assert len(_timing_lines(caplog)) == 1
-    assert "made-up-room" not in page_side._timing_logged
+    assert all(key[1] != "made-up-room" for key in page_side._timing_logged)
+    _stop_probes(card_side, page_side)
 
 
 @pytest.mark.asyncio
-async def test_w311_the_sampler_forgets_a_room_when_it_closes_here(world, caplog):
-    """The per-room sampler entry is pruned when no socket on this replica holds the room any more."""
+async def test_w311_the_receiving_ingress_logs_pubsub_queue_and_deliver(timed, caplog, monkeypatch):
+    """The sender stamps its publish time; the receiver's line gives the hop, the queue and _deliver's own time."""
     caplog.set_level(logging.INFO, logger="kdcube.data_bus.rooms")
-    opened, card_side, page_side = await _joined_pair(world)
+    opened, card_side, page_side = await _joined_pair(timed)
+    room_id = opened.grant.room_id
+    real_publish = timed.relay.publish_guarded
+
+    async def slow_hop(**kwargs):
+        await asyncio.sleep(0.03)  # the Pub/Sub hop
+        return await real_publish(**kwargs)
+
+    monkeypatch.setattr(timed.relay, "publish_guarded", slow_hop)
+    assert await _send(page_side, "page-sid", room_id, {"keys": MARKER}) == {"ok": True}
+    await _settle()
+    (line,) = _timing_lines(caplog, "deliver")
+    fields = _timing_fields(line)
+    assert list(fields) == DELIVER_FIELDS
+    assert fields["room_id"] == room_id and fields["to"] == "card" and fields["result"] == "ok"
+    assert float(fields["pubsub_ms"]) >= 25.0
+    assert float(fields["queue_ms"]) >= 0 and float(fields["deliver_ms"]) >= 0
+    assert MARKER not in line
+    message = card_side.handler.sio.to("card-sid", MESSAGE)[-1]
+    assert ingress_rooms._SENT_AT not in message and ingress_rooms._RECEIVED_AT not in message
+    assert message["data"] == {"keys": MARKER}
+    send_line = _timing_fields(_timing_lines(caplog, "send")[0])
+    assert float(send_line["publish_ms"]) >= 25.0  # the sender's publish call includes the hop here
+    _stop_probes(card_side, page_side)
+
+
+@pytest.mark.asyncio
+async def test_w311_one_deliver_line_per_room_per_sample_window(timed, caplog):
+    """The receiving side has its own 10 s per room bound."""
+    caplog.set_level(logging.INFO, logger="kdcube.data_bus.rooms")
+    opened, card_side, page_side = await _joined_pair(timed)
+    room_id = opened.grant.room_id
+    for n in range(4):
+        assert await _send(card_side, "card-sid", room_id, {"screen": MARKER}, n) == {"ok": True}
+    await _settle()
+    assert [m["n"] for m in page_side.handler.sio.to("page-sid", MESSAGE)] == [0, 1, 2, 3]
+    lines = _timing_lines(caplog, "deliver")
+    assert len(lines) == 1 and _timing_fields(lines[0])["to"] == "page"
+    page_side._timing_logged[("deliver", room_id)] -= page_side.timing_sample_seconds
+    assert await _send(card_side, "card-sid", room_id, {"screen": MARKER}, 4) == {"ok": True}
+    await _settle()
+    assert len(_timing_lines(caplog, "deliver")) == 2
+    _stop_probes(card_side, page_side)
+
+
+@pytest.mark.asyncio
+async def test_w311_the_sampler_forgets_a_room_when_it_closes_here(timed, caplog):
+    """The per-room sampler entries are pruned when no socket on this replica holds the room any more."""
+    caplog.set_level(logging.INFO, logger="kdcube.data_bus.rooms")
+    opened, card_side, page_side = await _joined_pair(timed)
     room_id = opened.grant.room_id
     assert await _send(page_side, "page-sid", room_id, {"keys": MARKER}) == {"ok": True}
-    assert room_id in page_side._timing_logged
+    await _settle()
+    assert ("send", room_id) in page_side._timing_logged and ("deliver", room_id) in card_side._timing_logged
     page_side.drop("page-sid")
-    assert room_id not in page_side._timing_logged
+    assert all(key[1] != room_id for key in page_side._timing_logged)
     assert await _send(card_side, "card-sid", room_id, {"screen": MARKER}) == {"ok": True}
-    assert room_id in card_side._timing_logged
-    await world.registry.close(tenant=TENANT, project=PROJECT, room_id=room_id, relay=world.relay)
+    assert ("send", room_id) in card_side._timing_logged
+    await timed.registry.close(tenant=TENANT, project=PROJECT, room_id=room_id, relay=timed.relay)
     assert await _send(card_side, "card-sid", room_id, {"screen": MARKER}) == {"ok": False, "error": "room_closed"}
-    assert room_id not in card_side._timing_logged
+    assert all(key[1] != room_id for key in card_side._timing_logged)
+    _stop_probes(card_side, page_side)
 
 
 @pytest.mark.asyncio
@@ -588,3 +687,14 @@ async def test_w311_the_loop_lag_probe_measures_a_blocked_loop():
         assert probe.lag_ms >= 40.0, probe.lag_ms
     finally:
         probe.stop()
+
+
+@pytest.mark.parametrize(("value", "expected"), [(None, False), (False, False), ("true", False), (True, True)])
+def test_w311_the_timing_key_is_descriptor_only_and_true_only_when_true(descriptor, monkeypatch, value, expected):
+    """Only a YAML ``true`` under the ingress service turns timing on; an environment variable never does."""
+    monkeypatch.setenv("DATA_BUS_ROOM_TIMING_ENABLED", "true")
+    monkeypatch.setenv("KDCUBE_DATA_BUS_ROOM_TIMING_ENABLED", "true")
+    block = {} if value is None else {"data_bus_room_timing_enabled": value}
+    settings = descriptor(services(ingress=block), component="ingress")
+    assert settings.PLATFORM.SERVICE.DATA_BUS_ROOM_TIMING_ENABLED is expected
+    assert ingress_rooms.data_bus_room_timing_enabled() is expected

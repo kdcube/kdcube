@@ -21,9 +21,10 @@ Each send reads the grant (so a closed room stops at once), caps size and rate,
 and re-reads the sender's authority at least every
 ``ROOM_AUTHORITY_RECHECK_SECONDS``. The holding replica of the receiver checks
 its local membership, and re-reads that member's authority on the same bound,
-before emitting to that one socket. Nothing is stored and no payload is logged;
-a send logs at most one timing line per room every ``ROOM_TIMING_SAMPLE_SECONDS``
-(ids, the result code and where the time went).
+before emitting to that one socket. Nothing is stored and no payload is logged.
+With ``data_bus_room_timing_enabled`` on, a send and a delivery each log at most
+one timing line per room every ``ROOM_TIMING_SAMPLE_SECONDS`` (ids, the result
+code and where the time went).
 
 One socket may be a member of several rooms (up to ``MAX_ROOMS_PER_SOCKET``): a
 page with two live terminals, or one Card socket serving several, joins each
@@ -69,8 +70,19 @@ _REGISTRATION_GONE = frozenset({"room_card_exact_registration_mismatch", "room_c
 _UNAVAILABLE = frozenset({"room_card_exact_route_store_unavailable", "room_card_exact_card_authority_unavailable",
                           "room_page_authority_unavailable"})
 """The most rooms one socket may be a member of at once; a join beyond it is refused with ``room_limit``."""
-# At most one timing line per room per this many seconds (``DataBusRoomIngress.send``).
+# At most one timing line per room and side (send, deliver) per this many seconds, when timing is on.
 ROOM_TIMING_SAMPLE_SECONDS = 10.0
+# The envelope key carrying the sender's publish time (epoch seconds) when timing is on; never part of ``data``.
+_SENT_AT = "room_sent_at"
+# Set on a queued delivery by ``submit`` (epoch seconds) and when ``_deliver`` emits it; internal only.
+_RECEIVED_AT, _EMITTED = "_room_received_at", "_room_emitted"
+
+
+def data_bus_room_timing_enabled() -> bool:
+    """Descriptor-only switch for the sampled room timing lines; false when absent."""
+    from kdcube_ai_app.apps.chat.sdk.config import get_settings
+
+    return get_settings().PLATFORM.SERVICE.DATA_BUS_ROOM_TIMING_ENABLED is True
 # How often the event-loop lag probe wakes; its overshoot is the loop's current lag.
 LOOP_LAG_PROBE_SECONDS = 1.0
 
@@ -85,7 +97,8 @@ class _SendTiming:
     renewal: float = 0.0
     recheck: float = 0.0
     redis: float = 0.0
-    pubsub: float = 0.0
+    publish: float = 0.0
+    stamp: bool = False
 
 
 class _LoopLagProbe:
@@ -163,7 +176,8 @@ class DataBusRoomIngress:
     def __init__(self, handler: Any, *, recheck_seconds: float = ROOM_AUTHORITY_RECHECK_SECONDS,
                  rate_per_second: float = ROOM_RATE_PER_SECOND, burst: float = ROOM_RATE_BURST,
                  allowed_origins: tuple[str, ...] | None = None, live_registry: Any = None,
-                 timing_sample_seconds: float = ROOM_TIMING_SAMPLE_SECONDS) -> None:
+                 timing_sample_seconds: float = ROOM_TIMING_SAMPLE_SECONDS,
+                 timing_enabled: bool | None = None) -> None:
         self.handler = handler
         self._live_registry = live_registry
         self.recheck_seconds = recheck_seconds
@@ -175,9 +189,10 @@ class DataBusRoomIngress:
         self._tasks: dict[str, asyncio.Task] = {}
         # socket id -> set while an in-place credential renewal of that socket runs
         self._renewing: dict[str, asyncio.Event] = {}
-        # room id -> monotonic time of its last timing line; pruned when no socket here holds the room
+        # (side, room id) -> monotonic time of its last timing line; pruned when no socket here holds the room
         self.timing_sample_seconds = timing_sample_seconds
-        self._timing_logged: dict[str, float] = {}
+        self._timing_enabled = timing_enabled
+        self._timing_logged: dict[tuple[str, str], float] = {}
         self._loop_lag = _LoopLagProbe()
 
     # ---------- shared helpers ----------
@@ -441,38 +456,76 @@ class DataBusRoomIngress:
     # ---------- send ----------
 
     async def send(self, *, sid: str, data: Any) -> dict[str, Any]:
-        """Forward one room message; logs at most one timing line per room per ``timing_sample_seconds``."""
-        timing = _SendTiming(started=time.monotonic())
-        self._loop_lag.ensure_started()
+        """Forward one room message. With room timing on, it stamps the envelope with its publish time and logs at
+        most one send timing line per room per ``timing_sample_seconds``."""
+        timing = _SendTiming(started=time.monotonic(), stamp=self.timing_enabled())
+        if timing.stamp:
+            self._loop_lag.ensure_started()
         result = await self._send(sid=sid, data=data, timing=timing)
-        self._log_timing(timing, result)
+        if timing.stamp:
+            self._log_send_timing(timing, result)
         return result
+
+    def timing_enabled(self) -> bool:
+        if self._timing_enabled is not None:
+            return self._timing_enabled
+        return data_bus_room_timing_enabled()
 
     def _room_held(self, room_id: str) -> bool:
         return any(room_id in rooms for rooms in self.members.values())
 
     def _prune_timing(self, room_id: str) -> None:
-        if room_id in self._timing_logged and not self._room_held(room_id):
-            self._timing_logged.pop(room_id, None)
+        if not self._room_held(room_id):
+            for side in ("send", "deliver"):
+                self._timing_logged.pop((side, room_id), None)
 
-    def _log_timing(self, timing: _SendTiming, result: Mapping[str, Any]) -> None:
-        """One sampled line per room: where the time went. Only ids, the result code and timings are logged."""
+    def _timing_due(self, side: str, room_id: str) -> bool:
+        """The per-room, per-side sampler: true at most once per ``timing_sample_seconds``."""
+        now = time.monotonic()
+        last = self._timing_logged.get((side, room_id))
+        if last is not None and now - last < self.timing_sample_seconds:
+            return False
+        if self._room_held(room_id):
+            self._timing_logged[(side, room_id)] = now
+        else:
+            self._timing_logged.pop((side, room_id), None)
+        return True
+
+    def _log_send_timing(self, timing: _SendTiming, result: Mapping[str, Any]) -> None:
+        """Where one send's time went. Only ids, the result code and timings are logged."""
         if not timing.room_id:
             return  # not a member of a room here: nothing to attribute, and no client-chosen key is kept
-        now = time.monotonic()
-        last = self._timing_logged.get(timing.room_id)
-        if last is not None and now - last < self.timing_sample_seconds:
+        if not self._timing_due("send", timing.room_id):
             return
-        if self._room_held(timing.room_id):
-            self._timing_logged[timing.room_id] = now
-        else:
-            self._timing_logged.pop(timing.room_id, None)
+        send = time.monotonic() - timing.started - timing.renewal
         LOGGER.info(
-            "Data Bus room send timing room_id=%s from=%s result=%s total_ms=%.1f renewal_wait_ms=%.1f "
-            "recheck_ms=%.1f redis_ms=%.1f pubsub_ms=%.1f loop_lag_ms=%.1f",
+            "Data Bus room send timing room_id=%s from=%s result=%s send_ms=%.1f renewal_wait_ms=%.1f "
+            "recheck_ms=%.1f redis_ms=%.1f publish_ms=%.1f loop_lag_ms=%.1f",
             timing.room_id, timing.role, "ok" if result.get("ok") else result.get("error", "room_unavailable"),
-            (now - timing.started) * 1000.0, timing.renewal * 1000.0, timing.recheck * 1000.0,
-            timing.redis * 1000.0, timing.pubsub * 1000.0, self._loop_lag.lag_ms,
+            send * 1000.0, timing.renewal * 1000.0, timing.recheck * 1000.0,
+            timing.redis * 1000.0, timing.publish * 1000.0, self._loop_lag.lag_ms,
+        )
+
+    def _log_deliver_timing(self, sid: str, message: Mapping[str, Any], started: float, deliver: float,
+                            result: str) -> None:
+        """Where one delivery's time went on the receiving ingress: the Pub/Sub hop (sender's stamp to this
+        replica's ``submit``, one host clock on a single-host runtime), the per-socket queue, and ``_deliver``."""
+        binding = message.get("room_binding") or {}
+        room_id = binding.get("room_id")
+        member = self.member(sid, room_id)
+        role = member.role if member is not None else binding.get("to_role")
+        if not isinstance(room_id, str) or role not in ("page", "card"):
+            return
+        if not self._timing_due("deliver", room_id):
+            return
+        sent_at, received_at = message.get(_SENT_AT), message.get(_RECEIVED_AT)
+        pubsub = (received_at - sent_at) if isinstance(sent_at, (int, float)) and isinstance(
+            received_at, (int, float)) else float("nan")
+        queue = (started - received_at) if isinstance(received_at, (int, float)) else float("nan")
+        LOGGER.info(
+            "Data Bus room deliver timing room_id=%s to=%s result=%s pubsub_ms=%.1f queue_ms=%.1f deliver_ms=%.1f "
+            "loop_lag_ms=%.1f",
+            room_id, role, result, pubsub * 1000.0, queue * 1000.0, deliver * 1000.0, self._loop_lag.lag_ms,
         )
 
     async def _send(self, *, sid: str, data: Any, timing: _SendTiming) -> dict[str, Any]:
@@ -521,12 +574,13 @@ class DataBusRoomIngress:
                         await self._check_member(sid, member, grant)
                     finally:
                         timing.recheck += time.monotonic() - t0
-                # An owner room's delivery step (its client-state update and publish) counts as pubsub_ms.
+                # An owner room's delivery step (its client-state update and publishes) counts as publish_ms.
                 t0 = time.monotonic()
                 try:
-                    return await self._send_owner_room(sid, member, grant, clients, data, json.loads(body))
+                    return await self._send_owner_room(sid, member, grant, clients, data, json.loads(body),
+                                                       stamp=timing.stamp)
                 finally:
-                    timing.pubsub += time.monotonic() - t0
+                    timing.publish += time.monotonic() - t0
             if member.role == "page" and grant.card_epoch > 0:
                 t0 = time.monotonic()
                 registered = await self._registry().live.exact_registered(grant.card)
@@ -563,9 +617,11 @@ class DataBusRoomIngress:
                          "data": json.loads(body)},
             }
             t0 = time.monotonic()
+            if timing.stamp:
+                envelope[_SENT_AT] = time.time()
             receivers = await self.handler._comm.publish_guarded(
                 session_id=session_id, tenant=member.tenant, project=member.project, message=envelope)
-            timing.pubsub += time.monotonic() - t0
+            timing.publish += time.monotonic() - t0
         except DataBusRoomError as exc:
             return _refuse(await self._member_failed(sid, member, exc.code))
         except Exception:
@@ -590,7 +646,8 @@ class DataBusRoomIngress:
         )
 
     async def _send_owner_room(self, sid: str, member: RoomMember, grant: DataBusRoomGrant,
-                               state: Mapping[str, Any], data: Mapping[str, Any], body: Any) -> dict[str, Any]:
+                               state: Mapping[str, Any], data: Mapping[str, Any], body: Any,
+                               *, stamp: bool = False) -> dict[str, Any]:
         registry = self._registry()
         if state["closing"]:
             return _refuse("room_closed")
@@ -687,6 +744,8 @@ class DataBusRoomIngress:
                          **({"snapshot": True}
                             if member.role == "card" and data.get("snapshot_member") is not None else {})},
             }
+            if stamp:
+                envelope[_SENT_AT] = time.time()
             receivers = await self.handler._comm.publish_guarded(
                 session_id=session_id, tenant=member.tenant, project=member.project, message=envelope,
             )
@@ -735,7 +794,12 @@ class DataBusRoomIngress:
         if len(queue) >= _MAX_PENDING_PER_SOCKET:
             LOGGER.warning("Data Bus room refused reason=room_delivery_overloaded")
             return False
-        queue.append(dict(message))
+        queued = dict(message)
+        queued.pop(_RECEIVED_AT, None)
+        queued.pop(_EMITTED, None)
+        if _SENT_AT in queued:
+            queued[_RECEIVED_AT] = time.time()
+        queue.append(queued)
         if sid not in self._tasks:
             self._tasks[sid] = asyncio.create_task(self._drain(sid, queue))
         return True
@@ -744,11 +808,20 @@ class DataBusRoomIngress:
         try:
             while queue:
                 message = queue.popleft()
+                timed = _SENT_AT in message and self.timing_enabled()
+                if timed:
+                    self._loop_lag.ensure_started()
+                started, t0, result = time.time(), time.monotonic(), "dropped"
+                ended: float | None = None
                 try:
                     await self._deliver(sid, message)
+                    ended = time.monotonic()
+                    if message.get(_EMITTED):
+                        result = "ok"
                 except asyncio.CancelledError:
                     raise
                 except DataBusRoomError as exc:
+                    ended, result = time.monotonic(), exc.code
                     room_id = str((message.get("room_binding") or {}).get("room_id") or "")
                     member = self.member(sid, room_id)
                     if member is not None:
@@ -756,7 +829,10 @@ class DataBusRoomIngress:
                     else:
                         await self._close_local(sid, room_id, exc.code)
                 except Exception:
+                    ended, result = time.monotonic(), "room_delivery_unavailable"
                     LOGGER.warning("Data Bus room refused reason=room_delivery_unavailable")
+                if timed:
+                    self._log_deliver_timing(sid, message, started, (ended or time.monotonic()) - t0, result)
         finally:
             queue.clear()
             self._queues.pop(sid, None)
@@ -874,6 +950,8 @@ class DataBusRoomIngress:
                 member.expires_at = grant.expires_at
         if self.member(sid, member.room_id) is not member:
             return
+        if isinstance(message, dict):
+            message[_EMITTED] = True
         await self.handler.sio.emit(ROOM_MESSAGE_EVENT, message.get("data") or {}, room=sid, ignore_queue=True)
 
     async def _owner_delivery_state(self, sid: str, member: RoomMember, binding: Mapping[str, Any]

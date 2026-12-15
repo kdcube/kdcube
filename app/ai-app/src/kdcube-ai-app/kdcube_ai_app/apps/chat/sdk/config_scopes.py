@@ -466,6 +466,8 @@ class ServiceConfig(BaseModel):
     DATA_BUS_ROOMS_ENABLED: bool = False
     # Origins whose page sockets may join a room: exact values, never "*"; empty refuses every page member.
     DATA_BUS_ROOM_ALLOWED_ORIGINS: tuple[str, ...] = ()
+    # Ingress: one sampled timing line per room for sends and deliveries; descriptor-only, off by default.
+    DATA_BUS_ROOM_TIMING_ENABLED: bool = False
     REDIS_POOL_WAIT_TIMEOUT_SEC: float = Field(default=5.0, gt=0, allow_inf_nan=False, strict=True)
     REDIS_HEALTH_POOL_WAIT_TIMEOUT_SEC: float = Field(
         default=0.25, gt=0, lt=DEFAULT_REDIS_MONITOR_PROBE_TIMEOUT_SEC, allow_inf_nan=False, strict=True,
