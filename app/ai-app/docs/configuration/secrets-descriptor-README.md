@@ -90,6 +90,7 @@ the canonical first column.
 | `platform.services.serpapi.api_key` | `SERPAPI_API_KEY` | `get_secret(...)` |
 | `platform.services.stripe.secret_key` | `STRIPE_SECRET_KEY`, `STRIPE_API_KEY` | `get_secret(...)` |
 | `platform.services.stripe.webhook_secret` | `STRIPE_WEBHOOK_SECRET` | `get_secret(...)` |
+| `platform.services.cloudflare_turnstile.secret_key` | — | `get_secret(...)`, when `auth.turnstile.site_key` is set ([assembly](assembly-descriptor-README.md#authturnstile)) |
 | `platform.services.huggingface.api_key` | `HUGGING_FACE_KEY`, `HUGGINGFACE_API_KEY`, `HUGGING_FACE_API_TOKEN` | `get_secret(...)` |
 | `platform.services.firecrawl.api_key` | `FIRECRAWL_API_KEY` | `get_secret(...)` |
 | `platform.services.federated_token.secret` | none | `get_secret(...)` |

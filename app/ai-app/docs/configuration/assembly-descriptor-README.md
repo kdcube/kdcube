@@ -470,6 +470,61 @@ the Turnstile widget. Leave the field empty in shared, staging, and production
 descriptors unless that environment is intentionally using Cloudflare's test
 credentials.
 
+### `auth.turnstile`
+
+`auth.turnstile` puts Cloudflare Turnstile in front of the platform's password
+sign-in, the server-side lane with `issuer.login_page: own`. It covers the
+platform's own sign-in page and a sign-in page an app hosts through
+`issuer.sign_in.page_url`. While `site_key` is empty or the block is absent,
+Turnstile is off and sign-in behaves as without it.
+
+```yaml
+auth:
+  turnstile:
+    site_key: "<your Turnstile site key>"   # public; empty = off
+    action: "sign-in"                       # optional; checked when set
+    allowed_hostnames: ["app.example.com"]  # optional; checked when listed
+    # secret_ref: "platform.services.cloudflare_turnstile.secret_key"  # the default
+    # timeout_seconds: 5                    # Siteverify timeout, 0.5 to 30
+```
+
+| Key | Meaning |
+|---|---|
+| `site_key` | The widget's public site key. Setting it turns Turnstile on. |
+| `action` | The action the sign-in page renders the widget with. When set, a token with another action is refused. |
+| `allowed_hostnames` | Hostnames a token may come from (Siteverify's `hostname`). When the list is empty, the hostname is not checked. |
+| `secret_ref` | The secrets-store key of the widget's secret, default `platform.services.cloudflare_turnstile.secret_key` ([secrets descriptor](secrets-descriptor-README.md)). It is resolved for each check, so a rotated secret applies without a restart. The secret never goes in this file. |
+| `timeout_seconds` | How long ingress waits for Siteverify, default 5. |
+
+**What changes for a sign-in page.**
+- **The site key.**
+  - `GET /api/platform/session/sign-in` (JSON) carries `"turnstile": {"siteKey": …, "action": …}`. So do `GET /api/platform/session/status` and the frontend config, as `auth.turnstileSiteKey`.
+  - A page renders the widget only when it is there.
+- **The token.** The page sends the widget's token as `turnstileToken` with these two steps:
+  - `POST /api/platform/session/password` `{state, email, password, turnstileToken}`;
+  - `POST /api/platform/session/reset` `{email, turnstileToken}`.
+- **Steps that take no token:** the challenge step and the reset confirmation, which follow a step that was already checked, and social sign-in, which goes to the provider.
+- **A fresh token each time.** A token is single-use and short-lived, so the page resets the widget after every answer.
+- **CSP.** The page allows `https://challenges.cloudflare.com` in `script-src`, `frame-src` and `connect-src`. The platform's own page does this itself when Turnstile is on.
+
+**The check.** Ingress checks a step's token with Cloudflare's Siteverify:
+- after the origin check and the sign-in throttle;
+- before the authenticator is asked, so a refused step never reaches Cognito.
+
+**Refusals.** They come in the usual error shape, `{"status": "error", "reason": …, "state": …}`, with the attempt's `state` kept so the page can resubmit:
+
+| `reason` | HTTP | When |
+|---|---|---|
+| `turnstile_missing` | 400 | No token, or a token longer than Cloudflare's maximum. |
+| `turnstile_failed` | 400 | Siteverify says the token is not valid (bad, expired or already used), or its hostname or action is not the configured one. |
+| `turnstile_unavailable` | 503 | Siteverify did not answer in time or did not give a verdict, or the secret is not set. |
+
+**Turnstile fails closed, deliberately.** When Siteverify cannot be reached or the secret is missing, password sign-in and reset are refused (`turnstile_unavailable`) rather than let through unchecked: a deployment that turned Turnstile on must never silently lose it. Social sign-in is unaffected. To sign in without Turnstile during an outage, an operator empties `site_key`.
+
+**Testing.** Cloudflare publishes test site keys and secrets that always pass or always fail. Their tokens report a test hostname, so leave `allowed_hostnames` empty while using them.
+
+`auth.turnstile_development_token` (above) is unrelated: it is a frontend-only development setting and is not checked by the server.
+
 ### `frontend.config`
 
 `frontend.config` is public browser config. The installer and

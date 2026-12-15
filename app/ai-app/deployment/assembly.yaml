@@ -24,6 +24,10 @@ auth:
     authority:
       backend: "redis-migration-source"
   turnstile_development_token: ""            # optional local/dev frontend Turnstile bypass token; leave empty outside development
+  turnstile:                                 # Cloudflare Turnstile on the platform's password sign-in; off while site_key is empty
+    site_key: ""                             # the widget's public site key
+    action: ""                               # optional: the action the sign-in page sets; checked when set
+    allowed_hostnames: []                    # optional: hostnames the token must come from
 
   authenticators:
     connection_hub:

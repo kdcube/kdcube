@@ -30,14 +30,18 @@ social provider (``?idp=Google``), which goes straight to that provider:
                                                    the attempt as JSON (state, next,
                                                    identity providers, step routes),
                                                    for a sign-in page an app hosts
-    POST /api/platform/session/password            {state, email, password}
+    POST /api/platform/session/password            {state, email, password[, turnstileToken]}
     POST /api/platform/session/challenge           {state, answers}
-    POST /api/platform/session/reset               {email}
+    POST /api/platform/session/reset               {email[, turnstileToken]}
     POST /api/platform/session/reset/confirm       {email, code, new_password}
 
 Every POST must come from this origin (its ``Origin`` header), is bound to the
 attempt cookie where it continues a sign-in, and is throttled per client
-address and per account. Answers are JSON: ``signed_in`` with the session
+address and per account. When the deployment turns Cloudflare Turnstile on
+(``auth.turnstile``), the password and reset steps also need the widget's
+token, checked with Siteverify after the origin and the throttle and before
+the authenticator is asked (``kdcube_ai_app.auth.bundle.turnstile``); the
+attempt JSON and the platform's page carry the site key. Answers are JSON: ``signed_in`` with the session
 cookie set, ``challenge`` with the next step's state, or ``error`` with a
 reason that never says whether an account exists.
 
@@ -83,6 +87,7 @@ from kdcube_ai_app.auth.bundle.login_lane import (
     public_origin,
 )
 from kdcube_ai_app.auth.bundle.sign_in_throttle import SignInThrottle, default_throttle
+from kdcube_ai_app.auth.bundle.turnstile import TOKEN_FIELD, TurnstileRefused, TurnstileVerifier, default_verifier
 from kdcube_ai_app.apps.chat.ingress.sign_in_page import content_security_policy, render_sign_in_page
 from kdcube_ai_app.auth.bundle.sign_in_look import BASE_CSS, SignInLook, brand_html
 from kdcube_ai_app.infra.redis.one_time_state import OneTimeStateUnavailable
@@ -92,6 +97,7 @@ from kdcube_ai_app.apps.middleware.gateway import STATE_SESSION
 logger = logging.getLogger(__name__)
 
 FlowProvider = Callable[[Request], Awaitable[BrowserSessionFlow | None]]
+TurnstileProvider = Callable[[Request], TurnstileVerifier | None]
 
 NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 REQUIRE_SESSION_ROUTE = "/api/platform/require-session"
@@ -205,6 +211,14 @@ def _with_next(target: str, raw_next: str | None) -> str:
     return f"{target}{'&' if '?' in target else '?'}{urlencode({'next': raw_next})}"
 
 
+def _default_turnstile(_request: Request) -> TurnstileVerifier | None:
+    try:
+        return default_verifier()
+    except Exception:  # noqa: BLE001 - an unreadable setting is "off", as the descriptor reads
+        logger.warning("auth.turnstile could not be read; Turnstile is off", exc_info=True)
+        return None
+
+
 def _default_proxy_hops(_request: Request) -> int:
     config = _lane_config()
     return config.trusted_proxy_hops if config is not None else 0
@@ -260,12 +274,14 @@ def create_platform_session_router(
     proxy_hops: Callable[[Request], int] | None = None,
     page_look: Callable[[Request], SignInLook] | None = None,
     sign_in_url: Callable[[Request], str] | None = None,
+    turnstile: TurnstileProvider | None = None,
 ) -> APIRouter:
     provider = flow_provider or _default_flow_provider
     title_for = page_title or _default_page_title
     look_for = page_look or _default_page_look
     hops_for = proxy_hops or _default_proxy_hops
     sign_in_url_for = sign_in_url or _default_sign_in_url
+    turnstile_for = turnstile or _default_turnstile
 
     def address(request: Request) -> str:
         return client_address(request, hops_for(request))
@@ -273,6 +289,17 @@ def create_platform_session_router(
 
     def limiter() -> SignInThrottle:
         return throttle or default_throttle()
+
+    async def turnstile_refusal(request: Request, body: dict[str, Any]) -> TurnstileRefused | None:
+        """Check the step's Turnstile token when Turnstile is on; the refusal, or ``None``."""
+        verifier = turnstile_for(request)
+        if verifier is None:
+            return None
+        try:
+            await verifier.check(body.get(TOKEN_FIELD), remote_ip=address(request))
+        except TurnstileRefused as exc:
+            return exc
+        return None
 
     @router.get(LOGIN_ROUTE)
     async def session_login(request: Request) -> Response:
@@ -317,6 +344,7 @@ def create_platform_session_router(
                 return _error(exc.code, message=exc.reason, status_code=503)
             return _failure_page(exc.code, exc.reason, retry_url=SIGN_IN_PAGE_ROUTE, status_code=503)
         next_path = safe_next_target(raw_next, allowed_origins=flow.policy.return_origins)
+        verifier = turnstile_for(request)
         if as_json:
             # The same attempt the platform's page starts, for a sign-in page an
             # app hosts: the attempt cookie is set here (HttpOnly), the state and
@@ -326,6 +354,7 @@ def create_platform_session_router(
                 "state": start.state,
                 "next": next_path,
                 "identityProviders": list(flow.identity_providers),
+                **({"turnstile": verifier.config.public()} if verifier is not None else {}),
                 "routes": {
                     "login": LOGIN_ROUTE,
                     "password": PASSWORD_ROUTE,
@@ -344,10 +373,11 @@ def create_platform_session_router(
             title=title_for(request),
             identity_providers=flow.identity_providers,
             look=look_for(request),
+            turnstile=verifier.config.public() if verifier is not None else None,
         )
         response = HTMLResponse(page, headers={
             **NO_STORE,
-            "Content-Security-Policy": content_security_policy(nonce),
+            "Content-Security-Policy": content_security_policy(nonce, turnstile=verifier is not None),
             "X-Frame-Options": "DENY",
             "Referrer-Policy": "no-referrer",
             "X-Content-Type-Options": "nosniff",
@@ -402,6 +432,10 @@ def create_platform_session_router(
         if not await limiter().allow(address=address(request), email=email):
             # Refused before the attempt is touched: the same state stays usable.
             return _error("try_later", state=state, status_code=429)
+        refused = await turnstile_refusal(request, body)
+        if refused is not None:
+            # Refused before the authenticator is asked; the attempt stays usable.
+            return _error(refused.reason, state=state, status_code=refused.status_code)
         binding = request.cookies.get(flow.cookies.clear_attempt_cookie().name)
         return await _password_result(flow, lambda: flow.password_sign_in(
             state, email, str(body.get("password") or ""), attempt_binding=binding,
@@ -431,6 +465,10 @@ def create_platform_session_router(
             return _error("email_missing")
         if not await limiter().allow(address=address(request), email=email, reset=True):
             return _error("try_later", status_code=429)
+        refused = await turnstile_refusal(request, body)
+        if refused is not None:
+            # Says nothing about the account: it is refused before Cognito is asked.
+            return _error(refused.reason, status_code=refused.status_code)
         try:
             await flow.request_password_reset(email)
         except PasswordRejected as exc:
@@ -552,6 +590,9 @@ def create_platform_session_router(
         if flow is not None and flow.password_enabled:
             payload["signInUrl"] = sign_in_url_for(request)
             payload["signInAttemptUrl"] = SIGN_IN_PAGE_ROUTE
+            verifier = turnstile_for(request)
+            if verifier is not None:
+                payload["turnstile"] = verifier.config.public()
         if flow is not None:
             payload["identityProviders"] = list(flow.identity_providers)
             payload["authenticator"] = flow.upstream.name

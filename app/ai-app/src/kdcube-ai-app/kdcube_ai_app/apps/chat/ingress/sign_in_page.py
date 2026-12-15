@@ -10,7 +10,10 @@ one button per listed social provider. It posts JSON to the same origin only
 and never sees a token: the session arrives as the platform's HttpOnly cookie.
 
 Served with a strict Content-Security-Policy: scripts and styles only by this
-response's nonce, requests only to this origin, no framing. Its name, logo and
+response's nonce, requests only to this origin, no framing. When the
+deployment turns Cloudflare Turnstile on, the page also loads Cloudflare's
+widget (``challenges.cloudflare.com``, the only other origin it allows) in the
+sign-in and reset views, and sends its token with those steps. Its name, logo and
 colours come from the lane's descriptor (``issuer.sign_in``, see
 ``auth/bundle/sign_in_look.py``); without them it has a neutral look.
 """
@@ -21,7 +24,7 @@ import html
 import json
 import re
 import secrets
-from typing import Iterable
+from typing import Iterable, Mapping
 
 from kdcube_ai_app.auth.bundle.sign_in_look import BASE_CSS, SignInLook, brand_html
 from kdcube_ai_app.auth.bundle.login_lane import (
@@ -36,17 +39,25 @@ from kdcube_ai_app.auth.bundle.login_lane import (
 PROVIDER_LABELS = {"Google": "Continue with Google", "LinkedIn": "Continue with LinkedIn"}
 
 
-def content_security_policy(nonce: str) -> str:
-    return "; ".join([
+TURNSTILE_ORIGIN = "https://challenges.cloudflare.com"
+TURNSTILE_SCRIPT = f"{TURNSTILE_ORIGIN}/turnstile/v0/api.js?render=explicit&onload=signInTurnstileReady"
+
+
+def content_security_policy(nonce: str, *, turnstile: bool = False) -> str:
+    extra = f" {TURNSTILE_ORIGIN}" if turnstile else ""
+    directives = [
         "default-src 'none'",
-        f"script-src 'nonce-{nonce}'",
+        f"script-src 'nonce-{nonce}'{extra}",
         f"style-src 'nonce-{nonce}'",
         "img-src 'self' data:",
-        "connect-src 'self'",
+        f"connect-src 'self'{extra}",
         "form-action 'self'",
         "base-uri 'none'",
         "frame-ancestors 'none'",
-    ])
+    ]
+    if turnstile:
+        directives.insert(4, f"frame-src{extra}")
+    return "; ".join(directives)
 
 
 def render_sign_in_page(
@@ -57,8 +68,10 @@ def render_sign_in_page(
     identity_providers: Iterable[str] = (),
     nonce: str | None = None,
     look: SignInLook | None = None,
+    turnstile: Mapping[str, str] | None = None,
 ) -> tuple[str, str]:
-    """The page and its CSP nonce."""
+    """The page and its CSP nonce. ``turnstile`` is the public widget settings
+    (``siteKey``, optional ``action``) when the deployment turns Turnstile on."""
     nonce = nonce or secrets.token_urlsafe(18)
     look = look or SignInLook()
     heading = title or "Sign in"
@@ -74,6 +87,9 @@ def render_sign_in_page(
         },
         "providers": [{"name": name, "label": PROVIDER_LABELS.get(name, f"Continue with {name}")} for name in identity_providers],
     }
+    if turnstile and turnstile.get("siteKey"):
+        config["turnstile"] = {key: str(turnstile[key]) for key in ("siteKey", "action") if turnstile.get(key)}
+        config["turnstileScript"] = TURNSTILE_SCRIPT
     # JSON in a script element: escape what could end the element or start markup.
     config_json = json.dumps(config).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
     values = {
@@ -114,6 +130,7 @@ button[disabled]{opacity:.6;cursor:progress}
 .divider:before,.divider:after{content:"";flex:1;border-top:1px solid var(--signin-border)}
 .message{min-height:1.4em;margin-top:10px;font-size:13px;color:var(--signin-error)}.message.ok{color:var(--signin-muted)}
 code.secret{display:block;word-break:break-all;padding:6px;background:var(--signin-background);border-radius:6px;margin:6px 0}
+.turnstile{margin-top:12px;min-height:65px}
 [hidden]{display:none!important}
 </style></head>
 <body><main>
@@ -123,6 +140,7 @@ __BRAND__<h1 id="heading">__TITLE__</h1>
 <form id="view-sign-in" novalidate>
   <label for="email">Email</label><input id="email" name="email" type="email" autocomplete="username" required>
   <label for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" required>
+  <div class="turnstile" id="turnstile-sign-in" hidden></div>
   <button type="submit">Sign in</button>
   <button type="button" class="link" id="to-reset">Forgot your password?</button>
   <div id="providers" hidden><div class="divider">or</div></div>
@@ -151,6 +169,7 @@ __BRAND__<h1 id="heading">__TITLE__</h1>
 
 <form id="view-reset" novalidate hidden>
   <label for="reset-email">Email</label><input id="reset-email" type="email" autocomplete="username" required>
+  <div class="turnstile" id="turnstile-reset" hidden></div>
   <button type="submit">Send a reset code</button>
   <button type="button" class="link back">Back to sign in</button>
 </form>
@@ -195,8 +214,30 @@ __BRAND__<h1 id="heading">__TITLE__</h1>
     attempt_missing: 'This sign-in has expired. Start again.',
     binding_mismatch: 'This sign-in was started in another browser. Start again.',
     challenge_unsupported: 'This account needs a sign-in step this page does not offer.',
-    origin_refused: 'This sign-in must be done on this site.'
+    origin_refused: 'This sign-in must be done on this site.',
+    turnstile_missing: 'Wait for the check above to finish, then try again.',
+    turnstile_failed: 'The check did not pass. Try again.',
+    turnstile_unavailable: 'Sign-in is temporarily unavailable. Try again in a minute.'
   };
+  // Cloudflare Turnstile, when the deployment turns it on: one widget in each view that sends a token.
+  var ts = { widgets: {} };
+  function tsToken(slot){ var id = ts.widgets[slot]; return (id !== undefined && window.turnstile) ? (window.turnstile.getResponse(id) || '') : ''; }
+  // A token is single-use: every answer from a step that sent one needs a fresh token.
+  function tsReset(slot){ var id = ts.widgets[slot]; if (id !== undefined && window.turnstile) window.turnstile.reset(id); }
+  function withToken(slot, body){ if (cfg.turnstile) body.turnstileToken = tsToken(slot); return body; }
+  if (cfg.turnstile) {
+    window.signInTurnstileReady = function(){
+      ['turnstile-sign-in', 'turnstile-reset'].forEach(function(slot){
+        var el = document.getElementById(slot); el.hidden = false;
+        var options = { sitekey: cfg.turnstile.siteKey };
+        if (cfg.turnstile.action) options.action = cfg.turnstile.action;
+        ts.widgets[slot] = window.turnstile.render(el, options);
+      });
+    };
+    var script = document.createElement('script');
+    script.src = cfg.turnstileScript; script.async = true; script.defer = true;
+    document.head.appendChild(script);
+  }
   // An empty lead is hidden, so the view leaves no gap where it would be.
   function setLead(text){ $('lead').textContent = text; $('lead').hidden = !text; }
   function show(id){ views.forEach(function(v){ $(v).hidden = (v !== id); }); setLead(LEADS[id] || '');
@@ -238,7 +279,9 @@ __BRAND__<h1 id="heading">__TITLE__</h1>
   function submit(form, run){ form.addEventListener('submit', function(e){ e.preventDefault(); busy(form, true); say('');
     run().then(function(a){ busy(form, false); handle(a); }, function(){ busy(form, false); say('The sign-in service did not answer. Try again.'); }); }); }
 
-  submit($('view-sign-in'), function(){ return post(cfg.routes.password, { state: state, email: $('email').value, password: $('password').value }); });
+  submit($('view-sign-in'), function(){
+    var sent = post(cfg.routes.password, withToken('turnstile-sign-in', { state: state, email: $('email').value, password: $('password').value }));
+    return sent.then(function(a){ tsReset('turnstile-sign-in'); return a; }, function(e){ tsReset('turnstile-sign-in'); throw e; }); });
   submit($('view-new-password'), function(){
     if ($('new-password').value !== $('new-password-again').value) return Promise.resolve({ status: 'error', reason: 'mismatch', state: state });
     return post(cfg.routes.challenge, { state: state, answers: { new_password: $('new-password').value } }); });
@@ -247,9 +290,9 @@ __BRAND__<h1 id="heading">__TITLE__</h1>
   REASONS.mismatch = 'The two passwords are not the same.';
 
   $('view-reset').addEventListener('submit', function(e){ e.preventDefault(); var f = e.target; busy(f, true); resetEmail = $('reset-email').value;
-    post(cfg.routes.reset, { email: resetEmail }).then(function(a){ busy(f, false);
+    post(cfg.routes.reset, withToken('turnstile-reset', { email: resetEmail })).then(function(a){ busy(f, false); tsReset('turnstile-reset');
       if (a.status === 'error') { say(REASONS[a.reason] || 'Try again.'); return; }
-      show('view-reset-confirm'); say('If that email has an account, a code is on its way.', true); }, function(){ busy(f, false); say('Try again.'); }); });
+      show('view-reset-confirm'); say('If that email has an account, a code is on its way.', true); }, function(){ busy(f, false); tsReset('turnstile-reset'); say('Try again.'); }); });
   $('view-reset-confirm').addEventListener('submit', function(e){ e.preventDefault(); var f = e.target; busy(f, true);
     post(cfg.routes.resetConfirm, { email: resetEmail, code: $('reset-code').value, new_password: $('reset-password').value }).then(function(a){ busy(f, false);
       if (a.status === 'reset') { show('view-sign-in'); $('email').value = resetEmail; say('Your password is changed. Sign in with it.', true); return; }
