@@ -21,7 +21,9 @@ Each send reads the grant (so a closed room stops at once), caps size and rate,
 and re-reads the sender's authority at least every
 ``ROOM_AUTHORITY_RECHECK_SECONDS``. The holding replica of the receiver checks
 its local membership, and re-reads that member's authority on the same bound,
-before emitting to that one socket. Nothing is stored and no payload is logged.
+before emitting to that one socket. Nothing is stored and no payload is logged;
+a send logs at most one timing line per room every ``ROOM_TIMING_SAMPLE_SECONDS``
+(ids, the result code and where the time went).
 
 One socket may be a member of several rooms (up to ``MAX_ROOMS_PER_SOCKET``): a
 page with two live terminals, or one Card socket serving several, joins each
@@ -67,6 +69,57 @@ _REGISTRATION_GONE = frozenset({"room_card_exact_registration_mismatch", "room_c
 _UNAVAILABLE = frozenset({"room_card_exact_route_store_unavailable", "room_card_exact_card_authority_unavailable",
                           "room_page_authority_unavailable"})
 """The most rooms one socket may be a member of at once; a join beyond it is refused with ``room_limit``."""
+# At most one timing line per room per this many seconds (``DataBusRoomIngress.send``).
+ROOM_TIMING_SAMPLE_SECONDS = 10.0
+# How often the event-loop lag probe wakes; its overshoot is the loop's current lag.
+LOOP_LAG_PROBE_SECONDS = 1.0
+
+
+@dataclass(slots=True)
+class _SendTiming:
+    """Where one room message's time in ``send()`` went, in seconds; ids and timings only, never its data."""
+
+    started: float
+    room_id: str = ""
+    role: str = ""
+    renewal: float = 0.0
+    recheck: float = 0.0
+    redis: float = 0.0
+    pubsub: float = 0.0
+
+
+class _LoopLagProbe:
+    """A cheap periodic probe of the running event loop's lag.
+
+    Time spent before ``send()`` starts (frame decode, queueing behind other work on a busy loop) is not visible
+    from inside it; the probe's last overshoot past its sleep is the loop's current lag.
+    """
+
+    def __init__(self, interval: float = LOOP_LAG_PROBE_SECONDS) -> None:
+        self.interval = interval
+        self.lag_ms = 0.0
+        self._task: asyncio.Task | None = None
+
+    def ensure_started(self) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._task is not None and not self._task.done() and self._task.get_loop() is loop:
+            return
+        self._task = loop.create_task(self._run())
+
+    async def _run(self) -> None:
+        loop = asyncio.get_running_loop()
+        while True:
+            expected = loop.time() + self.interval
+            await asyncio.sleep(self.interval)
+            self.lag_ms = max(0.0, (loop.time() - expected) * 1000.0)
+
+    def stop(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            self._task = None
 
 
 @dataclass(slots=True)
@@ -109,7 +162,8 @@ class DataBusRoomIngress:
 
     def __init__(self, handler: Any, *, recheck_seconds: float = ROOM_AUTHORITY_RECHECK_SECONDS,
                  rate_per_second: float = ROOM_RATE_PER_SECOND, burst: float = ROOM_RATE_BURST,
-                 allowed_origins: tuple[str, ...] | None = None, live_registry: Any = None) -> None:
+                 allowed_origins: tuple[str, ...] | None = None, live_registry: Any = None,
+                 timing_sample_seconds: float = ROOM_TIMING_SAMPLE_SECONDS) -> None:
         self.handler = handler
         self._live_registry = live_registry
         self.recheck_seconds = recheck_seconds
@@ -121,6 +175,10 @@ class DataBusRoomIngress:
         self._tasks: dict[str, asyncio.Task] = {}
         # socket id -> set while an in-place credential renewal of that socket runs
         self._renewing: dict[str, asyncio.Event] = {}
+        # room id -> monotonic time of its last timing line; pruned when no socket here holds the room
+        self.timing_sample_seconds = timing_sample_seconds
+        self._timing_logged: dict[str, float] = {}
+        self._loop_lag = _LoopLagProbe()
 
     # ---------- shared helpers ----------
 
@@ -230,6 +288,7 @@ class DataBusRoomIngress:
         member = rooms_of.pop(room_id, None) if rooms_of is not None else None
         if rooms_of is not None and not rooms_of:
             self.members.pop(socket_id, None)
+        self._prune_timing(room_id)
         if member is None:
             return
         LOGGER.info("Data Bus room closed reason=%s role=%s", code, member.role)
@@ -382,10 +441,48 @@ class DataBusRoomIngress:
     # ---------- send ----------
 
     async def send(self, *, sid: str, data: Any) -> dict[str, Any]:
+        """Forward one room message; logs at most one timing line per room per ``timing_sample_seconds``."""
+        timing = _SendTiming(started=time.monotonic())
+        self._loop_lag.ensure_started()
+        result = await self._send(sid=sid, data=data, timing=timing)
+        self._log_timing(timing, result)
+        return result
+
+    def _room_held(self, room_id: str) -> bool:
+        return any(room_id in rooms for rooms in self.members.values())
+
+    def _prune_timing(self, room_id: str) -> None:
+        if room_id in self._timing_logged and not self._room_held(room_id):
+            self._timing_logged.pop(room_id, None)
+
+    def _log_timing(self, timing: _SendTiming, result: Mapping[str, Any]) -> None:
+        """One sampled line per room: where the time went. Only ids, the result code and timings are logged."""
+        if not timing.room_id:
+            return  # not a member of a room here: nothing to attribute, and no client-chosen key is kept
+        now = time.monotonic()
+        last = self._timing_logged.get(timing.room_id)
+        if last is not None and now - last < self.timing_sample_seconds:
+            return
+        if self._room_held(timing.room_id):
+            self._timing_logged[timing.room_id] = now
+        else:
+            self._timing_logged.pop(timing.room_id, None)
+        LOGGER.info(
+            "Data Bus room send timing room_id=%s from=%s result=%s total_ms=%.1f renewal_wait_ms=%.1f "
+            "recheck_ms=%.1f redis_ms=%.1f pubsub_ms=%.1f loop_lag_ms=%.1f",
+            timing.room_id, timing.role, "ok" if result.get("ok") else result.get("error", "room_unavailable"),
+            (now - timing.started) * 1000.0, timing.renewal * 1000.0, timing.recheck * 1000.0,
+            timing.redis * 1000.0, timing.pubsub * 1000.0, self._loop_lag.lag_ms,
+        )
+
+    async def _send(self, *, sid: str, data: Any, timing: _SendTiming) -> dict[str, Any]:
+        t0 = time.monotonic()
         await self._await_renewal(sid)
+        timing.renewal += time.monotonic() - t0
         member = self.member(sid, data.get("room_id")) if isinstance(data, Mapping) else None
         if member is None:
             return _refuse("room_not_joined")
+        timing.room_id, timing.role = member.room_id, member.role
         if not data_bus_rooms_enabled():
             await self._close_local(sid, member.room_id, "room_disabled")
             return _refuse("room_disabled")
@@ -403,10 +500,12 @@ class DataBusRoomIngress:
         try:
             registry = self._registry()
             location = dict(tenant=member.tenant, project=member.project, room_id=member.room_id)
+            t0 = time.monotonic()
             if member.owner_clients:
                 grant, clients = await registry.read_owner_room(**location)
             else:
                 grant, clients = await registry.read(**location), None
+            timing.redis += time.monotonic() - t0
             if grant is None or grant.generation != member.generation:
                 await self._close_local(sid, member.room_id, "room_closed")
                 return _refuse("room_closed")
@@ -417,22 +516,41 @@ class DataBusRoomIngress:
             member.expires_at = grant.expires_at
             if clients is not None:
                 if time.monotonic() - member.checked_at >= self.recheck_seconds:
-                    await self._check_member(sid, member, grant)
-                return await self._send_owner_room(sid, member, grant, clients, data, json.loads(body))
-            if (member.role == "page" and grant.card_epoch > 0
-                    and not await self._registry().live.exact_registered(grant.card)):
-                # The relay's socket is gone (its ingress restarted, or it disconnected): the page is told, never
-                # answered ok for a message nobody holds. The room stays until the app closes or re-grants it.
-                return _refuse("room_peer_absent")
+                    t0 = time.monotonic()
+                    try:
+                        await self._check_member(sid, member, grant)
+                    finally:
+                        timing.recheck += time.monotonic() - t0
+                # An owner room's delivery step (its client-state update and publish) counts as pubsub_ms.
+                t0 = time.monotonic()
+                try:
+                    return await self._send_owner_room(sid, member, grant, clients, data, json.loads(body))
+                finally:
+                    timing.pubsub += time.monotonic() - t0
+            if member.role == "page" and grant.card_epoch > 0:
+                t0 = time.monotonic()
+                registered = await self._registry().live.exact_registered(grant.card)
+                timing.redis += time.monotonic() - t0
+                if not registered:
+                    # The relay's socket is gone (its ingress restarted, or it disconnected): the page is told,
+                    # never answered ok for a message nobody holds. The room stays until the app closes or
+                    # re-grants it.
+                    return _refuse("room_peer_absent")
             if time.monotonic() - member.checked_at >= self.recheck_seconds:
-                await self._check_member(sid, member, grant)
+                t0 = time.monotonic()
+                try:
+                    await self._check_member(sid, member, grant)
+                finally:
+                    timing.recheck += time.monotonic() - t0
             if member.role == "page" and grant.card_epoch == 0:
                 return _refuse("room_peer_absent")  # the Card has not joined yet: nothing to send to
             if member.role == "page":
                 to_role, session_id, target_sid = "card", grant.card.session_id, grant.card.socket_id
             else:
                 to_role, session_id = "page", grant.page.session_id
+                t0 = time.monotonic()
                 raw = await self.redis.get(page_socket_key(member.tenant, member.project, member.room_id))
+                timing.redis += time.monotonic() - t0
                 target_sid = raw.decode() if isinstance(raw, bytes) else raw
                 if not target_sid:
                     return _refuse("room_peer_absent")
@@ -444,8 +562,10 @@ class DataBusRoomIngress:
                 "data": {"room_id": member.room_id, "generation": member.generation, "from": member.role, "n": n,
                          "data": json.loads(body)},
             }
+            t0 = time.monotonic()
             receivers = await self.handler._comm.publish_guarded(
                 session_id=session_id, tenant=member.tenant, project=member.project, message=envelope)
+            timing.pubsub += time.monotonic() - t0
         except DataBusRoomError as exc:
             return _refuse(await self._member_failed(sid, member, exc.code))
         except Exception:
@@ -796,7 +916,8 @@ class DataBusRoomIngress:
 
     def drop(self, sid: str) -> None:
         """The socket disconnected: it leaves its rooms here; queued messages are discarded."""
-        self.members.pop(sid, None)
+        for room_id in tuple(self.members.pop(sid, {})):
+            self._prune_timing(room_id)
         self.end_renewal(sid)
         task = self._tasks.pop(sid, None)
         if task is not None:

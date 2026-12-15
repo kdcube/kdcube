@@ -1474,6 +1474,29 @@ revision or object creation:
 
 Do not log user-authored payload bodies in ingress or storage metadata logs.
 
+### Room send timing (always on, sampled)
+
+Ingress logs at most one line per room every 10 seconds, at INFO on the
+`kdcube.data_bus.rooms` logger, saying where one `data_bus.room.send` spent its
+time on the ingress side:
+
+```text
+Data Bus room send timing room_id=... from=page result=ok total_ms=... renewal_wait_ms=... recheck_ms=... redis_ms=... pubsub_ms=... loop_lag_ms=...
+```
+
+- `total_ms`: from entering the send to the publish returning (or the refusal);
+- `renewal_wait_ms`: the wait for an in-place Card credential renewal of the sending socket;
+- `recheck_ms`: the member's authority re-check, due every `ROOM_AUTHORITY_RECHECK_SECONDS` (0 when not due);
+- `redis_ms`: the grant, owner-room, Card liveness and page-socket reads;
+- `pubsub_ms`: the guarded publish (for an owner room, its delivery step);
+- `loop_lag_ms`: the event loop's lag as a once-a-second probe last measured it, since time spent before the
+  send starts (frame decode, queueing on a busy loop) is not visible from inside it;
+- `result`: `ok`, or the refusal code.
+
+The line carries no message data, `n`, token or session id. Sends from a socket
+that is not a member of the room log nothing. The sampler keeps one timestamp
+per room and forgets it when no socket on that replica holds the room.
+
 ### Bounded UUID timing (default off)
 
 The processor supports descriptor-owned, process-memory diagnostics:
