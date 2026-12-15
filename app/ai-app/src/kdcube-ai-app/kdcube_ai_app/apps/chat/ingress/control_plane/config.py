@@ -76,6 +76,7 @@ def _assembly_from_settings(settings: Any) -> dict[str, Any]:
             "login_url": settings.plain("auth.login_url"),
             "id_token_header_name": _text(getattr(auth_cfg, "ID_TOKEN_HEADER_NAME", "")),
             "turnstile_development_token": settings.plain("auth.turnstile_development_token"),
+            "turnstile": {"site_key": settings.plain("auth.turnstile.site_key")},
             "cognito": {
                 "region": _text(getattr(auth_cfg, "COGNITO_REGION", "")),
                 "user_pool_id": _text(getattr(auth_cfg, "COGNITO_USER_POOL_ID", "")),

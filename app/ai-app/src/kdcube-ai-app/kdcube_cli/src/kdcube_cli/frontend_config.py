@@ -338,6 +338,14 @@ def build_frontend_config(
     elif is_placeholder(as_text(auth.get("turnstileDevelopmentToken"))):
         auth.pop("turnstileDevelopmentToken", None)
 
+    # Cloudflare Turnstile's public site key, when the deployment turns
+    # Turnstile on for the platform's password sign-in (auth.turnstile.site_key).
+    turnstile_site_key = as_text(get_nested(assembly or {}, "auth", "turnstile", "site_key"))
+    if turnstile_site_key and not is_placeholder(turnstile_site_key):
+        auth["turnstileSiteKey"] = turnstile_site_key
+    else:
+        auth.pop("turnstileSiteKey", None)
+
     # Non-masquerade auth cookie names, so a parent page (e.g. a co-located
     # landing site) can set exactly the cookies the proxy reads for the
     # embedded same-origin widgets. Source: assembly auth.*_cookie_name with the

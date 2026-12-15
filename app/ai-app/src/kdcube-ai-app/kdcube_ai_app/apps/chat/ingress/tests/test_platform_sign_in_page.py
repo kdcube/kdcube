@@ -64,7 +64,7 @@ def _cookies(response) -> dict:
     return jar
 
 
-def _harness(*, password=True, providers=("Google",), rules=None, hops=0, sign_in_url=None):
+def _harness(*, password=True, providers=("Google",), rules=None, hops=0, sign_in_url=None, turnstile=None):
     cognito = ScriptedCognito()
     upstream = OidcCodeFlow(
         OidcClientConfig.cognito(issuer=ISSUER, client_id="client-id", redirect_uri=f"{ORIGIN}/api/platform/session/callback",
@@ -92,7 +92,8 @@ def _harness(*, password=True, providers=("Google",), rules=None, hops=0, sign_i
     app = FastAPI()
     app.include_router(create_platform_session_router(flow_provider=provide, throttle=throttle, page_title=lambda _r: "Sign in to the workspace",
                                                   proxy_hops=lambda _r: hops,
-                                                  sign_in_url=(lambda _r: sign_in_url) if sign_in_url else None))
+                                                  sign_in_url=(lambda _r: sign_in_url) if sign_in_url else None,
+                                                  turnstile=lambda _r: turnstile))
     client = TestClient(app, base_url=ORIGIN)
     return client, cognito
 
