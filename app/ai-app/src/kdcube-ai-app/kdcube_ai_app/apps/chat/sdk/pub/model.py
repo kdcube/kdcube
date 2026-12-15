@@ -28,6 +28,10 @@ INDEX_SCHEMA = 2
 
 PublicationState = Literal["published", "retracted"]
 
+# The reserved ``root_redirect`` value that sends the alias root to its newest
+# published item (see PublicContentAliasConfig.root_redirect).
+ROOT_REDIRECT_NEWEST = "newest"
+
 _SLUG_RE = re.compile(r"^[a-z0-9]+(?:[a-z0-9._-]*[a-z0-9])?$")
 # Slug path: one or more slug segments joined by "/" (clean, human-readable
 # permalinks — no session/auth params, no uppercase, no spaces).
@@ -334,9 +338,14 @@ class PublicContentAliasConfig(BaseModel):
     root_redirect: str = Field(
         default="",
         description=(
-            "Optional non-empty catalog prefix to redirect the alias root to "
-            "(e.g. industry/ai). Mutually exclusive with an empty-prefix "
-            "root catalog."
+            "Optional alias-root redirect. A non-empty catalog prefix (e.g. "
+            "industry/ai) sends the root to that catalog; it requires that no "
+            "empty-prefix root catalog is configured. The reserved value "
+            "'newest' sends the bare root to the newest published item of the "
+            "empty-prefix root catalog (newest published_at first, then the "
+            "slug); it requires that root catalog, which keeps serving the "
+            "listing for a root request with a query string or when the "
+            "catalog has no published item."
         ),
     )
     sitemap: bool = True
@@ -384,6 +393,12 @@ class PublicContentAliasConfig(BaseModel):
     @model_validator(mode="after")
     def _validate_root_landing(self) -> "PublicContentAliasConfig":
         if not self.root_redirect:
+            return self
+        if self.root_redirect == ROOT_REDIRECT_NEWEST:
+            if self.catalog("") is None:
+                raise ValueError(
+                    "root_redirect 'newest' requires an empty-prefix root catalog"
+                )
             return self
         if self.catalog("") is not None:
             raise ValueError(

@@ -247,6 +247,12 @@ Behavior and guarantees:
   to that configured non-empty catalog. `root_redirect` and `catalogs.""` are
   mutually exclusive. This is app/runtime configuration; Caddy or CloudFront
   only maps the clean alias path to `public/__content__`.
+- **A newest-item root is the third landing policy** — with `catalogs.""`,
+  `root_redirect: newest` returns an HTTP `302` from the bare alias root to
+  the root catalog's newest published item (the listing's own order: newest
+  `published_at`, then the slug), with `Cache-Control: public, max-age=60`.
+  Search and paging (`?q=`, `?offset=`) and an empty root catalog keep
+  serving the listing.
 - **Pagination is server-side** (`?offset=`, prev/next links) — crawlable,
   works without JavaScript.
 - **Search** (`?q=`) is a plain GET form round-trip: results render

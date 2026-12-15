@@ -58,8 +58,9 @@ public_content:
   articles:
     enabled: true                                  # explicit exposure — off by default
     canonical_base: "https://example.com/articles" # clean canonical prefix (CDN-mapped)
-    # Optional alternative to catalogs."": redirect the alias root to one
-    # declared non-empty catalog, for example: root_redirect: engineering
+    # Optional alias-root redirect: one declared non-empty catalog (an
+    # alternative to catalogs.""), for example: root_redirect: engineering;
+    # or, with catalogs."", the newest published item: root_redirect: newest
     sitemap: true
     og_defaults:
       site_name: "Example"
@@ -84,6 +85,16 @@ public_content:
   with `catalogs.""`, and the target must be present in `catalogs`. The
   platform uses `canonical_base` for the clean `Location` when configured;
   the reverse proxy only maps the alias and does not own this decision.
+- `root_redirect: newest` is the reserved newest-item policy, for an alias
+  whose newest item is its front page (a dated changelog, a daily digest). It
+  requires `catalogs.""`. The bare alias root returns an HTTP `302` to the
+  newest published item of that root catalog: newest `published_at` first,
+  then the slug, the same order as the catalog listing. Set `published_at`
+  to the item's own date when items are dated; a re-published item keeps its
+  place, and `lastmod` carries the edit time. The redirect carries
+  `Cache-Control: public, max-age=60`, so a shared cache follows a new item
+  within a minute. A root request with a query string (`?q=`, `?offset=`)
+  and a root catalog with no published item serve the listing page.
 
 ### Singleton requirement
 

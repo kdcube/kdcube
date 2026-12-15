@@ -191,6 +191,78 @@ def test_alias_root_redirect_must_name_a_non_empty_catalog():
     assert "news" not in resolve_alias_configs(props)
 
 
+def _newest_props():
+    props = copy.deepcopy(_PROPS)
+    props["public_content"]["news"]["root_redirect"] = "newest"
+    props["public_content"]["news"]["catalogs"] = {
+        "": {"title": "All writing", "nav_label": "All"},
+        "kdcube/blogs": {"title": "Engineering"},
+    }
+    return props
+
+
+def test_alias_root_newest_redirects_to_the_newest_published_item(tmp_path):
+    _seed(tmp_path)
+    response = _serve(tmp_path, "news", props=_newest_props())
+    assert response.status_code == 302
+    assert response.headers["Location"] == "https://kdcube.tech/news/industry/ai/2026-07-05-eps"
+    assert response.headers["Cache-Control"] == "public, max-age=60"
+
+
+def test_alias_root_newest_breaks_a_published_at_tie_by_slug(tmp_path):
+    asyncio.run(_registry(tmp_path).publish_many([
+        PublicContentItem(
+            alias="news", slug=f"days/{day}", title=day, body_html="<p>day</p>",
+            published_at="2026-12-14T00:00:00Z", lastmod=lastmod,
+        )
+        for day, lastmod in (("2026-12-14", "2026-12-15T01:00:00Z"), ("2026-12-14b", "2026-12-14T09:00:00Z"))
+    ]))
+    response = _serve(tmp_path, "news", props=_newest_props())
+    assert response.status_code == 302
+    assert response.headers["Location"] == "https://kdcube.tech/news/days/2026-12-14b"
+
+
+def test_alias_root_newest_skips_a_retracted_item(tmp_path):
+    _seed(tmp_path)
+    asyncio.run(_registry(tmp_path).retract("industry/ai/2026-07-05-eps"))
+    response = _serve(tmp_path, "news", props=_newest_props())
+    assert response.status_code == 302
+    assert response.headers["Location"] == "https://kdcube.tech/news/kdcube/journal/2026-07-04-delta"
+
+
+def test_alias_root_newest_with_a_query_string_serves_the_listing(tmp_path):
+    _seed(tmp_path)
+    for query in ({"q": "digest"}, {"offset": "10"}):
+        response = _serve(tmp_path, "news", props=_newest_props(), query_params=query)
+        assert response.status_code == 200
+        assert "Location" not in (response.headers or {})
+        assert "All writing" in response.content.decode()
+
+
+def test_alias_root_newest_with_an_empty_catalog_serves_the_listing(tmp_path):
+    response = _serve(tmp_path, "news", props=_newest_props())
+    assert response.status_code == 200
+    assert "Location" not in (response.headers or {})
+
+
+def test_alias_root_newest_requires_an_empty_prefix_root_catalog():
+    props = copy.deepcopy(_PROPS)
+    props["public_content"]["news"]["root_redirect"] = "newest"
+    assert "news" not in resolve_alias_configs(props)
+
+    assert resolve_alias_configs(_newest_props())["news"].root_redirect == "newest"
+
+
+def test_alias_root_catalog_redirect_keeps_its_rules_and_sends_no_cache_control(tmp_path):
+    _seed(tmp_path)
+    props = copy.deepcopy(_PROPS)
+    props["public_content"]["news"]["root_redirect"] = "kdcube/blogs"
+    response = _serve(tmp_path, "news", props=props)
+    assert response.status_code == 302
+    assert response.headers["Location"] == "https://kdcube.tech/news/kdcube/blogs"
+    assert "Cache-Control" not in response.headers
+
+
 def test_alias_root_catalog_lists_every_published_item(tmp_path):
     _seed(tmp_path)
     props = copy.deepcopy(_PROPS)
