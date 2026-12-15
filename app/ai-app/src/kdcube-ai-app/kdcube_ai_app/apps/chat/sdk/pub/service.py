@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Mapping, Optional
 
 from kdcube_ai_app.apps.chat.sdk.pub.model import (
     INDEX_SCHEMA,
+    ROOT_REDIRECT_NEWEST,
     PublicContentAliasConfig,
     PublicContentAliasIndex,
     PublicContentCatalogConfig,
@@ -47,6 +48,9 @@ CONTENT_ROUTE_SEGMENT = "__content__"
 _HTML = "text/html; charset=utf-8"
 _XML = "application/xml; charset=utf-8"
 _JSON = "application/json; charset=utf-8"
+# The newest-item root redirect changes whenever an item is published, so a
+# shared cache keeps it only briefly.
+_NEWEST_REDIRECT_CACHE_CONTROL = "public, max-age=60"
 
 
 def resolve_alias_configs(props: Optional[Dict[str, Any]]) -> Dict[str, PublicContentAliasConfig]:
@@ -195,11 +199,14 @@ def _asset_mime(name: str) -> Optional[str]:
     return _ASSET_MIME.get(name[dot:].lower()) if dot > 0 else None
 
 
-def _redirect(location: str) -> BundleBinaryResponse:
+def _redirect(location: str, *, cache_control: str = "") -> BundleBinaryResponse:
+    headers = {"Location": location}
+    if cache_control:
+        headers["Cache-Control"] = cache_control
     return BundleBinaryResponse(
         content=b"",
         media_type="text/plain; charset=utf-8",
-        headers={"Location": location},
+        headers=headers,
         status_code=302,
     )
 
@@ -399,6 +406,32 @@ async def _serve_catalog_page(
     return _binary(page, _HTML)
 
 
+async def _newest_root_redirect(
+    *,
+    config: PublicContentAliasConfig,
+    registry: PublicContentRegistry,
+    alias_base: str,
+    query_params: Mapping[str, Any],
+) -> Optional[BundleBinaryResponse]:
+    """The 302 to the root catalog's newest published item, or ``None`` when
+    the root keeps serving the listing: a request with a query string (search,
+    paging) or a catalog with no published item."""
+    if any(str(value or "") for value in query_params.values()):
+        return None
+    root_catalog = config.catalog("")
+    if root_catalog is None:
+        return None
+    index = await _current_index(registry)
+    if index is None:
+        return None
+    entries = _published_under(index, root_catalog)
+    if not entries:
+        return None
+    slug = entries[0].slug
+    target = config.canonical_url(slug) or (f"{alias_base}/{slug}" if alias_base else f"/{slug}")
+    return _redirect(target, cache_control=_NEWEST_REDIRECT_CACHE_CONTROL)
+
+
 async def serve_public_content(
     *,
     workflow: Any,
@@ -421,7 +454,9 @@ async def serve_public_content(
     - ``<alias>/sitemap.xml`` — the per-alias sitemap;
     - ``<alias>/<catalog-prefix>/sitemap.xml`` — one filtered catalog sitemap;
     - ``<alias>`` — either the optional root catalog (configured with an empty
-      prefix) or a redirect to ``root_redirect``;
+      prefix) or a redirect to ``root_redirect``; with ``root_redirect:
+      newest`` the bare root redirects to the root catalog's newest published
+      item, and a root request with a query string serves the listing;
     - ``<alias>/<catalog-prefix>`` — a configured catalog: the server-rendered,
       paginated (``?offset=``), searchable (``?q=``) listing page;
     - ``<alias>/<slug…>`` — the crawlable item page (410 when retracted);
@@ -527,7 +562,16 @@ async def serve_public_content(
         return _binary(xml, _XML)
 
     if not rest:
-        if config.root_redirect:
+        if config.root_redirect == ROOT_REDIRECT_NEWEST:
+            newest = await _newest_root_redirect(
+                config=config,
+                registry=registry,
+                alias_base=_alias_base(alias),
+                query_params=query_params or {},
+            )
+            if newest is not None:
+                return newest
+        elif config.root_redirect:
             target = config.canonical_url(config.root_redirect)
             if not target:
                 target = f"{_alias_base(alias)}/{config.root_redirect}"
