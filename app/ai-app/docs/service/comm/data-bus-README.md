@@ -1474,6 +1474,57 @@ revision or object creation:
 
 Do not log user-authored payload bodies in ingress or storage metadata logs.
 
+### Room timing (default off, sampled)
+
+`platform.services.ingress.service.data_bus_room_timing_enabled: true` turns on
+two sampled INFO lines on the `kdcube.data_bus.rooms` logger. They split a room
+message's latency into its ingress parts. Like every room key, it is
+descriptor-only: there is no environment fallback, and it is false when absent.
+Each line is logged at most once per room every 10 seconds, separately for each
+side. While the key is off, no line is logged, no envelope is stamped and no
+probe runs.
+
+The sending ingress logs, for one `data_bus.room.send`:
+
+```text
+Data Bus room send timing room_id=... from=page result=ok send_ms=... renewal_wait_ms=... recheck_ms=... redis_ms=... publish_ms=... loop_lag_ms=...
+```
+
+- `send_ms`: the send's own time, without the renewal wait: the room read,
+  Card liveness, the authority re-check when due, and the publish;
+- `renewal_wait_ms`: the wait for an in-place Card credential renewal of the sending socket;
+- `recheck_ms`: the part of `send_ms` spent in the member's authority re-check,
+  due every `ROOM_AUTHORITY_RECHECK_SECONDS` (0 when not due);
+- `redis_ms`: the grant, owner-room, Card liveness and page-socket reads;
+- `publish_ms`: the guarded publish (for an owner room, its delivery step);
+- `result`: `ok`, or the refusal code.
+
+With the key on, the sender also stamps the envelope with its publish time,
+outside the message `data`. The receiving ingress, which holds the target
+socket, then logs:
+
+```text
+Data Bus room deliver timing room_id=... to=card result=ok pubsub_ms=... queue_ms=... deliver_ms=... loop_lag_ms=...
+```
+
+- `pubsub_ms`: from the sender's publish stamp to this replica's relay listener
+  handing the envelope over. The two ends read wall clocks, so the value is
+  exact only when both ingress processes share a host clock, as on a
+  single-host runtime;
+- `queue_ms`: the wait in the socket's ordered delivery queue;
+- `deliver_ms`: the delivery's own time, up to the emit (its authority read or re-check included);
+- `result`: `ok` when emitted, `dropped` when the delivery checks discard it
+  (a stale binding, epoch or snapshot), or the refusal code.
+
+Both lines carry `loop_lag_ms`: the event loop's lag as a once-a-second probe
+last measured it. It stands in for the time between the socket receiving a frame
+and the handler starting, which python-socketio does not expose per message.
+The probe's overshoot past its sleep is the honest measure of that queueing.
+
+The lines carry no message data, `n`, token or session id. A send from a socket
+that is not a member of the room logs nothing. The sampler keeps one timestamp
+per room and side, and forgets it once no socket on that replica holds the room.
+
 ### Bounded UUID timing (default off)
 
 The processor supports descriptor-owned, process-memory diagnostics:

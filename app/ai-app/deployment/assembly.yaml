@@ -438,6 +438,7 @@ platform:
         data_bus_exact_delivery_enabled: false     # Enable after all ingress/proc replicas support exact delivery
         data_bus_rooms_enabled: false              # Descriptor only; enable after all ingress/proc replicas support rooms
         data_bus_room_allowed_origins: []          # Exact page Origins allowed to join a room; never "*"
+        data_bus_room_timing_enabled: false        # Descriptor only; one sampled timing line per room for sends and deliveries
         cb_relay_identity: "kdcube.relay.chatbot"  # CB_RELAY_IDENTITY
 
       av:
