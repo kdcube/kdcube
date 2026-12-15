@@ -151,6 +151,7 @@ def test_a_valid_token_is_checked_with_siteverify_before_cognito_and_signs_in():
         ("network", OSError("unreachable"), "turnstile_unavailable", 503),
         ("server-error", (502, None), "turnstile_unavailable", 503),
         ("no-verdict", (200, {"unexpected": True}), "turnstile_unavailable", 503),
+        ("cloudflare-internal", (200, {"success": False, "error-codes": ["internal-error"]}), "turnstile_unavailable", 503),
     ],
 )
 def test_a_refused_check_never_reaches_cognito_and_keeps_the_attempt(token, answer, reason, status):
@@ -192,6 +193,47 @@ def test_the_origin_check_and_the_throttle_still_come_first():
     limited = _sign_in(client, state, turnstileToken="t")
     assert limited.status_code == 429 and limited.json()["reason"] == "try_later"
     assert siteverify.forms == [] and cognito.calls == []
+
+
+def test_requests_without_a_valid_token_do_not_use_up_the_account_attempts():
+    from kdcube_ai_app.auth.bundle.sign_in_throttle import ThrottleRule
+
+    siteverify = FakeSiteverify((200, {"success": False, "error-codes": ["invalid-input-response"]}))
+    client, cognito = _harness(turnstile=_verifier(siteverify), rules={"account": ThrottleRule(limit=1, window_seconds=900)})
+    _page, state = _open_page(client)
+    # A script without tokens, or with bad ones, against one person's account.
+    for body in ({}, {}, {"turnstileToken": "forged"}):
+        refused = _sign_in(client, state, **body)
+        assert refused.json()["reason"] in {"turnstile_missing", "turnstile_failed"}
+    # The person still has their attempt.
+    siteverify.answers = [_ok()]
+    cognito.script["InitiateAuth"] = [TOKENS]
+    assert _sign_in(client, state, turnstileToken="real").json()["status"] == "signed_in"
+
+
+def test_the_account_limit_still_applies_after_the_check():
+    from kdcube_ai_app.auth.bundle.sign_in_throttle import ThrottleRule
+    from connection_hub.server_side_login.cognito_password import CognitoError
+
+    siteverify = FakeSiteverify(_ok(), _ok(), _ok())
+    client, cognito = _harness(turnstile=_verifier(siteverify), rules={"account": ThrottleRule(limit=1, window_seconds=900)})
+    _page, state = _open_page(client)
+    cognito.script["InitiateAuth"] = [CognitoError("NotAuthorizedException", "Incorrect username or password.")]
+    assert _sign_in(client, state, turnstileToken="a").json()["reason"] == "credentials_rejected"
+    limited = _sign_in(client, state, turnstileToken="b")
+    assert limited.status_code == 429 and limited.json()["reason"] == "try_later"
+    assert len(cognito.calls) == 1
+
+
+def test_reset_requests_without_a_token_do_not_use_up_the_reset_limit():
+    from kdcube_ai_app.auth.bundle.sign_in_throttle import ThrottleRule
+
+    siteverify = FakeSiteverify(_ok())
+    client, cognito = _harness(turnstile=_verifier(siteverify), rules={"reset": ThrottleRule(limit=1, window_seconds=3600)})
+    for _ in range(3):
+        assert _post(client, "/api/platform/session/reset", {"email": "person@example.test"}).json()["reason"] == "turnstile_missing"
+    cognito.script["ForgotPassword"] = [{"CodeDeliveryDetails": {"DeliveryMedium": "EMAIL"}}]
+    assert _post(client, "/api/platform/session/reset", {"email": "person@example.test", "turnstileToken": "t"}).json() == {"status": "sent"}
 
 
 def test_without_turnstile_the_password_step_needs_no_token():

@@ -180,7 +180,12 @@ class TurnstileVerifier:
             logger.warning("Turnstile Siteverify answered HTTP %s without a verdict", status)
             raise TurnstileRefused(REASON_UNAVAILABLE, status_code=503, detail="siteverify_no_verdict")
         if not body["success"]:
-            logger.info("Turnstile refused the token: %s", ",".join(str(c) for c in body.get("error-codes") or []))
+            codes = [str(code) for code in body.get("error-codes") or []]
+            if "internal-error" in codes:
+                # Cloudflare's own failure, not the person's token: fail closed as unavailable.
+                logger.warning("Turnstile Siteverify reported an internal error")
+                raise TurnstileRefused(REASON_UNAVAILABLE, status_code=503, detail="siteverify_internal_error")
+            logger.info("Turnstile refused the token: %s", ",".join(codes))
             raise TurnstileRefused(REASON_FAILED, detail="not_success")
         hostname = _str(body.get("hostname")).lower()
         if self.config.allowed_hostnames and hostname not in self.config.allowed_hostnames:
