@@ -153,6 +153,12 @@ class AssetFileResponse:
         # Read by the gateway middleware, which sets its own headers on the response it returns.
         self.headers: dict[str, str] = {}
 
+    @property
+    def shared_cacheable(self) -> bool:
+        """A public file: any cache may store it and replay it to anyone, so it must carry nothing
+        about the caller (no session, user type or instance header)."""
+        return self.cache_control.startswith("public")
+
     def _headers(self, base: dict[str, str]) -> list[tuple[bytes, bytes]]:
         merged = {**self.extra_headers, **self.headers, **base}
         return [(key.lower().encode("latin-1"), str(value).encode("latin-1")) for key, value in merged.items()]
@@ -193,14 +199,16 @@ class AssetFileResponse:
                 await send({"type": "http.response.body", "body": b"", "more_body": False})
                 return
             remaining = info.st_size
+            ended = False
             while remaining > 0:
                 chunk = await anyio.to_thread.run_sync(os.read, fd, min(CHUNK_SIZE, remaining))
                 if not chunk:
                     break
                 remaining -= len(chunk)
-                await send({"type": "http.response.body", "body": chunk, "more_body": remaining > 0})
-            if remaining > 0:
-                # The file shrank while it was sent; end the body so the client sees a short response.
+                ended = remaining == 0
+                await send({"type": "http.response.body", "body": chunk, "more_body": not ended})
+            if not ended:
+                # An empty file, or one that shrank while it was sent: the body always ends with a final frame.
                 await send({"type": "http.response.body", "body": b"", "more_body": False})
         finally:
             for descriptor in (fd, dir_fd):

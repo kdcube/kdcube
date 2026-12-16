@@ -974,6 +974,10 @@ async def _serve_asset_route(request: Request, asset_route: AssetRoute, gateway_
             content=exc.public_payload,
             headers={"Retry-After": "2", "Cache-Control": "no-store", **_proc_debug_headers()},
         )
+    if response.shared_cacheable:
+        # A public file is the same for everyone and any cache may replay it to anyone: no header about
+        # this caller, its session or this process goes on it.
+        return response
     response.headers["X-User-Type"] = session.user_type.value
     response.headers["X-Session-ID"] = session.session_id
     for key, value in _proc_debug_headers().items():

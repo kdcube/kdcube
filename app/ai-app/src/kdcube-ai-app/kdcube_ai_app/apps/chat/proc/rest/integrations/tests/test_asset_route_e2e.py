@@ -70,7 +70,10 @@ class _Auth:
 
 
 class _Harness:
-    def __init__(self, tmp_path: Path, monkeypatch, *, asset_burst: int = 50, redis_url: str | None = None):
+    def __init__(
+        self, tmp_path: Path, monkeypatch, *, asset_burst: int = 50, redis_url: str | None = None,
+        site_auth_mode: str = rest.SITE_AUTH_PLATFORM_SESSION,
+    ):
         import redis.asyncio as aioredis
 
         self.run = uuid.uuid4().hex
@@ -145,7 +148,7 @@ class _Harness:
         monkeypatch.setattr(web_app.app.state, "draining", False, raising=False)
 
         site = SimpleNamespace(
-            alias="project-board", application_id="problem-board@1-0", auth_mode=rest.SITE_AUTH_PLATFORM_SESSION,
+            alias="project-board", application_id="problem-board@1-0", auth_mode=site_auth_mode,
             target=SimpleNamespace(path="/bundles/problem-board", module="entrypoint", singleton=False),
             hosts=("app.example.com",), default=False,
         )
@@ -339,6 +342,51 @@ def test_the_asset_limit_refuses_with_429_and_operations_keep_their_own_budget(t
         assert refused.status_code == 429 and int(refused.headers["retry-after"]) >= 1
         assert ordinary.status_code == 404  # admitted on the main budget
         assert h.opened == ["index-a1.js"] * 3
+        await h.close()
+
+    _run(run())
+
+
+def test_a_public_file_carries_nothing_about_its_caller(tmp_path, monkeypatch):
+    """A public file may be stored by any cache and replayed to anyone, so the whole response a
+    signed-in caller gets, through every middleware, is the one anybody gets."""
+    async def run():
+        h = _Harness(tmp_path, monkeypatch, site_auth_mode="public")
+        async with h.client() as client:
+            responses = [
+                await client.get(SITE + "index-a1.js", headers=headers)
+                for headers in ({"x-test-user": "alice"}, {"x-test-user": "bob"}, {})
+            ]
+            conditional = await client.get(
+                SITE + "index-a1.js", headers={"x-test-user": "alice", "if-none-match": responses[0].headers["etag"]},
+            )
+        per_request = {"date", "x-request-id"}  # the request's own trace id, never the caller's identity
+        seen = [{k: v for k, v in r.headers.items() if k not in per_request} for r in responses]
+        for response in responses:
+            assert response.status_code == 200 and response.content == JS
+            assert response.headers["cache-control"] == "public, max-age=31536000, immutable"
+            assert not {k for k in response.headers if k.startswith(("x-session", "x-user", "x-kdcube"))}
+            assert "set-cookie" not in response.headers
+            assert set(response.headers) - per_request == {
+                "cache-control", "content-length", "content-type", "etag", "x-content-type-options",
+            }
+        assert seen[0] == seen[1] == seen[2]
+        # A public file is never answered by a conditional 304: it does not revalidate, so the
+        # private-only 304 path (which runs after authorization) is not reached here.
+        assert conditional.status_code == 200 and conditional.content == JS
+        await h.close()
+
+    _run(run())
+
+
+def test_a_private_file_keeps_the_caller_headers_and_revalidates(tmp_path, monkeypatch):
+    async def run():
+        h = _Harness(tmp_path, monkeypatch)
+        async with h.client() as client:
+            response = await client.get(SITE + "index-a1.js", headers={"x-test-user": "alice"})
+        assert response.headers["cache-control"] == "private, no-cache"
+        assert response.headers["x-user-type"] == "registered"
+        assert response.headers["x-session-id"] == f"session-alice-{h.run}"
         await h.close()
 
     _run(run())

@@ -29,6 +29,7 @@ def build(tmp_path: Path) -> Path:
     (tmp_path / "secret.txt").write_text("secret", encoding="utf-8")
     (assets / "outside-link.js").symlink_to(tmp_path / "secret.txt")
     os.mkfifo(assets / "fifo.js")
+    (assets / "empty.js").write_bytes(b"")
     return assets
 
 
@@ -114,6 +115,21 @@ def test_a_file_is_streamed_with_private_revalidating_cache_and_the_slot_is_retu
         await _response(build, "inside-link.js")({}, _receive, miss)
         assert miss.status == 404 and miss.body == b'{"detail":"Not found"}'
         assert asset_serving.in_flight() == 0
+
+    asyncio.run(run())
+
+
+def test_every_body_ends_with_a_final_frame_an_empty_file_included(build: Path):
+    async def run():
+        for name, method, size in (("empty.js", "GET", 0), ("empty.js", "HEAD", 0), ("index-a1.js", "GET", 150_000)):
+            sink = _Sink()
+            await _response(build, name, method=method)({}, _receive, sink)
+            assert sink.status == 200 and sink.headers["content-length"] == str(size)
+            assert [m["type"] for m in sink.messages[1:]] == ["http.response.body"] * (len(sink.messages) - 1)
+            assert len(sink.messages) >= 2, "no body frame after the response start"
+            assert sink.messages[-1].get("more_body", False) is False
+            assert all(m.get("more_body") for m in sink.messages[1:-1])
+            assert len(sink.body) == (size if method == "GET" else 0)
 
     asyncio.run(run())
 
