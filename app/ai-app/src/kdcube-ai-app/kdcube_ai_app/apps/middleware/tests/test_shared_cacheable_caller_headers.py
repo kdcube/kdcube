@@ -5,8 +5,8 @@ A CDN in front of a deployment stores a ``public`` response and replays it, head
 every later viewer. The gateway middleware of both services sets the caller's ``X-Session-ID`` and
 ``X-User-Type`` (and in proc the instance headers) on the responses it passes on; on a response a
 shared cache may store (``request_trace.shared_cacheable``) it must set none of them, whatever the
-route. A private response keeps them. Found on W322: the edge replayed the first caller's session
-id on a public widget's build file.
+route. A private response keeps them. Without this, an edge cache replays the first caller's
+session id on a public widget's build file.
 """
 from __future__ import annotations
 

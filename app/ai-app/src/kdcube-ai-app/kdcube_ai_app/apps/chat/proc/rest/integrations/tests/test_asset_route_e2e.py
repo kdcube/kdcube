@@ -462,7 +462,7 @@ def test_a_failing_budget_store_or_a_target_not_ready_serves_no_file(tmp_path, m
 
 
 def test_an_ordinary_route_public_file_carries_nothing_about_its_caller(tmp_path, monkeypatch):
-    """W322: the ordinary route too. A public widget's build file is served by the router (no ASSET
+    """The ordinary route too. A public widget's build file is served by the router (no ASSET
     target matches /public/widgets/) and sent public, so a CDN replays it to anyone. A signed-in
     caller's session id, user type, request id and proc instance must not be on it; a private
     response through the same middleware keeps them."""
