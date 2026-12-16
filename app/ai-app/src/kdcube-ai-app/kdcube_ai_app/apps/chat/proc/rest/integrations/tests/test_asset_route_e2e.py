@@ -459,3 +459,50 @@ def test_a_failing_budget_store_or_a_target_not_ready_serves_no_file(tmp_path, m
         await h.close()
 
     _run(run())
+
+
+def test_an_ordinary_route_public_file_carries_nothing_about_its_caller(tmp_path, monkeypatch):
+    """The ordinary route too. A public widget's build file is served by the router (no ASSET
+    target matches /public/widgets/) and sent public, so a CDN replays it to anyone. A signed-in
+    caller's session id, user type, request id and proc instance must not be on it; a private
+    response through the same middleware keeps them."""
+    from fastapi.responses import Response
+
+    async def run():
+        h = _Harness(tmp_path, monkeypatch)
+        cache = {"value": "public, max-age=31536000, immutable"}
+
+        async def _public_widget(**kwargs):
+            assert kwargs["public"] is True
+            return Response(
+                content=b"miniapp();", media_type="text/javascript",
+                headers={"Cache-Control": cache["value"], "ETag": '"w322"'},
+            )
+
+        monkeypatch.setattr(rest, "_serve_static_widget_app", _public_widget)
+        path = "/api/integrations/bundles/tenant-a/project-a/problem-board@1-0/public/widgets/telegram_miniapp/assets/index-m1.js"
+        async with h.client() as client:
+            responses = [
+                await client.get(path, headers=headers)
+                for headers in (
+                    {"x-test-user": "alice", "x-request-id": "chosen-by-alice-0322"},
+                    {"x-test-user": "bob"},
+                    {},
+                )
+            ]
+            cache["value"] = "private, no-cache"
+            private = await client.get(path, headers={"x-test-user": "alice", "x-request-id": "chosen-0323"})
+        per_request = {"date"}
+        seen = [{k: v for k, v in r.headers.items() if k not in per_request} for r in responses]
+        for response in responses:
+            assert response.status_code == 200 and response.content == b"miniapp();"
+            assert response.headers["cache-control"] == "public, max-age=31536000, immutable"
+            assert not {k for k in response.headers if k.startswith(("x-session", "x-user", "x-kdcube", "x-request"))}
+        assert seen[0] == seen[1] == seen[2]
+        assert private.headers["x-session-id"] == f"session-alice-{h.run}"
+        assert private.headers["x-user-type"] == "registered"
+        assert private.headers["x-request-id"] == "chosen-0323"
+        assert any(k.startswith("x-kdcube") for k in private.headers)
+        await h.close()
+
+    _run(run())
