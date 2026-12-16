@@ -33,6 +33,21 @@ from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.request_auth import
 import logging
 import os
 
+
+def _refusal(status_code: int, detail, headers: Optional[Dict[str, str]] = None) -> HTTPException:
+    """An HTTP refusal from the gateway, never stored by a cache.
+
+    A refusal is about one caller: a 429 or 503 names its session and user type, and any
+    refusal is a decision about this request only. Without ``Cache-Control: no-store`` a CDN
+    may keep an error response (CloudFront keeps one for 10 seconds by default) and serve it,
+    with the first caller's session id, to every viewer of that path.
+    """
+    return HTTPException(
+        status_code=status_code,
+        detail=detail,
+        headers={**(headers or {}), "Cache-Control": "no-store"},
+    )
+
 logger = logging.getLogger(__name__)
 
 def _auth_debug_enabled() -> bool:
@@ -185,14 +200,14 @@ class FastAPIGatewayAdapter:
         if not user_session_id:
             return
         if not session.user_id:
-            raise HTTPException(status_code=401, detail="No user in session")
+            raise _refusal(401, "No user in session")
         requested = await self.gateway.session_manager.get_session_by_id(user_session_id)
         if not requested:
-            raise HTTPException(status_code=401, detail="Unknown session")
+            raise _refusal(401, "Unknown session")
         if requested.user_type == UserType.ANONYMOUS:
-            raise HTTPException(status_code=401, detail="Anonymous sessions are not allowed")
+            raise _refusal(401, "Anonymous sessions are not allowed")
         if not requested.user_id or requested.user_id != session.user_id:
-            raise HTTPException(status_code=403, detail="Session does not belong to current user")
+            raise _refusal(403, "Session does not belong to current user")
 
     async def resolve_session(self, request: Request, *, header_only_auth: bool = False) -> UserSession:
         """
@@ -285,15 +300,15 @@ class FastAPIGatewayAdapter:
 
 
         except AuthenticationError as e:
-            raise HTTPException(status_code=401, detail=e.message)
+            raise _refusal(401, e.message)
         except AuthorizationError as e:
-            raise HTTPException(status_code=403, detail=e.message)
+            raise _refusal(403, e.message)
         except RateLimitError as e:
             sess = e.session
             session_id = getattr(sess, "session_id", None)
             user_type = sess.user_type.value
             content={"detail": e.message, "user_type": user_type, "session_id": session_id}
-            raise HTTPException(
+            raise _refusal(
                 status_code=429,
                 detail=content,
                 headers={
@@ -307,7 +322,7 @@ class FastAPIGatewayAdapter:
             session_id = getattr(sess, "session_id", None)
             user_type = sess.user_type.value
             content={"detail": e.message, "user_type": user_type, "session_id": session_id}
-            raise HTTPException(
+            raise _refusal(
                 status_code=503,
                 detail=content,
                 headers={
@@ -318,7 +333,7 @@ class FastAPIGatewayAdapter:
             )
         except GatewayError as e:
             headers = {"Retry-After": str(e.retry_after)} if e.retry_after else None
-            raise HTTPException(status_code=e.code, detail=e.message, headers=headers)
+            raise _refusal(e.code, e.message, headers)
 
     def require_admin(self, *requirements: RequirementBase):
         """Create FastAPI dependency that enforces requirements with throttling bypass"""

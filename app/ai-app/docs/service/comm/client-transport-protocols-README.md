@@ -696,6 +696,10 @@ headers) and `X-Request-ID` are left off such a response for the same reason.
 Read the session id from a response that is not publicly cacheable, such as an
 API call.
 
+The gateway's refusals (`401`, `403`, `429`, `503`) carry `Cache-Control: no-store`:
+a `429` or `503` names the caller's session, and a CDN may otherwise keep an error
+response for a few seconds and serve it to other viewers of the same path.
+
 ## 11. Supported Streaming Payload Patterns
 
 The transport is generic, but there are a few payload styles the platform
