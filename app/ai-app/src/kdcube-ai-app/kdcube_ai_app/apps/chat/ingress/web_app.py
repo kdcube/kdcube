@@ -69,7 +69,7 @@ from kdcube_ai_app.infra.rendering.shared_browser import close_shared_browser
 
 from kdcube_ai_app.apps.chat.emitters import ChatRelayCommunicator
 
-from kdcube_ai_app.apps.middleware.request_trace import RequestTraceMiddleware
+from kdcube_ai_app.apps.middleware.request_trace import RequestTraceMiddleware, shared_cacheable
 from kdcube_ai_app.apps.utils.request_trace import update_trace
 from kdcube_ai_app.apps.middleware.gateway import (
     STATE_FLAG,
@@ -607,6 +607,9 @@ async def gateway_middleware(request: Request, call_next):
 
         response = await call_next(request)
 
+        if shared_cacheable(response.headers.raw):
+            # A shared cache may store this response and replay it to anyone: no header about this caller.
+            return response
         response.headers["X-User-Type"] = session.user_type.value
         response.headers["X-Session-ID"] = session.session_id
         return response
