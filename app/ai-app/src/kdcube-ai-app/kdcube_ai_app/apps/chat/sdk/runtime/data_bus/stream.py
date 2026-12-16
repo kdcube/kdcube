@@ -97,7 +97,7 @@ DATA_BUS_TRIM_INTERVAL_SECONDS = max(0.0, float(os.getenv("DATA_BUS_TRIM_INTERVA
 
 def configured_message_retention_seconds() -> int:
     """The service's retention for acknowledged messages: the descriptor key
-    ``services.<svc>.service.data_bus_message_retention_seconds``, else the environment variable, else six hours."""
+    ``platform.services.<svc>.service.data_bus_message_retention_seconds``, else the environment variable, else six hours."""
     try:
         from kdcube_ai_app.apps.chat.sdk.config import get_settings
 
