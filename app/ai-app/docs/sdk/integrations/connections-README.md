@@ -338,6 +338,16 @@ the underlying provider uses the generic registry or a specialized adapter.
 - When multiple eligible accounts exist, `account_required` asks the caller to
   choose. The selected `account_id` must be passed through preflight and provider
   execution so both checks address the same account.
+- The OAuth `redirect_uri` is the configured `redirect_uri`, else the configured
+  `public_base_url` plus the callback route. Only without either does it fall back
+  to the request's origin, and that origin's host is the request's own `Host`
+  header, with the scheme from `X-Forwarded-Proto`. A client-sent
+  `X-Forwarded-Host` or `Forwarded: host=` is never read, because some proxy
+  locations pass them through unchanged. The proxies in front of kdcube pass the
+  viewer's host as `Host`. A proxy chain that rewrites `Host` needs
+  `public_base_url` configured. The email and LinkedIn integrations, the platform
+  login origin and the Connection Hub's delegated OAuth issuer default and
+  audience check follow the same rule (`kdcube_ai_app.apps.utils.public_origin`).
 
 ## Adding a provider
 
