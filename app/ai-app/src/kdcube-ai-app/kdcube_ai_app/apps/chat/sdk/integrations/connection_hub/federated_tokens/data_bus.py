@@ -8,6 +8,7 @@ from __future__ import annotations
 from importlib import import_module
 from typing import Any, Iterable, Mapping
 
+from kdcube_ai_app.auth.client_address import request_client_address
 from kdcube_ai_app.auth.sessions import RequestContext, UserType
 from kdcube_ai_app.infra.namespaces import ns_key
 
@@ -36,8 +37,7 @@ def _request_context_from_request(request: Any) -> RequestContext:
             pass
 
     headers = getattr(request, "headers", {}) or {}
-    client = getattr(request, "client", None)
-    client_ip = getattr(client, "host", None) or "unknown"
+    client_ip = request_client_address(request)
     return RequestContext(
         client_ip=client_ip,
         user_agent=headers.get("user-agent", "") if hasattr(headers, "get") else "",

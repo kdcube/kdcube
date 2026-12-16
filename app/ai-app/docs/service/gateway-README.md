@@ -62,6 +62,31 @@ graph TD
   RL2 --> BP
 ```
 
+### Client address (anonymous budgets)
+An anonymous session is keyed by `sha256(client address : user agent)`, so the
+address decides which anonymous callers share a budget. Behind the platform's
+nginx the socket peer is the proxy for everyone, so the address is read from
+the right of `X-Forwarded-For` instead (`kdcube_ai_app/auth/client_address.py`):
+nginx appends the peer it saw, which no client can forge, and every entry left
+of it may be invented.
+
+- `platform.services.<ingress|proc>.service.trusted_proxy_hops` in
+  `assembly.yaml` (default 0, whole numbers 0 to 10; anything else reads as 0)
+  says how many proxies in front of nginx append their peer too, such as a
+  cloud load balancer or a tunnel. The address is taken that many entries
+  further left.
+- Set it to the real chain, the same count as the sign-in throttle's
+  `issuer.sign_in.trusted_proxy_hops`
+  ([server-side login](auth/server-side-login-and-platform-session-README.md)).
+  Too low gives every visitor the proxy's address, and all anonymous callers
+  with one user agent then share one budget. Too high trusts an entry the
+  client wrote.
+- The same reader serves the HTTP gateway and auth middlewares, the SSE and
+  Socket.IO connect contexts, the Data Bus federated-token context and the
+  accounting context.
+- It is a descriptor property, read once when the service starts: a change
+  takes effect when ingress and proc restart.
+
 ---
 
 ## 2) Where it is enforced today

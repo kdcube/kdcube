@@ -10,6 +10,7 @@ from fastapi import Request, HTTPException
 from typing import List, Optional, Dict, Iterable
 from pydantic import BaseModel
 
+from kdcube_ai_app.auth.client_address import request_client_address
 from kdcube_ai_app.apps.utils.request_trace import request_id_or_new
 from kdcube_ai_app.infra.gateway.gateway import (
     RequestGateway
@@ -199,7 +200,7 @@ class FastAPIGatewayAdapter:
             )
 
         return RequestContext(
-            client_ip=request.client.host if request.client else "unknown",
+            client_ip=request_client_address(request),
             user_agent=request.headers.get("user-agent", ""),
             authorization_header=auth_header,
             id_token=id_token,

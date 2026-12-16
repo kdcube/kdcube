@@ -72,6 +72,7 @@ from connection_hub.server_side_login.flow import (
 from connection_hub.server_side_login.model import CookieSpec
 from connection_hub.server_side_login.next_url import safe_next_target
 
+from kdcube_ai_app.auth.client_address import forwarded_client_address
 from kdcube_ai_app.auth.AuthManager import AuthenticationError
 from kdcube_ai_app.auth.bundle.login_lane import (
     CALLBACK_ROUTE,
@@ -236,10 +237,8 @@ def client_address(request: Request, trusted_proxy_hops: int = 0) -> str:
     falls back to the leftmost entry the trusted chain could have written, never
     further left. Without the header: the peer.
     """
-    entries = [e.strip() for e in str(request.headers.get("x-forwarded-for") or "").split(",") if e.strip()]
-    if entries:
-        return entries[max(0, len(entries) - 1 - max(0, int(trusted_proxy_hops)))]
-    return request.client.host if request.client else ""
+    peer = request.client.host if request.client else ""
+    return forwarded_client_address(request.headers.get("x-forwarded-for"), peer, trusted_proxy_hops)
 
 
 def _same_origin(request: Request) -> bool:
