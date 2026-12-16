@@ -38,6 +38,7 @@ from kdcube_ai_app.apps.chat.ingress.ingress_core import (
     process_chat_message,
     resolve_ingress_conversation_id,
     get_conversation_status, build_sse_request_context, upgrade_session_from_tokens,
+    owned_stream_session,
 )
 from kdcube_ai_app.apps.chat.ingress.socketio.data_bus.publish import DataBusSocketIOIngress
 from kdcube_ai_app.apps.chat.sdk.protocol import external_event_attachment_payloads, external_events_text
@@ -611,7 +612,12 @@ def create_sse_router(
                 sess = await gateway_adapter.gateway.session_manager.get_session_by_id(user_session_id)
                 if not sess:
                     raise HTTPException(status_code=401, detail="Unknown session")
-                session = sess  # override the cookie-derived session
+                # The id alone proves nothing: follow it only for the caller the
+                # request's own credentials prove (the dependency's session).
+                owned = owned_stream_session(requested=sess, caller=session)
+                if owned is None:
+                    raise HTTPException(status_code=403, detail="Session does not belong to current user")
+                session = owned
             except HTTPException:
                 raise
             except Exception as e:
