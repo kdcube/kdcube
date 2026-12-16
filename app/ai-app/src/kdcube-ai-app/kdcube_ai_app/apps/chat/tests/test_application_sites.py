@@ -918,3 +918,38 @@ async def test_host_root_path_forwards_requested_file(monkeypatch) -> None:
     assert response.status_code == 200
     assert captured["path"] == "guide/index.html"
     assert captured["base_href"] == "/"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("auth_mode", "expected_scope"),
+    [(SITE_AUTH_PLATFORM_SESSION, "private"), ("public", "public")],
+)
+async def test_site_files_are_cached_privately_when_the_site_needs_a_sign_in(
+    monkeypatch, auth_mode, expected_scope,
+) -> None:
+    # A sign-in-only site's files must never be marked for shared caches: a CDN
+    # or proxy that stored one would serve it to a caller who never signed in.
+    catalog = compile_application_site_catalog(
+        tenant="tenant-a",
+        project="project-a",
+        sites=[ApplicationSite("board@1", "problem-board", False, (), _SITE_TARGET, auth_mode)],
+    )
+    seen: list[str] = []
+
+    async def _catalog(_request):
+        return catalog
+
+    async def _serve_static_asset(**kwargs):
+        seen.append(kwargs["cache_scope"])
+        return SimpleNamespace(status_code=200)
+
+    monkeypatch.setattr(integrations, "_application_site_catalog", _catalog)
+    monkeypatch.setattr(integrations, "enforce_platform_session_user", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(integrations, "serve_static_asset", _serve_static_asset)
+
+    await integrations.application_site_path(
+        "problem-board", "assets/app.js", _request(path="/sites/problem-board/assets/app.js"),
+    )
+
+    assert seen == [expected_scope]

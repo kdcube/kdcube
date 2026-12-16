@@ -510,6 +510,21 @@ def test_serve_static_asset_does_not_refresh_existing_asset_request(monkeypatch,
     )
 
     assert getattr(response, "path", None) == str(asset)
+    # The /static/ routes need a signed-in user, so the default scope is private.
+    assert response.headers["cache-control"] == "private, max-age=31536000, immutable"
+
+    response = asyncio.run(
+        integrations.serve_static_asset(
+            tenant="tenant-a",
+            project="project-a",
+            bundle_id="echo.ui@2026-03-30",
+            path="assets/app.js",
+            request=_request(),
+            cache_scope="public",
+            session=_session(),
+        )
+    )
+
     assert response.headers["cache-control"] == "public, max-age=31536000, immutable"
 
     response = asyncio.run(
@@ -524,4 +539,4 @@ def test_serve_static_asset_does_not_refresh_existing_asset_request(monkeypatch,
     )
 
     assert getattr(response, "path", None) == str(root_asset)
-    assert response.headers["cache-control"] == "no-cache"
+    assert response.headers["cache-control"] == "private, no-cache"

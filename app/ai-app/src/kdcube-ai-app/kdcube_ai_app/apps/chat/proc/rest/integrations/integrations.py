@@ -4003,6 +4003,7 @@ def _index_html_response(
         request: Request,
         *,
         extra_headers: Optional[Mapping[str, str]] = None,
+        cache_scope: str = "public",
 ) -> Response:
     """Serve a (base-href-injected) index.html with an ETag so the browser can
     revalidate cheaply (a 304 with no body) instead of re-downloading the entry
@@ -4011,7 +4012,8 @@ def _index_html_response(
     changes when the build changes (the referenced asset hashes change with it)."""
     import hashlib
     etag = '"' + hashlib.sha256(content.encode("utf-8")).hexdigest()[:32] + '"'
-    headers = {"ETag": etag, "Cache-Control": "no-cache"}
+    cache_control = "no-cache" if cache_scope == "public" else "private, no-cache"
+    headers = {"ETag": etag, "Cache-Control": cache_control}
     headers.update(dict(extra_headers or {}))
     if request.headers.get("if-none-match") == etag:
         return Response(status_code=304, headers=headers)
@@ -4027,6 +4029,7 @@ async def serve_static_asset(
         base_href: Optional[str] = None,
         html_context: Optional[Mapping[str, Any]] = None,
         resolved_spec: Optional[BundleSpec] = None,
+        cache_scope: str = "private",
         session: UserSession = Depends(require_auth(RequireUser())),
 ):
     """
@@ -4034,8 +4037,14 @@ async def serve_static_asset(
         Files are read from <bundle_storage_root>/ui/<path>.
 
         URL: GET /api/integrations/static/{tenant}/{project}/{bundle_id}/{path}
-        No authentication required — this endpoint serves a browser-facing SPA.
+
+        cache_scope says who may keep a copy: "public" only for what anyone may
+        load (the public shell, a public site); "private", the default, for
+        everything behind a sign-in, so a shared cache (a CDN, a proxy) never
+        stores it and serves it to someone who has not signed in.
         """
+    if cache_scope not in ("public", "private"):
+        raise ValueError(f"cache_scope must be 'public' or 'private', not {cache_scope!r}")
     from fastapi.responses import FileResponse
     from kdcube_ai_app.infra.plugin.bundle_storage import storage_for_spec
 
@@ -4088,14 +4097,16 @@ async def serve_static_asset(
         content = _inject_kdcube_resize_reporter(content, base_href=resolved_base)
         if html_context is not None:
             content = _inject_application_site_context(content, html_context)
-        return _index_html_response(content, request)
+        return _index_html_response(content, request, cache_scope=cache_scope)
 
     rel_parts = target.relative_to(ui_root).parts
-    headers = {"Cache-Control": "no-cache"} if len(rel_parts) == 1 else {
-        "Cache-Control": "public, max-age=3600"
-    }
-    if rel_parts and rel_parts[0] == "assets":
-        headers = {"Cache-Control": "public, max-age=31536000, immutable"}
+    if len(rel_parts) == 1:
+        cache_control = "no-cache" if cache_scope == "public" else "private, no-cache"
+    elif rel_parts[0] == "assets":
+        cache_control = f"{cache_scope}, max-age=31536000, immutable"
+    else:
+        cache_control = f"{cache_scope}, max-age=3600"
+    headers = {"Cache-Control": cache_control}
 
     return FileResponse(str(target), headers=headers)
 
@@ -4138,6 +4149,7 @@ async def bundle_static_asset_public(
     return await serve_static_asset(
         tenant=tenant, project=project, bundle_id=bundle_id, request=request,
         base_href=f"/api/integrations/bundles/{tenant}/{project}/{bundle_id}/public/static/",
+        cache_scope="public",
         session=_build_public_api_request_session(request),
     )
 
@@ -4153,6 +4165,7 @@ async def bundle_static_asset_public_path(
     return await serve_static_asset(
         tenant=tenant, project=project, bundle_id=bundle_id, path=path, request=request,
         base_href=f"/api/integrations/bundles/{tenant}/{project}/{bundle_id}/public/static/",
+        cache_scope="public",
         session=_build_public_api_request_session(request),
     )
 
@@ -4253,6 +4266,7 @@ async def _serve_application_site(
             path=path or "index.html",
             request=request,
             base_href=public_base,
+            cache_scope="private" if site.auth_mode == SITE_AUTH_PLATFORM_SESSION else "public",
             html_context={
                 "schema_version": 1,
                 "tenant": catalog.tenant,
