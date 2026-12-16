@@ -20,6 +20,7 @@ from enum import Enum
 from kdcube_ai_app.infra.gateway.definitions import ServiceCapacity, CapacityBasedBackpressureConfig
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.policy import DataBusSettings
+from kdcube_ai_app.infra.gateway.asset_routes import AssetRouteSettings, parse_asset_routes
 from kdcube_ai_app.infra.namespaces import CONFIG, ns_key
 from kdcube_ai_app.infra.service_hub.cache import (
     NamespacedKVCacheConfig,
@@ -246,6 +247,8 @@ class GatewayConfiguration:
     guarded_rest_patterns: list[str] = field(default_factory=list)
     bypass_throttling_patterns: list[str] = field(default_factory=list)
     data_bus: DataBusSettings = field(default_factory=DataBusSettings)
+    # Registered build files with their own finite budget (infra/gateway/asset_routes.py); off when empty.
+    asset_routes: AssetRouteSettings = field(default_factory=AssetRouteSettings)
 
     # Computed properties
     @property
@@ -292,6 +295,7 @@ class GatewayConfiguration:
             "data_bus": asdict(self.data_bus),
             "guarded_rest_patterns": list(self.guarded_rest_patterns or []),
             "bypass_throttling_patterns": list(self.bypass_throttling_patterns or []),
+            "asset_routes": self.asset_routes.to_dict(),
             "computed_metrics": {
                 "base_queue_size_per_instance": self.backpressure_config_obj.get_base_queue_size_per_instance(),
                 "theoretical_throughput_per_instance": self.service_capacity_obj.requests_per_hour_per_instance,
@@ -907,6 +911,7 @@ def _serialize_gateway_config(config: GatewayConfiguration) -> Dict[str, Any]:
         "data_bus": asdict(config.data_bus),
         "guarded_rest_patterns": list(config.guarded_rest_patterns or []),
         "bypass_throttling_patterns": list(config.bypass_throttling_patterns or []),
+        "asset_routes": config.asset_routes.to_dict(),
     }
 
 
@@ -1104,6 +1109,15 @@ def _config_from_dict(data: Dict[str, Any], *, component_override: Optional[str]
     else:
         bypass_throttling_patterns = [str(p) for p in bypass_payload if p]
 
+    # Only the component's own block, never another component's by fallback. Strict: a block with targets but
+    # a missing or non-finite limit raises, so the configuration is refused.
+    asset_payload = data.get("asset_routes")
+    if isinstance(asset_payload, dict) and any(k in asset_payload for k in ("ingress", "proc", "processor", "worker")):
+        comp = _component()
+        keys = ("proc", "processor", "worker") if comp in {"proc", "processor", "worker"} else ("ingress",)
+        asset_payload = next((asset_payload[k] for k in keys if k in asset_payload), None)
+    asset_routes = parse_asset_routes(asset_payload or None)
+
     tenant_value = _resolve_scope_value(
         data.get("tenant_id") or data.get("tenant"),
         env_names=["TENANT_ID"],
@@ -1133,6 +1147,7 @@ def _config_from_dict(data: Dict[str, Any], *, component_override: Optional[str]
         redis_url=str(data.get("redis_url") or get_settings().REDIS_URL),
         guarded_rest_patterns=guarded_rest_patterns,
         bypass_throttling_patterns=bypass_throttling_patterns,
+        asset_routes=asset_routes,
     )
     return cfg
 
@@ -1399,6 +1414,7 @@ def apply_gateway_config_snapshot(gateway, new_config: GatewayConfiguration) -> 
     gateway.gateway_config.monitoring = new_config.monitoring
     gateway.gateway_config.redis = new_config.redis
     gateway.gateway_config.data_bus = new_config.data_bus
+    gateway.gateway_config.asset_routes = new_config.asset_routes
 
     # update rate limiter limits
     gateway.rate_limiter.gateway_config = gateway.gateway_config

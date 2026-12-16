@@ -183,8 +183,18 @@ class RequestGateway:
                               bypass_throttling: bool = False,
                               bypass_gate: bool = False,
                               bypass_backpressure: bool = False,
-                              preauthenticated_session: UserSession | None = None) -> UserSession:
-        """Process request through all gateway layers with optional bypass"""
+                              preauthenticated_session: UserSession | None = None,
+                              rate_budget: str = "default") -> UserSession:
+        """Process request through all gateway layers with optional bypass
+
+        ``rate_budget="asset"`` counts the request on the registered build files' own finite budget
+        (``RateLimiter.check_and_record_asset``) instead of the subject's main budget. That budget is
+        never skipped: no throttling bypass and no admin exemption applies to it.
+        """
+        asset_budget = rate_budget == "asset"
+        if asset_budget:
+            bypass_gate = False
+            bypass_throttling = False
 
         # Check if this is a privileged admin/monitoring endpoint
         is_admin_endpoint = any(endpoint.startswith(path) for path in [
@@ -228,7 +238,7 @@ class RequestGateway:
                 return session
 
             # Step 3: Check if privileged user on admin endpoint (bypass throttling)
-            if (is_admin_endpoint and
+            if (not asset_budget and is_admin_endpoint and
                 session.user_type == UserType.PRIVILEGED and
                 bypass_throttling):
 
@@ -236,11 +246,16 @@ class RequestGateway:
                 await self.throttling_monitor.record_request(session)
                 return session
 
-            # Step 4: Rate Limiting (skip when policy bypasses throttling)
-            if not bypass_throttling and not (is_admin_endpoint and session.user_type == UserType.PRIVILEGED):
+            # Step 4: Rate Limiting (skip when policy bypasses throttling; the asset budget is never skipped)
+            if asset_budget or (
+                not bypass_throttling and not (is_admin_endpoint and session.user_type == UserType.PRIVILEGED)
+            ):
                 try:
                     await rate_limit_circuit.check_request_allowed(session)
-                    await self.rate_limiter.check_and_record(session, context, endpoint)
+                    if asset_budget:
+                        await self.rate_limiter.check_and_record_asset(session, context, endpoint)
+                    else:
+                        await self.rate_limiter.check_and_record(session, context, endpoint)
                     await rate_limit_circuit.record_success()
 
                 except (RateLimitError, CircuitBreakerError) as e:
@@ -252,7 +267,8 @@ class RequestGateway:
                     raise
 
             # Step 5: Backpressure (skip for privileged on admin endpoints)
-            if not (is_admin_endpoint and session.user_type == UserType.PRIVILEGED) and not bypass_backpressure:
+            if (asset_budget or not (is_admin_endpoint and session.user_type == UserType.PRIVILEGED)) \
+                    and not bypass_backpressure:
                 try:
                     await backpressure_circuit.check_request_allowed(session)
                     await self.backpressure_manager.check_capacity(session.user_type, session, context, endpoint)

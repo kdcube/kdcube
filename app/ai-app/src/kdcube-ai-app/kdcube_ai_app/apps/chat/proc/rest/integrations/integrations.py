@@ -14,7 +14,7 @@ import os
 import re
 import traceback
 import uuid
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Dict, Any, Set, List, Tuple, Mapping
@@ -5031,6 +5031,13 @@ def _static_widget_iframe_html(
 _DEPLOYED_STATIC_WIDGET_MISS = object()
 
 
+@dataclass(frozen=True)
+class WidgetBuildRoot:
+    """A widget's build directory (it holds ``index.html`` and ``assets/``), after the widget's checks passed."""
+
+    path: Path
+
+
 def _deployed_widget_unavailable(
         *,
         bundle_id: str,
@@ -5080,8 +5087,12 @@ async def _try_serve_deployed_static_widget_app(
         session: UserSession,
         public: bool = False,
         application_generation: str | None = None,
+        asset_root_only: bool = False,
 ):
     """Serve a predeployed widget without importing or instantiating the app.
+
+    With ``asset_root_only`` every check above the file lookup runs unchanged, and the widget's
+    build root is returned (``WidgetBuildRoot``) instead of a file, for the asset route.
 
     A miss falls back to the legacy loader. A manifest policy denial remains a
     denial and never falls through to a less restrictive path.
@@ -5172,6 +5183,17 @@ async def _try_serve_deployed_static_widget_app(
             )
         return _DEPLOYED_STATIC_WIDGET_MISS
 
+    if asset_root_only:
+        try:
+            ui_root, _index = await resolve_deployed_widget_target(
+                storage_root,
+                artifact_relpath=widget.artifact_relpath,
+                widget_path="index.html",
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid widget path") from exc
+        return WidgetBuildRoot(ui_root)
+
     try:
         ui_root, target = await resolve_deployed_widget_target(
             storage_root,
@@ -5225,6 +5247,7 @@ async def _serve_legacy_static_widget_app(
         request: Request,
         session: UserSession,
         public: bool = False,
+        asset_root_only: bool = False,
 ):
     from kdcube_ai_app.infra.plugin.bundle_storage import storage_for_spec
 
@@ -5308,6 +5331,8 @@ async def _serve_legacy_static_widget_app(
 
     if not ui_root or not ui_root.exists():
         raise HTTPException(status_code=404, detail=f"Bundle widget '{widget_alias}' does not have a built UI")
+    if asset_root_only:
+        return WidgetBuildRoot(ui_root)
 
     try:
         target = (ui_root / cleaned_path).resolve()
@@ -5353,6 +5378,7 @@ async def _serve_static_widget_app(
         request: Request,
         session: UserSession,
         public: bool = False,
+        asset_root_only: bool = False,
 ):
     tenant_id = str(tenant or "").strip()
     project_id = str(project or "").strip()
@@ -5375,6 +5401,7 @@ async def _serve_static_widget_app(
             application_generation=(
                 readiness.desired_generation if readiness is not None else None
             ),
+            asset_root_only=asset_root_only,
         )
         if deployed_response is not _DEPLOYED_STATIC_WIDGET_MISS:
             return deployed_response
@@ -5388,6 +5415,7 @@ async def _serve_static_widget_app(
         request=request,
         session=session,
         public=public,
+        asset_root_only=asset_root_only,
     )
     if isinstance(response, Response):
         delivery = "legacy-shadow" if mode == "shadow" else "legacy"

@@ -1,0 +1,381 @@
+# SPDX-License-Identifier: MIT
+"""The ASSET route end to end, through proc's own app and gateway middleware.
+
+Real: proc's FastAPI app and middleware, ``match_asset_route``, ``GatewayPolicyResolver``,
+``FastAPIGatewayAdapter``, ``RequestGateway.process_request``, ``RateLimiter`` against a disposable
+Redis (KDCUBE_TEST_REDIS_URL), and the asset handler. Stubbed: who the caller is (a header names a
+test user), the site catalog and readiness, the bundle storage location, and the widget's own
+visibility decision (``_serve_static_widget_app``, whose ``asset_root_only`` checks are tested in
+test_widget_build_root.py). The site's SPA handler and the widget payload are spied on: an asset
+request must never reach them.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from fastapi import HTTPException
+
+from kdcube_ai_app.apps.chat.proc import web_app
+from kdcube_ai_app.apps.chat.proc.rest.integrations import asset_serving, integrations as rest
+from kdcube_ai_app.apps.middleware.gateway import FastAPIGatewayAdapter
+from kdcube_ai_app.apps.middleware.gateway_policy import EndpointClass, GatewayPolicyResolver
+from kdcube_ai_app.auth.sessions import UserType
+from kdcube_ai_app.infra.plugin.app_readiness import ApplicationNotReadyError
+from kdcube_ai_app.infra.gateway.asset_routes import parse_asset_routes
+from kdcube_ai_app.infra.gateway.gateway import RequestGateway
+from kdcube_ai_app.infra.gateway.rate_limiter import RateLimitConfig, RateLimiter
+from kdcube_ai_app.infra.plugin import bundle_storage
+
+pytestmark = pytest.mark.skipif(
+    not os.getenv("KDCUBE_TEST_REDIS_URL"), reason="requires a disposable Redis (KDCUBE_TEST_REDIS_URL)"
+)
+
+SITE = "/api/integrations/sites/project-board/assets/"
+ROOT = "/api/integrations/site-root/assets/"
+WIDGET = "/api/integrations/bundles/tenant-a/project-a/problem-board@1-0/widgets/problem_board/assets/"
+JS = b"export const board = 1;\n" * 100
+
+
+class _Circuit:
+    async def check_request_allowed(self, session):
+        return None
+
+    async def record_success(self):
+        return None
+
+    async def record_failure(self, reason):
+        return None
+
+
+class _Auth:
+    """Who the caller is: header x-test-user names alice (may see the widget), bob (may not) or nobody."""
+
+    async def resolve_session(self, request, context, allow_connection_hub=True):
+        name = request.headers.get("x-test-user", "")
+        user_type = UserType.REGISTERED if name else UserType.ANONYMOUS
+        return SimpleNamespace(
+            session_id=f"session-{name or 'anonymous'}-{request.app.state.test_run}",
+            user_id=name or None,
+            user_type=user_type,
+            roles=["viewer"] if name == "alice" else [],
+            rate_limit_subject="",
+        )
+
+
+class _Harness:
+    def __init__(self, tmp_path: Path, monkeypatch, *, asset_burst: int = 50, redis_url: str | None = None):
+        import redis.asyncio as aioredis
+
+        self.run = uuid.uuid4().hex
+        self.site_build = tmp_path / "site"
+        assets = self.site_build / "ui" / "assets"
+        assets.mkdir(parents=True)
+        (self.site_build / "ui" / "index.html").write_text("<html>SPA</html>", encoding="utf-8")
+        (assets / "index-a1.js").write_bytes(JS)
+        (assets / "dir").mkdir()
+        (assets / "inside-link.js").symlink_to(assets / "index-a1.js")
+        (tmp_path / "secret.txt").write_text("secret", encoding="utf-8")
+        (assets / "outside-link.js").symlink_to(tmp_path / "secret.txt")
+        self.widget_build = tmp_path / "widget"
+        (self.widget_build / "assets").mkdir(parents=True)
+        (self.widget_build / "index.html").write_text("<html>WIDGET</html>", encoding="utf-8")
+        (self.widget_build / "assets" / "w-b2.js").write_bytes(b"widget();")
+
+        roles = {role: {"burst": asset_burst, "hourly": 1000}
+                 for role in ("anonymous", "external", "registered", "paid", "privileged")}
+        self.gateway_config = SimpleNamespace(
+            tenant_id="tenant-a",
+            project_id="project-a",
+            asset_routes=parse_asset_routes({
+                "targets": [
+                    {"kind": "site", "site": "project-board"},
+                    {"kind": "site_root", "host": "app.example.com", "site": "project-board"},
+                    {"kind": "widget", "bundle": "problem-board@1-0", "widget": "problem_board"},
+                ],
+                "limits": {**roles, "aggregate": {"burst": 1000, "hourly": 10000}},
+                "max_in_flight_per_process": 8,
+            }),
+            redis=SimpleNamespace(rate_limit_key_ttl=3600),
+            profile=SimpleNamespace(value="test"),
+        )
+        limiter = RateLimiter.__new__(RateLimiter)
+        limiter.redis_url = redis_url or os.environ["KDCUBE_TEST_REDIS_URL"]
+        limiter.redis = aioredis.from_url(limiter.redis_url)
+        limiter.gateway_config = self.gateway_config
+        limiter.monitor = SimpleNamespace(record_throttling_event=self._noop)
+        limiter.RATE_LIMIT_PREFIX = f"test:asset-e2e:{self.run}"
+        limiter.limits = {
+            UserType.REGISTERED: RateLimitConfig(requests_per_hour=1000, burst_limit=50, burst_window=60),
+            UserType.ANONYMOUS: RateLimitConfig(requests_per_hour=1000, burst_limit=50, burst_window=60),
+        }
+        self.limiter = limiter
+        self.backpressure: list[str] = []
+
+        async def _capacity(user_type, session, context, endpoint):
+            self.backpressure.append(endpoint)
+
+        gateway = RequestGateway.__new__(RequestGateway)
+        gateway.gateway_config = self.gateway_config
+        gateway.circuit_manager = SimpleNamespace(get_circuit_breaker=lambda name, cfg=None: _Circuit())
+        gateway.rate_limiter = limiter
+        gateway.backpressure_manager = SimpleNamespace(check_capacity=_capacity)
+        gateway.throttling_monitor = SimpleNamespace(record_request=self._noop)
+        policy = GatewayPolicyResolver()
+        policy._component = "proc"
+        self.policies: list[EndpointClass] = []
+        real_resolve = policy.resolve
+
+        def _resolve(request):
+            decided = real_resolve(request)
+            self.policies.append(decided.cls)
+            return decided
+
+        policy.resolve = _resolve
+        adapter = FastAPIGatewayAdapter(gateway, policy)
+        adapter.request_auth_resolver = _Auth()
+        monkeypatch.setattr(web_app.app.state, "gateway_adapter", adapter, raising=False)
+        monkeypatch.setattr(web_app.app.state, "test_run", self.run, raising=False)
+        monkeypatch.setattr(web_app.app.state, "draining", False, raising=False)
+
+        site = SimpleNamespace(
+            alias="project-board", application_id="problem-board@1-0", auth_mode=rest.SITE_AUTH_PLATFORM_SESSION,
+            target=SimpleNamespace(path="/bundles/problem-board", module="entrypoint", singleton=False),
+            hosts=("app.example.com",), default=False,
+        )
+
+        class _Catalog:
+            tenant, project, revision = "tenant-a", "project-a", "r1"
+
+            def resolve(self, *, alias="", host=""):
+                if alias:
+                    return site if alias == "project-board" else None
+                return site if host.split(":")[0].lower() == "app.example.com" else None
+
+        async def _catalog(request):
+            return _Catalog()
+
+        self.not_ready = False
+
+        def _ready(**kwargs):
+            if self.not_ready:
+                raise ApplicationNotReadyError(SimpleNamespace(
+                    application_id="problem-board@1-0",
+                    state=SimpleNamespace(value="loading"),
+                    public_unavailable_payload=lambda: {"status": "loading"},
+                ))
+            return None
+
+        async def _widget(**kwargs):
+            if "viewer" not in (kwargs["session"].roles or []):
+                raise HTTPException(status_code=403, detail="Bundle widget problem_board is not visible to this user")
+            assert kwargs["asset_root_only"] is True
+            return rest.WidgetBuildRoot(self.widget_build)
+
+        self.spa_calls: list = []
+        self.payload_calls: list = []
+
+        async def _spa(*args, **kwargs):
+            self.spa_calls.append(kwargs.get("path"))
+            raise HTTPException(status_code=418, detail="the router served it")
+
+        async def _payload(*args, **kwargs):
+            self.payload_calls.append(kwargs)
+            return {}
+
+        self.opened: list[str] = []
+        real_open = asset_serving.open_asset
+
+        def _open(directory, name):
+            self.opened.append(name)
+            return real_open(directory, name)
+
+        monkeypatch.setattr(rest, "_application_site_catalog", _catalog)
+        monkeypatch.setattr(rest, "_require_application_ready", _ready)
+        monkeypatch.setattr(rest, "_serve_static_widget_app", _widget)
+        monkeypatch.setattr(rest, "serve_static_asset", _spa)
+        monkeypatch.setattr(rest, "_fetch_bundle_widget_payload", _payload)
+        monkeypatch.setattr(asset_serving, "open_asset", _open)
+        monkeypatch.setattr(bundle_storage, "storage_for_spec", lambda **kwargs: self.site_build)
+
+    @staticmethod
+    async def _noop(*args, **kwargs):
+        return None
+
+    def client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.ASGITransport(app=web_app.app), base_url="http://app.example.com")
+
+    async def counts(self) -> dict[str, int]:
+        found = {}
+        async for key in self.limiter.redis.scan_iter(match=f"{self.limiter.RATE_LIMIT_PREFIX}:*:burst"):
+            found[key.decode().removeprefix(self.limiter.RATE_LIMIT_PREFIX + ":")] = await self.limiter.redis.zcard(key)
+        return found
+
+    async def close(self):
+        await self.limiter.redis.aclose()
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+def test_a_registered_site_file_is_served_on_the_asset_budget_never_by_the_router(tmp_path, monkeypatch):
+    async def run():
+        h = _Harness(tmp_path, monkeypatch)
+        async with h.client() as client:
+            response = await client.get(SITE + "index-a1.js", headers={"x-test-user": "alice"})
+            assert response.status_code == 200
+            assert response.content == JS
+            assert response.headers["cache-control"] == "private, no-cache"
+            assert response.headers["etag"]
+            root = await client.get(ROOT + "index-a1.js", headers={"x-test-user": "alice", "host": "app.example.com"})
+            assert root.status_code == 200 and root.content == JS
+        assert h.policies == [EndpointClass.ASSET, EndpointClass.ASSET]
+        assert await h.counts() == {f"session-alice-{h.run}:asset:burst": 2, "asset:aggregate:burst": 2}
+        assert h.backpressure == [SITE + "index-a1.js", ROOT + "index-a1.js"]
+        assert h.spa_calls == [] and h.payload_calls == []
+        await h.close()
+
+    _run(run())
+
+
+def test_a_widget_file_is_authorized_before_the_file_is_touched(tmp_path, monkeypatch):
+    async def run():
+        h = _Harness(tmp_path, monkeypatch)
+        async with h.client() as client:
+            allowed = await client.get(WIDGET + "w-b2.js", headers={"x-test-user": "alice"})
+            hidden = await client.get(WIDGET + "w-b2.js", headers={"x-test-user": "bob"})
+            anonymous = await client.get(WIDGET + "w-b2.js")
+            site_anonymous = await client.get(SITE + "index-a1.js")
+        assert allowed.status_code == 200 and allowed.content == b"widget();"
+        assert allowed.headers["cache-control"] == "private, no-cache"
+        assert hidden.status_code == 403
+        assert anonymous.status_code == 401 and site_anonymous.status_code == 401
+        assert h.opened == ["w-b2.js"]
+        assert h.payload_calls == []
+        await h.close()
+
+    _run(run())
+
+
+@pytest.mark.parametrize("name", ["missing.js", "dir", "inside-link.js", "outside-link.js"])
+def test_a_miss_is_a_plain_404_never_the_spa_or_the_widget_payload(tmp_path, monkeypatch, name):
+    async def run():
+        h = _Harness(tmp_path, monkeypatch)
+        async with h.client() as client:
+            site = await client.get(SITE + name, headers={"x-test-user": "alice"})
+            widget = await client.get(WIDGET + name, headers={"x-test-user": "alice"})
+        for response in (site, widget):
+            assert response.status_code == 404
+            assert response.json() == {"detail": "Not found"}
+            assert b"<html" not in response.content
+        assert h.spa_calls == [] and h.payload_calls == []
+        await h.close()
+
+    _run(run())
+
+
+@pytest.mark.parametrize(
+    "path, status",
+    [
+        (SITE + "..%2Findex.html", 400),
+        (SITE + "%2e%2e", 400),
+        (SITE + "a/b.js", 400),
+        (SITE + "index-a1.js?v=1", 400),
+    ],
+)
+def test_ambiguous_requests_are_refused_before_the_gateway(tmp_path, monkeypatch, path, status):
+    async def run():
+        h = _Harness(tmp_path, monkeypatch)
+        async with h.client() as client:
+            response = await client.get(path, headers={"x-test-user": "alice"})
+            post = await client.post(SITE + "index-a1.js", headers={"x-test-user": "alice"})
+            forwarded = await client.get(
+                ROOT + "index-a1.js", headers={"x-test-user": "alice", "x-forwarded-host": "example.com"},
+            )
+        assert response.status_code == status
+        assert post.status_code == 405 and forwarded.status_code == 400
+        assert h.opened == [] and h.spa_calls == [] and h.payload_calls == []
+        assert await h.counts() == {}
+        await h.close()
+
+    _run(run())
+
+
+def test_an_unregistered_target_keeps_the_ordinary_route_and_the_main_budget(tmp_path, monkeypatch):
+    async def run():
+        h = _Harness(tmp_path, monkeypatch)
+        async with h.client() as client:
+            response = await client.get(
+                "/api/integrations/sites/connections/assets/x.js", headers={"x-test-user": "alice"},
+            )
+        assert response.status_code == 404  # the ordinary site route: unknown site
+        assert h.policies == [EndpointClass.CHAT_INGRESS]
+        assert await h.counts() == {f"session-alice-{h.run}:burst": 1}
+        await h.close()
+
+    _run(run())
+
+
+def test_the_asset_limit_refuses_with_429_and_operations_keep_their_own_budget(tmp_path, monkeypatch):
+    async def run():
+        h = _Harness(tmp_path, monkeypatch, asset_burst=3)
+        async with h.client() as client:
+            statuses = [
+                (await client.get(SITE + "index-a1.js", headers={"x-test-user": "alice"})).status_code
+                for _ in range(4)
+            ]
+            refused = await client.get(SITE + "index-a1.js", headers={"x-test-user": "alice"})
+            ordinary = await client.get(
+                "/api/integrations/sites/connections/assets/x.js", headers={"x-test-user": "alice"},
+            )
+        assert statuses == [200, 200, 200, 429]
+        assert refused.status_code == 429 and int(refused.headers["retry-after"]) >= 1
+        assert ordinary.status_code == 404  # admitted on the main budget
+        assert h.opened == ["index-a1.js"] * 3
+        await h.close()
+
+    _run(run())
+
+
+def test_revalidation_passes_authorization_again(tmp_path, monkeypatch):
+    async def run():
+        h = _Harness(tmp_path, monkeypatch)
+        async with h.client() as client:
+            first = await client.get(WIDGET + "w-b2.js", headers={"x-test-user": "alice"})
+            etag = first.headers["etag"]
+            again = await client.get(WIDGET + "w-b2.js", headers={"x-test-user": "alice", "if-none-match": etag})
+            # The same cached copy, after sign-out or for another account: revalidation is refused.
+            signed_out = await client.get(WIDGET + "w-b2.js", headers={"if-none-match": etag})
+            other = await client.get(WIDGET + "w-b2.js", headers={"x-test-user": "bob", "if-none-match": etag})
+        assert again.status_code == 304 and again.content == b""
+        assert signed_out.status_code == 401 and other.status_code == 403
+        await h.close()
+
+    _run(run())
+
+
+def test_a_failing_budget_store_or_a_target_not_ready_serves_no_file(tmp_path, monkeypatch):
+    async def run():
+        h = _Harness(tmp_path, monkeypatch, redis_url="redis://127.0.0.1:1/0")
+        async with h.client() as client:
+            down = await client.get(SITE + "index-a1.js", headers={"x-test-user": "alice"})
+        assert down.status_code == 503 and down.headers["retry-after"]
+        assert h.opened == []
+        await h.close()
+
+        h = _Harness(tmp_path / "again", monkeypatch)
+        h.not_ready = True
+        async with h.client() as client:
+            not_ready = await client.get(SITE + "index-a1.js", headers={"x-test-user": "alice"})
+        assert not_ready.status_code == 503 and not_ready.json() == {"status": "loading"}
+        assert h.opened == [] and h.spa_calls == []
+        await h.close()
+
+    _run(run())

@@ -21,6 +21,7 @@ from kdcube_ai_app.auth.sessions import UserType, UserSession, RequestContext
 from kdcube_ai_app.auth.AuthManager import RequirementBase, AuthenticationError, AuthorizationError, RequireUser, \
     RequireRoles
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
+from kdcube_ai_app.apps.middleware.gateway_policy import RATE_BUDGET_DEFAULT
 from kdcube_ai_app.apps.middleware.token_extract import (
     resolve_auth_from_headers,
     resolve_auth_from_headers_and_cookies,
@@ -237,6 +238,7 @@ class FastAPIGatewayAdapter:
             bypass_backpressure=pol.bypass_backpressure,
             header_only_auth=header_only_auth,
             connection_hub=connection_hub,
+            rate_budget=getattr(pol, "rate_budget", RATE_BUDGET_DEFAULT),
         )
 
     async def process_request(self,
@@ -246,7 +248,8 @@ class FastAPIGatewayAdapter:
                               bypass_gate: bool = False,
                               bypass_backpressure: bool = False,
                               header_only_auth: bool = False,
-                              connection_hub: bool | str | None = None) -> UserSession:
+                              connection_hub: bool | str | None = None,
+                              rate_budget: str = RATE_BUDGET_DEFAULT) -> UserSession:
         """Process request and return session.
 
         ``connection_hub`` overrides the Connection Hub consultation mode for
@@ -275,6 +278,7 @@ class FastAPIGatewayAdapter:
                 bypass_gate=bypass_gate,
                 bypass_backpressure=bypass_backpressure,
                 preauthenticated_session=session,
+                rate_budget=rate_budget,
             )
             await self._enforce_user_session_ownership(request, session)
             return session
@@ -313,7 +317,8 @@ class FastAPIGatewayAdapter:
                 }
             )
         except GatewayError as e:
-            raise HTTPException(status_code=e.code, detail=e.message)
+            headers = {"Retry-After": str(e.retry_after)} if e.retry_after else None
+            raise HTTPException(status_code=e.code, detail=e.message, headers=headers)
 
     def require_admin(self, *requirements: RequirementBase):
         """Create FastAPI dependency that enforces requirements with throttling bypass"""

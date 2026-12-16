@@ -17,6 +17,11 @@ class EndpointClass(str, Enum):
     CONNECT = "connect"         # long-lived channel setup, no work
     READ = "read"               # read-only APIs
     CHAT_INGRESS = "chat_ingress"  # creates work (enqueue)
+    ASSET = "asset"             # a registered build file (apps/middleware/asset_route.py), its own budget
+
+# The budget a request is counted on: the subject's main budget, or the registered build files' own.
+RATE_BUDGET_DEFAULT = "default"
+RATE_BUDGET_ASSET = "asset"
 
 @dataclass(frozen=True)
 class GatewayPolicy:
@@ -25,6 +30,7 @@ class GatewayPolicy:
     bypass_gate: bool
     bypass_backpressure: bool
     requirements: Optional[List[RequirementBase]] = None
+    rate_budget: str = RATE_BUDGET_DEFAULT
 
 class GatewayPolicyResolver:
     """
@@ -132,6 +138,21 @@ class GatewayPolicyResolver:
         return EndpointClass.READ
 
     def resolve(self, request: Request) -> GatewayPolicy:
+        # The asset decision is made once, before this, by match_asset_route and stored on the request. It is
+        # read here, never re-derived from the path, so the classification and the asset handler always agree.
+        # The ASSET class is never exempted from throttling (bypass_throttling_patterns do not apply), and keeps
+        # the gate and backpressure.
+        from kdcube_ai_app.apps.middleware.asset_route import STATE_ASSET_ROUTE, AssetRoute
+
+        if isinstance(getattr(getattr(request, "state", None), STATE_ASSET_ROUTE, None), AssetRoute):
+            return GatewayPolicy(
+                cls=EndpointClass.ASSET,
+                bypass_throttling=False,
+                bypass_gate=False,
+                bypass_backpressure=False,
+                requirements=[],
+                rate_budget=RATE_BUDGET_ASSET,
+            )
         path = request.url.path
         candidates = self._path_candidates(path)
         cls = self.classify(path)
