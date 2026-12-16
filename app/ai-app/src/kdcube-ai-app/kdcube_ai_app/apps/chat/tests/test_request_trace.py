@@ -610,3 +610,41 @@ def test_one_request_id_from_ingress_through_a_requeue_to_the_worker_log(capture
         "worker runs the turn": "scenario-step-1",
     }
     assert "req=scenario-step-1 user=user-1 session=sess-1 conv=conv-1 turn=turn-1 task=task-1" in handler.lines[-1]
+
+
+def test_a_response_a_shared_cache_may_store_does_not_echo_the_request_id():
+    import asyncio
+
+    from kdcube_ai_app.apps.middleware.request_trace import RequestTraceMiddleware, shared_cacheable
+
+    assert shared_cacheable([(b"cache-control", b"public, max-age=31536000, immutable")])
+    assert shared_cacheable([(b"Cache-Control", b"max-age=60, s-maxage=600")])
+    for value in (b"private, no-cache", b"no-store", b"public, no-store", b"max-age=60", b"private, public"):
+        assert not shared_cacheable([(b"cache-control", value)]), value
+    assert not shared_cacheable([])
+
+    def app_with(cache_control: bytes):
+        async def app(scope, receive, send):
+            await send({"type": "http.response.start", "status": 200, "headers": [
+                (b"cache-control", cache_control), (b"x-request-id", b"set-by-the-app"),
+            ]})
+            await send({"type": "http.response.body", "body": b""})
+        return app
+
+    async def headers_for(cache_control: bytes) -> dict[bytes, bytes]:
+        sent: list[dict] = []
+
+        async def send(message):
+            sent.append(message)
+
+        async def receive():
+            return {"type": "http.request"}
+
+        scope = {"type": "http", "method": "GET", "path": "/", "headers": [(b"x-request-id", b"chosen-by-caller-01")]}
+        await RequestTraceMiddleware(app_with(cache_control))(scope, receive, send)
+        return dict(sent[0]["headers"])
+
+    public = asyncio.run(headers_for(b"public, max-age=31536000, immutable"))
+    private = asyncio.run(headers_for(b"private, no-cache"))
+    assert b"x-request-id" not in public
+    assert private[b"x-request-id"] == b"chosen-by-caller-01"

@@ -72,8 +72,25 @@ def request_id_from_scope(scope: Scope) -> str:
     return new_request_id()
 
 
+def shared_cacheable(headers) -> bool:
+    """Whether a response with these ASGI headers may be stored by a shared cache and replayed to
+    anyone: ``Cache-Control`` names ``public`` or ``s-maxage``, and neither ``private`` nor ``no-store``."""
+    directives: set[str] = set()
+    for key, value in headers or ():
+        if key.lower() == b"cache-control":
+            for part in value.decode("latin-1").split(","):
+                directives.add(part.strip().split("=", 1)[0].strip().lower())
+    if directives & {"private", "no-store"}:
+        return False
+    return bool(directives & {"public", "s-maxage"})
+
+
 class RequestTraceMiddleware:
-    """Bind a request id to every HTTP request and echo it in the response."""
+    """Bind a request id to every HTTP request and echo it in the response.
+
+    A response a shared cache may store (``shared_cacheable``) does not carry it: a cache would replay
+    one request's id, possibly one its caller chose, to everyone else. The id stays bound for logs.
+    """
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -98,7 +115,8 @@ class RequestTraceMiddleware:
                     (k, v) for k, v in (message.get("headers") or [])
                     if k.lower() != _HEADER_KEY
                 ]
-                headers.append((_HEADER_KEY, request_id.encode("latin-1")))
+                if not shared_cacheable(headers):
+                    headers.append((_HEADER_KEY, request_id.encode("latin-1")))
                 message["headers"] = headers
             await send(message)
 

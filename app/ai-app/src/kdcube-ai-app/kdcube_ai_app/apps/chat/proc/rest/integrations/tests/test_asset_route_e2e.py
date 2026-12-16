@@ -355,13 +355,24 @@ def test_a_public_file_carries_nothing_about_its_caller(tmp_path, monkeypatch):
         async with h.client() as client:
             responses = [
                 await client.get(SITE + "index-a1.js", headers=headers)
-                for headers in ({"x-test-user": "alice"}, {"x-test-user": "bob"}, {})
+                for headers in (
+                    {"x-test-user": "alice", "x-request-id": "chosen-by-alice-0001"},
+                    {"x-test-user": "bob"},
+                    {},
+                )
             ]
+            private = await client.get(
+                SITE.replace("project-board", "connections") + "x.js", headers={"x-request-id": "chosen-0002"},
+            )
             conditional = await client.get(
                 SITE + "index-a1.js", headers={"x-test-user": "alice", "if-none-match": responses[0].headers["etag"]},
             )
-        per_request = {"date", "x-request-id"}  # the request's own trace id, never the caller's identity
+        per_request = {"date"}
         seen = [{k: v for k, v in r.headers.items() if k not in per_request} for r in responses]
+        # The request id, even one the caller chose, is never on a response any cache may replay;
+        # every other response keeps echoing it.
+        assert all("x-request-id" not in r.headers for r in responses)
+        assert private.headers["x-request-id"] == "chosen-0002"
         for response in responses:
             assert response.status_code == 200 and response.content == JS
             assert response.headers["cache-control"] == "public, max-age=31536000, immutable"

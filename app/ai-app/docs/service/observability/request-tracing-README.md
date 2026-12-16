@@ -39,7 +39,7 @@ the field in a custom format.
 
 | Entry point | The id |
 | --- | --- |
-| Any HTTP request to ingress, proc or the knowledge-base API (REST, SSE, app operations, MCP) | the request's `X-Request-ID` header when it is well formed, otherwise a new one. **It is returned in the `X-Request-ID` response header**, which CORS exposes, so a cross-origin browser client can read it too. |
+| Any HTTP request to ingress, proc or the knowledge-base API (REST, SSE, app operations, MCP) | the request's `X-Request-ID` header when it is well formed, otherwise a new one. **It is returned in the `X-Request-ID` response header**, which CORS exposes, so a cross-origin browser client can read it too. A response a shared cache may store (`Cache-Control` with `public` or `s-maxage`, without `private` or `no-store`, such as a public site's build file) omits the header, because a cache would replay one request's id to everyone; the id is still in that request's log lines. |
 | A Socket.IO event (`chat_message`, `conv_status.get`) | a well-formed `request_id` field in the event payload, otherwise a new one |
 | An app operation, Data Bus message or scheduled job | the id of the request that published or started it (a supplied id only when well formed); otherwise a new one, minted when the worker binds its work |
 
