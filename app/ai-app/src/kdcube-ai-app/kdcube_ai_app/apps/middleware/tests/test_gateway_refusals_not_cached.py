@@ -168,13 +168,14 @@ async def test_the_serialized_refusal_names_nobody_through_the_whole_stack(monke
 
     transport = httpx.ASGITransport(app=module.app)
     async with httpx.AsyncClient(transport=transport, base_url="https://app.example.com") as client:
-        response = await client.get(path, headers={"user-agent": "browser"})
+        response = await client.get(path, headers={"user-agent": "browser", "x-request-id": "chosen-by-alice-01"})
 
     assert response.status_code == status
     assert response.headers["cache-control"] == "no-store"
     assert response.headers["retry-after"]
     assert not {k for k in response.headers if k.lower() in {"x-session-id", "x-user-type"}}
-    for value in CALLER:
+    assert "x-request-id" not in {k.lower() for k in response.headers}
+    for value in CALLER + ("chosen-by-alice-01",):
         assert value not in response.text
         assert value not in " ".join(response.headers.values())
     assert response.json() == {"detail": make().message}

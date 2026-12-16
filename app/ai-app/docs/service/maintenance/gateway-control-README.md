@@ -91,9 +91,10 @@ Effect:
 When a request is already rate-limited, the refusal itself does not name the
 session: a `429` or `503` carries only its `detail`, `Retry-After` and
 `Cache-Control: no-store`, because a CDN may serve an error response to other
-viewers of the same path. Find the session in the service log instead. The
-gateway logs every refusal at warning level, with the request id the response
-carries in `X-Request-ID`:
+viewers of the same path; for the same reason it carries no `X-Request-ID`.
+Find the session in the service log instead. The gateway logs every refusal at
+warning level, with its method, path and request id. To find one request,
+send your own `X-Request-ID` with it and search the log for that id:
 
 ```text
 Gateway refused GET /api/... with 429: Hourly limit exceeded (493/120) (user_type=anonymous session_id=<session_id>)
