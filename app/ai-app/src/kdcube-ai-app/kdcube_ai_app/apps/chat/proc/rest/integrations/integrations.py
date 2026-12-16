@@ -162,8 +162,10 @@ from kdcube_ai_app.apps.chat.proc.app_deployment.storage import (
 from kdcube_ai_app.apps.chat.sdk.solutions.sites import (
     ApplicationSiteCatalog,
     SITE_AUTH_PLATFORM_SESSION,
+    SiteHostRefused,
     SiteRegistryError,
     application_site_catalog_runtime,
+    request_site_host,
 )
 from kdcube_ai_app.apps.chat.sdk.application_operations import (
     api_application_operation_id,
@@ -4193,17 +4195,16 @@ async def _serve_application_site(
     path: str = "index.html",
     root_request: bool = False,
 ) -> Response:
+    host = ""
+    if not site_alias:
+        # Root and clean paths are bound by the request host; an alias never is.
+        try:
+            host = request_site_host(request.scope.get("headers") or ())
+        except SiteHostRefused as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     try:
         catalog = await _application_site_catalog(request)
-        forwarded_host = (
-            str(request.headers.get("x-forwarded-host") or "")
-            .split(",", 1)[0]
-            .strip()
-        )
-        site = catalog.resolve(
-            alias=site_alias,
-            host=forwarded_host or request.headers.get("host", ""),
-        )
+        site = catalog.resolve(alias=site_alias, host=host)
     except SiteRegistryError as exc:
         logger.error("Invalid application site registry: %s", exc)
         raise HTTPException(status_code=503, detail=str(exc)) from exc
