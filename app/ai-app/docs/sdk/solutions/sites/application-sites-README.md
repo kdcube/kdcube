@@ -243,7 +243,8 @@ The edge contains no site registry or duplicate path map. Entry HTML and
 root-level non-hashed files revalidate; hashed files below `assets/` are
 immutable for one year. The app declares the site, platform storage serves it,
 OpenResty owns the stable route contract, and the edge only forwards and caches
-responses.
+responses. Only a `public` site's responses are marked for shared caches; a
+`platform_session` site's are `private` (see the cache policy below).
 
 The same ownership applies to local tunnels and Caddy. An outer proxy can
 forward the complete origin while preserving `Host`, in which case KDCube owns
@@ -265,6 +266,19 @@ The standard main-view static lifecycle supplies cache policy. Entry HTML and
 root-level non-hashed files revalidate with `no-cache`; hashed files under
 `assets/` are immutable for one year. A site does not use the public-content
 publication registry merely to cache its shell.
+
+Who may keep a copy follows `site.auth.mode`:
+
+| `site.auth.mode` | Entry HTML and root-level files | Files under `assets/` | Other files |
+| --- | --- | --- | --- |
+| `public` | `no-cache` | `public, max-age=31536000, immutable` | `public, max-age=3600` |
+| `platform_session` | `private, no-cache` | `private, max-age=31536000, immutable` | `private, max-age=3600` |
+
+A `platform_session` site's files are `private`, so a browser keeps them but a
+CDN or shared proxy never stores one and serves it to a caller who has not
+signed in. The main view under `/api/integrations/static/...`, which needs a
+signed-in user, follows the `platform_session` row; its public shell under
+`.../public/static/...` follows the `public` row.
 
 The reference implementation is
 `sdk/examples/bundles/website@2026-07-12`.
