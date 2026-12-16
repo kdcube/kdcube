@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Elena Viter
 
-"""The caller's address behind the platform's proxies (W319).
+"""The caller's address behind the platform's proxies.
 
 Behind nginx the socket peer is the proxy for every caller, so the anonymous
 session key ``anonymous:sha256(client_ip:user_agent)`` and its rate-limit
@@ -84,7 +84,7 @@ def test_descriptor_value_is_a_bounded_whole_number(value, expected):
 
 
 def test_two_callers_with_one_user_agent_get_two_anonymous_fingerprints():
-    """The W319 regression: behind the proxy both callers used to share one fingerprint."""
+    """The forwarded-address regression: behind the proxy both callers used to share one fingerprint."""
     ua = "pb/2026.12.16.1433"
     a = RequestContext(client_ip=ca.forwarded_client_address("198.51.100.1", "172.18.0.5", 0), user_agent=ua)
     b = RequestContext(client_ip=ca.forwarded_client_address("198.51.100.2", "172.18.0.5", 0), user_agent=ua)

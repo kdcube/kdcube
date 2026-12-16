@@ -34,7 +34,7 @@ def _images_and_ports(compose: Path, env: dict[str, str]) -> dict[str, tuple[str
 
 
 # Read from both compose files at e8f943db (before instances had their own keys), with the default service ports
-# rendered. A runtime that sets none of the new keys must render exactly this. Since W319 all-in-one binds
+# rendered. A runtime that sets none of the new keys must render exactly this. All-in-one binds
 # chat-ingress and chat-proc to loopback, as custom-ui already did.
 LEGACY_ALL_IN_ONE = {
     "postgres-db": ("pgvector/pgvector:pg16", ("127.0.0.1:5432:5432",)),
