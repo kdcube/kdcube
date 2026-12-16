@@ -1316,6 +1316,29 @@ delivery count. An entry already acknowledged, or taken by another consumer,
 is left as it is, so a late refresh never takes a message back. The partition
 lock's own renewal is unchanged.
 
+**A message that arrives while its app is not ready runs as soon as it is.**
+While an app reloads, the worker claims its messages, finds the app not ready
+(`ApplicationNotReadyError`), and leaves each one pending: it is deferred, not
+acknowledged. Before, only the autoclaim sweep took a deferred message again,
+after `DATA_BUS_AUTOCLAIM_IDLE_MS` (60 s), which is as long as a client waits
+for the outcome, so a call made during a reload of about 12 s answered after
+60 to 100 s, or as an unknown outcome. Now each process remembers its deferred
+claims per app (stream entry, group, consumer, message id; at most 1000 per
+app). Within one claim wait (about 1 s) of the readiness registry reporting the
+app ready, the app's worker takes them back and runs them, and the list is
+cleared. The list belongs to the process, not to the worker, because a reload
+starts the app's worker again under the same consumer name.
+- A remembered claim is taken back with one atomic script, only while the
+  entry is still pending for the same consumer: a message another worker took
+  meanwhile, or one already acknowledged, is not run again. A message already
+  running in this worker is not started twice.
+- An app that never becomes ready keeps its messages pending, and the
+  autoclaim sweep stays the fallback, as it is after a process restart, for
+  claims beyond the limit, and for an app that is removed.
+- Nothing is read in the steady state, when no claim was deferred.
+- The deferral log line names the message's operation (the payload's
+  `operation`, for example `control.pull`), never the payload.
+
 A terminal result is completed in this order: result record, optional DLQ
 record, correlated reply, stream acknowledgement. If result persistence or
 reply delivery fails, the runtime does not acknowledge the claim. Handler
@@ -1622,6 +1645,10 @@ Core tests should cover:
   honoured;
 - a message running past the autoclaim idle time not being taken by a second
   worker, and a late refresh never taking back a message another worker took;
+- a claim deferred while its app was not ready running within about a second
+  of the app turning ready, across a worker restart and for two apps, staying
+  pending while the app is not ready, and running once when the autoclaim
+  sweep and the re-run race;
 - stale `base_revision` returning conflict;
 - federated token/session rejection at ingress;
 - the last-seen key written in the registration's and renewal's own round

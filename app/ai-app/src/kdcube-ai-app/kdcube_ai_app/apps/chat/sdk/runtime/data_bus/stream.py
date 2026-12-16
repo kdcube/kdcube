@@ -230,6 +230,17 @@ redis.call('XCLAIM', KEYS[1], ARGV[1], ARGV[2], 0, ARGV[3], 'JUSTID')
 return 1
 """
 
+# Take back, with its fields, a message this consumer deferred (its application was not ready). One atomic call:
+# only while the entry is still pending for this exact consumer. An entry another consumer already took
+# (XAUTOCLAIM), or that was acknowledged, is left as it is and nothing is returned.
+_RECLAIM_OWN_SCRIPT = """
+local pending = redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[3], ARGV[3], 1)
+if (not pending[1]) or pending[1][2] ~= ARGV[2] then
+  return false
+end
+return redis.call('XCLAIM', KEYS[1], ARGV[1], ARGV[2], 0, ARGV[3])
+"""
+
 
 @dataclass(frozen=True)
 class DataBusClaim:
@@ -357,6 +368,32 @@ class RedisDataBusStream:
         if not raw_items:
             return None
         stream_id, fields = raw_items[0]
+        return await self._claim_from_item(consumer_name, stream_id, fields)
+
+    async def reclaim_own(self, *, consumer_name: str, stream_id: str) -> DataBusClaim | None:
+        """Take back a message this consumer deferred, at once rather than after the autoclaim idle time.
+
+        Returns the claim only while the entry is still pending for ``consumer_name``; None when it was taken by
+        another consumer, acknowledged, or trimmed, or when the client has no scripts (the autoclaim sweep then
+        stays the only path, as before).
+        """
+        evaluate = getattr(self.redis, "eval", None)
+        if not callable(evaluate) or not str(stream_id or "").strip():
+            return None
+        response = await evaluate(_RECLAIM_OWN_SCRIPT, 1, self.messages_key, self.group_name, consumer_name,
+                                  stream_id)
+        items = self._flatten_script_claim(response)
+        if not items:
+            return None
+        claimed_id, fields = items[0]
+        return await self._claim_from_item(consumer_name, claimed_id, fields)
+
+    async def _claim_from_item(
+        self,
+        consumer_name: str,
+        stream_id: str,
+        fields: Mapping[Any, Any],
+    ) -> DataBusClaim | None:
         try:
             message = self.message_from_fields(fields)
         except Exception:
@@ -686,6 +723,23 @@ class RedisDataBusStream:
                 stream_id = item[0].decode("utf-8") if isinstance(item[0], bytes) else str(item[0] or "")
                 fields = item[1] if isinstance(item[1], dict) else {}
                 out.append((stream_id, fields))
+        return out
+
+    @staticmethod
+    def _flatten_script_claim(response: Any) -> list[tuple[str, dict[Any, Any]]]:
+        """XCLAIM's reply as a script returns it: entries of [id, [field, value, ...]]; a trimmed entry is nil."""
+        out: list[tuple[str, dict[Any, Any]]] = []
+        for item in response or []:
+            if not isinstance(item, (tuple, list)) or len(item) < 2 or not item[1]:
+                continue
+            stream_id = item[0].decode("utf-8") if isinstance(item[0], bytes) else str(item[0] or "")
+            raw = item[1]
+            if isinstance(raw, dict):
+                fields = dict(raw)
+            else:
+                flat = list(raw)
+                fields = {flat[i]: flat[i + 1] for i in range(0, len(flat) - 1, 2)}
+            out.append((stream_id, fields))
         return out
 
     @staticmethod
