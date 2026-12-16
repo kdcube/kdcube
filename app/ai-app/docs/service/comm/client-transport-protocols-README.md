@@ -713,10 +713,11 @@ The gateway's refusals (`401`, `403`, `429`, `503`) carry `Cache-Control: no-sto
 and never `X-User-Type`, `X-Session-ID` or `X-Request-ID`, in headers or body: a
 CDN may keep an error response (CloudFront keeps a `503` for its error-caching TTL
 even with `no-store`) and serve it to other viewers of the same path. A `429` or
-`503` body is `{"detail": ...}` with `Retry-After`. A refused `/profile` therefore
-says nothing about who the caller is: `@kdcube/components-core` reports it as an
-unknown identity (`unavailable`), keeps the caller as last resolved, and asks again
-after `Retry-After`; it never treats the caller as signed out.
+`503` body is `{"detail": ...}` with `Retry-After`. A `429` or `503` on `/profile`
+therefore says nothing about who the caller is: `@kdcube/components-core` reports it
+as an unknown identity (`unavailable`), keeps the caller as last resolved, and asks
+again after `Retry-After`. Any other failure of `/profile`, such as a `401` for an
+expired token, reports the caller as anonymous.
 
 ## 11. Supported Streaming Payload Patterns
 

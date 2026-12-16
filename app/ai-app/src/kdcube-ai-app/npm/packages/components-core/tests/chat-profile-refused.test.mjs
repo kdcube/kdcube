@@ -38,6 +38,14 @@ test('a refusal that still carried an identity is not trusted for it', async () 
   assert.deepEqual(profile.unavailable, { status: 429, retryAfterSeconds: null })
 })
 
+for (const status of [401, 403]) {
+  test(`a ${status} /profile is anonymous, so the sign-in prompt shows`, async () => {
+    answer(status, { detail: { detail: 'expired', user_type: 'registered', session_id: 'someone-else' } })
+    const profile = await fetchProfile(runtime)
+    assert.deepEqual(profile, { sessionId: '', userId: null, userType: 'anonymous', roles: [] })
+  })
+}
+
 test('a successful /profile is read as before', async () => {
   answer(200, { session_id: 's1', user_id: 'u1', user_type: 'registered', roles: ['kdcube:role:chat-user'] })
   const profile = await fetchProfile(runtime)

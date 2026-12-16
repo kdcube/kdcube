@@ -55,8 +55,8 @@ def _log_refusal(status_code: int, error: Exception, request: Request) -> None:
 
     The response itself names nobody: CloudFront ignores ``Cache-Control: no-store`` on some
     error statuses (503 among them) and keeps them for its error-caching minimum TTL, so a
-    refusal may be served to other viewers of the same path. An operator finds the refused
-    session here, by the request id the response carries.
+    refusal may be served to other viewers of the same path. The line carries the request id
+    the trace bound; a caller that sends its own ``X-Request-ID`` finds its refusal by that id.
     """
     session = getattr(error, "session", None)
     user_type = getattr(getattr(session, "user_type", None), "value", None)

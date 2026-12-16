@@ -60,7 +60,7 @@ export interface ProfileInfo {
    *  an authenticated user type otherwise. May be null if the server omits it. */
   userType: string | null
   roles: string[]
-  /** Set when the server refused the profile request (a 429 throttle or a 503 under load):
+  /** Set when the server answered the profile request with 429 or 503 (a throttle, or draining):
    *  the caller's identity is unknown, not anonymous. The other fields are empty. Retry after
    *  `retryAfterSeconds` (from `Retry-After`) rather than treating the caller as signed out. */
   unavailable?: { status: number; retryAfterSeconds: number | null }
@@ -76,22 +76,26 @@ export async function fetchProfile(runtime: EngineRuntime): Promise<ProfileInfo>
     headers: await buildRequestHeaders(runtime, { 'Content-Type': 'application/json' }),
   })
   if (!response.ok) {
-    // A non-OK /profile (commonly a 429 throttle, or a 503 under load) must not
-    // surface as an error, and it says nothing about who the caller is: a refusal
+    // A 429 or 503 (a throttle, or ingress draining) says only "not now": a refusal
     // names nobody, because a CDN may serve one caller's error response to others.
-    // Report the identity as unknown, never as anonymous, so a signed-in user is not
-    // shown as signed out while throttled.
-    const retryAfter = Number.parseInt(response.headers?.get?.('Retry-After') || '', 10)
-    return {
-      sessionId: '',
-      userId: null,
-      userType: null,
-      roles: [],
-      unavailable: {
-        status: response.status,
-        retryAfterSeconds: Number.isFinite(retryAfter) && retryAfter >= 0 ? retryAfter : null,
-      },
+    // Report that identity as unknown, never as anonymous, so a signed-in user is not
+    // shown as signed out meanwhile. Any other failure (a 401 for an expired token)
+    // means the caller is not signed in: report anonymous, without reading an
+    // identity from the error body.
+    if (response.status === 429 || response.status === 503) {
+      const retryAfter = Number.parseInt(response.headers?.get?.('Retry-After') || '', 10)
+      return {
+        sessionId: '',
+        userId: null,
+        userType: null,
+        roles: [],
+        unavailable: {
+          status: response.status,
+          retryAfterSeconds: Number.isFinite(retryAfter) && retryAfter >= 0 ? retryAfter : null,
+        },
+      }
     }
+    return { sessionId: '', userId: null, userType: 'anonymous', roles: [] }
   }
 
   const data = (await response.json()) as {
