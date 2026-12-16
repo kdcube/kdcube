@@ -61,7 +61,10 @@ boundary.
 The host can recover missing hidden authorization fields from an authorize-page
 Referer at the authorization server's public origin. It uses the existing issuer
 resolution order: the request-local bundle mount's issuer, the configured app
-issuer, then the ASGI request origin for an unconfigured local/dev run. A
+issuer, then the ASGI request origin for an unconfigured local/dev run. The bundle
+mount's issuer is the configured one, else the request's `Host` with the scheme
+from `X-Forwarded-Proto`. A client-sent `X-Forwarded-Host` or `Forwarded: host=`
+never supplies it, nor the delegated bearer's expected audience resource. A
 configured public issuer supports consent through a proxy whose internal request
 origin differs. Origin comparison includes scheme, hostname and effective port.
 

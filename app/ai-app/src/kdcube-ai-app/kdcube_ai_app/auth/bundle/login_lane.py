@@ -69,6 +69,7 @@ from kdcube_ai_app.auth.bundle.platform_principal import (
     PlatformPrincipalResolver,
     canonical_platform_user_id,
 )
+from kdcube_ai_app.apps.utils.public_origin import trusted_public_origin
 
 logger = logging.getLogger(__name__)
 
@@ -703,12 +704,10 @@ def _verifier_for(config: BundleLoginConfig) -> Any:
 
 
 def public_origin(request: Any) -> str:
-    """The origin the browser used, behind a trusted proxy: forwarded
-    protocol and host first, else the request's own."""
-    headers = request.headers
-    proto = _str(headers.get("x-forwarded-proto")).split(",")[0].strip() or request.url.scheme
-    host = _str(headers.get("x-forwarded-host")).split(",")[0].strip() or _str(headers.get("host")) or request.url.netloc
-    return f"{proto}://{host}"
+    """The origin the browser used: the forwarded protocol and the request's
+    ``Host``. A client-sent ``X-Forwarded-Host`` is never read (see
+    ``kdcube_ai_app.apps.utils.public_origin``)."""
+    return trusted_public_origin(request)
 
 
 async def platform_login_flow(*, origin: str, settings: Any | None = None) -> BrowserSessionFlow | None:

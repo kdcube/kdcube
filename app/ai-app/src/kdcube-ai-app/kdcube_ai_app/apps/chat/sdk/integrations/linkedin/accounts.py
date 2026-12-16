@@ -32,6 +32,7 @@ from kdcube_ai_app.apps.chat.sdk.integrations.integration_config import (
     integration_definition_value,
     integration_secret_value,
 )
+from kdcube_ai_app.apps.utils.public_origin import trusted_public_origin
 
 
 DEFAULT_LINKEDIN_BUNDLE_ID = "task-and-memo-app@1-0"
@@ -169,18 +170,8 @@ def linkedin_scopes(entrypoint: Any) -> List[str]:
 
 
 def _request_public_base_url(request: Any) -> str:
-    if request is None:
-        return ""
-    headers = getattr(request, "headers", {}) or {}
-    proto = str(headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip()
-    host = str(headers.get("x-forwarded-host") or headers.get("host") or "").split(",", 1)[0].strip()
-    if proto and host:
-        return f"{proto}://{host}".rstrip("/")
-    try:
-        url = request.url
-        return f"{url.scheme}://{url.netloc}".rstrip("/")
-    except Exception:
-        return ""
+    """The request's public origin: ``Host``, never a client-sent forwarded host."""
+    return trusted_public_origin(request)
 
 
 def callback_url(entrypoint: Any, *, request: Any = None) -> str:
