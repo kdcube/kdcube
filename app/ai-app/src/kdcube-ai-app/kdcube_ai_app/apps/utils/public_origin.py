@@ -8,12 +8,16 @@ the requester choose the host of a URL the platform mints. A deployment whose pr
 rewrites ``Host`` configures its public origin instead, and that configured value wins.
 
 The scheme still comes from ``X-Forwarded-Proto``, which the proxies set on every
-location, else the scheme the request arrived on.
+location, else the scheme the request arrived on. Only ``http`` and ``https`` are taken
+from the header: any other value (``https://other.example/#``) would let the scheme
+carry a host of the client's choosing into the URL.
 """
 
 from __future__ import annotations
 
 from typing import Any
+
+_WEB_SCHEMES = frozenset({"http", "https"})
 
 
 def _first_value(value: Any) -> str:
@@ -53,12 +57,12 @@ def trusted_request_host(request: Any) -> str:
 
 
 def request_proto(request: Any) -> str:
-    """``X-Forwarded-Proto`` as the proxy set it, else the scheme the request arrived on."""
+    """``X-Forwarded-Proto`` when it is ``http`` or ``https``, else the request's own scheme."""
     if request is None:
         return ""
-    proto = _header(getattr(request, "headers", None), "x-forwarded-proto")
-    if proto:
-        return proto.lower()
+    proto = _header(getattr(request, "headers", None), "x-forwarded-proto").lower()
+    if proto in _WEB_SCHEMES:
+        return proto
     try:
         return str(request.url.scheme or "").strip().lower()
     except Exception:

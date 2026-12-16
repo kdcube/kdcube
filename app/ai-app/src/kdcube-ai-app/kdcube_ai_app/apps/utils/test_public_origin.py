@@ -76,6 +76,17 @@ def test_without_a_forwarded_proto_the_request_scheme_is_used():
     assert trusted_public_origin(_request(proto=None)) == "http://hub.example"
 
 
+@pytest.mark.parametrize("proto", [b"https://attacker.example/#", b"javascript", b"ftp", b"https:", b""])
+def test_a_forwarded_proto_other_than_http_or_https_is_not_used(proto):
+    origin = trusted_public_origin(_request(proto=proto))
+    assert origin == "http://hub.example"
+    assert "attacker.example" not in connections_oauth.callback_url(_entrypoint(), request=_request(proto=proto))
+
+
+def test_a_forwarded_proto_is_read_case_insensitively():
+    assert trusted_public_origin(_request(proto=b"HTTPS")) == "https://hub.example"
+
+
 def test_without_a_host_header_the_url_host_is_used_and_a_forwarded_host_still_is_not():
     request = _request([(b"x-forwarded-host", b"attacker.example")], host=None)
     assert trusted_request_host(request) == "chat-proc:8020"
