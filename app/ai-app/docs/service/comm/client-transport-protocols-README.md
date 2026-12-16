@@ -700,6 +700,15 @@ Clients should:
 - keep `X-Session-ID` stable when they intend to reuse the same session
 - honor `Retry-After` when rate-limited or backpressured
 
+`X-User-Type` and `X-Session-ID` are not sent on a response a shared cache may
+store (`Cache-Control` with `public` or `s-maxage`, without `private` or
+`no-store`), such as a public site's or a public widget's build file: a CDN
+would replay one caller's session id to every later viewer. Proc's per-process
+headers (`X-KDCube-Proc-Instance`, `X-KDCube-Worker-Pid` and the readiness
+headers) and `X-Request-ID` are left off such a response for the same reason.
+Read the session id from a response that is not publicly cacheable, such as an
+API call.
+
 ## 11. Supported Streaming Payload Patterns
 
 The transport is generic, but there are a few payload styles the platform
