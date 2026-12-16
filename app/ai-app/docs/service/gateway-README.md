@@ -62,6 +62,38 @@ graph TD
   RL2 --> BP
 ```
 
+### Client address (anonymous budgets)
+An anonymous session is keyed by `sha256(client address : user agent)`, so the
+address decides which anonymous callers share a budget. Behind the platform's
+nginx the socket peer is the proxy for everyone, so the address is read from
+the right of `X-Forwarded-For` instead (`kdcube_ai_app/auth/client_address.py`):
+nginx appends the peer it saw, which no client can forge, and every entry left
+of it may be invented.
+
+- `platform.services.<ingress|proc>.service.trusted_proxy_hops` in
+  `assembly.yaml` (default 0, whole numbers 0 to 10; anything else reads as 0)
+  says how many proxies in front of nginx append their peer too, such as a
+  cloud load balancer or a tunnel. The address is taken that many entries
+  further left.
+- Set it to the real chain, the same count as the sign-in throttle's
+  `issuer.sign_in.trusted_proxy_hops`
+  ([server-side login](auth/server-side-login-and-platform-session-README.md)).
+  Too low gives every visitor the proxy's address, and all anonymous callers
+  with one user agent then share one budget. Too high trusts an entry the
+  client wrote.
+- **Every path to ingress and proc must pass through nginx** (or through the
+  counted proxies). A caller that reaches a service port directly writes the
+  whole `X-Forwarded-For`, so the rightmost entry is its own choice. The
+  compose files publish 8010 and 8020 on `127.0.0.1` only; keep it that way.
+- **ECS:** `nginx_proxy_ecs.conf` sets `real_ip_header X-Forwarded-For`, so
+  nginx's `$remote_addr` is already the client and the entry it appends is the
+  client. The count there is 0, not 1, even with the load balancer in front.
+- The same reader serves the HTTP gateway and auth middlewares, the SSE and
+  Socket.IO connect contexts, the Data Bus federated-token context and the
+  accounting context.
+- It is a descriptor property, read once when the service starts: a change
+  takes effect when ingress and proc restart.
+
 ---
 
 ## 2) Where it is enforced today

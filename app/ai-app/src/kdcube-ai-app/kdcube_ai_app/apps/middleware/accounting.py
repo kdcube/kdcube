@@ -6,6 +6,7 @@ from typing import Callable, Optional, Mapping
 from fastapi import Depends, Request
 from fastapi.security import HTTPBearer
 
+from kdcube_ai_app.auth.client_address import environ_client_address
 from kdcube_ai_app.apps.utils.request_trace import request_id_or_new
 from kdcube_ai_app.auth.sessions import UserSession, UserType, RequestContext, session_user_data
 from kdcube_ai_app.infra.accounting import AccountingSystem
@@ -129,7 +130,7 @@ class MiddlewareAuthWithAccounting:
                 else:
                     user_type = user_type_from_roles(roles)
                     ctx = RequestContext(
-                        client_ip=environ.get("REMOTE_ADDR", environ.get("HTTP_X_FORWARDED_FOR", "unknown")),
+                        client_ip=environ_client_address(environ),
                         user_agent=environ.get("HTTP_USER_AGENT", ""),
                         authorization_header=f"Bearer {bearer_token}",
                         id_token=id_token,

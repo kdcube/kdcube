@@ -468,6 +468,9 @@ class ServiceConfig(BaseModel):
     DATA_BUS_ROOM_ALLOWED_ORIGINS: tuple[str, ...] = ()
     # Ingress: one sampled timing line per room for sends and deliveries; descriptor-only, off by default.
     DATA_BUS_ROOM_TIMING_ENABLED: bool = False
+    # Proxies in front of the platform's nginx that append to X-Forwarded-For
+    # (a load balancer, a tunnel). Descriptor only, 0..10; 0 trusts none.
+    TRUSTED_PROXY_HOPS: int = Field(default=0, ge=0, le=10, strict=True)
     REDIS_POOL_WAIT_TIMEOUT_SEC: float = Field(default=5.0, gt=0, allow_inf_nan=False, strict=True)
     REDIS_HEALTH_POOL_WAIT_TIMEOUT_SEC: float = Field(
         default=0.25, gt=0, lt=DEFAULT_REDIS_MONITOR_PROBE_TIMEOUT_SEC, allow_inf_nan=False, strict=True,

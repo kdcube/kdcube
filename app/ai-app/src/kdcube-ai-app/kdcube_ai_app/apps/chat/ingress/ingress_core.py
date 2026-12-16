@@ -14,6 +14,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Literal
 from fastapi import HTTPException, Request  # only if you put this in a place where FastAPI is available
 
+from kdcube_ai_app.auth.client_address import environ_client_address, request_client_address
 from kdcube_ai_app.apps.utils.request_trace import request_id_or_new, update_trace
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
 from kdcube_ai_app.apps.chat.external_events import build_conversation_external_event_source
@@ -2224,8 +2225,8 @@ def build_sse_request_context(
     try:
         if isinstance(base, RequestContext) and base.client_ip:
             client_ip = base.client_ip
-        elif request.client and request.client.host:
-            client_ip = request.client.host
+        else:
+            client_ip = request_client_address(request, default=client_ip_fallback)
     except Exception:
         pass
 
@@ -2275,8 +2276,7 @@ def build_ws_connect_request_context(
         auth: Optional[dict],
 ) -> RequestContext:
 
-    xff = environ.get("HTTP_X_FORWARDED_FOR")
-    client_ip = (xff.split(",")[0].strip() if xff else None) or environ.get("REMOTE_ADDR") or "unknown"
+    client_ip = environ_client_address(environ)
     user_agent = environ.get("HTTP_USER_AGENT", "")
     bearer, id_token = resolve_socket_auth_tokens(auth, environ)
     auth_header = f"Bearer {bearer}" if bearer else None

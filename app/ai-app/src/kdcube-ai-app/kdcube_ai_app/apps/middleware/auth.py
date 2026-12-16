@@ -14,6 +14,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from starlette.requests import Request
 from starlette.status import HTTP_400_BAD_REQUEST
 
+from kdcube_ai_app.auth.client_address import request_client_address
 from kdcube_ai_app.auth.AuthManager import AuthManager, RequirementBase, AuthenticationError, AuthorizationError, \
     HTTP_401_UNAUTHORIZED, PRIVILEGED_ROLES
 from kdcube_ai_app.auth.sessions import RequestContext, UserType, session_user_data
@@ -89,7 +90,7 @@ class FastAPIAuthAdapter:
                 request.url.path if request else "",
             )
         return RequestContext(
-            client_ip=request.client.host if request.client else "unknown",
+            client_ip=request_client_address(request),
             user_agent=request.headers.get("user-agent", ""),
             authorization_header=auth_header,
             id_token=id_token,
