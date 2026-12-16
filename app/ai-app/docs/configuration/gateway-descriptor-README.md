@@ -29,7 +29,7 @@ It does not provide application settings through `get_settings()`,
 `read_plain(...)`, or `get_secret(...)`.
 
 The gateway subsystem loads this file into `GatewayConfiguration` in
-[config.py](/Users/elenaviter/src/kdcube/kdcube-ai-app/app/ai-app/src/kdcube-ai-app/kdcube_ai_app/infra/gateway/config.py).
+[config.py](../../src/kdcube-ai-app/kdcube_ai_app/infra/gateway/config.py).
 
 ## Direct runtime contract
 
@@ -155,7 +155,7 @@ admission path:
 Unmatched REST endpoints are treated as `READ`.
 
 Runtime consumer:
-- [gateway_policy.py](/Users/elenaviter/src/kdcube/kdcube-ai-app/app/ai-app/src/kdcube-ai-app/kdcube_ai_app/apps/middleware/gateway_policy.py)
+- [gateway_policy.py](../../src/kdcube-ai-app/kdcube_ai_app/apps/middleware/gateway_policy.py)
 
 Important current behavior:
 
@@ -163,7 +163,7 @@ Important current behavior:
 - for `proc`, the current resolver already treats `/api/integrations/...` as
   `CHAT_INGRESS` regardless of the configured list
 - if the section is missing or empty, the loader falls back to built-in default
-  guarded patterns from [config.py](/Users/elenaviter/src/kdcube/kdcube-ai-app/app/ai-app/src/kdcube-ai-app/kdcube_ai_app/infra/gateway/config.py)
+  guarded patterns from [config.py](../../src/kdcube-ai-app/kdcube_ai_app/infra/gateway/config.py)
 
 Public bundle operations can be served with a trailing sub-path —
 `…/integrations/bundles/{tenant}/{project}/{bundle}/public/{alias}/{rest}` — for
@@ -188,12 +188,22 @@ What it does:
 
 Current resolver behavior:
 
-- the bypass is applied only when the endpoint is already classified as
-  `READ` or `CONNECT`
-- it does not turn a guarded `CHAT_INGRESS` endpoint into bypassed traffic
+- the bypass is checked against the full path and each of its suffixes (the
+  URL path only, never the query string)
+- for a REST `CHAT_INGRESS` endpoint (in `proc`, every `/api/integrations/`
+  path) a match skips the throttling counters only: session resolution, the
+  gate and backpressure still apply
+- for a `READ` endpoint a match likewise skips the throttling counters only
+- `CONNECT` traffic (and Socket.IO/SSE chat ingress) always skips them, so a
+  pattern changes nothing there
+- use it only for exact, known endpoints. A broad suffix rule (for example a
+  file-extension pattern over `/api/integrations/sites/`) is not a static-file
+  rule: a site path that misses a file still runs the site catalog, sign-in
+  and page logic, and public sites serve anonymous visitors, so such a rule
+  removes the rate limit from application code and from unsigned-in traffic
 
 Runtime consumer:
-- [gateway_policy.py](/Users/elenaviter/src/kdcube/kdcube-ai-app/app/ai-app/src/kdcube-ai-app/kdcube_ai_app/apps/middleware/gateway_policy.py)
+- [gateway_policy.py](../../src/kdcube-ai-app/kdcube_ai_app/apps/middleware/gateway_policy.py)
 
 If the section is missing or invalid, the effective list is empty.
 
@@ -289,11 +299,11 @@ gateway:
 Runtime consumers:
 
 - policy shape:
-  [policy.py](/Users/elenaviter/src/kdcube/kdcube-ai-app/app/ai-app/src/kdcube-ai-app/kdcube_ai_app/apps/chat/sdk/runtime/data_bus/policy.py)
+  [policy.py](../../src/kdcube-ai-app/kdcube_ai_app/apps/chat/sdk/runtime/data_bus/policy.py)
 - limiter:
-  [data_bus_limiter.py](/Users/elenaviter/src/kdcube/kdcube-ai-app/app/ai-app/src/kdcube-ai-app/kdcube_ai_app/infra/gateway/data_bus_limiter.py)
+  [data_bus_limiter.py](../../src/kdcube-ai-app/kdcube_ai_app/infra/gateway/data_bus_limiter.py)
 - Socket.IO publish handler:
-  [publish.py](/Users/elenaviter/src/kdcube/kdcube-ai-app/app/ai-app/src/kdcube-ai-app/kdcube_ai_app/apps/chat/ingress/socketio/data_bus/publish.py)
+  [publish.py](../../src/kdcube-ai-app/kdcube_ai_app/apps/chat/ingress/socketio/data_bus/publish.py)
 
 Validation rules:
 
@@ -408,11 +418,11 @@ Supported fields:
 Runtime consumers:
 
 - ingress Postgres pools in
-  [resolvers.py](/Users/elenaviter/src/kdcube/kdcube-ai-app/app/ai-app/src/kdcube-ai-app/kdcube_ai_app/apps/chat/ingress/resolvers.py)
+  [resolvers.py](../../src/kdcube-ai-app/kdcube_ai_app/apps/chat/ingress/resolvers.py)
 - retrieval/KB Postgres pools in
-  [kb_client.py](/Users/elenaviter/src/kdcube/kdcube-ai-app/app/ai-app/src/kdcube-ai-app/kdcube_ai_app/apps/chat/sdk/retrieval/kb_client.py)
+  [kb_client.py](../../src/kdcube-ai-app/kdcube_ai_app/apps/chat/sdk/retrieval/kb_client.py)
 - shared Redis clients in
-  [client.py](/Users/elenaviter/src/kdcube/kdcube-ai-app/app/ai-app/src/kdcube-ai-app/kdcube_ai_app/infra/redis/client.py)
+  [client.py](../../src/kdcube-ai-app/kdcube_ai_app/infra/redis/client.py)
 
 Effective defaults:
 
@@ -443,9 +453,9 @@ Supported fields:
 
 | Path | Type | Meaning | Runtime consumer |
 |---|---|---|---|
-| `max_sse_connections_per_instance` | integer | ingress SSE connection cap per instance | [chat.py](/Users/elenaviter/src/kdcube/kdcube-ai-app/app/ai-app/src/kdcube-ai-app/kdcube_ai_app/apps/chat/ingress/sse/chat.py) |
-| `max_integrations_ops_concurrency` | integer | proc integrations concurrency cap | [integrations.py](/Users/elenaviter/src/kdcube/kdcube-ai-app/app/ai-app/src/kdcube-ai-app/kdcube_ai_app/apps/chat/proc/rest/integrations/integrations.py) |
-| `max_queue_size` | integer | absolute queue-size ceiling checked by backpressure Lua admission | [backpressure.py](/Users/elenaviter/src/kdcube/kdcube-ai-app/app/ai-app/src/kdcube-ai-app/kdcube_ai_app/infra/gateway/backpressure.py) |
+| `max_sse_connections_per_instance` | integer | ingress SSE connection cap per instance | [chat.py](../../src/kdcube-ai-app/kdcube_ai_app/apps/chat/ingress/sse/chat.py) |
+| `max_integrations_ops_concurrency` | integer | proc integrations concurrency cap | [integrations.py](../../src/kdcube-ai-app/kdcube_ai_app/apps/chat/proc/rest/integrations/integrations.py) |
+| `max_queue_size` | integer | absolute queue-size ceiling checked by backpressure Lua admission | [backpressure.py](../../src/kdcube-ai-app/kdcube_ai_app/infra/gateway/backpressure.py) |
 
 Backward compatibility:
 
