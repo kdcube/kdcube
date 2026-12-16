@@ -133,6 +133,84 @@ DATA_BUS_TRANSIENT_MAX_PENDING = 1024
 DATA_BUS_TRANSIENT_POLL_SECONDS = 1.0
 # The pauses before re-reading an application's props when the read fails and no earlier good read is kept.
 DATA_BUS_PROPS_RETRY_DELAYS_SECONDS = (0.2, 0.5)
+# How many deferred claims this process remembers per application while it is not ready. Beyond it a deferred
+# claim is not remembered and waits for the autoclaim sweep, as every deferred claim did before.
+DATA_BUS_DEFERRED_CLAIMS_MAX = 1000
+
+
+@dataclass(frozen=True)
+class DeferredClaim:
+    """A message this process's consumer claimed and left pending because its application was not ready."""
+
+    stream_key: str
+    group_name: str
+    consumer_name: str
+    stream_id: str
+    message_id: str
+
+
+class DeferredClaims:
+    """Per process, per application: the claims deferred while it was not ready, re-run as soon as it is.
+
+    A deferred claim stays pending for the consumer that took it, and before this only the autoclaim sweep took it
+    again, after DATA_BUS_AUTOCLAIM_IDLE_MS (60 s), which is as long as a client waits for the outcome. The worker
+    takes the remembered ones back as soon as the readiness registry reports the application ready (within one claim
+    wait, about 1 s), the remembered list is then cleared. It lives in the process, not in the worker, because a
+    reload restarts the application's worker under the same consumer name. Bounded per application; a process
+    restart forgets it and the autoclaim sweep stays the fallback.
+    """
+
+    def __init__(self, limit: int = DATA_BUS_DEFERRED_CLAIMS_MAX) -> None:
+        self.limit = max(0, int(limit))
+        self._by_app: dict[tuple[str, str, str], dict[str, DeferredClaim]] = {}
+        self._full_warned: set[tuple[str, str, str]] = set()
+
+    def record(self, app: tuple[str, str, str], claim: DeferredClaim) -> bool:
+        entries = self._by_app.setdefault(app, {})
+        if claim.stream_id in entries:
+            return True
+        if len(entries) >= self.limit:
+            if app not in self._full_warned:
+                self._full_warned.add(app)
+                _log.warning("[data_bus] Deferred claims not remembered beyond the limit; the autoclaim sweep takes "
+                             "them: bundle=%s limit=%s", app[2], self.limit)
+            return False
+        entries[claim.stream_id] = claim
+        return True
+
+    def discard(self, app: tuple[str, str, str], stream_id: str) -> None:
+        entries = self._by_app.get(app)
+        if entries is not None:
+            entries.pop(stream_id, None)
+            if not entries:
+                self.clear(app)
+
+    def count(self, app: tuple[str, str, str]) -> int:
+        return len(self._by_app.get(app) or ())
+
+    def take(self, app: tuple[str, str, str]) -> list[DeferredClaim]:
+        """Remove and return every remembered claim of ``app``, oldest first."""
+        entries = self._by_app.pop(app, None) or {}
+        self._full_warned.discard(app)
+        return list(entries.values())
+
+    def clear(self, app: tuple[str, str, str]) -> None:
+        self._by_app.pop(app, None)
+        self._full_warned.discard(app)
+
+
+deferred_claims = DeferredClaims()
+
+
+def _payload_operation(message: DataBusMessage) -> str:
+    """The operation a message names (payload ``operation``, for example ``control.pull``), for a log line; never
+    any other part of the payload."""
+    payload = message.payload if isinstance(message.payload, Mapping) else {}
+    operation = payload.get("operation")
+    if not isinstance(operation, str):
+        return "-"
+    operation = operation.strip()
+    return operation[:120] if operation else "-"
 
 _USER_TYPE_VISIBILITY_ORDER: dict[str, int] = {
     "anonymous": 0,
@@ -620,6 +698,8 @@ class DataBusBundleWorker:
             while not self._stop_event.is_set():
                 drain_worker_timings()
                 try:
+                    for ready_claim in await self._ready_deferred_claims():
+                        await self._process_owned_claim(ready_claim)
                     claim = await self.stream.claim_next(
                         consumer_name=self.consumer_name,
                         count=1,
@@ -802,13 +882,30 @@ class DataBusBundleWorker:
         slots = asyncio.Semaphore(self.capacity)
         in_flight: set[asyncio.Task] = set()
         cancelled = False
+        pending_ready: list[DataBusClaim] = []
         try:
             while not self._stop_event.is_set():
                 drain_worker_timings()
+                if not pending_ready:
+                    try:
+                        pending_ready = await self._ready_deferred_claims()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        _log.warning("[data_bus] Worker loop failed: bundle=%s", self.bundle_id, exc_info=True)
                 await slots.acquire()
                 if self._stop_event.is_set():
                     slots.release()
                     break
+                if pending_ready:
+                    ready_claim = pending_ready.pop(0)
+                    task = asyncio.create_task(
+                        self._run_claim_task(ready_claim, slots),
+                        name=f"data-bus-claim:{self.bundle_id}:{ready_claim.stream_id}",
+                    )
+                    in_flight.add(task)
+                    task.add_done_callback(in_flight.discard)
+                    continue
                 try:
                     claim = await self.stream.claim_next(
                         consumer_name=self.consumer_name,
@@ -836,6 +933,16 @@ class DataBusBundleWorker:
         except asyncio.CancelledError:
             cancelled = True
         finally:
+            # Taken back but not started (a stop or cancel): remembered again, for the next worker or the sweep.
+            app = self._deferred_app_key()
+            for claim in pending_ready:
+                deferred_claims.record(app, DeferredClaim(
+                    stream_key=claim.stream_key,
+                    group_name=str(getattr(self.stream, "group_name", "") or ""),
+                    consumer_name=claim.consumer_name,
+                    stream_id=claim.stream_id,
+                    message_id=claim.message.message_id,
+                ))
             if in_flight and not cancelled and DATA_BUS_DRAIN_SECONDS > 0:
                 await asyncio.wait(set(in_flight), timeout=DATA_BUS_DRAIN_SECONDS)
             for task in set(in_flight):
@@ -856,6 +963,13 @@ class DataBusBundleWorker:
     async def _process_owned_claim(self, claim: DataBusClaim, *, subject_slot: asyncio.Semaphore | None = None) -> None:
         """Process one claim while keeping it owned by this consumer, so XAUTOCLAIM never hands a message
         that is still running to another worker (a handler running past DATA_BUS_AUTOCLAIM_IDLE_MS used to)."""
+        in_progress = self._in_progress_ids
+        if claim.stream_id in in_progress:
+            # Already running here (the autoclaim sweep and a re-run of a deferred claim both handed it over).
+            return
+        # However this claim came back (the autoclaim sweep, or a re-run), it is no longer only remembered.
+        deferred_claims.discard(self._deferred_app_key(), claim.stream_id)
+        in_progress.add(claim.stream_id)
         keeper = asyncio.create_task(self._keep_claim_owned(claim),
                                      name=f"data-bus-keep:{self.bundle_id}:{claim.stream_id}")
         try:
@@ -865,6 +979,7 @@ class DataBusBundleWorker:
                 async with subject_slot:
                     await self._process_claim(claim)
         finally:
+            in_progress.discard(claim.stream_id)
             keeper.cancel()
             try:
                 await keeper
@@ -872,6 +987,50 @@ class DataBusBundleWorker:
                 pass
             except Exception:
                 _log.debug("[data_bus] Claim keeper ended with error", exc_info=True)
+
+    @property
+    def _in_progress_ids(self) -> set[str]:
+        return self.__dict__.setdefault("_in_progress_stream_ids", set())
+
+    def _deferred_app_key(self) -> tuple[str, str, str]:
+        return (str(getattr(self, "tenant", "")), str(getattr(self, "project", "")),
+                str(getattr(self, "bundle_id", "")))
+
+    async def _ready_deferred_claims(self) -> list[DataBusClaim]:
+        """The claims this process deferred for this application, taken back now that it is ready.
+
+        Nothing is read when none is remembered (the steady state). While the application is still not ready they
+        stay remembered. Each is taken back only if it is still pending for its own consumer, so a message another
+        worker took meanwhile (the autoclaim sweep), or one already acknowledged, is not run again here.
+        """
+        app = self._deferred_app_key()
+        if not deferred_claims.count(app):
+            return []
+        try:
+            application_readiness_registry.require_ready(tenant=app[0], project=app[1], application_id=app[2])
+        except ApplicationNotReadyError:
+            return []
+        claims: list[DataBusClaim] = []
+        for deferred in deferred_claims.take(app):
+            if (deferred.stream_id in self._in_progress_ids
+                    or deferred.stream_key != getattr(self.stream, "messages_key", deferred.stream_key)):
+                continue
+            try:
+                claim = await self.stream.reclaim_own(consumer_name=deferred.consumer_name,
+                                                      stream_id=deferred.stream_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                _log.warning("[data_bus] Could not take back a deferred claim; the autoclaim sweep takes it: "
+                             "bundle=%s stream_id=%s error=%s", self.bundle_id, deferred.stream_id,
+                             type(exc).__name__)
+                continue
+            if claim is not None:
+                claims.append(claim)
+        if claims:
+            _log.info("[data_bus] Re-running deferred claims now that the application is ready: bundle=%s count=%s",
+                      self.bundle_id, len(claims))
+        return claims
 
     async def _keep_claim_owned(self, claim: DataBusClaim) -> None:
         while True:
@@ -927,13 +1086,25 @@ class DataBusBundleWorker:
             )
         except ApplicationNotReadyError as exc:
             observe(Phase.READINESS_END, Outcome.DEFERRED)
+            remembered = False
+            if claim.stream_id:
+                app = (str(message.tenant), str(message.project), str(message.bundle_id))
+                remembered = deferred_claims.record(app, DeferredClaim(
+                    stream_key=claim.stream_key,
+                    group_name=str(getattr(getattr(self, "stream", None), "group_name", "") or ""),
+                    consumer_name=claim.consumer_name,
+                    stream_id=claim.stream_id,
+                    message_id=message.message_id,
+                ))
             _log.info(
                 "[data_bus] Deferring claim while application is unavailable: "
-                "bundle=%s subject=%s message=%s state=%s",
+                "bundle=%s subject=%s operation=%s message=%s state=%s rerun_on_ready=%s",
                 message.bundle_id,
                 message.subject,
+                _payload_operation(message),
                 message.message_id,
                 exc.snapshot.state.value,
+                remembered,
             )
             return
         observe(Phase.READINESS_END)
@@ -1596,6 +1767,8 @@ class DataBusRuntimeManager:
     async def remove_bundle(self, bundle_id: str) -> None:
         """Stop one bundle's Data Bus worker and retain all other workers."""
         normalized_id = str(bundle_id or "").strip()
+        # A removed application's deferred claims are not re-run here; they stay pending as before.
+        deferred_claims.clear((str(self._tenant), str(self._project), normalized_id))
         removed_tasks: list[asyncio.Task] = []
         for key in list(self._workers):
             if key.bundle_id != normalized_id:
