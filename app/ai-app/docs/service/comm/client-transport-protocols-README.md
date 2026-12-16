@@ -188,13 +188,26 @@ The Socket.IO `connect` auth payload may include:
 
 | Auth field | Purpose |
 | --- | --- |
-| `user_session_id` | Existing session to attach to |
+| `user_session_id` | Existing session to attach to; it must be the caller's own (below) |
 | `bearer_token` | Access token |
 | `id_token` | ID token |
 | `tenant` | Tenant override |
 | `project` | Project override |
 | `bundle_id` | App scope for app-issued federated Data Bus tokens. `bundle_id` is the protocol field name. |
 | `federated_token` | Short-lived token issued by an app for app-specific clients |
+
+A session id is not a secret, so naming one proves nothing. Without a federated or
+delegated token, the server resolves the caller from the connection's own credentials
+(its cookies and headers, plus `bearer_token` and `id_token` from the auth payload), as
+it would for an HTTP request. It attaches to `user_session_id` only when that session
+is the caller's:
+
+- a session with a user only for a caller signed in as that same user;
+- an anonymous session only for the anonymous caller it already is;
+- a signed-in caller that names an anonymous session gets its own session instead.
+
+Otherwise the connection is refused. `/sse/stream` applies the same rule to its
+`user_session_id` query parameter.
 
 The Socket.IO connection `sid` is the peer stream identifier for direct delivery.
 
