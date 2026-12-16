@@ -19,6 +19,7 @@ import httpx
 from kdcube_ai_app.apps.chat.sdk.integrations.connections.apps import ClientApp
 from kdcube_ai_app.apps.chat.sdk.integrations.connections.registry import ConnectionProvider, _entrypoint_bundle_id
 from kdcube_ai_app.apps.chat.sdk.integrations.connections.store import ConnectionStore
+from kdcube_ai_app.apps.utils.public_origin import trusted_public_origin
 
 # Hub-level config prefix for the shared OAuth callback (one redirect for all
 # providers/apps). NOT per-provider.
@@ -61,18 +62,8 @@ def _parse_json_object(raw: str) -> Dict[str, Any]:
 
 
 def _request_public_base_url(request: Any) -> str:
-    if request is None:
-        return ""
-    headers = getattr(request, "headers", {}) or {}
-    proto = str(headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip()
-    host = str(headers.get("x-forwarded-host") or headers.get("host") or "").split(",", 1)[0].strip()
-    if proto and host:
-        return f"{proto}://{host}".rstrip("/")
-    try:
-        url = request.url
-        return f"{url.scheme}://{url.netloc}".rstrip("/")
-    except Exception:
-        return ""
+    """The request's public origin: ``Host``, never a client-sent forwarded host."""
+    return trusted_public_origin(request)
 
 
 def callback_url(

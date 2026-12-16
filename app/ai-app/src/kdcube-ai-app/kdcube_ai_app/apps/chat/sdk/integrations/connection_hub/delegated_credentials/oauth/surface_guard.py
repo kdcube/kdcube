@@ -119,6 +119,7 @@ from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentia
     resolve_current_grantor_authority,
 )
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_roles import platform_role_grants
+from kdcube_ai_app.apps.utils.public_origin import request_proto, trusted_request_host
 
 
 MANAGED_MCP_AUTH_MODE = MANAGED_AUTH_MODE
@@ -213,26 +214,6 @@ def _json_response(
     )
 
 
-def _split_first_header_value(value: Any) -> str:
-    return str(value or "").split(",", 1)[0].strip()
-
-
-def _forwarded_parts(value: Any) -> dict[str, str]:
-    raw = _split_first_header_value(value)
-    if not raw:
-        return {}
-    out: dict[str, str] = {}
-    for item in raw.split(";"):
-        if "=" not in item:
-            continue
-        key, raw_value = item.split("=", 1)
-        key = key.strip().lower()
-        value = raw_value.strip().strip('"')
-        if key and value:
-            out[key] = value
-    return out
-
-
 def _is_local_or_internal_host(host: str) -> bool:
     name = host.split(":", 1)[0].strip().lower()
     return (
@@ -253,20 +234,11 @@ def _public_proto(proto: str, host: str) -> str:
 
 
 def _request_public_origin(request: Request) -> str:
-    headers = request.headers
-    forwarded = _forwarded_parts(headers.get("forwarded"))
-    raw_proto = (
-        forwarded.get("proto")
-        or _split_first_header_value(headers.get("x-forwarded-proto"))
-        or str(request.url.scheme or "").strip()
-        or "http"
-    )
-    host = (
-        forwarded.get("host")
-        or _split_first_header_value(headers.get("x-forwarded-host"))
-        or _split_first_header_value(headers.get("host"))
-        or str(request.url.netloc or "").strip()
-    )
+    # The host is the request's own Host. A client-sent X-Forwarded-Host or
+    # Forwarded header never chooses it: this origin is the expected audience
+    # resource of a delegated bearer, so the requester must not pick its host.
+    host = trusted_request_host(request)
+    raw_proto = request_proto(request) or "http"
     if not host:
         return str(request.base_url).rstrip("/")
     proto = _public_proto(raw_proto, host)

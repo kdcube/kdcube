@@ -63,6 +63,7 @@ from kdcube_ai_app.auth.AuthManager import (
     PAID_ROLES,
     REGISTERED_ROLE,
 )
+from kdcube_ai_app.apps.utils.public_origin import trusted_public_origin
 from kdcube_ai_app.auth.sessions import RequestContext, UserSession, UserType
 from kdcube_ai_app.auth.session_authority_runtime import (
     SessionAuthorityUnavailable,
@@ -495,14 +496,9 @@ class ConnectionHubAuthenticationSurface:
                 f"/api/integrations/bundles/{self.tenant}/{self.project}/"
                 f"{self.bundle_id}/public/oauth"
             )
-            try:
-                headers = request.headers
-                proto = str(headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",", 1)[0].strip()
-                host = str(headers.get("x-forwarded-host") or headers.get("host") or request.url.netloc or "").split(",", 1)[0].strip()
-                if host:
-                    cfg["issuer"] = f"{proto}://{host}{path}".rstrip("/")
-            except Exception:
-                pass
+            origin = trusted_public_origin(request)
+            if origin:
+                cfg["issuer"] = f"{origin}{path}".rstrip("/")
         return cfg
 
     async def _bind_delegated_grant_store(self, request: Request) -> GrantStore:
