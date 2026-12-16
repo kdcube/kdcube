@@ -18,7 +18,7 @@ from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.authentication_surf
 from kdcube_ai_app.apps.chat.sdk.integrations.connections import oauth as connections_oauth
 from kdcube_ai_app.apps.chat.sdk.integrations.email import accounts as email_accounts
 from kdcube_ai_app.apps.chat.sdk.integrations.linkedin import accounts as linkedin_accounts
-from kdcube_ai_app.apps.utils.public_origin import trusted_public_origin, trusted_request_host
+from kdcube_ai_app.apps.utils.public_origin import request_proto, trusted_public_origin, trusted_request_host
 from kdcube_ai_app.auth.bundle import login_lane
 
 HOST = b"hub.example"
@@ -66,6 +66,30 @@ def _same_url_with_every_spoof(build) -> str:
 def test_the_origin_is_the_forwarded_proto_and_the_host_header():
     assert trusted_public_origin(_request()) == "https://hub.example"
     assert _same_url_with_every_spoof(trusted_public_origin) == "https://hub.example"
+
+
+CRAFTED_PROTOS = (
+    b"https://attacker.example/#",
+    b"https://attacker.example/x?",
+    b"javascript:alert(1)//",
+    b"ftp",
+    b"HTTPS ; host=attacker.example",
+)
+
+
+@pytest.mark.parametrize("proto", CRAFTED_PROTOS)
+def test_a_crafted_forwarded_proto_cannot_put_a_host_in_the_url(proto):
+    # The scheme sits before "://" in every URL built here, so only http or https is taken
+    # from the header; anything else falls back to the scheme the request arrived on.
+    assert request_proto(_request(proto=proto)) == "http"
+    assert trusted_public_origin(_request(proto=proto)) == "http://hub.example"
+    url = connections_oauth.callback_url(_entrypoint(), request=_request(proto=proto))
+    assert url.startswith("http://hub.example/") and "attacker.example" not in url
+
+
+def test_a_forwarded_proto_is_read_case_insensitively_and_from_its_first_value():
+    assert request_proto(_request(proto=b"HTTPS")) == "https"
+    assert request_proto(_request(proto=b"https, http")) == "https"
 
 
 def test_a_configured_origin_wins_over_the_request():
