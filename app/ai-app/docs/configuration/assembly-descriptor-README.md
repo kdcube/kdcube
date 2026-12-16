@@ -104,6 +104,8 @@ These env vars are the direct runtime surface for assembly-backed settings.
 | `KDCUBE_CLAMAV_HOST_PORT` | `ports.clamav` (host side only; 3310 when unset) | Compose host mapping | CLI local compose |
 | `KDCUBE_PGADMIN_HOST_PORT` | `ports.pgadmin` (host side only; 5050 when unset) | Compose host mapping | CLI local compose, all-in-one |
 | `REDIS_TOPOLOGY` | `infra.redis.topology` | `get_settings()` / Redis client factory | all modes |
+| `REDIS_SAVE` | `infra.redis.save` (Redis's default rule when unset) | Compose `redis-server --save` | CLI local compose, all-in-one |
+| `DATA_BUS_MESSAGE_RETENTION_SECONDS` (fallback only) | `platform.services.<ingress\|proc>.service.data_bus_message_retention_seconds` (21600 when unset) | `get_settings()` / Data Bus stream | all modes |
 | `REACT_WORKSPACE_IMPLEMENTATION` | `storage.workspace.type` | `get_settings()` | CLI local compose, direct local service run |
 | `REACT_WORKSPACE_GIT_REPO` | `storage.workspace.repo` | `get_settings()` | CLI local compose, direct local service run |
 | `AI_REACT_AGENT_VERSION` | `ai.react.react_agent_version` | `get_settings()` | all modes |
@@ -448,6 +450,31 @@ Redis client factory. The canonical values are:
 
 The reference descriptor sets `standalone`. The current runtime recognizes
 `cluster` but fails fast until the cluster key-slot migration is complete.
+
+### `infra.redis.save`
+
+`infra.redis.save` is the snapshot rule of the Redis that the CLI's local and
+all-in-one compose files run: pairs of `<seconds> <changes>`, as in Redis's
+`save` setting. The CLI renders it into the compose `.env` as `REDIS_SAVE`;
+unset, Redis keeps its default `3600 1 300 100 60 10000`.
+
+```yaml
+infra:
+  redis:
+    save: "3600 1 300 100"   # dev runtimes: no once-a-minute snapshot
+```
+
+A dev runtime drops the `60 10000` pair: with heartbeat traffic it snapshots
+the whole dataset about once a minute. The cost is that a Redis crash can lose
+up to five minutes of writes. A value that is not pairs of positive integers is
+refused. It changes a running Redis only when its container is recreated.
+
+### `platform.services.<ingress|proc>.service.data_bus_message_retention_seconds`
+
+How long an acknowledged Data Bus message stays on its stream, in seconds
+(at least 60, default 21600). Unacknowledged and pending messages always stay.
+Dev runtimes use 3600. See the [Data Bus](../service/comm/data-bus-README.md)
+retention section.
 
 ### `auth.turnstile_development_token`
 

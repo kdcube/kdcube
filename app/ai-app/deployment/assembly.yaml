@@ -175,6 +175,7 @@ infra:
     port: "6379"         # REDIS_PORT
     topology: "standalone" # REDIS_TOPOLOGY
     password: null       # secret only; resolve from secrets.yaml/provider: platform.infra.redis.password
+    # save: "3600 1 300 100"  # Redis snapshot rule for the local compose Redis (REDIS_SAVE); unset = Redis default "3600 1 300 100 60 10000"
 
 # ---------------------------------------------------------------------------
 # Storage
@@ -441,6 +442,7 @@ platform:
         heartbeat_interval: 5                      # HEARTBEAT_INTERVAL
         trusted_proxy_hops: 0                      # proxies in front of nginx that append to X-Forwarded-For (0..10); see gateway-README "Client address"
         data_bus_exact_delivery_enabled: false     # Enable after all ingress/proc replicas support exact delivery
+        data_bus_message_retention_seconds: 21600  # Acknowledged messages kept on the stream (s, min 60); dev runtimes: 3600
         data_bus_rooms_enabled: false              # Descriptor only; enable after all ingress/proc replicas support rooms
         data_bus_room_allowed_origins: []          # Exact page Origins allowed to join a room; never "*"
         data_bus_room_timing_enabled: false        # Descriptor only; one sampled timing line per room for sends and deliveries
@@ -474,6 +476,7 @@ platform:
         heartbeat_interval: 5                      # HEARTBEAT_INTERVAL
         trusted_proxy_hops: 0                      # proxies in front of nginx that append to X-Forwarded-For (0..10); see gateway-README "Client address"
         data_bus_exact_delivery_enabled: false     # Enable after all ingress/proc replicas support exact delivery
+        data_bus_message_retention_seconds: 21600  # Acknowledged messages kept on the stream (s, min 60); dev runtimes: 3600
         data_bus_rooms_enabled: false              # Descriptor only; enable after all ingress/proc replicas support rooms
         cb_relay_identity: "kdcube.relay.chatbot"  # CB_RELAY_IDENTITY
         gateway_config_force_env_on_startup: true  # GATEWAY_CONFIG_FORCE_ENV_ON_STARTUP; re-read gateway.yaml on startup over the cached Redis config
