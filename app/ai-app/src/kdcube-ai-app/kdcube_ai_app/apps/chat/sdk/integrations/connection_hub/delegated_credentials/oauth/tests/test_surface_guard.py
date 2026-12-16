@@ -2212,7 +2212,7 @@ def test_managed_guard_rejects_missing_resource(monkeypatch):
     assert response.json()["error_description"] == "delegated credential resource is missing"
 
 
-def test_managed_guard_compares_forwarded_public_resource(monkeypatch):
+def test_managed_guard_compares_the_public_resource_on_the_host_header(monkeypatch):
     # The catalog selector is a pattern, as a deployed descriptor writes it.
     forwarded_catalog = {
         "delegated_credentials": {
@@ -2247,7 +2247,7 @@ def test_managed_guard_compares_forwarded_public_resource(monkeypatch):
         json=_rpc_tool_call(),
         headers={
             "Authorization": "Bearer reader",
-            "Host": "chat-proc:8020",
+            "Host": "broodier-maxie-uninferrably.ngrok-free.dev",
             "X-Forwarded-Proto": "http",
             "X-Forwarded-Host": "broodier-maxie-uninferrably.ngrok-free.dev",
         },
@@ -2255,6 +2255,45 @@ def test_managed_guard_compares_forwarded_public_resource(monkeypatch):
 
     assert response.status_code == 200
     assert response.json() == {"ok": True}
+
+
+def test_managed_guard_does_not_take_the_resource_host_from_a_forwarded_header(monkeypatch):
+    # A bearer bound to one host's resource is not accepted on another host because the
+    # request names the first host in X-Forwarded-Host or Forwarded: proxies can pass those
+    # through from the client, so only Host places the request.
+    for spoof in (
+        {"X-Forwarded-Host": "broodier-maxie-uninferrably.ngrok-free.dev"},
+        {"Forwarded": "host=broodier-maxie-uninferrably.ngrok-free.dev;proto=https"},
+    ):
+        client = _client(
+            monkeypatch,
+            connections={
+                "delegated_credentials": {
+                    "oauth": {
+                        "enabled": True,
+                        "resources": [
+                            {
+                                "resource": "*/guard",
+                                "grants": ["records:read"],
+                                "tools": {"records_export": {"grants": ["records:read"]}},
+                            },
+                        ],
+                    },
+                },
+            },
+            grant_record={
+                "operations": ["records_export"],
+                "credential": _authority(resource="https://broodier-maxie-uninferrably.ngrok-free.dev/guard"),
+            },
+        )
+
+        response = client.post(
+            "/guard",
+            json=_rpc_tool_call(),
+            headers={"Authorization": "Bearer reader", "Host": "other.example", "X-Forwarded-Proto": "https", **spoof},
+        )
+
+        assert response.status_code != 200, spoof
 
 
 def test_managed_guard_requires_bearer(monkeypatch):
@@ -2272,7 +2311,35 @@ def test_managed_guard_requires_bearer(monkeypatch):
     assert response.json()["error"] == "unauthorized"
 
 
-def test_oauth_challenge_uses_forwarded_public_origin():
+def _challenge_request(headers):
+    return StarletteRequest(
+        {
+            "type": "http",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/api/integrations/bundles/demo-tenant/demo-project/kdcube-services@1-0/public/mcp/example",
+            "query_string": b"",
+            "server": ("chat-proc", 8020),
+            "headers": headers,
+            "path_params": {"tenant": "demo-tenant", "project": "demo-project"},
+        }
+    )
+
+
+def test_oauth_challenge_ignores_a_forwarded_host_that_differs_from_host():
+    for spoof in (
+        (b"x-forwarded-host", b"attacker.example"),
+        (b"forwarded", b"host=attacker.example;proto=https"),
+    ):
+        request = _challenge_request([(b"host", b"hub.example"), (b"x-forwarded-proto", b"https"), spoof])
+
+        challenge = surface_guard._oauth_challenge_headers(request, {"mode": "managed"})["WWW-Authenticate"]
+
+        assert "attacker.example" not in challenge, spoof
+        assert "https%3A%2F%2Fhub.example%2Fapi%2Fintegrations%2Fbundles%2Fdemo-tenant" in challenge, spoof
+
+
+def test_oauth_challenge_uses_the_host_header_public_origin():
     request = StarletteRequest(
         {
             "type": "http",
@@ -2282,7 +2349,7 @@ def test_oauth_challenge_uses_forwarded_public_origin():
             "query_string": b"",
             "server": ("chat-proc", 8020),
             "headers": [
-                (b"host", b"chat-proc:8020"),
+                (b"host", b"broodier-maxie-uninferrably.ngrok-free.dev"),
                 (b"x-forwarded-proto", b"http"),
                 (b"x-forwarded-host", b"broodier-maxie-uninferrably.ngrok-free.dev"),
             ],

@@ -110,10 +110,11 @@ def test_without_a_configured_public_base_the_entry_is_refused(monkeypatch) -> N
     assert refused.status_code == 403 and refused.json()["error_description"] == REFUSED
 
 
-def test_a_forwarded_host_can_name_only_the_host_never_another_entry(monkeypatch) -> None:
-    # The edge passes a client's X-Forwarded-Host through, and the guard rebuilds the request
-    # origin from it. That can move the host onto the public base, never the path: a sibling
-    # door is refused, and so is the entry seen on another host.
+def test_only_the_host_header_places_the_request_on_the_entry(monkeypatch) -> None:
+    # The guard rebuilds the request origin from Host alone. Some proxy locations pass a
+    # client-sent X-Forwarded-Host or Forwarded header through, so neither may move the
+    # request onto the entry's host: only the Host the proxy sets does. A sibling door is
+    # refused, and so is the entry seen on another host.
     pattern = "*://*/*"
     connections = {
         "delegated_credentials": {
@@ -138,17 +139,24 @@ def test_a_forwarded_host_can_name_only_the_host_never_another_entry(monkeypatch
     )
     _public_base(monkeypatch, "https://hub.example")
     client = _client(monkeypatch, grant_record=_pointer_grant(), connections=connections, redis=redis)
-    spoofed = {"Authorization": "Bearer reader", "X-Forwarded-Host": "hub.example", "X-Forwarded-Proto": "https"}
+    own = {"Authorization": "Bearer reader", "Host": "hub.example", "X-Forwarded-Proto": "https"}
 
-    assert client.post("/guard", json=_rpc_tool_call(), headers=spoofed).status_code == 200
-    sibling = client.post("/second", json=_rpc_tool_call(), headers=spoofed)
+    assert client.post("/guard", json=_rpc_tool_call(), headers=own).status_code == 200
+    sibling = client.post("/second", json=_rpc_tool_call(), headers=own)
     assert sibling.status_code == 403 and sibling.json()["error_description"] == REFUSED
     alias = client.post(
         "/guard",
         json=_rpc_tool_call(),
-        headers={"Authorization": "Bearer reader", "X-Forwarded-Host": "alias.example", "X-Forwarded-Proto": "https"},
+        headers={"Authorization": "Bearer reader", "Host": "alias.example", "X-Forwarded-Proto": "https"},
     )
     assert alias.status_code == 403 and alias.json()["error_description"] == REFUSED
+    for spoof in ({"X-Forwarded-Host": "hub.example"}, {"Forwarded": "host=hub.example;proto=https"}):
+        spoofed = client.post(
+            "/guard",
+            json=_rpc_tool_call(),
+            headers={"Authorization": "Bearer reader", "Host": "alias.example", "X-Forwarded-Proto": "https", **spoof},
+        )
+        assert spoofed.status_code == 403 and spoofed.json()["error_description"] == REFUSED, spoof
 
 
 def test_the_proxy_door_refuses_a_card_holding_a_bound_row(monkeypatch) -> None:
