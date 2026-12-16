@@ -1,32 +1,51 @@
 platform:
   repo: "kdcube-ai-app"
-  ref: "2026.12.11.0436"
+  ref: "2026.12.16.1114"
   description: |
-    Platform and kdcube-cli 2026.12.11.0436 follow 2026.12.11.0344.
+    Platform and kdcube-cli 2026.12.16.1114 follow 2026.12.12.1408. The source is
+    exactly ceae9481a, the commit the platform was tested on. The
+    2026.12.12.1408 release was dispatched from its own branch, so main
+    still named 2026.12.11.0436 before this record.
 
-    Data Bus rooms, the Card's binding. A room opened with
-    open_for_principal() names the Card, not one of its sockets: the Card's
-    own join binds the socket it joins from, in a separate expiring key in
-    the grant's Redis hash slot, written by one atomic compare-and-set.
-    While the bound registration is live, another registration of the same
-    Card is refused with room_card_bound; once it is gone, a new one takes
-    the room and the Card epoch advances while the room generation stays.
-    Sends and deliveries from or to a replaced socket are refused with
-    room_member_moved. Renewal never rewrites the binding. Rooms opened
-    with open() keep their route as before.
+    Security. Application sites are bound by Host, never by a client-sent
+    X-Forwarded-Host; a differing X-Forwarded-Host is refused (#592).
+    Callback, redirect, issuer and audience URLs take their host from Host
+    or a configured public origin, never from X-Forwarded-Host or
+    Forwarded, and their scheme only as http or https (#595, #597).
+    A Socket.IO connection or /sse/stream attaches to a named
+    user_session_id only for the caller its own credentials prove (#594).
+    A response a shared cache may store carries no caller headers (#593).
+    Gateway refusals name nobody and are sent with Cache-Control: no-store
+    (#598).
 
-    Data Bus rooms, several browsers of one owner. A room opened with
-    open_for_principal(..., owner_clients=True) admits up to 16 browser
-    memberships of the same person (add_owner_client), each with its own
-    credential, generation and sign-in check, sharing one terminal: a
-    browser takes a snapshot, acknowledges it, then receives the live
-    stream. Sign-out in one browser ends only that membership. The
-    single-page API is unchanged.
+    Gateway. Registered build files are served through an ASSET route on
+    their own finite budget, anonymous visitors included, decided once on
+    the raw path; the gateway descriptor documents asset_routes (#591,
+    #566). A changed gateway.yaml reaches running services only when the
+    rendered gateway configuration is re-rendered; a refresh alone keeps
+    the earlier rendering.
 
-    The platform image requirement files consume connection-hub from
-    2026.12.09.0425 and app-foundation from the 2026.12.03 family, below
-    2027. Installed package versions and immutable image identities are
-    recorded at publication.
+    Sign-in. Cloudflare Turnstile can guard the password and reset steps,
+    and the account is counted only after the Turnstile check (#587, #588).
+
+    Data Bus. A delegated Card's credential is renewed on the live socket
+    (#583); owner rooms signal readiness only once the Card can answer
+    (#581) and fence browser input across a Card replacement (#582); a
+    claim deferred during an app reload runs as soon as the app is ready
+    (#589); sampled send and deliver timing lines, off unless configured
+    (#586).
+
+    Also: economics plan metadata survives the write-back (#584); public
+    content root_redirect: newest (#585); artifact streams close their
+    backend when a caller stops reading (#580); the capability control
+    publish guard (#578); media fitted to the article width on public
+    pages (#579); SVG preflight refuses external references written as
+    CSS (#575).
+
+    The platform image requirement files consume connection-hub and
+    app-foundation[mcp] from 2026.12.11.1837, below 2027. Installed
+    package versions and immutable image identities are recorded at
+    publication.
 
 config:
-  version: "2026.12.11.0436"
+  version: "2026.12.16.1114"
