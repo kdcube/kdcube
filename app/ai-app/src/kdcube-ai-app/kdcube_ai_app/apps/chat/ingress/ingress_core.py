@@ -40,6 +40,7 @@ from kdcube_ai_app.infra.gateway.rate_limiter import RateLimitError
 from kdcube_ai_app.infra.gateway.backpressure import BackpressureError
 from kdcube_ai_app.infra.gateway.circuit_breaker import CircuitBreakerError
 from kdcube_ai_app.apps.middleware.token_extract import (
+    extract_auth_tokens_from_socket_auth,
     resolve_auth_from_headers_and_cookies,
     resolve_socket_auth_tokens,
 )
@@ -2296,6 +2297,49 @@ def build_ws_chat_request_context() -> RequestContext:
         user_agent="socket.io-client",
         authorization_header=None,
     )
+
+def owned_stream_session(*, requested: UserSession, caller: UserSession) -> Optional[UserSession]:
+    """The session a stream connection may follow, or None when ``requested`` is not the caller's.
+
+    A client names the session it wants to follow by id (``user_session_id``), and session
+    ids are not secrets: responses carry them. So the id alone proves nothing. ``caller`` is
+    the session the connection's own credentials resolve to, exactly as an HTTP request's.
+
+    - A session with a user is followed only by a caller signed in as that same user.
+    - A session without one (anonymous) is followed only by the caller it already is.
+      A signed-in caller that names someone's anonymous session follows its own session
+      instead, as the token upgrade always did.
+    """
+    if requested.user_id:
+        return requested if caller.user_id == requested.user_id else None
+    if requested.session_id == caller.session_id:
+        return requested
+    return caller if caller.user_id else None
+
+
+async def resolve_socket_caller_session(*, gateway_adapter, environ: dict, auth: Optional[dict]) -> UserSession:
+    """The session a Socket.IO connection's own credentials prove, resolved as for HTTP.
+
+    Runs the gateway's request-auth resolver over the connection's ASGI scope: its cookies
+    and headers, plus a bearer or id token sent in the Socket.IO auth payload when the
+    headers carry none. No credential resolves to the anonymous session of the
+    connection's own client address and user agent.
+    """
+    scope = environ.get("asgi.scope") if isinstance(environ, dict) else None
+    if not isinstance(scope, dict):
+        raise AuthenticationError("Socket.IO connection carries no request scope")
+    headers = list(scope.get("headers") or [])
+    present = {bytes(name).lower() for name, _ in headers}
+    bearer, id_token = extract_auth_tokens_from_socket_auth(auth)
+    if bearer and b"authorization" not in present:
+        headers.append((b"authorization", f"Bearer {bearer}".encode("latin-1")))
+    id_header = str(get_settings().AUTH.ID_TOKEN_HEADER_NAME or "").lower().encode("latin-1")
+    if id_token and id_header and id_header not in present:
+        headers.append((id_header, str(id_token).encode("latin-1")))
+    request = Request({**scope, "type": "http", "headers": headers})
+    context = gateway_adapter._extract_context(request)
+    return await gateway_adapter.request_auth_resolver.resolve_session(request, context)
+
 
 async def upgrade_session_from_tokens(
         *,

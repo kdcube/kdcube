@@ -74,7 +74,9 @@ The HTTP middleware in `src/kdcube-ai-app/kdcube_ai_app/apps/chat/ingress/web_ap
 - **Guarded REST**: exact heavy endpoints are classified as `CHAT_INGRESS` and **are gated**.
 - **Session ownership check**: if a request includes `User-Session-ID` (header) or
   `user_session_id` (query param), the gateway **verifies that this session belongs
-  to the authenticated user**. Mismatches are rejected (401/403).
+  to the authenticated user**. Mismatches are rejected (401/403). Socket.IO connect
+  and `/sse/stream` apply the same rule to the session they attach to
+  (`ingress_core.owned_stream_session`).
 
 Key files:
 - [web_app.py](../../src/kdcube-ai-app/kdcube_ai_app/apps/chat/ingress/web_app.py)

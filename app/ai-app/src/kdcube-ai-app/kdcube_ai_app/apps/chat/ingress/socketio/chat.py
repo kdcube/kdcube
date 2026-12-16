@@ -53,6 +53,7 @@ from kdcube_ai_app.apps.chat.ingress.ingress_core import (
     process_chat_message,
     resolve_ingress_conversation_id,
     get_conversation_status, build_ws_connect_request_context, upgrade_session_from_tokens,
+    owned_stream_session, resolve_socket_caller_session,
     build_ws_chat_request_context,
 )
 from kdcube_ai_app.apps.chat.ingress.socketio.data_bus import attach_data_bus_socketio_handlers
@@ -484,6 +485,21 @@ class SocketIOChatHandler:
             except Exception as e:
                 logger.error("WS connect failed to load session %s: %s", user_session_id, e)
                 return False
+
+            # 1b) the id alone proves nothing: follow it only for the caller this
+            # connection's own credentials prove, resolved as for an HTTP request
+            try:
+                caller = await resolve_socket_caller_session(
+                    gateway_adapter=self.gateway_adapter, environ=environ, auth=auth,
+                )
+            except Exception as e:
+                logger.warning("WS connect rejected: caller credentials did not resolve: %s", e)
+                return False
+            owned = owned_stream_session(requested=session, caller=caller)
+            if owned is None:
+                logger.warning("WS connect rejected: session %s does not belong to the caller", user_session_id)
+                return False
+            session = owned
 
             # 2) extract tokens from Socket.IO auth payload (fallback to cookies)
             bearer_token, id_token = resolve_socket_auth_tokens(auth, environ)

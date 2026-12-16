@@ -1118,12 +1118,25 @@ async def test_socketio_session_metadata_excludes_login_bearers(monkeypatch):
 
     monkeypatch.setattr(socket_chat, "upgrade_session_from_tokens", keep_session)
 
+    # The caller is proven by the bearer it sends, resolved from the connection's
+    # own scope as for HTTP; the session it names is its own.
+    async def resolve_caller(request, context):
+        assert request.headers.get("authorization") == "Bearer access-secret"
+        return grant.session
+
+    handler.gateway_adapter.request_auth_resolver = SimpleNamespace(resolve_session=resolve_caller)
+    handler.gateway_adapter._extract_context = lambda request: SimpleNamespace()
+
     ok = await handler._handle_connect(
         "socket-login-1",
         {
             "HTTP_ORIGIN": "https://app.example",
             "REMOTE_ADDR": "127.0.0.1",
             "HTTP_USER_AGENT": "pytest-agent",
+            "asgi.scope": {
+                "type": "http", "method": "GET", "path": "/socket.io/", "query_string": b"",
+                "headers": [(b"user-agent", b"pytest-agent")], "client": ("127.0.0.1", 40000),
+            },
         },
         {
             "tenant": "tenant-a",
