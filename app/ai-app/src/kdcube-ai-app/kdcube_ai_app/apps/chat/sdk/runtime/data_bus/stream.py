@@ -87,13 +87,25 @@ def result_body_key(results_key: str, key_suffix: str) -> str:
 # The message stream is bounded by age, never by count on insert. A count cap (XADD MAXLEN) removed the
 # oldest entries whether or not every consumer group had read and acknowledged them, so a pending message lost its
 # body while still listed as pending; when the client lacked the argument the cap silently disappeared instead.
-# Messages keep the six-hour transport window of the data-bus README; an entry older than it is removed only once
-# every group has acknowledged it.
+# Messages keep the transport window of the data-bus README (six hours unless the service descriptor sets
+# data_bus_message_retention_seconds); an entry older than it is removed only once every group has acknowledged it.
 DATA_BUS_MESSAGE_RETENTION_SECONDS = max(60, int(os.getenv("DATA_BUS_MESSAGE_RETENTION_SECONDS", "21600") or "21600"))
 # One trim removes at most this many entries (XTRIM ... LIMIT), so no single call blocks Redis for long.
 DATA_BUS_TRIM_LIMIT = max(1, int(os.getenv("DATA_BUS_TRIM_LIMIT", "1000") or "1000"))
 # A process trims one stream at most this often; the trim follows acknowledgements and appends, not a timer.
 DATA_BUS_TRIM_INTERVAL_SECONDS = max(0.0, float(os.getenv("DATA_BUS_TRIM_INTERVAL_SECONDS", "5") or "5"))
+
+def configured_message_retention_seconds() -> int:
+    """The service's retention for acknowledged messages: the descriptor key
+    ``services.<svc>.service.data_bus_message_retention_seconds``, else the environment variable, else six hours."""
+    try:
+        from kdcube_ai_app.apps.chat.sdk.config import get_settings
+
+        return max(60, int(get_settings().PLATFORM.SERVICE.DATA_BUS_MESSAGE_RETENTION_SECONDS))
+    except Exception:
+        logger.debug("[data_bus.retention] service settings unavailable; using the environment or default", exc_info=True)
+        return DATA_BUS_MESSAGE_RETENTION_SECONDS
+
 
 if os.getenv("DATA_BUS_STREAM_MAXLEN"):
     logger.warning("[data_bus.retention] DATA_BUS_STREAM_MAXLEN is no longer applied: the message stream is bounded "
@@ -268,7 +280,7 @@ class RedisDataBusStream:
         bundle_id: str,
         group_name: str | None = None,
         result_inline_bytes: int = DATA_BUS_RESULT_INLINE_BYTES,
-        message_retention_seconds: int = DATA_BUS_MESSAGE_RETENTION_SECONDS,
+        message_retention_seconds: int | None = None,
         result_stream_maxlen: int = DATA_BUS_RESULT_STREAM_MAXLEN,
         dlq_stream_maxlen: int = DATA_BUS_DLQ_STREAM_MAXLEN,
         dlq_inline_bytes: int = DATA_BUS_DLQ_INLINE_BYTES,
@@ -288,6 +300,8 @@ class RedisDataBusStream:
             project=project,
             bundle_id=bundle_id,
         )
+        if message_retention_seconds is None:
+            message_retention_seconds = configured_message_retention_seconds()
         self.message_retention_ms = max(1, int(message_retention_seconds)) * 1000
         self.result_stream_maxlen = max(0, int(result_stream_maxlen or 0))
         self.result_inline_bytes = max(1, int(result_inline_bytes))

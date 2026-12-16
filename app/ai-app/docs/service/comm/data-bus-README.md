@@ -1373,7 +1373,10 @@ count cap (`XADD ... MAXLEN`) removed the oldest entries whether or not every
 consumer group had read and acknowledged them, so an unread or pending message
 could lose its body while still listed as pending.
 
-- **Message stream: six hours, acknowledged entries only.** An entry older
+- **Message stream: six hours by default, acknowledged entries only.** The
+  window is the service descriptor key
+  `platform.services.<ingress|proc>.service.data_bus_message_retention_seconds`
+  (at least 60; dev runtimes use 3600). An entry older
   than the window is removed only after every consumer group has read and
   acknowledged it. Unread entries, pending entries, and any entry of a stream
   whose groups are unknown stay. `publish` creates the handler group before
@@ -1423,11 +1426,20 @@ The local and all-in-one compose files pass `REDIS_MAXMEMORY` (default `0`,
 unlimited) and `REDIS_MAXMEMORY_POLICY` (default `noeviction`). Set the
 ceiling only after the protected backlog fits under it.
 
-Built-in defaults: `DATA_BUS_MESSAGE_RETENTION_SECONDS=21600`,
-`DATA_BUS_TRIM_LIMIT=1000` and `DATA_BUS_TRIM_INTERVAL_SECONDS=5`. The former
-`DATA_BUS_STREAM_MAXLEN` is ignored and logged. Any exposed override belongs in deployment
-descriptors; an environment-only override is not a public configuration
-contract.
+They also pass Redis's snapshot rule as `REDIS_SAVE`, which the CLI renders
+from `infra.redis.save`; without it Redis keeps its default
+`3600 1 300 100 60 10000`. A dev runtime sets `3600 1 300 100`: under constant
+heartbeat traffic the `60 10000` rule rewrote a 422 MB snapshot about 48 times
+an hour on a development runtime (about 20 GB of writes an hour, a fork running 19% of the
+time). Without that rule a Redis crash can lose up to five minutes of writes.
+
+Built-in defaults: a 21,600-second message window,
+`DATA_BUS_TRIM_LIMIT=1000` and `DATA_BUS_TRIM_INTERVAL_SECONDS=5`. The window
+is set in the service descriptor (above); the environment variable
+`DATA_BUS_MESSAGE_RETENTION_SECONDS` is read only when the descriptor has no
+value. The former `DATA_BUS_STREAM_MAXLEN` is ignored and logged. Any exposed
+override belongs in deployment descriptors; an environment-only override is
+not a public configuration contract.
 
 ## Security
 

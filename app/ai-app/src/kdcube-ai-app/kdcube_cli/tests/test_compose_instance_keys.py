@@ -6,6 +6,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
 import yaml
 
 from kdcube_cli import installer
@@ -94,3 +95,34 @@ def test_assembly_infra_ports_reach_env_and_a_removed_key_falls_back(tmp_path):
     assert "KDCUBE_CLAMAV_HOST_PORT=18033" in text
     assert "KDCUBE_PGADMIN_HOST_PORT=18050" in text
     assert "KDCUBE_UI_PORT=80" in text
+
+
+def test_assembly_redis_save_reaches_env_and_a_removed_key_falls_back(tmp_path):
+    env_path = tmp_path / ".env"
+    env_path.write_text("KDCUBE_UI_PORT=80\n", encoding="utf-8")
+    env = installer.load_env_file(env_path)
+    installer.apply_redis_save(env, "3600 1   300 100")
+    installer.save_env_file(env)
+    assert "REDIS_SAVE=3600 1 300 100" in env_path.read_text(encoding="utf-8")
+
+    env = installer.load_env_file(env_path)
+    installer.apply_redis_save(env, None)
+    installer.save_env_file(env)
+    text = env_path.read_text(encoding="utf-8")
+    assert "REDIS_SAVE" not in text, "infra.redis.save is gone, so compose passes Redis's default rule again"
+    assert "KDCUBE_UI_PORT=80" in text
+
+
+def test_redis_save_rule_accepts_only_pairs_of_positive_integers():
+    assert installer.redis_save_rule(None) == ""
+    assert installer.redis_save_rule("900 1") == "900 1"
+    for bad in ("", "60", "60 0", "60 x", "-1 5", "3600 1 300"):
+        with pytest.raises(ValueError):
+            installer.redis_save_rule(bad)
+
+
+def test_both_compose_redis_services_pass_the_save_rule_with_redis_default():
+    for name in ("local-infra-stack", "all_in_one_kdcube"):
+        compose = yaml.safe_load((DOCKER / name / "docker-compose.yaml").read_text(encoding="utf-8"))
+        command = compose["services"]["redis"]["command"]
+        assert command[command.index("--save") + 1] == "${REDIS_SAVE:-3600 1 300 100 60 10000}", name

@@ -54,6 +54,7 @@ infra:
     password: "redispass"
     host: "redis"
     port: "6379"
+    save: "3600 1 300 100"   # dev runtime: no once-a-minute snapshot (Redis default adds "60 10000")
 
 storage:
   kdcube: "s3://kdcube-local/kdcube"
@@ -103,6 +104,12 @@ platform:
   config:
     version: "2026.12.16.1114"
   services:
+    ingress:
+      service:
+        data_bus_message_retention_seconds: 3600  # dev runtime: acknowledged Data Bus messages kept 1 h
+    proc:
+      service:
+        data_bus_message_retention_seconds: 3600
     metrics:
       log:
         log_level: "INFO"

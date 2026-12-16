@@ -83,7 +83,8 @@ services:
       - path: ${KDCUBE_CONFIG_DIR:-./config}/.env
         required: false
     command: ["redis-server", "--requirepass", "${REDIS_PASSWORD}",
-              "--maxmemory", "${REDIS_MAXMEMORY:-0}", "--maxmemory-policy", "${REDIS_MAXMEMORY_POLICY:-noeviction}"]
+              "--maxmemory", "${REDIS_MAXMEMORY:-0}", "--maxmemory-policy", "${REDIS_MAXMEMORY_POLICY:-noeviction}",
+              "--save", "${REDIS_SAVE:-3600 1 300 100 60 10000}"]
     restart: unless-stopped
     volumes:
       - ${KDCUBE_DATA_DIR:-./data}/redis:/data

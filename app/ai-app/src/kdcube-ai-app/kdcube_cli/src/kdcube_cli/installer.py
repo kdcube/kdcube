@@ -114,6 +114,20 @@ INFRA_HOST_PORTS = (("KDCUBE_POSTGRES_HOST_PORT", "postgres", "5432"), ("KDCUBE_
                     ("KDCUBE_CLAMAV_HOST_PORT", "clamav", "3310"), ("KDCUBE_PGADMIN_HOST_PORT", "pgadmin", "5050"))
 
 
+def redis_save_rule(value: object) -> str:
+    """``infra.redis.save`` as Redis's ``save`` argument: pairs of "<seconds> <changes>",
+    for example "3600 1 300 100". None or absent means Redis's default rule (returns "")."""
+    if value is None:
+        return ""
+    text = " ".join(str(value).split())
+    parts = text.split(" ") if text else []
+    if not parts or len(parts) % 2 or not all(p.isdigit() and int(p) > 0 for p in parts):
+        raise ValueError(
+            "infra.redis.save must be pairs of positive integers '<seconds> <changes>', e.g. '3600 1 300 100'"
+        )
+    return text
+
+
 def apply_service_host_ports(env_main: "EnvFile", ports_block: Dict[str, Any]) -> None:
     """Write CHAT_APP_PORT, CHAT_PROCESSOR_PORT and METRICS_PORT into config/.env (read by Compose only) from
     assembly ports.<name>_host when set, else ports.<name>, else the default; record the value back under the
@@ -131,6 +145,16 @@ def apply_service_host_ports(env_main: "EnvFile", ports_block: Dict[str, Any]) -
             update_env_value(env_main, env_key, default_val)
             current = default_val
         ports_block[source] = str(current)
+
+
+def apply_redis_save(env_main: "EnvFile", save: Any) -> None:
+    """Write Redis's snapshot rule into config/.env (read by Compose only) as ``REDIS_SAVE`` from assembly
+    ``infra.redis.save``. Without it the key is removed, so Compose passes Redis's default rule."""
+    rule = redis_save_rule(save)
+    if rule:
+        update_env_value(env_main, "REDIS_SAVE", rule)
+    else:
+        remove_env_key(env_main, "REDIS_SAVE")
 
 
 def apply_infra_host_ports(env_main: "EnvFile", ports_block: Dict[str, Any]) -> None:
@@ -4665,6 +4689,8 @@ def gather_configuration(
             update_env_value(env_ingress, "REDIS_PORT", str(redis_port_from_assembly))
             update_env_value(env_proc, "REDIS_PORT", str(redis_port_from_assembly))
             update_env_value(env_metrics, "REDIS_PORT", str(redis_port_from_assembly))
+
+    apply_redis_save(env_main, _get_nested(assembly_data, "infra", "redis", "save"))
 
     if use_redis_secret:
         if redis_pass_raw_from_secrets is None:
