@@ -208,6 +208,32 @@ def _normalize_host(value: Any) -> str:
     return host.split(":", 1)[0]
 
 
+class SiteHostRefused(ValueError):
+    """The request names its host in a way that cannot bind a site."""
+
+
+def request_site_host(raw_headers: Iterable[tuple[bytes, bytes]]) -> str:
+    """The host a request binds a site by: its ``Host`` header, and nothing else.
+
+    ``X-Forwarded-Host`` never chooses the site. Proxies in front of proc send the
+    viewer's host as ``Host``, but some of their locations pass a client-sent
+    ``X-Forwarded-Host`` through unchanged, so trusting it would let the client pick
+    which host-bound site answers. A value that differs from ``Host`` is refused rather
+    than ignored, so a proxy chain that rewrites ``Host`` fails visibly instead of
+    serving the wrong site. Returns "" when the request carries no ``Host``.
+    """
+    headers = list(raw_headers or ())
+    hosts = [value for key, value in headers if key.lower() == b"host"]
+    if len(hosts) > 1:
+        raise SiteHostRefused("Ambiguous Host")
+    host = hosts[0].decode("latin-1") if hosts else ""
+    normalized = _normalize_host(host)
+    for key, value in headers:
+        if key.lower() == b"x-forwarded-host" and _normalize_host(value.decode("latin-1")) != normalized:
+            raise SiteHostRefused("X-Forwarded-Host does not match Host")
+    return host
+
+
 def application_site_from_props(
     *,
     application_id: str,
@@ -401,9 +427,11 @@ __all__ = [
     "ApplicationSiteTarget",
     "SITE_AUTH_PLATFORM_SESSION",
     "SITE_AUTH_PUBLIC",
+    "SiteHostRefused",
     "SiteRegistryError",
     "application_site_from_props",
     "build_application_site_catalog",
     "compile_application_site_catalog",
+    "request_site_host",
     "resolve_application_site",
 ]

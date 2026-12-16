@@ -71,7 +71,9 @@ The website uses the normal main-view cache policy: entry HTML and root-level
 non-hashed shell files revalidate, while content-hashed `assets/` files are
 immutable. The public-content publication subsystem is not involved.
 
-The CDN preserves `Host` or `X-Forwarded-Host`; proc uses it to select the site.
+The CDN must preserve the viewer's `Host`: proc selects the site by `Host` alone.
+An `X-Forwarded-Host` that differs from `Host` is refused with `400`, so a CDN
+that rewrites `Host` cannot carry the public host in that header instead.
 The CDN stores no catalog and may cache the returned HTML/assets according to
 the platform headers.
 

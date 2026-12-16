@@ -16,7 +16,9 @@ from kdcube_ai_app.apps.chat.sdk.solutions.sites import (
     ApplicationSite,
     ApplicationSiteTarget,
     SITE_AUTH_PLATFORM_SESSION,
+    SiteHostRefused,
     compile_application_site_catalog,
+    request_site_host,
 )
 from kdcube_ai_app.auth.sessions import UserSession, UserType
 from kdcube_ai_app.infra.plugin.app_readiness import (
@@ -552,15 +554,20 @@ def test_site_wait_page_only_auto_retries_transient_states(
     assert "Automatic checks are paused because preparation is taking longer" in body
 
 
-@pytest.mark.asyncio
-async def test_root_selects_site_by_forwarded_host(monkeypatch) -> None:
-    sites = [ApplicationSite("website@1", "docs", False, ("docs.example.com",), _SITE_TARGET)]
-    catalog = compile_application_site_catalog(
+def _host_bound_catalog():
+    return compile_application_site_catalog(
         tenant="tenant-a",
         project="project-a",
-        sites=sites,
+        sites=[
+            ApplicationSite("website@1", "docs", False, ("docs.example.com",), _SITE_TARGET),
+            ApplicationSite("website@2", "www", True, (), _SITE_TARGET),
+        ],
     )
-    captured = {}
+
+
+def _serve_root(monkeypatch, request: Request) -> dict:
+    catalog = _host_bound_catalog()
+    captured: dict = {}
 
     async def _catalog(_request):
         return catalog
@@ -569,15 +576,103 @@ async def test_root_selects_site_by_forwarded_host(monkeypatch) -> None:
         captured.update(kwargs)
         return SimpleNamespace(status_code=200)
 
-    request = _request(host="proxy.internal")
-    request.scope["headers"].append((b"x-forwarded-host", b"docs.example.com"))
     monkeypatch.setattr(integrations, "_application_site_catalog", _catalog)
     monkeypatch.setattr(integrations, "serve_static_asset", _serve_static_asset)
+    return captured
+
+
+@pytest.mark.asyncio
+async def test_root_selects_site_by_host(monkeypatch) -> None:
+    request = _request(host="docs.example.com")
+    captured = _serve_root(monkeypatch, request)
 
     await integrations._serve_application_site(request=request, site_alias="")
 
     assert captured["bundle_id"] == "website@1"
     assert captured["base_href"] == "/"
+
+
+@pytest.mark.asyncio
+async def test_a_forwarded_host_equal_to_host_is_accepted(monkeypatch) -> None:
+    # What the proxies send on / and /sites/: both headers carry the viewer's host,
+    # one of them possibly with its port.
+    request = _request(host="Docs.Example.com:8443", headers=((b"x-forwarded-host", b"docs.example.com"),))
+    captured = _serve_root(monkeypatch, request)
+
+    await integrations._serve_application_site(request=request, site_alias="")
+
+    assert captured["bundle_id"] == "website@1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "host",
+    ["www.example.com", "proxy.internal"],
+    ids=["a-public-host", "a-proxy-rewritten-host"],
+)
+async def test_a_client_sent_forwarded_host_does_not_choose_the_site(monkeypatch, host) -> None:
+    # On /api/integrations/ paths the proxies pass the client's own X-Forwarded-Host
+    # through. It must not re-bind the request to the header's host-bound site.
+    request = _request(host=host, headers=((b"x-forwarded-host", b"docs.example.com"),))
+    captured = _serve_root(monkeypatch, request)
+
+    with pytest.raises(HTTPException) as exc:
+        await integrations._serve_application_site(request=request, site_alias="")
+
+    assert exc.value.status_code == 400
+    assert exc.value.detail == "X-Forwarded-Host does not match Host"
+    assert captured == {}
+
+
+@pytest.mark.asyncio
+async def test_an_alias_request_does_not_depend_on_the_host(monkeypatch) -> None:
+    request = _request(host="www.example.com", headers=((b"x-forwarded-host", b"docs.example.com"),))
+    captured = _serve_root(monkeypatch, request)
+
+    await integrations._serve_application_site(request=request, site_alias="docs")
+
+    assert captured["bundle_id"] == "website@1"
+    assert captured["base_href"] == "/sites/docs/"
+
+
+@pytest.mark.asyncio
+async def test_an_ambiguous_host_is_refused(monkeypatch) -> None:
+    request = _request(host="www.example.com", headers=((b"host", b"docs.example.com"),))
+    captured = _serve_root(monkeypatch, request)
+
+    with pytest.raises(HTTPException) as exc:
+        await integrations._serve_application_site(request=request, site_alias="")
+
+    assert exc.value.status_code == 400
+    assert captured == {}
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        ([(b"host", b"docs.example.com")], "docs.example.com"),
+        ([], ""),
+        ([(b"host", b"docs.example.com:443"), (b"x-forwarded-host", b"DOCS.example.com.")], "docs.example.com:443"),
+    ],
+)
+def test_request_site_host_reads_host(headers, expected) -> None:
+    assert request_site_host(headers) == expected
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        [(b"host", b"www.example.com"), (b"x-forwarded-host", b"docs.example.com")],
+        [(b"x-forwarded-host", b"docs.example.com")],
+        [(b"host", b"docs.example.com"), (b"x-forwarded-host", b"docs.example.com, www.example.com")],
+        [(b"host", b"docs.example.com"), (b"x-forwarded-host", b"docs.example.com"), (b"x-forwarded-host", b"www.example.com")],
+        [(b"host", b"docs.example.com"), (b"host", b"www.example.com")],
+    ],
+    ids=["differs", "no-host", "a-list", "a-second-header", "two-hosts"],
+)
+def test_request_site_host_refuses(headers) -> None:
+    with pytest.raises(SiteHostRefused):
+        request_site_host(headers)
 
 
 @pytest.mark.asyncio

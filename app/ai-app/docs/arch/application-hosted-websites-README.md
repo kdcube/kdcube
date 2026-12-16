@@ -90,6 +90,13 @@ Alias selection is explicit and does not depend on `Host`. Host selection lets
 several public or local hostnames point at one KDCube origin while each receives
 its own clean root.
 
+The request host is the `Host` header alone. `X-Forwarded-Host` never selects a
+site: the web proxy passes a client's own value through on `/api/integrations/`
+paths, so trusting it would let the client choose the host-bound site. On root
+and clean paths, a request whose `X-Forwarded-Host` differs from `Host` (port and
+case aside) is refused with `400`, as is a request with two `Host` headers. Every
+proxy in front of proc must therefore forward the viewer's `Host` unchanged.
+
 ## One Origin, Several Possible Topologies
 
 ### Direct KDCube origin
