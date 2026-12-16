@@ -648,3 +648,38 @@ def test_a_response_a_shared_cache_may_store_does_not_echo_the_request_id():
     private = asyncio.run(headers_for(b"private, no-cache"))
     assert b"x-request-id" not in public
     assert private[b"x-request-id"] == b"chosen-by-caller-01"
+
+
+def test_a_refusal_does_not_echo_the_request_id_and_a_plain_error_still_does():
+    """An error marked no-store is caller-specific, and an edge may replay it anyway (CloudFront keeps
+    a 503 for its error-caching TTL whatever its Cache-Control), so it carries no request id. An error
+    without no-store, such as the app's own 500, keeps the id the caller quotes to find it in the logs."""
+    from kdcube_ai_app.apps.middleware.request_trace import RequestTraceMiddleware
+
+    def endpoint(status, cache_control):
+        async def app(scope, receive, send):
+            headers = [(b"content-type", b"application/json")]
+            if cache_control:
+                headers.append((b"cache-control", cache_control))
+            await send({"type": "http.response.start", "status": status, "headers": headers})
+            await send({"type": "http.response.body", "body": b"{}"})
+        return app
+
+    async def headers_of(app):
+        sent = []
+
+        async def receive():
+            return {"type": "http.request", "body": b""}
+
+        async def send(message):
+            sent.append(message)
+
+        scope = {"type": "http", "method": "GET", "path": "/", "headers": [(b"x-request-id", b"chosen-by-caller-02")]}
+        await RequestTraceMiddleware(app)(scope, receive, send)
+        return dict(sent[0]["headers"])
+
+    for status in (401, 403, 429, 503):
+        refused = asyncio.run(headers_of(endpoint(status, b"no-store")))
+        assert b"x-request-id" not in refused, status
+    assert asyncio.run(headers_of(endpoint(500, None)))[b"x-request-id"] == b"chosen-by-caller-02"
+    assert asyncio.run(headers_of(endpoint(200, b"no-store")))[b"x-request-id"] == b"chosen-by-caller-02"

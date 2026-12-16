@@ -71,6 +71,10 @@ import type {
 } from './types.ts'
 
 const AUTH_PROMPT_TEXT = 'Sign in to start chatting.'
+/** When /profile is refused without a usable Retry-After, try again after this many seconds;
+ *  a server-given wait is honoured up to PROFILE_RETRY_MAX_SECONDS. */
+const PROFILE_RETRY_DEFAULT_SECONDS = 10
+const PROFILE_RETRY_MAX_SECONDS = 300
 const STREAM_RECONNECT_DELAYS_MS = [1000, 2500, 5000]
 const STREAM_RECONNECT_STABLE_MS = 30000
 const STREAM_RECONNECT_EXHAUSTED_TEXT = 'Connection lost. Send again or use Reconnect to open a fresh stream.'
@@ -910,6 +914,13 @@ export function createChatEngine(config: EngineConfig): ChatEngine {
 
   const resolveAuthAndConnect = async () => {
     const profile = await fetchProfile(runtime)
+    if (profile.unavailable) {
+      // The server refused /profile (throttle or load): who the caller is stays as
+      // last resolved, and nothing connects now. Try again once the server says so.
+      scheduleProfileRetry(profile.unavailable.retryAfterSeconds)
+      return
+    }
+    clearProfileRetryTimer()
     sessionId = profile.sessionId
     profileUserId = profile.userId
     dispatch(chatActions.setSessionId(profile.sessionId))
@@ -934,6 +945,27 @@ export function createChatEngine(config: EngineConfig): ChatEngine {
     } else {
       dispatch(chatActions.setConnectionState('disconnected'))
     }
+  }
+
+  let profileRetryTimer: number | null = null
+
+  const clearProfileRetryTimer = () => {
+    if (profileRetryTimer !== null) {
+      clearTimeout(profileRetryTimer)
+      profileRetryTimer = null
+    }
+  }
+
+  const scheduleProfileRetry = (retryAfterSeconds: number | null) => {
+    if (disposed || profileRetryTimer !== null) return
+    const seconds = Math.min(Math.max(retryAfterSeconds ?? PROFILE_RETRY_DEFAULT_SECONDS, 1), PROFILE_RETRY_MAX_SECONDS)
+    profileRetryTimer = setTimeout(() => {
+      profileRetryTimer = null
+      if (disposed) return
+      void resolveAuthAndConnect().catch((error) => {
+        console.warn('Profile retry failed', error)
+      })
+    }, seconds * 1000) as unknown as number
   }
 
   const refreshAuth = () => {
@@ -1082,6 +1114,7 @@ export function createChatEngine(config: EngineConfig): ChatEngine {
     },
     dispose() {
       disposed = true
+      clearProfileRetryTimer()
       stopRequestedTurnId = null
       resetTransport()
       discardAgentSelectionDraft()
