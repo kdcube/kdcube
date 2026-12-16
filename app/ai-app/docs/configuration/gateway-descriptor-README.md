@@ -207,6 +207,95 @@ Runtime consumer:
 
 If the section is missing or invalid, the effective list is empty.
 
+### `asset_routes`
+
+`asset_routes` gives a deployment's registered application build files
+(`.../assets/<file>`, the hashed output of a widget or site build) their own
+finite request budget, so loading a page's files never spends the budget its
+operations need, and the operations never starve its files. It is a `proc`
+section and is off when absent.
+
+```yaml
+asset_routes:
+  proc:
+    targets:
+      - { kind: site, site: project-board }
+      - { kind: widget, bundle: problem-board@1-0, widget: problem_board }
+      - { kind: widget, bundle: problem-board@1-0, widget: project_core }
+      - { kind: site_root, host: app.example.com, site: project-board }
+    limits:
+      anonymous:  { burst: 60,   hourly: 600 }
+      external:   { burst: 60,   hourly: 600 }
+      registered: { burst: 120,  hourly: 2400 }
+      paid:       { burst: 120,  hourly: 2400 }
+      privileged: { burst: 240,  hourly: 4800 }
+      aggregate:  { burst: 3000, hourly: 60000 }
+    max_in_flight_per_process: 32
+```
+
+Targets are explicit. Each names exactly one URL prefix, under the
+deployment's own tenant and project; nothing is derived from the URL shape:
+
+| `kind` | Prefix |
+|---|---|
+| `site` | `/api/integrations/sites/<site>/assets/` (the proxy's `/sites/<site>/assets/`) |
+| `widget` | `/api/integrations/bundles/<tenant>/<project>/<bundle>/widgets/<widget>/assets/` |
+| `site_root` | `/api/integrations/site-root/assets/` (the proxy's `/assets/`), only for a request whose `Host` is `host`, bound to `site` |
+
+A request matches when its raw path starts with a registered prefix
+literally and the rest is exactly one file name
+(`[A-Za-z0-9][A-Za-z0-9._-]{0,127}`). Then:
+
+- it is decided once, in proc's gateway middleware, and the gateway and the
+  file handler both use that decision, so they cannot disagree;
+- it is served by the file handler, never by the router: a missing file, a
+  directory or a symbolic link answers `404 {"detail": "Not found"}`, never the
+  site's `index.html` and never the widget's own code;
+- it keeps session resolution, the gate and backpressure, and
+  `bypass_throttling_patterns` never exempt it;
+- the target's own authorization runs before the file is read: the site's
+  `platform_session` sign-in, or the widget's sign-in and bundle and widget
+  visibility;
+- a private target's file is sent `Cache-Control: private, no-cache` with an
+  `ETag`, so every reuse is revalidated through that authorization.
+
+Refused at once (`400`, or `405` for a method other than GET or HEAD), before
+the gateway, when a registered prefix matches but the request is ambiguous:
+
+- a percent-encoded byte, a further `/`, a backslash or a dot segment after the prefix;
+- a query string;
+- a decoded path that differs from the raw one;
+- for `site_root`, an `X-Forwarded-Host` that differs from `Host`.
+
+Anything else, an encoded variant of a registered prefix included, keeps the
+ordinary route and the main budget.
+
+Budget:
+
+- each request is counted on the subject's asset bucket
+  (`rate:<subject>:asset`, the subject as for `rate_limits`) and on the
+  deployment-wide `aggregate` bucket, in one atomic step. A refusal by either
+  records nothing in either;
+- refused with `429` and `Retry-After`, like the main budget;
+- each proc process serves at most `max_in_flight_per_process` files at once,
+  and answers `503` with `Retry-After: 1` above that.
+
+Validation and failure, which never yield an unlimited route:
+
+- with targets listed, every role in the table and `aggregate` need a positive
+  `burst` and `hourly` (never `-1` or `0`), and `max_in_flight_per_process` is
+  required. An invalid block refuses the configuration: proc does not start,
+  and a live update is not applied;
+- a user type with no asset limit, or an unreachable rate-limit store, is
+  answered `503`, never admitted;
+- only the `proc` block is read for proc. Another component never borrows it.
+
+Runtime consumers:
+- [asset_routes.py](../../src/kdcube-ai-app/kdcube_ai_app/infra/gateway/asset_routes.py) (parsing)
+- [asset_route.py](../../src/kdcube-ai-app/kdcube_ai_app/apps/middleware/asset_route.py) (the decision)
+- [asset_serving.py](../../src/kdcube-ai-app/kdcube_ai_app/apps/chat/proc/rest/integrations/asset_serving.py) (authorization and serving)
+- [rate_limiter.py](../../src/kdcube-ai-app/kdcube_ai_app/infra/gateway/rate_limiter.py) (`check_and_record_asset`)
+
 ### `rate_limits`
 
 `rate_limits` defines per-role throttling policy.

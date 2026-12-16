@@ -64,6 +64,65 @@ return {1, burst, hour, ''}
 """
 
 
+# The registered build files' own budget (gateway asset_routes): one atomic step over the subject's
+# burst and hourly counts and the deployment-wide aggregate burst and hourly counts. All four are
+# checked before anything is written, so a refusal by any of them (the aggregate included) records
+# nothing in any bucket. Returns {admitted, subject_burst, subject_hour, aggregate_burst,
+# aggregate_hour, refused_by, freeing_score}; refused_by is '' when admitted, else one of
+# aggregate_burst, aggregate_hour, burst, hour. Limits are always positive here (asset_routes never
+# accepts -1), and freeing_score is set for a burst refusal as in _ADMIT_SCRIPT.
+_ASSET_ADMIT_SCRIPT = """
+local subject_burst_key = KEYS[1]
+local subject_hour_key = KEYS[2]
+local aggregate_burst_key = KEYS[3]
+local aggregate_hour_key = KEYS[4]
+local now = tonumber(ARGV[1])
+local subject_window = tonumber(ARGV[2])
+local subject_burst_limit = tonumber(ARGV[3])
+local subject_hour_limit = tonumber(ARGV[4])
+local aggregate_window = tonumber(ARGV[5])
+local aggregate_burst_limit = tonumber(ARGV[6])
+local aggregate_hour_limit = tonumber(ARGV[7])
+local hour_ttl = tonumber(ARGV[8])
+local member = ARGV[9]
+redis.call('ZREMRANGEBYSCORE', subject_burst_key, 0, now - subject_window)
+redis.call('ZREMRANGEBYSCORE', aggregate_burst_key, 0, now - aggregate_window)
+local subject_burst = redis.call('ZCARD', subject_burst_key) + 1
+local subject_hour = tonumber(redis.call('GET', subject_hour_key) or '0') + 1
+local aggregate_burst = redis.call('ZCARD', aggregate_burst_key) + 1
+local aggregate_hour = tonumber(redis.call('GET', aggregate_hour_key) or '0') + 1
+local refused_by = ''
+local freeing = ''
+if aggregate_burst > aggregate_burst_limit then
+  refused_by = 'aggregate_burst'
+  local index = aggregate_burst - 1 - aggregate_burst_limit
+  local entry = redis.call('ZRANGE', aggregate_burst_key, index, index, 'WITHSCORES')
+  if entry[2] then freeing = entry[2] end
+elseif aggregate_hour > aggregate_hour_limit then
+  refused_by = 'aggregate_hour'
+elseif subject_burst > subject_burst_limit then
+  refused_by = 'burst'
+  local index = subject_burst - 1 - subject_burst_limit
+  local entry = redis.call('ZRANGE', subject_burst_key, index, index, 'WITHSCORES')
+  if entry[2] then freeing = entry[2] end
+elseif subject_hour > subject_hour_limit then
+  refused_by = 'hour'
+end
+if refused_by ~= '' then
+  return {0, subject_burst, subject_hour, aggregate_burst, aggregate_hour, refused_by, freeing}
+end
+redis.call('ZADD', subject_burst_key, now, member)
+redis.call('EXPIRE', subject_burst_key, subject_window)
+redis.call('INCR', subject_hour_key)
+redis.call('EXPIRE', subject_hour_key, hour_ttl)
+redis.call('ZADD', aggregate_burst_key, now, member)
+redis.call('EXPIRE', aggregate_burst_key, aggregate_window)
+redis.call('INCR', aggregate_hour_key)
+redis.call('EXPIRE', aggregate_hour_key, hour_ttl)
+return {1, subject_burst, subject_hour, aggregate_burst, aggregate_hour, '', ''}
+"""
+
+
 def _seconds_until(moment: float, now: float) -> int:
     """Whole seconds from now until moment, rounded up, at least 1."""
 
@@ -116,6 +175,12 @@ class RateLimitError(GatewayError):
         super().__init__(message, 429, retry_after, session)
 
 
+class AssetBudgetUnavailableError(GatewayError):
+    """The asset budget cannot be checked (no limit for the role, or its store failed): refused, never unlimited."""
+    def __init__(self, message: str, retry_after: int = 5, session: UserSession = None):
+        super().__init__(message, 503, retry_after, session)
+
+
 @dataclass
 class RateLimitConfig:
     """Rate limit configuration"""
@@ -163,6 +228,100 @@ class RateLimiter:
 
     def ns(self, base: str) -> str:
         return ns_key(base, tenant=self.gateway_config.tenant_id, project=self.gateway_config.project_id)
+
+    async def check_and_record_asset(self, session: UserSession, context: RequestContext, endpoint: str) -> None:
+        """Count one request for a registered build file on its own finite budget, or refuse it.
+
+        The subject's asset bucket and the deployment's aggregate bucket are checked and recorded in one
+        atomic step (``_ASSET_ADMIT_SCRIPT``). A user type with no asset limit, or a failure of the
+        store, refuses the request with 503: this budget never falls back to unlimited.
+        """
+        settings = getattr(self.gateway_config, "asset_routes", None)
+        role = getattr(session.user_type, "value", str(session.user_type))
+        limit = settings.limit_for(role) if settings is not None else None
+        aggregate = settings.aggregate if settings is not None else None
+        if limit is None or aggregate is None:
+            logger.error("asset budget has no limit: user_type=%s endpoint=%s", role, endpoint)
+            raise AssetBudgetUnavailableError("Asset budget is not configured for this user type", session=session)
+
+        subject = rate_limit_subject(session)
+        subject_key = f"{self.RATE_LIMIT_PREFIX}:{subject}:asset"
+        aggregate_key = f"{self.RATE_LIMIT_PREFIX}:asset:aggregate"
+        current_time = time.time()
+        bucket = int(current_time // 3600)
+        member = f"{current_time:.6f}:{uuid.uuid4().hex}"
+        try:
+            await self.init_redis()
+            reply = await self.redis.eval(
+                _ASSET_ADMIT_SCRIPT,
+                4,
+                f"{subject_key}:burst",
+                f"{subject_key}:hour:{bucket}",
+                f"{aggregate_key}:burst",
+                f"{aggregate_key}:hour:{bucket}",
+                current_time,
+                limit.burst_window,
+                limit.burst,
+                limit.hourly,
+                aggregate.burst_window,
+                aggregate.burst,
+                aggregate.hourly,
+                self.gateway_config.redis.rate_limit_key_ttl,
+                member,
+            )
+            admitted, subject_burst, subject_hour, aggregate_burst, aggregate_hour, refused_by, freeing = reply
+        except Exception as exc:
+            logger.error("asset budget store failed: endpoint=%s error=%s", endpoint, type(exc).__name__)
+            raise AssetBudgetUnavailableError("Asset budget is unavailable", session=session) from exc
+
+        if int(admitted):
+            return
+        if isinstance(refused_by, bytes):
+            refused_by = refused_by.decode("utf-8", "replace")
+        if isinstance(freeing, bytes):
+            freeing = freeing.decode("utf-8", "replace")
+        if refused_by == "aggregate_burst":
+            retry_after = burst_retry_after(freeing, aggregate.burst_window, current_time)
+            reason = ThrottlingReason.BURST_RATE_LIMIT
+        elif refused_by == "burst":
+            retry_after = burst_retry_after(freeing, limit.burst_window, current_time)
+            reason = ThrottlingReason.BURST_RATE_LIMIT
+        else:
+            retry_after = hourly_retry_after(current_time)
+            reason = ThrottlingReason.HOURLY_RATE_LIMIT
+        logger.warning(
+            "asset rate limit refused subject=%s user_type=%s endpoint=%s by=%s burst=%s/%s hour=%s/%s "
+            "aggregate_burst=%s/%s aggregate_hour=%s/%s",
+            _subject_digest(subject), role, endpoint, refused_by,
+            int(subject_burst), limit.burst, int(subject_hour), limit.hourly,
+            int(aggregate_burst), aggregate.burst, int(aggregate_hour), aggregate.hourly,
+        )
+        await self.monitor.record_throttling_event(
+            reason=reason,
+            session=session,
+            context=context,
+            endpoint=endpoint,
+            retry_after=retry_after,
+            additional_data={
+                "rate_limit_stats": {
+                    "budget": "asset",
+                    "refused_by": refused_by,
+                    "burst_count": int(subject_burst),
+                    "burst_limit": limit.burst,
+                    "hour_count": int(subject_hour),
+                    "hour_limit": limit.hourly,
+                    "aggregate_burst_count": int(aggregate_burst),
+                    "aggregate_burst_limit": aggregate.burst,
+                    "aggregate_hour_count": int(aggregate_hour),
+                    "aggregate_hour_limit": aggregate.hourly,
+                },
+                "gateway_config": {
+                    "profile": self.gateway_config.profile.value,
+                    "user_type": role,
+                },
+            },
+        )
+        raise RateLimitError(f"Asset limit exceeded ({refused_by})", retry_after, session=session)
 
     async def init_redis(self):
         if not self.redis:

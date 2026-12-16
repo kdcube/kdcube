@@ -54,6 +54,13 @@ from kdcube_ai_app.apps.middleware.gateway import (
     bind_stream_id_to_request_state,
 )
 from kdcube_ai_app.apps.middleware.token_extract import extract_auth_tokens_from_query_params
+from kdcube_ai_app.apps.middleware.asset_route import (
+    STATE_ASSET_ROUTE,
+    AssetRefusal,
+    AssetRoute,
+    match_asset_route,
+)
+from kdcube_ai_app.apps.chat.proc.rest.integrations.asset_serving import asset_response
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.request_auth import (
     CONNECTION_HUB_DELEGATED_BEARER_ONLY,
 )
@@ -849,6 +856,24 @@ async def gateway_middleware(request: Request, call_next):
     try:
         bind_stream_id_to_request_state(request)
 
+        # Registered build files (gateway asset_routes): decided once, here, on the raw path; the gateway
+        # classifies from this same decision and the file is served from it, never by the router.
+        gateway_config = getattr(getattr(app.state.gateway_adapter, "gateway", None), "gateway_config", None)
+        asset_route = match_asset_route(
+            request.scope,
+            getattr(gateway_config, "asset_routes", None),
+            tenant=getattr(gateway_config, "tenant_id", ""),
+            project=getattr(gateway_config, "project_id", ""),
+        )
+        if isinstance(asset_route, AssetRefusal):
+            return JSONResponse(
+                status_code=asset_route.status_code,
+                content={"detail": asset_route.detail},
+                headers={"Cache-Control": "no-store", **_proc_debug_headers()},
+            )
+        if isinstance(asset_route, AssetRoute):
+            return await _serve_asset_route(request, asset_route, gateway_config)
+
         mcp_route = _is_bundle_mcp_route(request.url.path)
 
         # Inject auth tokens from query params if needed.
@@ -919,6 +944,45 @@ async def gateway_middleware(request: Request, call_next):
             content=e.detail if isinstance(e.detail, dict) else {"detail": e.detail},
             headers=headers,
         )
+
+
+async def _serve_asset_route(request: Request, asset_route: AssetRoute, gateway_config):
+    """The ASSET route inside the same session, gateway, gate and backpressure chain as every request.
+
+    The gateway counts it on the asset budget (``rate_budget="asset"``) and refuses it with 429 or
+    503 like any other request; HTTP errors raised here are answered by the caller.
+    """
+    setattr(request.state, STATE_ASSET_ROUTE, asset_route)
+    session = await app.state.gateway_adapter.process_by_policy(request)
+    setattr(request.state, STATE_SESSION, session)
+    update_trace(user_id=session.user_id, session_id=session.session_id)
+    setattr(request.state, STATE_USER_TYPE, session.user_type.value)
+    setattr(request.state, STATE_FLAG, True)
+    setattr(request.state, STATE_AUTH_MODE, "default")
+    try:
+        response = await asset_response(
+            request,
+            asset_route,
+            session,
+            tenant=gateway_config.tenant_id,
+            project=gateway_config.project_id,
+            max_in_flight=gateway_config.asset_routes.max_in_flight_per_process,
+        )
+    except ApplicationNotReadyError as exc:
+        return JSONResponse(
+            status_code=503,
+            content=exc.public_payload,
+            headers={"Retry-After": "2", "Cache-Control": "no-store", **_proc_debug_headers()},
+        )
+    if response.shared_cacheable:
+        # A public file is the same for everyone and any cache may replay it to anyone: no header about
+        # this caller, its session or this process goes on it.
+        return response
+    response.headers["X-User-Type"] = session.user_type.value
+    response.headers["X-Session-ID"] = session.session_id
+    for key, value in _proc_debug_headers().items():
+        response.headers[key] = value
+    return response
 
 
 # Outermost middleware (added last): binds the request id for everything the
