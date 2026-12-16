@@ -88,22 +88,15 @@ Effect:
 
 ## Reset Anonymous Rate Limits
 
-When a request is already rate-limited, inspect the response first. Gateway
-429/503 responses include the resolved server session:
-
-```json
-{
-  "detail": "Hourly limit exceeded (493/120)",
-  "user_type": "anonymous",
-  "session_id": "<session_id>"
-}
-```
-
-The same value is also exposed as:
+When a request is already rate-limited, the refusal itself does not name the
+session: a `429` or `503` carries only its `detail`, `Retry-After` and
+`Cache-Control: no-store`, because a CDN may serve an error response to other
+viewers of the same path. Find the session in the service log instead. The
+gateway logs every refusal at warning level, with the request id the response
+carries in `X-Request-ID`:
 
 ```text
-X-Session-ID: <session_id>
-X-User-Type: anonymous
+Gateway refused GET /api/... with 429: Hourly limit exceeded (493/120) (user_type=anonymous session_id=<session_id>)
 ```
 
 If you know the `session_id`, delete only that session's rate-limit keys:

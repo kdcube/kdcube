@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: MIT
-"""No cache may store a gateway refusal.
+"""A gateway refusal names nobody, and asks not to be stored.
 
-A 429 or 503 from the gateway names the caller's session (``X-Session-ID`` and the body's
-``session_id``), and every refusal is a decision about one request. A CDN keeps an error
-response for a while by default (CloudFront: 10 seconds) when the origin does not forbid it,
-and then serves it, first caller's session id included, to every viewer of that path. So
-each refusal the gateway adapter raises carries ``Cache-Control: no-store``, and so does the
-response the gateway middleware of ingress and proc builds from it.
+A 429 or 503 is a decision about one request. ``Cache-Control: no-store`` keeps a cache that
+honours it from storing the refusal, but CloudFront does not honour it for some error statuses
+(503 among them): it keeps them for its error-caching minimum TTL and serves them to every
+viewer of that path. So no refusal carries the caller's session id or user type, in its headers
+or its body, through the whole stack of ingress and proc; it keeps its status and Retry-After.
 """
 from __future__ import annotations
 
@@ -77,14 +76,16 @@ async def test_every_gateway_refusal_forbids_storing(kind):
 
 
 @pytest.mark.asyncio
-async def test_a_refusal_keeps_its_retry_and_caller_headers():
+@pytest.mark.parametrize("kind", ["rate-limit", "backpressure"])
+async def test_a_refusal_keeps_its_retry_and_names_nobody(kind):
+    make, _status = REFUSALS[kind]
     with pytest.raises(HTTPException) as refused:
-        await _adapter(RateLimitError("Hourly limit exceeded", 60, SESSION)).process_request(_request())
+        await _adapter(make()).process_request(_request())
 
     headers = refused.value.headers
-    assert headers["Retry-After"] == "60"
-    assert headers["X-Session-ID"] == "session-of-alice"
-    assert headers["Cache-Control"] == "no-store"
+    assert headers["Retry-After"] in {"60", "5"}
+    assert "X-Session-ID" not in headers and "X-User-Type" not in headers
+    assert refused.value.detail == {"detail": make().message}
 
 
 @pytest.mark.asyncio
@@ -137,3 +138,43 @@ async def test_the_middleware_response_to_a_refusal_forbids_storing(monkeypatch,
 
     assert response.status_code == status
     assert response.headers["cache-control"] == "no-store"
+
+
+CALLER = ("session-of-alice", "registered")
+
+
+def _stack_adapter(error: Exception) -> FastAPIGatewayAdapter:
+    adapter = _adapter(error)
+
+    async def _by_policy(request, **_options):
+        return await adapter.process_request(request)
+
+    adapter.process_by_policy = _by_policy
+    return adapter
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("component", ["ingress", "proc"])
+@pytest.mark.parametrize("kind", ["rate-limit", "backpressure"])
+async def test_the_serialized_refusal_names_nobody_through_the_whole_stack(monkeypatch, component, kind):
+    """Through every middleware of the service, as bytes on the wire: a CDN may replay these."""
+    import httpx
+
+    module = {"ingress": ingress, "proc": proc}[component]
+    make, status = REFUSALS[kind]
+    monkeypatch.setattr(module.app.state, "gateway_adapter", _stack_adapter(make()), raising=False)
+    monkeypatch.setattr(module.app.state, "draining", False, raising=False)
+    path = "/api/platform/control" if component == "ingress" else _request().url.path
+
+    transport = httpx.ASGITransport(app=module.app)
+    async with httpx.AsyncClient(transport=transport, base_url="https://app.example.com") as client:
+        response = await client.get(path, headers={"user-agent": "browser"})
+
+    assert response.status_code == status
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["retry-after"]
+    assert not {k for k in response.headers if k.lower() in {"x-session-id", "x-user-type"}}
+    for value in CALLER:
+        assert value not in response.text
+        assert value not in " ".join(response.headers.values())
+    assert response.json() == {"detail": make().message}

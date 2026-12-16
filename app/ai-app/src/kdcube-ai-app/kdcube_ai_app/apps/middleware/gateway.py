@@ -35,17 +35,39 @@ import os
 
 
 def _refusal(status_code: int, detail, headers: Optional[Dict[str, str]] = None) -> HTTPException:
-    """An HTTP refusal from the gateway, never stored by a cache.
+    """An HTTP refusal from the gateway: ``Cache-Control: no-store``, and nothing about the caller.
 
-    A refusal is about one caller: a 429 or 503 names its session and user type, and any
-    refusal is a decision about this request only. Without ``Cache-Control: no-store`` a CDN
-    may keep an error response (CloudFront keeps one for 10 seconds by default) and serve it,
-    with the first caller's session id, to every viewer of that path.
+    A refusal is a decision about one request. A cache that honours ``no-store`` never keeps
+    it. CloudFront does not for some error statuses (503 among them): it keeps them for its
+    error-caching minimum TTL, 10 seconds by default, and serves them to every viewer of that
+    path. So the caller's session id and user type are never on a refusal, in its headers or
+    its body; ``_log_refusal`` records them in the service log instead.
     """
     return HTTPException(
         status_code=status_code,
         detail=detail,
         headers={**(headers or {}), "Cache-Control": "no-store"},
+    )
+
+
+def _log_refusal(status_code: int, error: Exception, request: Request) -> None:
+    """Record who was refused, in the service log only.
+
+    The response itself names nobody: CloudFront ignores ``Cache-Control: no-store`` on some
+    error statuses (503 among them) and keeps them for its error-caching minimum TTL, so a
+    refusal may be served to other viewers of the same path. An operator finds the refused
+    session here, by the request id the response carries.
+    """
+    session = getattr(error, "session", None)
+    user_type = getattr(getattr(session, "user_type", None), "value", None)
+    logger.warning(
+        "Gateway refused %s %s with %s: %s (user_type=%s session_id=%s)",
+        request.method,
+        request.url.path,
+        status_code,
+        getattr(error, "message", str(error)),
+        user_type,
+        getattr(session, "session_id", None),
     )
 
 logger = logging.getLogger(__name__)
@@ -304,32 +326,18 @@ class FastAPIGatewayAdapter:
         except AuthorizationError as e:
             raise _refusal(403, e.message)
         except RateLimitError as e:
-            sess = e.session
-            session_id = getattr(sess, "session_id", None)
-            user_type = sess.user_type.value
-            content={"detail": e.message, "user_type": user_type, "session_id": session_id}
+            _log_refusal(429, e, request)
             raise _refusal(
                 status_code=429,
-                detail=content,
-                headers={
-                    "Retry-After": str(e.retry_after),
-                    "X-User-Type": user_type,
-                    "X-Session-ID": session_id or "",
-                }
+                detail={"detail": e.message},
+                headers={"Retry-After": str(e.retry_after)},
             )
         except BackpressureError as e:
-            sess = e.session
-            session_id = getattr(sess, "session_id", None)
-            user_type = sess.user_type.value
-            content={"detail": e.message, "user_type": user_type, "session_id": session_id}
+            _log_refusal(503, e, request)
             raise _refusal(
                 status_code=503,
-                detail=content,
-                headers={
-                    "Retry-After": str(e.retry_after),
-                    "X-User-Type": user_type,
-                    "X-Session-ID": session_id or "",
-                }
+                detail={"detail": e.message},
+                headers={"Retry-After": str(e.retry_after)},
             )
         except GatewayError as e:
             headers = {"Retry-After": str(e.retry_after)} if e.retry_after else None

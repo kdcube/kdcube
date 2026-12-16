@@ -696,9 +696,11 @@ headers) and `X-Request-ID` are left off such a response for the same reason.
 Read the session id from a response that is not publicly cacheable, such as an
 API call.
 
-The gateway's refusals (`401`, `403`, `429`, `503`) carry `Cache-Control: no-store`:
-a `429` or `503` names the caller's session, and a CDN may otherwise keep an error
-response for a few seconds and serve it to other viewers of the same path.
+The gateway's refusals (`401`, `403`, `429`, `503`) carry `Cache-Control: no-store`
+and never `X-User-Type` or `X-Session-ID`, in headers or body: a CDN may keep an
+error response (CloudFront keeps a `503` for its error-caching TTL even with
+`no-store`) and serve it to other viewers of the same path. A `429` or `503` body is
+`{"detail": ...}` with `Retry-After`.
 
 ## 11. Supported Streaming Payload Patterns
 
