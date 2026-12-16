@@ -34,7 +34,8 @@ def _images_and_ports(compose: Path, env: dict[str, str]) -> dict[str, tuple[str
 
 
 # Read from both compose files at e8f943db (before instances had their own keys), with the default service ports
-# rendered. A runtime that sets none of the new keys must render exactly this.
+# rendered. A runtime that sets none of the new keys must render exactly this. Since W319 all-in-one binds
+# chat-ingress and chat-proc to loopback, as custom-ui already did.
 LEGACY_ALL_IN_ONE = {
     "postgres-db": ("pgvector/pgvector:pg16", ("127.0.0.1:5432:5432",)),
     "pgadmin": ("dpage/pgadmin4:9", ("5050:80",)),
@@ -42,8 +43,8 @@ LEGACY_ALL_IN_ONE = {
     "redis": ("redis:latest", ("127.0.0.1:6379:6379",)),
     "kdcube-secrets": ("kdcube-secrets:latest", ()),
     "clamav": ("clamav/clamav-debian:stable", ("127.0.0.1:3310:3310",)),
-    "chat-ingress": ("kdcube-chat-ingress:latest", ("8010:8010",)),
-    "chat-proc": ("kdcube-chat-proc:latest", ("8020:8020",)),
+    "chat-ingress": ("kdcube-chat-ingress:latest", ("127.0.0.1:8010:8010",)),
+    "chat-proc": ("kdcube-chat-proc:latest", ("127.0.0.1:8020:8020",)),
     "metrics": ("kdcube-metrics:latest", ("127.0.0.1:8090:8090",)),
     "web-ui": ("kdcube-web-ui:latest", ()),
     "proxylogin": ("proxylogin:latest", ()),

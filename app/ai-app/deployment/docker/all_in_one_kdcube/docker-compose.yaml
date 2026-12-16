@@ -315,7 +315,10 @@ services:
       - kdcube-internal
       - kdcube-secrets
     ports:
-      - "${CHAT_APP_PORT:-8010}:8010"
+      # Loopback only: callers reach ingress through web-proxy, which appends the peer
+      # to X-Forwarded-For. A port open on every interface lets a caller write the
+      # whole header and pick its own address (gateway-README, "Client address").
+      - "127.0.0.1:${CHAT_APP_PORT:-8010}:8010"
 
   chat-proc:
     logging: *kdcube-logging
@@ -386,7 +389,8 @@ services:
       - kdcube-internal
       - kdcube-secrets
     ports:
-      - "${CHAT_PROCESSOR_PORT:-8020}:8020"
+      # Loopback only, for the same reason as chat-ingress.
+      - "127.0.0.1:${CHAT_PROCESSOR_PORT:-8020}:8020"
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8020/health/live >/dev/null || exit 1"]
       interval: 30s

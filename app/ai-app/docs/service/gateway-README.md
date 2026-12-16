@@ -81,6 +81,13 @@ of it may be invented.
   Too low gives every visitor the proxy's address, and all anonymous callers
   with one user agent then share one budget. Too high trusts an entry the
   client wrote.
+- **Every path to ingress and proc must pass through nginx** (or through the
+  counted proxies). A caller that reaches a service port directly writes the
+  whole `X-Forwarded-For`, so the rightmost entry is its own choice. The
+  compose files publish 8010 and 8020 on `127.0.0.1` only; keep it that way.
+- **ECS:** `nginx_proxy_ecs.conf` sets `real_ip_header X-Forwarded-For`, so
+  nginx's `$remote_addr` is already the client and the entry it appends is the
+  client. The count there is 0, not 1, even with the load balancer in front.
 - The same reader serves the HTTP gateway and auth middlewares, the SSE and
   Socket.IO connect contexts, the Data Bus federated-token context and the
   accounting context.
