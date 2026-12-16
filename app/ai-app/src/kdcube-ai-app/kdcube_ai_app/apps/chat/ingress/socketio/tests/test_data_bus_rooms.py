@@ -470,7 +470,7 @@ async def test_p8_with_stock_descriptors_open_join_and_send_are_refused(descript
     assert redis.values == {}, "nothing is written while rooms are off"
 
 
-# ---------- room timing (W311) ----------
+# ---------- room timing ----------
 
 TIMING_ON = services(ingress={"data_bus_rooms_enabled": True, "data_bus_room_allowed_origins": [ORIGIN],
                               "data_bus_room_timing_enabled": True},
