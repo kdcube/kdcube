@@ -311,6 +311,27 @@ def test_ambiguous_requests_are_refused_before_the_gateway(tmp_path, monkeypatch
     _run(run())
 
 
+def test_a_client_sent_forwarded_host_does_not_choose_the_site_root(tmp_path, monkeypatch):
+    # The proxies pass a client's own X-Forwarded-Host through on /api/integrations/.
+    # The site root is bound by Host alone, so the header cannot pick a host-bound site.
+    async def run():
+        h = _Harness(tmp_path, monkeypatch)
+        async with h.client() as client:
+            chosen = await client.get(
+                "/api/integrations/site-root/",
+                headers={"x-test-user": "alice", "host": "other.example.com", "x-forwarded-host": "app.example.com"},
+            )
+            served_spa_before = list(h.spa_calls)
+            bound = await client.get("/api/integrations/site-root/", headers={"x-test-user": "alice"})
+        assert chosen.status_code == 400
+        assert chosen.json()["detail"] == "X-Forwarded-Host does not match Host"
+        assert served_spa_before == []
+        assert bound.status_code == 418 and h.spa_calls == ["index.html"]
+        await h.close()
+
+    _run(run())
+
+
 def test_an_unregistered_target_keeps_the_ordinary_route_and_the_main_budget(tmp_path, monkeypatch):
     async def run():
         h = _Harness(tmp_path, monkeypatch)

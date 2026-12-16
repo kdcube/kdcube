@@ -120,7 +120,7 @@ ui:
 | `enabled` | Register this app's already-built main view as a site. |
 | `alias` | Unique installation-wide address under `/sites/{alias}/`. |
 | `default` | Make this site the one fallback at `/` after no host matches. |
-| `hosts` | Exact or wildcard request hosts that select this same site at `/`. |
+| `hosts` | Exact or wildcard request hosts that select this same site at `/`. The request host is the `Host` header; `X-Forwarded-Host` never selects a site. |
 
 Use relative frontend asset URLs. For Vite, set `base: './'`; the platform
 injects a route-aware base so the same artifact works at root, by alias, and

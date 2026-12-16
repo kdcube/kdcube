@@ -6,10 +6,12 @@ from kdcube_ai_app.apps.chat.sdk.solutions.sites.registry import (
     ApplicationSiteTarget,
     SITE_AUTH_PLATFORM_SESSION,
     SITE_AUTH_PUBLIC,
+    SiteHostRefused,
     SiteRegistryError,
     application_site_from_props,
     build_application_site_catalog,
     compile_application_site_catalog,
+    request_site_host,
     resolve_application_site,
 )
 from kdcube_ai_app.apps.chat.sdk.solutions.sites.runtime import (
@@ -31,6 +33,7 @@ __all__ = [
     "ApplicationSiteCatalogRuntime",
     "SITE_AUTH_PLATFORM_SESSION",
     "SITE_AUTH_PUBLIC",
+    "SiteHostRefused",
     "SiteRegistryError",
     "application_site_catalog_runtime",
     "application_site_from_props",
@@ -40,6 +43,7 @@ __all__ = [
     "publish_application_site_catalog",
     "refresh_application_site_catalog",
     "site_catalog_generation_key",
+    "request_site_host",
     "resolve_application_site",
     "site_catalog_key",
     "site_catalog_update_channel",
