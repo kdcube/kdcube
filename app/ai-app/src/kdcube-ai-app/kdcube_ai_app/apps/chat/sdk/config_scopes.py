@@ -392,6 +392,12 @@ class LOGConfig(BaseModel):
     # Python logging format; None means the platform default, which prints the
     # request trace (see kdcube_ai_app/apps/utils/logging_config.py).
     LOG_FORMAT: str | None = None
+    # Diagnostics, in seconds; 0 turns each off (see
+    # docs/service/observability/request-tracing-README.md).
+    # One "Slow request" line when a response starts this long after arrival.
+    SLOW_REQUEST_SEC: float = 1.0
+    # One "Event loop lag" warning when the loop wakes a timer this late.
+    LOOP_LAG_WARN_SEC: float = 0.5
 
 
 # ─── PLATFORM.SERVICE ─────────────────────────────────────────────────────────

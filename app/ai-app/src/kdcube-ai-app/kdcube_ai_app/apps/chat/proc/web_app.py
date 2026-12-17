@@ -272,8 +272,6 @@ async def lifespan(app: FastAPI):
     )
     app.state.shutting_down = False
     app.state.draining = False
-    from kdcube_ai_app.apps.utils.loop_lag import start_loop_lag_watch
-    app.state.loop_lag_task = start_loop_lag_watch("chat-proc")
 
     # Platform key presence, read through the selected secrets provider (never a value).
     await log_secret_statuses_async(force=True)
@@ -749,6 +747,10 @@ async def lifespan(app: FastAPI):
         logger.info("[Bundles] Cleanup task started (proc)")
     except Exception:
         logger.exception("Failed to start bundle cleanup loop")
+
+    # Started once startup has succeeded, so a failed startup leaves no task.
+    from kdcube_ai_app.apps.utils.loop_lag import start_loop_lag_watch
+    app.state.loop_lag_task = start_loop_lag_watch("chat-proc")
 
     yield
 

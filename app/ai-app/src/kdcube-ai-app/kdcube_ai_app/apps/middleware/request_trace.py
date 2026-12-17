@@ -25,17 +25,16 @@ a handler it logs the error and sends Starlette's plain 500. When the
 response had already started, it logs and re-raises.
 
 It also logs one line for a slow request: when the response starts, or the
-request ends without one, ``KDCUBE_SLOW_REQUEST_SEC`` (default 1 s) or more
+request ends without one, ``log.slow_request_sec`` (default 1 s) or more
 after the request reached this middleware. The line gives the method, the path
 without its query string, the status, the time to the response start and the
 total time. A streaming response that starts quickly is not slow, however long
-it runs. Zero or a negative value turns the line off.
+it runs. Zero turns the line off.
 """
 from __future__ import annotations
 
 import inspect
 import logging
-import os
 import time
 from typing import Any, Awaitable, Callable, MutableMapping, Optional
 
@@ -57,20 +56,19 @@ _HEADER_KEY = REQUEST_ID_HEADER.lower().encode("latin-1")
 logger = logging.getLogger("kdcube.request")
 timing_logger = logging.getLogger("kdcube.request.timing")
 
-SLOW_REQUEST_ENV = "KDCUBE_SLOW_REQUEST_SEC"
 DEFAULT_SLOW_REQUEST_SEC = 1.0
 
 
 def slow_request_threshold() -> float:
-    """The slow-request threshold in seconds from the environment; 0 means off."""
-    raw = (os.environ.get(SLOW_REQUEST_ENV) or "").strip()
-    if not raw:
-        return DEFAULT_SLOW_REQUEST_SEC
+    """This service's ``log.slow_request_sec``; the default when it can't be read."""
     try:
-        value = float(raw)
-    except ValueError:
+        from kdcube_ai_app.apps.chat.sdk.config import get_settings
+
+        return float(get_settings().PLATFORM.LOG.SLOW_REQUEST_SEC)
+    except Exception:  # noqa: BLE001 - diagnostics fall back to the default
+        logger.warning(
+            "log.slow_request_sec could not be read; using %ss", DEFAULT_SLOW_REQUEST_SEC, exc_info=True)
         return DEFAULT_SLOW_REQUEST_SEC
-    return value if value > 0 else 0.0
 
 
 def _app_exception_handler(scope: Scope, exc: BaseException) -> Optional[Callable[..., Any]]:
@@ -131,9 +129,11 @@ class RequestTraceMiddleware:
     refusal (``replayable_refusal``). The id stays bound for logs either way.
     """
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, slow_request_sec: Optional[float] = None) -> None:
         self.app = app
-        self.slow_request_sec = slow_request_threshold()
+        self.slow_request_sec = (
+            slow_request_threshold() if slow_request_sec is None else slow_request_sec
+        )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope.get("type") != "http":
