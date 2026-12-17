@@ -148,10 +148,12 @@ def test_chat_proc_installs_the_browser_once():
         assert "-exec chmod a+rX {} +" in reconcile, relative_path
 
 
-def test_package_tests_are_dropped_in_the_layer_that_installs_them():
-    """A later RUN that deletes files only hides them: the bytes stay in the
-    installing layer. The removal shares the ordinary install's RUN."""
-    removal = "find /opt/venv/lib -mindepth 4 -type d -name tests -prune -exec rm -rf {} +"
+def test_installed_packages_keep_their_test_modules():
+    """Some packages import their own ``tests`` subpackages at run time
+    (numpy's ``numpy/_core/tests`` among them), so a venv must keep every
+    installed package whole: no ``tests`` directory is removed from it."""
     for relative_path in CHAT_PROC_DOCKERFILES + EXEC_DOCKERFILES:
         dockerfile = (DOCKER_ROOT / relative_path).read_text(encoding="utf-8")
-        assert removal in _run_instruction(dockerfile, ORDINARY_INSTALL), relative_path
+        assert "-name tests" not in dockerfile, relative_path
+        install = _run_instruction(dockerfile, ORDINARY_INSTALL)
+        assert "rm -rf" not in install, relative_path
