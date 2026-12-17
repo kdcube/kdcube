@@ -104,6 +104,37 @@ def _record_redis_writeback(key: str, state: Optional[Tuple[int, int]]) -> None:
         _REDIS_WRITEBACK_STATE[key] = (state, time.monotonic())
 
 
+def _claim_redis_writeback(key: str, state: Optional[Tuple[int, int]]) -> bool:
+    """Decide and record the write-back for `key` in one step.
+
+    True means this caller runs it. It is recorded at once, so the requests that
+    load the registry while it runs skip it instead of each repeating it (every
+    request reads the registry, and all of them found it due together once the
+    refresh interval had passed). A caller whose write-back fails calls
+    `_release_redis_writeback`, so the next load runs it again.
+    """
+    if state is None:
+        return True
+    with _REDIS_WRITEBACK_STATE_LOCK:
+        entry = _REDIS_WRITEBACK_STATE.get(key)
+        if entry is not None:
+            prev_state, ts = entry
+            if prev_state == state and (time.monotonic() - ts) < _REDIS_WRITEBACK_REFRESH_SECONDS:
+                return False
+        _REDIS_WRITEBACK_STATE[key] = (state, time.monotonic())
+    return True
+
+
+def _release_redis_writeback(key: str, state: Optional[Tuple[int, int]]) -> None:
+    """Give back a claim whose write-back did not complete."""
+    if state is None:
+        return
+    with _REDIS_WRITEBACK_STATE_LOCK:
+        entry = _REDIS_WRITEBACK_STATE.get(key)
+        if entry is not None and entry[0] == state:
+            _REDIS_WRITEBACK_STATE.pop(key, None)
+
+
 def forget_descriptor_registry() -> None:
     """Drop the parsed descriptor registry: the next read parses bundles.yaml again."""
     with _DESCRIPTOR_MAPPING_CACHE_LOCK:
@@ -891,9 +922,12 @@ async def get_bundle_props(
         state_fn = getattr(store, "descriptor_state_key", None)
         if callable(state_fn):
             state = state_fn()
-        if _redis_writeback_due(key, state):
-            await redis.set(key, json.dumps(props, ensure_ascii=False))
-            _record_redis_writeback(key, state)
+        if _claim_redis_writeback(key, state):
+            try:
+                await redis.set(key, json.dumps(props, ensure_ascii=False))
+            except BaseException:
+                _release_redis_writeback(key, state)
+                raise
         return props
     raw = await redis.get(key)
     if not raw:
@@ -949,10 +983,15 @@ def _decode_redis_key(raw: Any) -> str:
     return str(raw)
 
 
+# Keys a SCAN step asks for. Redis's own default is 10, so a match over a large
+# keyspace took one round trip per 10 keys examined.
+_SCAN_COUNT = 1000
+
+
 async def _iter_matching_keys(redis, pattern: str):
     scan_iter = getattr(redis, "scan_iter", None)
     if callable(scan_iter):
-        async for key in scan_iter(match=pattern):
+        async for key in scan_iter(match=pattern, count=_SCAN_COUNT):
             yield _decode_redis_key(key)
         return
 
@@ -2217,19 +2256,25 @@ async def load_registry(redis, tenant: Optional[str] = None, project: Optional[s
         # rewrite the descriptor file AND set these keys directly, so a skipped
         # write-back here never hides an admin update. Props are copied only then.
         state = store.descriptor_state_key()
-        writeback_due = _redis_writeback_due(key, state)
-        loaded = store.load_registry_readonly(include_props=writeback_due)
-        if loaded is None:
-            reg = BundlesRegistry()
-            props_map: Dict[str, Dict[str, Any]] = {}
-        else:
-            reg, props_map = loaded
-        reg, _ = _merge_example_bundles(reg)
-        reg = _ensure_admin_bundle(reg)
-        if writeback_due:
-            await redis.set(key, reg.model_dump_json())
-            await _sync_bundle_props_authoritative(redis, tenant=t, project=p, props_map=props_map)
-            _record_redis_writeback(key, state)
+        writeback_due = _claim_redis_writeback(key, state)
+        try:
+            loaded = store.load_registry_readonly(include_props=writeback_due)
+            if loaded is None:
+                reg = BundlesRegistry()
+                props_map: Dict[str, Dict[str, Any]] = {}
+            else:
+                reg, props_map = loaded
+            reg, _ = _merge_example_bundles(reg)
+            reg = _ensure_admin_bundle(reg)
+            if writeback_due:
+                await redis.set(key, reg.model_dump_json())
+                await _sync_bundle_props_authoritative(redis, tenant=t, project=p, props_map=props_map)
+        except BaseException:
+            # Anything that stops this load before its write-back finished gives the claim back,
+            # the descriptor read included, so the next load runs it.
+            if writeback_due:
+                _release_redis_writeback(key, state)
+            raise
         return reg
 
     raw = await redis.get(key)
