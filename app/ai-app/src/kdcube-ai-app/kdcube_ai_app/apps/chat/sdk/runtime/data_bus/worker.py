@@ -123,7 +123,7 @@ DATA_BUS_LOCK_RETRY_SLEEP_SECONDS = max(
 # XAUTOCLAIM takes only messages whose worker really stopped.
 DATA_BUS_CLAIM_KEEP_INTERVAL_SECONDS = max(0.2, min(20.0, DATA_BUS_AUTOCLAIM_IDLE_MS / 1000.0 / 3.0))
 # On stop, how long a concurrent worker lets its in-flight messages finish before cancelling them (a
-# cancelled message stays pending and is reclaimed, as before).
+# cancelled message stays pending and is taken back by the next worker once the application is ready).
 DATA_BUS_DRAIN_SECONDS = max(0.0, float(os.getenv("DATA_BUS_DRAIN_SECONDS", "30") or "30"))
 # How many transient messages one application worker holds at once (running or waiting for a handler slot).
 # Beyond it a transient message is dropped: the lane is at most once, and a backlog would only grow Redis's
@@ -150,7 +150,8 @@ class DeferredClaim:
 
 
 class DeferredClaims:
-    """Per process, per application: the claims deferred while it was not ready, re-run as soon as it is.
+    """Per process, per application: the claims deferred while it was not ready, or cancelled while running (a
+    reload), re-run as soon as it is ready.
 
     A deferred claim stays pending for the consumer that took it, and before this only the autoclaim sweep took it
     again, after DATA_BUS_AUTOCLAIM_IDLE_MS (60 s), which is as long as a client waits for the outcome. The worker
@@ -877,7 +878,7 @@ class DataBusBundleWorker:
         Partition locks still keep same-partition messages serial, and each handler keeps to its own
         max_concurrency. On stop, in-flight messages get DATA_BUS_DRAIN_SECONDS to finish; on cancel (a reload or
         shutdown) they are cancelled at once, as the serial loop's single message is. A cancelled message stays
-        pending and is reclaimed.
+        pending and is remembered, so the application's next worker takes it back as soon as it is ready.
         """
         slots = asyncio.Semaphore(self.capacity)
         in_flight: set[asyncio.Task] = set()
@@ -978,6 +979,13 @@ class DataBusBundleWorker:
             else:
                 async with subject_slot:
                     await self._process_claim(claim)
+        except asyncio.CancelledError:
+            # Cancelled while running (a reload or a stop): the message stays pending for this consumer name, which
+            # the application's next worker keeps. Remembered like a deferred claim, it is taken back as soon as the
+            # application is ready, instead of after DATA_BUS_AUTOCLAIM_IDLE_MS and the sweep. One already
+            # acknowledged is not pending any more, and reclaim_own then returns nothing.
+            self._remember_cancelled_claim(claim)
+            raise
         finally:
             in_progress.discard(claim.stream_id)
             keeper.cancel()
@@ -987,6 +995,20 @@ class DataBusBundleWorker:
                 pass
             except Exception:
                 _log.debug("[data_bus] Claim keeper ended with error", exc_info=True)
+
+    def _remember_cancelled_claim(self, claim: DataBusClaim) -> None:
+        if not claim.stream_id:
+            return
+        try:
+            deferred_claims.record(self._deferred_app_key(), DeferredClaim(
+                stream_key=claim.stream_key,
+                group_name=str(getattr(getattr(self, "stream", None), "group_name", "") or ""),
+                consumer_name=claim.consumer_name,
+                stream_id=claim.stream_id,
+                message_id=claim.message.message_id,
+            ))
+        except Exception:
+            _log.debug("[data_bus] Could not remember a cancelled claim; the autoclaim sweep takes it", exc_info=True)
 
     @property
     def _in_progress_ids(self) -> set[str]:
@@ -1767,8 +1789,10 @@ class DataBusRuntimeManager:
     async def remove_bundle(self, bundle_id: str) -> None:
         """Stop one bundle's Data Bus worker and retain all other workers."""
         normalized_id = str(bundle_id or "").strip()
-        # A removed application's deferred claims are not re-run here; they stay pending as before.
-        deferred_claims.clear((str(self._tenant), str(self._project), normalized_id))
+        # A removed application's deferred claims are not re-run here; they stay pending as before. Cleared again
+        # once its worker has stopped, since a claim cancelled in flight is remembered on the way out.
+        app_key = (str(self._tenant), str(self._project), normalized_id)
+        deferred_claims.clear(app_key)
         removed_tasks: list[asyncio.Task] = []
         for key in list(self._workers):
             if key.bundle_id != normalized_id:
@@ -1780,6 +1804,7 @@ class DataBusRuntimeManager:
             _log.info("[data_bus] Cancelling worker for removed bundle: bundle=%s", key.bundle_id)
         if removed_tasks:
             await asyncio.gather(*removed_tasks, return_exceptions=True)
+        deferred_claims.clear(app_key)
 
     async def shutdown(self) -> None:
         _log.info("[data_bus] Shutting down %d worker(s)", len(self._workers))

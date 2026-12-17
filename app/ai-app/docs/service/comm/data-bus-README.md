@@ -938,7 +938,8 @@ restarts that application's worker.
   second one finds the lock busy and is requeued, as before.
 - On stop, in-flight messages get `DATA_BUS_DRAIN_SECONDS` (30) to finish. On
   cancel (a reload or shutdown) they are cancelled at once, as the serial
-  loop's message is. A cancelled message stays pending and is reclaimed.
+  loop's message is. A cancelled message stays pending and runs again as soon
+  as the app's next worker finds it ready (below).
 - `max_concurrency` is between 1 and 64.
 
 The application's work must tolerate the concurrency it asks for: storage
@@ -1335,6 +1336,23 @@ starts the app's worker again under the same consumer name.
 - An app that never becomes ready keeps its messages pending, and the
   autoclaim sweep stays the fallback, as it is after a process restart, for
   claims beyond the limit, and for an app that is removed.
+
+**A message that was running when its app reloaded runs again as soon as the
+next worker is ready.** A reload cancels the app's worker at once, and a
+message it was running stays pending, never acknowledged. Before, only the
+autoclaim sweep took it again, after `DATA_BUS_AUTOCLAIM_IDLE_MS` (60 s) from
+the claim's last keep-owned refresh plus the sweep's own wait, so the caller
+waited 86 to 119 s for its answer even when the reload's handler gap was under
+2 s. Now a claim cancelled while it runs is remembered in the same per-process
+list as a deferred one, and the app's next worker, which runs under the same
+consumer name, takes it back and runs it within one claim wait of the app being
+ready.
+- The handler runs again from the start: a Data Bus message is delivered at
+  least once, as it is when the autoclaim sweep takes it, only sooner.
+- A message acknowledged before the cancel is not pending any more, so it is
+  not taken back.
+- When an app is removed, its remembered claims are cleared after its worker
+  has stopped, so nothing of it is re-run.
 - Nothing is read in the steady state, when no claim was deferred.
 - The deferral log line names the message's operation (the payload's
   `operation`, for example `control.pull`), never the payload.
@@ -1661,6 +1679,9 @@ Core tests should cover:
   of the app turning ready, across a worker restart and for two apps, staying
   pending while the app is not ready, and running once when the autoclaim
   sweep and the re-run race;
+- a message cancelled in flight by a reload running again within about a
+  second on the app's next worker, serial and concurrent, and a finished one
+  not being remembered;
 - stale `base_revision` returning conflict;
 - federated token/session rejection at ingress;
 - the last-seen key written in the registration's and renewal's own round
