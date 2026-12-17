@@ -217,6 +217,15 @@ infra/plugin/app_readiness.py
                                  apps/chat/sdk/runtime/data_bus/worker.py
 ```
 
+A request can also be admitted and then wait on an app's `on_bundle_load`
+that a reload invalidates mid-run (`BundleLoadInvalidatedError`): a reload of
+that app, or of another app in the same scope, changes the runtime state while
+the hook runs. On every request path the loader answers such a request as not
+ready, the same retryable `503 application_not_ready` with `Retry-After`, and
+never as a server error. Its retry resolves the current generation afresh. The
+supervisor loads without readiness enforcement, still sees the invalidation and
+prepares the app again on its own retry.
+
 The supervisor owns every task reference and observes every completion. One
 slow or retrying application therefore leaves other application tasks and
 processor work running. The readiness mode changes only aggregate `/health`:
