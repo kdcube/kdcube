@@ -436,6 +436,7 @@ platform:
         log_backup_count: 10         # LOG_BACKUP_COUNT
         log_dir: ""                  # LOG_DIR; absolute path; leave empty to use default
         log_file_prefix: "chat-ingress"  # LOG_FILE_PREFIX
+        slow_request_sec: 1.0        # one "Slow request" line when a response starts this late; 0 = off
 
       service:
         uvicorn_reload: false                      # UVICORN_RELOAD
@@ -470,6 +471,8 @@ platform:
         log_backup_count: 10       # LOG_BACKUP_COUNT
         log_dir: ""                # LOG_DIR; absolute path; leave empty to use default
         log_file_prefix: "chat-proc"  # LOG_FILE_PREFIX
+        slow_request_sec: 1.0      # one "Slow request" line when a response starts this late; 0 = off
+        loop_lag_warn_sec: 0.5     # one "Event loop lag" warning when the loop wakes this late; 0 = off
 
       service:
         uvicorn_reload: false                      # UVICORN_RELOAD
