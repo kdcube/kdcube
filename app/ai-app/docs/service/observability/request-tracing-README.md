@@ -181,6 +181,30 @@ Compare them with the request time the proxy in front of the service records
 | slow | short or absent | warnings at that moment | waiting for a busy loop |
 | slow | short or absent | none | before the service: the network, the proxy, or the server's accept queue |
 
+**`Slow request phases`** (logger `kdcube.request.timing`, chat-proc) splits a slow app operation or CSRF-token
+request further. It is logged under the same threshold, with the same `req=`, and only for a direct request (a
+nested call between apps keeps its own `[call_bundle_op.peer]` line):
+
+```text
+Slow request phases: kind=operation bundle=<app> operation=<alias> before_ms=… secrets_ms=… spec_ms=…
+  instance_ms=… prep_ms=… handler_ms=… total_ms=… outcome=ok
+Slow request phases: kind=csrf bundle=<app> operation=<alias> before_ms=… secrets_ms=… spec_ms=…
+  instance_ms=… props_ms=… mint_ms=… total_ms=… outcome=ok
+```
+
+- `before_ms` is the time from the request's arrival (the trace middleware's mark) to the handler's start:
+  authentication, reading the body, and any wait for the event loop.
+- Each phase is the time since the previous one ended:
+  - `secrets` is the configuration's secrets;
+  - `spec` is the app's spec;
+  - `instance` is the app's entrypoint for this request;
+  - `prep` and `handler` are the operation's preparation and its handler;
+  - `props` and `mint` are the app's props and the token.
+- A phase the request did not reach is `-1`. `outcome` is `ok`, `http_<status>` or `error`.
+
+Read together: a large `before_ms` with no `Event loop lag` points at authentication; a large `instance_ms` points
+at building the app for the request; a large `handler_ms` points at the app's own code.
+
 ## 6. For app writers: keeping your code traceable
 
 Code that runs inside a request (an app's turn, an operation, a widget API, a

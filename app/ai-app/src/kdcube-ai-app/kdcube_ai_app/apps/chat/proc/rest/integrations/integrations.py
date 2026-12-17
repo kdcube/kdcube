@@ -35,6 +35,11 @@ from kdcube_ai_app.apps.chat.ingress.resolvers import (
     get_user_session_dependency,
 )
 from kdcube_ai_app.apps.middleware.gateway import STATE_SESSION, STATE_STREAM_ID, extract_stream_id
+from kdcube_ai_app.apps.middleware.request_trace import (
+    STATE_RECEIVED_MONOTONIC,
+    slow_request_threshold,
+    timing_logger,
+)
 from kdcube_ai_app.auth.AuthManager import RequireRoles, RequireUser
 from kdcube_ai_app.auth.role_hierarchy import roles_satisfy_any
 from kdcube_ai_app.auth.sessions import RequestContext, UserSession, UserType
@@ -4469,8 +4474,35 @@ async def _bundle_operation_csrf_token(
         request: Request,
         session: UserSession,
 ) -> JSONResponse:
-    """Mint a token only when the resolved operation opts into CSRF checks."""
+    """Mint a token only when the resolved operation opts into CSRF checks; a slow one is logged by phase."""
 
+    phases: Dict[str, float] = {"start": time.monotonic()}
+    outcome = "error"
+    try:
+        response = await _bundle_operation_csrf_token_phases(
+            tenant=tenant, project=project, bundle_id=bundle_id, operation=operation, request=request,
+            session=session, phases=phases,
+        )
+        outcome = "ok"
+        return response
+    except HTTPException as exc:
+        outcome = f"http_{int(exc.status_code)}"
+        raise
+    finally:
+        _log_slow_request_phases(phases, request=request, names=CSRF_PHASES, kind="csrf",
+                                 bundle_id=str(bundle_id or ""), operation=str(operation or ""), outcome=outcome)
+
+
+async def _bundle_operation_csrf_token_phases(
+        *,
+        tenant: str,
+        project: str,
+        bundle_id: Optional[str],
+        operation: str,
+        request: Request,
+        session: UserSession,
+        phases: Dict[str, float],
+) -> JSONResponse:
     workflow, spec_resolved, tenant_id, project_id, _comm_context = _unpack_loaded_bundle_workflow(
         await _load_bundle_workflow(
             tenant=tenant,
@@ -4479,6 +4511,7 @@ async def _bundle_operation_csrf_token(
             payload=BundleSuggestionsRequest(),
             request=request,
             session=session,
+            phases=phases,
         )
     )
     endpoint_spec, allowed_methods = resolve_bundle_api_endpoint(
@@ -4500,6 +4533,7 @@ async def _bundle_operation_csrf_token(
         project=project_id,
         bundle_id=spec_resolved.id,
     ) or {}
+    _mark_peer_phase(phases, "props")
     endpoint_spec = apply_api_overrides(endpoint_spec, props)
     endpoint_auth = provider_surface_auth(
         props,
@@ -4544,6 +4578,7 @@ async def _bundle_operation_csrf_token(
             )
             raise HTTPException(status_code=503, detail="Operation CSRF protection is unavailable.")
         payload["expires_in"] = OPERATION_CSRF_TTL_SECONDS
+    _mark_peer_phase(phases, "mint")
     return JSONResponse(
         payload,
         headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
@@ -6451,6 +6486,50 @@ def _log_peer_call_phases(phases: Dict[str, float], *, bundle_id: str, operation
     )
 
 
+OPERATION_PHASES = ("secrets", "spec", "instance", "prep", "handler")
+CSRF_PHASES = ("secrets", "spec", "instance", "props", "mint")
+
+
+def _log_slow_request_phases(
+        phases: Dict[str, float],
+        *,
+        request: Request,
+        names: tuple[str, ...],
+        kind: str,
+        bundle_id: str,
+        operation: str,
+        outcome: str,
+) -> None:
+    """Split a slow direct request into its phases, in ms, on the request-timing logger.
+
+    ``before_ms`` is the time from the request's arrival (the trace middleware's mark) to the handler's start:
+    authentication, the body, and any wait for the event loop. Each phase is the time since the previous one ended;
+    a phase the request did not reach is -1. Logged only when the request took ``log.slow_request_sec`` or more,
+    so a fast request costs a few clock reads.
+    """
+    now = time.monotonic()
+    state = getattr(request, "scope", {}).get("state") or {}
+    received = state.get(STATE_RECEIVED_MONOTONIC) if isinstance(state, dict) else None
+    arrived = float(received) if isinstance(received, (int, float)) else phases["start"]
+    threshold = slow_request_threshold()
+    if threshold <= 0 or now - arrived < threshold:
+        return
+    previous = phases["start"]
+    values = []
+    for name in names:
+        mark = phases.get(name)
+        if mark is None:
+            values.append(f"{name}_ms=-1")
+            continue
+        values.append(f"{name}_ms={(mark - previous) * 1000.0:.1f}")
+        previous = mark
+    before = (phases["start"] - arrived) * 1000.0 if received is not None else -1.0
+    timing_logger.info(
+        "Slow request phases: kind=%s bundle=%s operation=%s before_ms=%.1f %s total_ms=%.1f outcome=%s",
+        kind, bundle_id, operation, before, " ".join(values), (now - arrived) * 1000.0, outcome,
+    )
+
+
 PUBLIC_CONTENT_ROUTE_SEGMENT = "__content__"
 
 
@@ -6583,8 +6662,9 @@ async def _call_bundle_op_inner(
         _peer_caller_bundle_id: str = "",
 ):
     uploaded_files = list(uploaded_files or [])
-    # A nested peer call is timed by phase (the calling app waits on all of it).
-    phases: Optional[Dict[str, float]] = {"start": time.monotonic()} if _internal_peer_call else None
+    # Every call is timed by phase: a nested peer call always logs its split (the calling app waits on all of it),
+    # a direct request only when it is slow.
+    phases: Dict[str, float] = {"start": time.monotonic()}
     outcome = "error"
     try:
         result = await _call_bundle_op_phases(
@@ -6601,9 +6681,13 @@ async def _call_bundle_op_inner(
         outcome = f"http_{int(exc.status_code)}"
         raise
     finally:
-        if phases is not None:
+        if _internal_peer_call:
             _log_peer_call_phases(phases, bundle_id=str(bundle_id or ""), operation=str(operation or ""),
                                   outcome=outcome)
+        else:
+            _log_slow_request_phases(phases, request=request, names=OPERATION_PHASES, kind="operation",
+                                     bundle_id=str(bundle_id or ""), operation=str(operation or ""),
+                                     outcome=outcome)
 
 
 async def _call_bundle_op_phases(
