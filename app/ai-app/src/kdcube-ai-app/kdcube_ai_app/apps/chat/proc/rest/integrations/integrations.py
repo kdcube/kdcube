@@ -4495,11 +4495,11 @@ async def _bundle_operation_csrf_token(
                 detail=f"Bundle operation {operation} does not support POST. Allowed: {', '.join(allowed_methods)}",
             )
         raise HTTPException(status_code=404, detail=f"Bundle does not support operation {operation}")
-    props = _authoritative_bundle_props(
+    props = await store_read_bundle_props_from_authority(
         tenant=tenant_id,
         project=project_id,
         bundle_id=spec_resolved.id,
-    )
+    ) or {}
     endpoint_spec = apply_api_overrides(endpoint_spec, props)
     endpoint_auth = provider_surface_auth(
         props,
