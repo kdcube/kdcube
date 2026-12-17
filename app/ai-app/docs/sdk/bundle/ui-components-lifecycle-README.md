@@ -4,7 +4,7 @@ title: "UI Components Lifecycle"
 summary: "How supervised application preparation discovers, builds, atomically publishes, serves, and reloads app UI components across concurrent proc workers."
 tags: ["sdk", "bundle", "ui", "widget", "main-view", "lifecycle", "application-readiness", "concurrency", "efs", "iframe"]
 keywords: ["bundle ui lifecycle", "bundle widget lifecycle", "ui.widgets", "ui.main_view", "ui_widget decorator", "supervised UI build", "shared storage ui build", "worker-local node_modules", "bundle ui locks", "bundle ui signatures", "static widget route", "concurrent proc workers", "atomic UI publication", "application readiness"]
-updated_at: 2026-09-13
+updated_at: 2026-12-17
 see_also:
   - repo:kdcube-ai-app/app/ai-app/docs/sdk/bundle/bundle-lifecycle-README.md
   - repo:kdcube-ai-app/app/ai-app/docs/sdk/bundle/app-deployment-and-static-widget-delivery-README.md
@@ -347,8 +347,12 @@ async def on_bundle_load(self, **kwargs):
     await self._prepare_bundle_specific_indexes()
 ```
 
-The base hook refreshes effective props and ensures configured UI. Skipping it
-breaks the inherited lifecycle and prevents reliable preparation.
+The base hook refreshes effective props and, with `legacy` widget delivery,
+ensures configured UI. With `shadow` or `deployed` it leaves the UI build to the
+shared resource barrier (step 6): every request to the app on a process waits
+for this hook, so a build here would hold the first requests after a reload
+for as long as npm install, tsc and vite take. Skipping the base hook breaks the
+inherited lifecycle and prevents reliable preparation.
 
 Preparation is strongly owned, bounded, and retried. Configure process-local
 task scheduling in `assembly.yaml`:

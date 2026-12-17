@@ -1646,12 +1646,35 @@ class BaseEntrypoint:
                 notify=False,
                 reason="bundle.on_load",
             )
-        await self._ensure_ui_build()
+        if not self._ui_build_owned_by_app_deployment():
+            await self._ensure_ui_build()
         await self._ensure_named_services_schema_indexes()
         await self._publish_named_services_discovery()
         await self._ensure_public_content_indexes()
         self._schedule_descriptor_control_ensure()
         return None
+
+    def _ui_build_owned_by_app_deployment(self) -> bool:
+        """Whether the app deployment, not this load hook, builds the widgets.
+
+        Every request to this app on a process waits for its load hook, so a
+        widget build here (npm install, tsc, vite) holds the first requests
+        after a reload for tens of seconds. With static widget delivery
+        ``shadow`` or ``deployed``, the deployment barrier already builds and
+        publishes the widgets (``app_deployment/coordinator.py``), so the hook
+        leaves them to it. ``legacy`` keeps building here: nothing else does.
+        """
+        from kdcube_ai_app.apps.chat.proc.app_deployment.modes import static_widget_deployment_enabled
+
+        try:
+            return static_widget_deployment_enabled(getattr(self, "settings", None))
+        except Exception:
+            self.logger.log(
+                "[bundle.ui] widget delivery mode unreadable; the load hook builds the widgets:\n"
+                + traceback.format_exc(),
+                "WARNING",
+            )
+            return False
 
     def _schedule_descriptor_control_ensure(self) -> Any:
         """Keep this application's agents' descriptor Controls current, in the background.

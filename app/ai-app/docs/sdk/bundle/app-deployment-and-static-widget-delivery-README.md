@@ -4,7 +4,7 @@ title: "App Deployment And Static Widget Delivery"
 summary: "Fleet-coordinated app-resource deployment and policy-aware static widget serving from prepared local or shared filesystem artifacts."
 tags: ["sdk", "bundle", "app", "deployment", "widget", "static-ui", "authorization", "readiness", "efs"]
 keywords: ["on_app_deploy", "app resource barrier", "static widget delivery mode", "predeployed widget", "policy manifest", "legacy shadow deployed", "side-effect-free widget request", "local filesystem", "EFS", "role protected widget"]
-updated_at: 2026-08-18
+updated_at: 2026-12-17
 see_also:
   - repo:kdcube-ai-app/app/ai-app/docs/sdk/bundle/ui-components-lifecycle-README.md
   - repo:kdcube-ai-app/app/ai-app/docs/sdk/bundle/bundle-lifecycle-README.md
@@ -78,6 +78,10 @@ owner.
 
 `on_bundle_load` remains process-local and runs in every proc process. Shared
 completion cannot substitute for another process's local initialization.
+Every request to the app on that process waits for it, so in `shadow` and
+`deployed` the base hook does not build the UI: the configured UI ensure
+above is the only build. In `legacy` the hook still builds it, since no
+barrier does.
 Work it starts that may wait on another application, such as keeping the
 app's descriptor Controls current after a platform-only restart (which keeps
 the resource generation, so this phase does not run), is scheduled with

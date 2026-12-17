@@ -4,7 +4,7 @@ title: "Bundle Lifecycle"
 summary: "Application lifecycle model covering supervised preparation, process-local and shared hooks, readiness admission, invocation, background jobs, targeted retirement, guarded deprovisioning, singleton state, and phase-appropriate storage and configuration."
 tags: ["sdk", "bundle", "lifecycle", "readiness", "storage", "configuration", "entrypoint", "background-jobs", "deprovision"]
 keywords: ["bundle discovery and load", "supervised application preparation", "service.readiness", "initialization hooks", "on_bundle_load", "on_app_deploy", "on_app_deprovision", "application admission", "invocation phases", "on_job lifecycle", "background job lifecycle", "managed bundle deletion", "targeted bundle retirement", "application data purge", "purge-data", "force-retire", "singleton bundle state", "ui build lifecycle", "storage availability by phase", "configuration availability by phase", "bundle lifecycle model"]
-updated_at: 2026-09-10
+updated_at: 2026-12-17
 see_also:
   - repo:kdcube-ai-app/app/ai-app/docs/sdk/bundle/bundle-developer-guide-README.md
   - repo:kdcube-ai-app/app/ai-app/docs/sdk/bundle/bundle-runtime-README.md
@@ -743,7 +743,10 @@ async def on_bundle_load(self, **kwargs):
     await self._prepare_bundle_specific_state()
 ```
 
-The base hook refreshes bundle props and calls `_ensure_ui_build()`. Skipping it
+The base hook refreshes bundle props and, with `legacy` static widget delivery,
+calls `_ensure_ui_build()`. With `shadow` or `deployed` the shared app-resource
+barrier builds the UI and the hook does not, because every request to the app
+on a process waits for the hook to finish. Skipping it
 breaks the base application lifecycle and prevents the desired generation from
 becoming ready when configured UI cannot be prepared.
 
