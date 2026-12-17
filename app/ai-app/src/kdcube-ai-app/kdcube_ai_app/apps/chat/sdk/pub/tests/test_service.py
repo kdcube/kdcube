@@ -227,6 +227,26 @@ def test_film_range_beyond_the_end_answers_416(tmp_path):
         assert res.headers["Content-Range"] == "bytes */1024"
 
 
+def test_oversized_range_numbers_answer_a_range_never_an_error(tmp_path):
+    """A header with numbers longer than Python converts (4300 digits) is answered like any other range."""
+    _seed_film(tmp_path, "film.mp4", "video/mp4")
+    huge = "9" * 5000
+    cases = {
+        f"bytes={huge}-": (416, None),                 # starts past the end
+        f"bytes=0-{huge}": (206, (0, 1023)),           # ends past the end: clipped
+        f"bytes=-{huge}": (206, (0, 1023)),            # a suffix longer than the film
+        f"bytes={'0' * 5000}5-9": (206, (5, 9)),       # leading zeros are still the number
+    }
+    for header, (status, span) in cases.items():
+        res = _serve(tmp_path, "news/kdcube/journal/lane/film.mp4", range_header=header)
+        assert res.status_code == status, header[:40]
+        if span:
+            assert res.content == _FILM[span[0]:span[1] + 1]
+            assert res.headers["Content-Range"] == f"bytes {span[0]}-{span[1]}/1024"
+        else:
+            assert res.headers["Content-Range"] == "bytes */1024"
+
+
 def test_unusable_range_headers_serve_the_whole_film(tmp_path):
     _seed_film(tmp_path, "film.mp4", "video/mp4")
     for header in ("items=0-1", "bytes=5-2", "bytes=0-1, 4-5", "bytes=-", "nonsense"):

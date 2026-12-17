@@ -197,6 +197,14 @@ _ASSET_MIME = {
 }
 
 _RANGE_RE = re.compile(r"^\s*bytes\s*=\s*(\d*)\s*-\s*(\d*)\s*$", re.IGNORECASE)
+# Any byte position at or past this is past the end of every asset; a longer number in a header is read as this
+# instead of being converted whole (Python refuses to convert very long digit strings).
+_RANGE_CAP = 10 ** 18
+
+
+def _range_number(text: str) -> int:
+    digits = text.lstrip("0") or "0"
+    return _RANGE_CAP if len(digits) > 18 else int(digits)
 
 
 def _byte_range(range_header: Optional[str], size: int) -> Optional[tuple]:
@@ -216,14 +224,14 @@ def _byte_range(range_header: Optional[str], size: int) -> Optional[tuple]:
     if not first_text and not last_text:
         return None
     if not first_text:  # suffix: the last N bytes
-        suffix = int(last_text)
+        suffix = _range_number(last_text)
         if suffix == 0 or size == 0:
             return ()
         return (max(0, size - suffix), size - 1)
-    first = int(first_text)
+    first = _range_number(first_text)
     if first >= size:
         return ()
-    last = int(last_text) if last_text else size - 1
+    last = _range_number(last_text) if last_text else size - 1
     if last < first:
         return None
     return (first, min(last, size - 1))
