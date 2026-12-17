@@ -157,6 +157,10 @@ services:
 
   chat-proc:
     logging: *kdcube-logging
+    # The stop window proc's graceful shutdown is sized for (PROC_CONTAINER_STOP_TIMEOUT_SEC, default 120, as
+    # the ECS stopTimeout): without it Docker kills proc 10 s after SIGTERM, before its shutdown (the Data Bus
+    # included) can finish.
+    stop_grace_period: 120s
     image: kdcube-chat-proc:${KDCUBE_IMAGE_TAG:-latest}
     build:
       context: ../../..
