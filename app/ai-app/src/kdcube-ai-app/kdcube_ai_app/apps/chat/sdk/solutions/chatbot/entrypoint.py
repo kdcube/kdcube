@@ -2936,6 +2936,11 @@ class BaseEntrypoint:
         return None
 
     async def _invoke_on_apply_props(self) -> None:
+        # Props are applied on every request on the REST, MCP and widget paths.
+        # An app that keeps the base no-op hook gets nothing from the call, so
+        # it skips the deep copy of its whole props tree as well.
+        if type(self).on_apply_props is BaseEntrypoint.on_apply_props:
+            return
         changed = await self.on_apply_props(copy.deepcopy(self.bundle_props or {}))
         if changed and hasattr(self, "models_service"):
             self._rebuild_models_service()
