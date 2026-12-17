@@ -371,7 +371,7 @@ async def test_repeated_publish_and_readonly_registry_do_not_recompile_image_exa
     monkeypatch.setattr(bundle_store, "_examples_root", lambda: root)
     monkeypatch.setattr(bundle_store, "_ensure_example_bundle_shared", lambda path: path)
     monkeypatch.setattr(bundle_store, "_bundle_allowed", lambda bid: True)
-    monkeypatch.setattr(bundle_store, "_redis_writeback_due", lambda key, state: False)
+    monkeypatch.setattr(bundle_store, "_claim_redis_writeback", lambda key, state: False)
     state = {"registered": True, "disabled": False}
 
     def registry(include_props=True):  # load_registry asks for props only on a write-back

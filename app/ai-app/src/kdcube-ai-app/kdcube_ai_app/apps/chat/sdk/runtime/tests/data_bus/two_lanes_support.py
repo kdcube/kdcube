@@ -84,7 +84,7 @@ def app_props(monkeypatch, props_by_bundle: dict[str, dict]) -> None:
         descriptor_state_key=lambda: (0, 0),
     )
     monkeypatch.setattr(bundle_store, "_get_authoritative_bundle_store", lambda tenant, project: store)
-    monkeypatch.setattr(bundle_store, "_redis_writeback_due", lambda key, state: False)
+    monkeypatch.setattr(bundle_store, "_claim_redis_writeback", lambda key, state: False)
 
 
 def live_channel(tenant: str, project: str, bundle_id: str) -> str:

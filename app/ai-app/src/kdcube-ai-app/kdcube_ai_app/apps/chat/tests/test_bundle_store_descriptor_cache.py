@@ -26,6 +26,7 @@ class FakeRedis:
         self.data = {}
         self.set_calls = []
         self.delete_calls = []
+        self.scan_counts = []
 
     async def set(self, key, value, **kwargs):
         self.data[key] = value
@@ -39,8 +40,10 @@ class FakeRedis:
         self.delete_calls.append(key)
         self.data.pop(key, None)
 
-    async def scan_iter(self, match=None):
+    async def scan_iter(self, match=None, count=None):
+        self.scan_counts.append(count)
         for key in list(self.data.keys()):
+            await asyncio.sleep(0)   # a real SCAN step yields to the loop, so concurrent loads interleave
             if match is None or fnmatch.fnmatch(key, match):
                 yield key
 
@@ -333,6 +336,73 @@ def test_writeback_reasserts_after_refresh_interval(monkeypatch, tmp_path):
 
     first, second = asyncio.run(scenario())
     assert second == first + 1
+
+
+def test_concurrent_loads_run_one_registry_writeback(monkeypatch, tmp_path):
+    """Requests that find the write-back due together run it once, not once each."""
+    descriptor = tmp_path / "bundles.yaml"
+    _write_descriptor(descriptor, "v1")
+    store = _store_for(descriptor)
+    monkeypatch.setattr(
+        bundle_store, "_get_authoritative_bundle_store", lambda tenant, project: store
+    )
+    redis = FakeRedis()
+
+    async def scenario():
+        regs = await asyncio.gather(*(bundle_store.load_registry(redis, "t", "p") for _ in range(10)))
+        return regs, len(redis.scan_counts)
+
+    regs, scans = asyncio.run(scenario())
+    assert all("app-one" in reg.bundles for reg in regs)
+    assert scans == 1
+    assert redis.scan_counts == [bundle_store._SCAN_COUNT]
+
+
+def test_a_failed_writeback_is_run_again_by_the_next_load(monkeypatch, tmp_path):
+    descriptor = tmp_path / "bundles.yaml"
+    _write_descriptor(descriptor, "v1")
+    store = _store_for(descriptor)
+    monkeypatch.setattr(
+        bundle_store, "_get_authoritative_bundle_store", lambda tenant, project: store
+    )
+
+    class FailingOnce(FakeRedis):
+        failed = False
+
+        async def set(self, key, value, **kwargs):
+            if not self.failed:
+                self.failed = True
+                raise ConnectionError("redis away")
+            return await super().set(key, value, **kwargs)
+
+    redis = FailingOnce()
+
+    async def scenario():
+        with pytest.raises(ConnectionError):
+            await bundle_store.load_registry(redis, "t", "p")
+        await bundle_store.load_registry(redis, "t", "p")
+        return len(redis.set_calls)
+
+    assert asyncio.run(scenario()) >= 1   # the second load wrote the registry back
+
+
+def test_concurrent_props_reads_write_back_once(monkeypatch, tmp_path):
+    descriptor = tmp_path / "bundles.yaml"
+    _write_descriptor(descriptor, "v1")
+    store = _store_for(descriptor)
+    monkeypatch.setattr(
+        bundle_store, "_get_authoritative_bundle_store", lambda tenant, project: store
+    )
+    redis = FakeRedis()
+    key = bundle_store._props_key(tenant="t", project="p", bundle_id="app-one")
+
+    async def scenario():
+        await asyncio.gather(*(
+            bundle_store.get_bundle_props(redis, tenant="t", project="p", bundle_id="app-one") for _ in range(10)
+        ))
+        return redis.set_calls.count(key)
+
+    assert asyncio.run(scenario()) == 1
 
 
 # ── (f) example-bundle share memoization ─────────────────────────────────────
