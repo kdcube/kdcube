@@ -386,6 +386,35 @@ def test_a_failed_writeback_is_run_again_by_the_next_load(monkeypatch, tmp_path)
     assert asyncio.run(scenario()) >= 1   # the second load wrote the registry back
 
 
+def test_a_failed_descriptor_read_gives_the_claim_back(monkeypatch, tmp_path):
+    """A load that fails before its write-back (the descriptor read) leaves it due for the next load."""
+    descriptor = tmp_path / "bundles.yaml"
+    _write_descriptor(descriptor, "v1")
+    store = _store_for(descriptor)
+    monkeypatch.setattr(
+        bundle_store, "_get_authoritative_bundle_store", lambda tenant, project: store
+    )
+    real_read = store.load_registry_readonly
+    calls = {"n": 0}
+
+    def failing_once(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("descriptor replaced mid-read")
+        return real_read(*args, **kwargs)
+
+    monkeypatch.setattr(store, "load_registry_readonly", failing_once)
+    redis = FakeRedis()
+
+    async def scenario():
+        with pytest.raises(OSError):
+            await bundle_store.load_registry(redis, "t", "p")
+        await bundle_store.load_registry(redis, "t", "p")
+        return len(redis.scan_counts)
+
+    assert asyncio.run(scenario()) == 1   # the second load ran the write-back
+
+
 def test_concurrent_props_reads_write_back_once(monkeypatch, tmp_path):
     descriptor = tmp_path / "bundles.yaml"
     _write_descriptor(descriptor, "v1")

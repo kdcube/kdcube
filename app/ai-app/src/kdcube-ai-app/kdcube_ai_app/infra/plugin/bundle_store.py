@@ -2257,21 +2257,24 @@ async def load_registry(redis, tenant: Optional[str] = None, project: Optional[s
         # write-back here never hides an admin update. Props are copied only then.
         state = store.descriptor_state_key()
         writeback_due = _claim_redis_writeback(key, state)
-        loaded = store.load_registry_readonly(include_props=writeback_due)
-        if loaded is None:
-            reg = BundlesRegistry()
-            props_map: Dict[str, Dict[str, Any]] = {}
-        else:
-            reg, props_map = loaded
-        reg, _ = _merge_example_bundles(reg)
-        reg = _ensure_admin_bundle(reg)
-        if writeback_due:
-            try:
+        try:
+            loaded = store.load_registry_readonly(include_props=writeback_due)
+            if loaded is None:
+                reg = BundlesRegistry()
+                props_map: Dict[str, Dict[str, Any]] = {}
+            else:
+                reg, props_map = loaded
+            reg, _ = _merge_example_bundles(reg)
+            reg = _ensure_admin_bundle(reg)
+            if writeback_due:
                 await redis.set(key, reg.model_dump_json())
                 await _sync_bundle_props_authoritative(redis, tenant=t, project=p, props_map=props_map)
-            except BaseException:
+        except BaseException:
+            # Anything that stops this load before its write-back finished gives the claim back,
+            # the descriptor read included, so the next load runs it.
+            if writeback_due:
                 _release_redis_writeback(key, state)
-                raise
+            raise
         return reg
 
     raw = await redis.get(key)
