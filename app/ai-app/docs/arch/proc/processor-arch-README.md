@@ -623,6 +623,7 @@ For built-in example bundles on Docker/ECS proc:
 
 - proc copies the image bundle into shared `/bundles`
 - the shared copy is versioned rather than overwritten in place
+- within one process the example's source tree is checked again at most every 30 s (`EXAMPLE_SHARE_RECHECK_SECONDS` in `bundle_store.py`); between checks only the shared copy's presence is confirmed, so in development an edit to an example is picked up within that interval, and a removed shared copy is rebuilt on the next read
 - current path shape is:
 
 ```text
