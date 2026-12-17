@@ -512,6 +512,8 @@ Important details:
 - lock renewal continues while inflight work is still running
 - when running on ECS, busy proc tasks are additionally protected from ordinary service scale-in/deployment replacement through ECS task scale-in protection while work is active
 - Uvicorn graceful shutdown for proc is derived from `PROC_CONTAINER_STOP_TIMEOUT_SEC` so app drain stays below the real container stop window
+- the local Docker Compose stacks give `chat-proc` the same window (`stop_grace_period: 120s`, the default of
+  `PROC_CONTAINER_STOP_TIMEOUT_SEC`); without it Docker kills proc 10 s after SIGTERM, before its drain ends
 
 Operational caveat:
 
