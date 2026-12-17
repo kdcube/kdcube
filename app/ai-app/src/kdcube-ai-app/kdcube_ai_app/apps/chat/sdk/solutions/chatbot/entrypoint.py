@@ -2959,7 +2959,10 @@ class BaseEntrypoint:
         updated_by: Optional[str] = None,
         source: Optional[str] = None,
     ) -> Dict[str, Any]:
-        previous_props = copy.deepcopy(self.bundle_props or {})
+        # The snapshot only feeds on_props_changed, so a silent refresh (the
+        # Data Bus worker refreshes before every handler with notify=False)
+        # skips the deep copy.
+        previous_props = copy.deepcopy(self.bundle_props or {}) if notify else None
         defaults = dict(self.bundle_props_defaults or {})
         if not self.kv_cache and not self.redis:
             self.bundle_props = defaults
