@@ -24,6 +24,7 @@ import threading
 import traceback
 import time
 import dataclasses
+from datetime import datetime as _datetime, timezone as _timezone
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Awaitable, Callable, Optional, Tuple, Any, Dict, List, Mapping
@@ -46,7 +47,13 @@ from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.types import (
     validate_handler_runtime_values,
     validate_handler_spec_values,
 )
-from kdcube_ai_app.infra.plugin.app_readiness import application_readiness_registry
+from kdcube_ai_app.infra.plugin.app_readiness import (
+    ApplicationLifecycleState,
+    ApplicationNotReadyError,
+    ApplicationReadinessMode,
+    ApplicationReadinessSnapshot,
+    application_readiness_registry,
+)
 from kdcube_ai_app.infra.plugin.bundle_registry import ADMIN_BUNDLE_ID, BundleSpec
 from kdcube_ai_app.infra.service_hub.inventory import AgentLogger
 _log = logging.getLogger("kdcube.plugin.loader")
@@ -3335,6 +3342,59 @@ def get_workflow_instance(
     return instance, mod
 
 
+def _invalidated_load_not_ready(
+        *,
+        tenant: str,
+        project: str,
+        application_id: str,
+) -> ApplicationNotReadyError:
+    """The not-ready answer for a request whose app load was invalidated mid-run.
+
+    A reload of this app, or of another app in the same scope, can invalidate an
+    on-load hook a request is waiting on (``BundleLoadInvalidatedError``). The
+    app is being prepared again, so the request is told to come back, as for any
+    app that is not ready yet (503 with Retry-After on every route), and its
+    retry resolves the current generation afresh."""
+    now = _datetime.now(_timezone.utc).isoformat()
+    current = application_readiness_registry.snapshot(
+        tenant=tenant,
+        project=project,
+        application_id=application_id,
+    )
+    if current is None:
+        snapshot = ApplicationReadinessSnapshot(
+            tenant=tenant,
+            project=project,
+            application_id=application_id,
+            readiness=ApplicationReadinessMode.INDEPENDENT,
+            state=ApplicationLifecycleState.PREPARING,
+            desired_generation="invalidated",
+            ready_generation=None,
+            attempt=0,
+            error_code="load_invalidated",
+            error_message=None,
+            retry_at=None,
+            started_at=None,
+            finished_at=None,
+            updated_at=now,
+        )
+    else:
+        snapshot = dataclasses.replace(
+            current,
+            state=(
+                ApplicationLifecycleState.PREPARING
+                if current.state is ApplicationLifecycleState.READY
+                else current.state
+            ),
+            ready_generation=(
+                None if current.state is ApplicationLifecycleState.READY else current.ready_generation
+            ),
+            error_code=current.error_code or "load_invalidated",
+            updated_at=now,
+        )
+    return ApplicationNotReadyError(snapshot)
+
+
 async def get_workflow_instance_async(
         spec: BundleSpec,
         config: Any,
@@ -3344,7 +3404,14 @@ async def get_workflow_instance_async(
         redis: Optional[Any] = None,
         enforce_application_readiness: bool = True,
 ) -> Tuple[Any, types.ModuleType]:
-    """Async runtime loader that awaits bundle lifecycle hooks."""
+    """Async runtime loader that awaits bundle lifecycle hooks.
+
+    With ``enforce_application_readiness`` (every request path), an app that is
+    not ready raises ``ApplicationNotReadyError``, and so does a load whose
+    on-load hook was invalidated while this caller waited on it: the app is
+    being prepared again. Without it (the lifecycle supervisor),
+    ``BundleLoadInvalidatedError`` reaches the caller, which retries itself."""
+    tenant = project = ""
     if enforce_application_readiness and spec.id != ADMIN_BUNDLE_ID:
         actor = getattr(comm_context, "actor", None)
         tenant = str(
@@ -3370,15 +3437,24 @@ async def get_workflow_instance_async(
         pg_pool=pg_pool,
         redis=redis,
     )
-    await _maybe_run_bundle_on_load(
-        instance=instance,
-        mod=mod,
-        spec=spec,
-        config=config,
-        comm_context=comm_context,
-        pg_pool=pg_pool,
-        redis=redis,
-    )
+    try:
+        await _maybe_run_bundle_on_load(
+            instance=instance,
+            mod=mod,
+            spec=spec,
+            config=config,
+            comm_context=comm_context,
+            pg_pool=pg_pool,
+            redis=redis,
+        )
+    except BundleLoadInvalidatedError as exc:
+        if not (tenant and project):
+            raise
+        raise _invalidated_load_not_ready(
+            tenant=tenant,
+            project=project,
+            application_id=spec.id,
+        ) from exc
     return instance, mod
 
 class _StartupCommContext:
