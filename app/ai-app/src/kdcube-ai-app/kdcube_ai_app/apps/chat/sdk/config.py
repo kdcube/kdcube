@@ -110,6 +110,21 @@ def _trusted_proxy_hops(value: Any) -> int:
     return value
 
 
+def _log_seconds(value: Any, default: float, name: str) -> float:
+    """A diagnostics threshold in seconds, from the descriptor.
+
+    Unset gives ``default``; a number gives itself, with zero or less meaning
+    off (0.0). Anything else is logged and gives ``default``.
+    """
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        logging.getLogger(__name__).warning(
+            "%s must be a number of seconds; using %s", name, default)
+        return default
+    return float(value) if value > 0 else 0.0
+
+
 def _settings_secret_scope(settings: Any) -> tuple[str, str]:
     return (
         str(getattr(settings, "TENANT", "") or "").strip(),
@@ -1409,6 +1424,10 @@ class Settings(PLATFORM_CONFIG):
                 LOG_DIR=self._resolve_str("LOG_DIR", f"{log_p}.log_dir"),
                 LOG_FILE_PREFIX=self._resolve_str("LOG_FILE_PREFIX", f"{log_p}.log_file_prefix"),
                 LOG_FORMAT=self._resolve_str("LOG_FORMAT", f"{log_p}.log_format"),
+                SLOW_REQUEST_SEC=_log_seconds(
+                    _load_assembly_plain(f"{log_p}.slow_request_sec"), 1.0, "log.slow_request_sec"),
+                LOOP_LAG_WARN_SEC=_log_seconds(
+                    _load_assembly_plain(f"{log_p}.loop_lag_warn_sec"), 0.5, "log.loop_lag_warn_sec"),
             ),
             SERVICE=ServiceConfig(
                 DATA_BUS_TIMING=DataBusTimingConfig.from_descriptor(f"{svc_p}.data_bus_timing"),

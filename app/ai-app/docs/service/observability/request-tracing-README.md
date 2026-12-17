@@ -3,7 +3,7 @@ id: repo:kdcube-ai-app/app/ai-app/docs/service/observability/request-tracing-REA
 title: "Request Tracing"
 summary: "How one request id, with the user, session, tenant, project, conversation, turn and task, follows a request through KDCube: from the client through ingress, the task queue, re-queues, the worker, the code sandbox, MCP calls and calls between services, onto every log line. For operators finding one request, app writers keeping their code traceable, and tests collecting evidence."
 tags: ["service", "observability", "logging", "tracing", "ingress", "proc", "sdk", "testing"]
-keywords: ["request id", "X-Request-ID", "trace", "log line", "log_format", "BundleContextFilter", "request_trace", "bind_trace", "trace_headers", "KDCUBE_TRACE_", "re-queue", "sandbox", "MCP", "scenario test evidence"]
+keywords: ["request id", "X-Request-ID", "trace", "log line", "log_format", "BundleContextFilter", "request_trace", "bind_trace", "trace_headers", "KDCUBE_TRACE_", "slow request", "slow_request_sec", "event loop lag", "loop_lag_warn_sec", "re-queue", "sandbox", "MCP", "scenario test evidence"]
 see_also:
   - repo:kdcube-ai-app/app/ai-app/docs/service/README-monitoring-observability.md
   - repo:kdcube-ai-app/app/ai-app/docs/exec/exec-logging-error-propagation-README.md
@@ -111,6 +111,10 @@ platform:
         log_level: INFO
         # Optional. Python logging format; omit it for the default above.
         log_format: "%(asctime)s %(levelname)s %(name)s req=%(request_id)s user=%(user_id)s turn=%(turn_id)s %(message)s"
+        # Optional diagnostics, in seconds; 0 turns each off (see "Where a
+        # slow request spent its time" below).
+        slow_request_sec: 1.0
+        loop_lag_warn_sec: 0.5
 ```
 
 Every record carries `request_id`, `user_id`, `session_id`, `tenant`,
@@ -148,6 +152,34 @@ Start from the id the client got back in `X-Request-ID`. If the request was
 queued, the worker's lines also show its `task=` and `turn=`; searching by
 those finds related lines that ran under a later request, such as a resumed
 turn.
+
+### Where a slow request spent its time
+
+A client can wait for a response for two reasons: the request's own work was
+slow, or the worker's event loop was busy with something else and could not
+start the request yet. Two log lines tell them apart.
+
+- **`Slow request`** (logger `kdcube.request.timing`, every service that runs
+  the request trace middleware). One line for a request whose response
+  started `log.slow_request_sec` seconds or more after the request reached
+  the service (default 1), or that ended without a response after that long.
+  It carries the request's `req=` like every other line, and gives the method,
+  the path without its query string, the status, `to_response_start` and
+  `total`. A streaming response that starts quickly is not slow, however long
+  it runs. Set it to 0 to turn the line off.
+- **`Event loop lag`** (logger `kdcube.loop_lag`, chat-proc). A sampler wakes
+  every 0.25 s and logs a warning when it wakes `log.loop_lag_warn_sec`
+  seconds or more late (default 0.5). That is time during which no request on
+  that worker could start or continue. Set it to 0 to turn the sampler off.
+
+Compare them with the request time the proxy in front of the service records
+(nginx `$request_time`):
+
+| The proxy | `Slow request` | `Event loop lag` | Where the time went |
+| --- | --- | --- | --- |
+| slow | the same time | none | the request's own work |
+| slow | short or absent | warnings at that moment | waiting for a busy loop |
+| slow | short or absent | none | before the service: the network, the proxy, or the server's accept queue |
 
 ## 6. For app writers: keeping your code traceable
 
@@ -223,7 +255,8 @@ A scenario or AI test can make every step traceable end to end:
 | Piece | Path |
 | --- | --- |
 | The trace context and helpers | `kdcube_ai_app/apps/utils/request_trace.py` |
-| The ingress and proc HTTP middleware | `kdcube_ai_app/apps/middleware/request_trace.py` |
+| The ingress and proc HTTP middleware, and the slow-request line | `kdcube_ai_app/apps/middleware/request_trace.py` |
+| The event-loop lag sampler (started by chat-proc) | `kdcube_ai_app/apps/utils/loop_lag.py` |
 | The log filter and default format | `kdcube_ai_app/apps/utils/logging_config.py` |
 | Binding a task payload | `kdcube_ai_app/apps/chat/sdk/runtime/comm_ctx.py` (`bind_current_request_context`) |
-| Tests | `kdcube_ai_app/apps/chat/tests/test_request_trace.py` |
+| Tests | `kdcube_ai_app/apps/chat/tests/test_request_trace.py`, `kdcube_ai_app/apps/chat/tests/test_request_timing.py` |

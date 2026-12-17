@@ -748,11 +748,18 @@ async def lifespan(app: FastAPI):
     except Exception:
         logger.exception("Failed to start bundle cleanup loop")
 
+    # Started once startup has succeeded, so a failed startup leaves no task.
+    from kdcube_ai_app.apps.utils.loop_lag import start_loop_lag_watch
+    app.state.loop_lag_task = start_loop_lag_watch("chat-proc")
+
     yield
 
     # mark draining so /health returns 503 during graceful shutdown window
     app.state.draining = True
     app.state.shutting_down = True
+    if getattr(app.state, "loop_lag_task", None):
+        app.state.loop_lag_task.cancel()
+        app.state.loop_lag_task = None
     if getattr(app.state, "processor", None):
         logger.info(
             "Starting processor drain: metadata=%s",

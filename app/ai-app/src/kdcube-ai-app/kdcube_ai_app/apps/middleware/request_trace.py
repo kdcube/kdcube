@@ -23,11 +23,19 @@ error (for example ingress's JSON ``{"detail": "Internal Server Error"}``),
 keeping the response contract, and sends that response with the id; without
 a handler it logs the error and sends Starlette's plain 500. When the
 response had already started, it logs and re-raises.
+
+It also logs one line for a slow request: when the response starts, or the
+request ends without one, ``log.slow_request_sec`` (default 1 s) or more
+after the request reached this middleware. The line gives the method, the path
+without its query string, the status, the time to the response start and the
+total time. A streaming response that starts quickly is not slow, however long
+it runs. Zero turns the line off.
 """
 from __future__ import annotations
 
 import inspect
 import logging
+import time
 from typing import Any, Awaitable, Callable, MutableMapping, Optional
 
 from kdcube_ai_app.apps.utils.request_trace import (
@@ -46,6 +54,21 @@ ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
 _HEADER_KEY = REQUEST_ID_HEADER.lower().encode("latin-1")
 
 logger = logging.getLogger("kdcube.request")
+timing_logger = logging.getLogger("kdcube.request.timing")
+
+DEFAULT_SLOW_REQUEST_SEC = 1.0
+
+
+def slow_request_threshold() -> float:
+    """This service's ``log.slow_request_sec``; the default when it can't be read."""
+    try:
+        from kdcube_ai_app.apps.chat.sdk.config import get_settings
+
+        return float(get_settings().PLATFORM.LOG.SLOW_REQUEST_SEC)
+    except Exception:  # noqa: BLE001 - diagnostics fall back to the default
+        logger.warning(
+            "log.slow_request_sec could not be read; using %ss", DEFAULT_SLOW_REQUEST_SEC, exc_info=True)
+        return DEFAULT_SLOW_REQUEST_SEC
 
 
 def _app_exception_handler(scope: Scope, exc: BaseException) -> Optional[Callable[..., Any]]:
@@ -106,8 +129,11 @@ class RequestTraceMiddleware:
     refusal (``replayable_refusal``). The id stays bound for logs either way.
     """
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, slow_request_sec: Optional[float] = None) -> None:
         self.app = app
+        self.slow_request_sec = (
+            slow_request_threshold() if slow_request_sec is None else slow_request_sec
+        )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope.get("type") != "http":
@@ -120,16 +146,21 @@ class RequestTraceMiddleware:
             state["request_id"] = request_id
 
         response_started = False
+        received_at = time.perf_counter()
+        response_start_sec: Optional[float] = None
+        status_code = 0
 
         async def send_with_request_id(message: Message) -> None:
-            nonlocal response_started
+            nonlocal response_started, response_start_sec, status_code
             if message.get("type") == "http.response.start":
                 response_started = True
+                response_start_sec = time.perf_counter() - received_at
                 headers = [
                     (k, v) for k, v in (message.get("headers") or [])
                     if k.lower() != _HEADER_KEY
                 ]
                 status = int(message.get("status") or 0)
+                status_code = status
                 if not shared_cacheable(headers) and not replayable_refusal(status, headers):
                     headers.append((_HEADER_KEY, request_id.encode("latin-1")))
                 message["headers"] = headers
@@ -171,3 +202,28 @@ class RequestTraceMiddleware:
                     "type": "http.response.body",
                     "body": b"Internal Server Error",
                 })
+            finally:
+                self._log_if_slow(scope, received_at, response_start_sec, status_code)
+
+    def _log_if_slow(
+        self,
+        scope: Scope,
+        received_at: float,
+        response_start_sec: Optional[float],
+        status_code: int,
+    ) -> None:
+        threshold = self.slow_request_sec
+        if threshold <= 0:
+            return
+        total_sec = time.perf_counter() - received_at
+        waited = response_start_sec if response_start_sec is not None else total_sec
+        if waited < threshold:
+            return
+        timing_logger.info(
+            "Slow request: %s %s status=%s to_response_start=%s total=%.3fs",
+            scope.get("method", ""),
+            scope.get("path", ""),
+            status_code or "-",
+            f"{response_start_sec:.3f}s" if response_start_sec is not None else "-",
+            total_sec,
+        )
