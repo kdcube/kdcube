@@ -21,6 +21,7 @@ Glue between the app surface and the SDK primitives:
 from __future__ import annotations
 
 import json
+import re
 import logging
 from typing import Any, Dict, List, Mapping, Optional
 
@@ -183,15 +184,79 @@ def _not_found(detail: str) -> BundleBinaryResponse:
     return _binary(json.dumps({"detail": detail}), _JSON, status_code=404)
 
 
-# Item assets served next to the page (the social-preview raster above all) —
-# image types only; any other path stays a content slug.
+# Item assets served next to the page: the social-preview raster above all, and
+# an item's films. Any other path stays a content slug.
 _ASSET_MIME = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
     ".webp": "image/webp",
     ".svg": "image/svg+xml",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
 }
+
+_RANGE_RE = re.compile(r"^\s*bytes\s*=\s*(\d*)\s*-\s*(\d*)\s*$", re.IGNORECASE)
+# Any byte position at or past this is past the end of every asset; a longer number in a header is read as this
+# instead of being converted whole (Python refuses to convert very long digit strings).
+_RANGE_CAP = 10 ** 18
+
+
+def _range_number(text: str) -> int:
+    digits = text.lstrip("0") or "0"
+    return _RANGE_CAP if len(digits) > 18 else int(digits)
+
+
+def _byte_range(range_header: Optional[str], size: int) -> Optional[tuple]:
+    """The one byte range a ``Range`` header asks of ``size`` bytes.
+
+    Returns ``None`` when the whole asset is to be served (no header, a
+    malformed one, or several ranges: RFC 9110 lets a server ignore those),
+    ``()`` when the range cannot be satisfied, else ``(first, last)``
+    inclusive. A video element asks for ranges to seek, and Safari plays
+    nothing without a 206 answer."""
+    if not range_header:
+        return None
+    match = _RANGE_RE.match(range_header)
+    if match is None:
+        return None
+    first_text, last_text = match.group(1), match.group(2)
+    if not first_text and not last_text:
+        return None
+    if not first_text:  # suffix: the last N bytes
+        suffix = _range_number(last_text)
+        if suffix == 0 or size == 0:
+            return ()
+        return (max(0, size - suffix), size - 1)
+    first = _range_number(first_text)
+    if first >= size:
+        return ()
+    last = _range_number(last_text) if last_text else size - 1
+    if last < first:
+        return None
+    return (first, min(last, size - 1))
+
+
+def _asset_response(data: bytes, media_type: str, range_header: Optional[str]) -> BundleBinaryResponse:
+    """An item asset, whole (200) or the one byte range asked (206, or 416 when unsatisfiable)."""
+    headers = {"Cache-Control": "public, max-age=3600", "Accept-Ranges": "bytes"}
+    span = _byte_range(range_header, len(data))
+    if span is None:
+        return BundleBinaryResponse(content=data, media_type=media_type, headers=headers)
+    if span == ():
+        return BundleBinaryResponse(
+            content=b"",
+            media_type=media_type,
+            headers={**headers, "Content-Range": f"bytes */{len(data)}"},
+            status_code=416,
+        )
+    first, last = span
+    return BundleBinaryResponse(
+        content=data[first:last + 1],
+        media_type=media_type,
+        headers={**headers, "Content-Range": f"bytes {first}-{last}/{len(data)}"},
+        status_code=206,
+    )
 
 
 def _asset_mime(name: str) -> Optional[str]:
@@ -444,6 +509,7 @@ async def serve_public_content(
     serving_base_url: str,
     query_params: Optional[Mapping[str, Any]] = None,
     logger: Optional[Any] = None,
+    range_header: Optional[str] = None,
 ) -> BundleBinaryResponse:
     """Serve the reserved ``public/__content__/…`` route for one app.
 
@@ -520,8 +586,9 @@ async def serve_public_content(
         xml = render_sitemap_xml(index, config=config, fallback_base_url=_alias_base(alias))
         return _binary(xml, _XML)
 
-    # Item assets: `<slug>/<name>.<img-ext>` serves the per-item binary stored
-    # in the registry (the social-preview raster above all). Checked before the
+    # Item assets: `<slug>/<name>.<ext>` serves the per-item binary stored in
+    # the registry (the social-preview raster, an item's film), honouring one
+    # byte range (``range_header``) so a video can seek. Checked before the
     # item lookup — an asset path never resolves to a page. A miss falls
     # through to the normal (404) path.
     if "/" in rest:
@@ -534,11 +601,7 @@ async def serve_public_content(
             except ValueError:
                 data = None
             if data is not None:
-                return BundleBinaryResponse(
-                    content=data,
-                    media_type=asset_media_type,
-                    headers={"Cache-Control": "public, max-age=3600"},
-                )
+                return _asset_response(data, asset_media_type, range_header)
             # No stored asset — fall through; an image-looking slug still
             # resolves as content, and a genuine miss 404s there.
 

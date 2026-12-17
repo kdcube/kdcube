@@ -6510,6 +6510,8 @@ async def _serve_public_content_route(
         # Catalog pages read ?q= / ?offset= (search + pagination).
         query_params=dict(request.query_params),
         logger=getattr(workflow, "logger", None),
+        # An item's film is fetched in byte ranges by the browser's video element.
+        range_header=request.headers.get("range"),
     )
     response = _coerce_bundle_http_response(result)
     if str(getattr(request, "method", "") or "").upper() == "HEAD" and isinstance(response, Response):

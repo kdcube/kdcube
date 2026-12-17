@@ -149,18 +149,27 @@ GET/HEAD …/public/__content__/{alias}/{catalog-prefix}[?q=…&offset=…]
 GET/HEAD …/public/__content__/{alias}/{slug…}
       → the crawlable item page (200), 410 when retracted, 404 unknown;
         chrome + side rail added when a configured catalog covers the slug
-GET/HEAD …/public/__content__/{alias}/{slug…}/{asset}.png|jpg|webp|svg
-      → an item asset (image bytes, Cache-Control public max-age=3600);
-        a miss falls through to the item lookup
+GET/HEAD …/public/__content__/{alias}/{slug…}/{asset}.png|jpg|webp|svg|mp4|webm
+      → an item asset (image or film bytes, Cache-Control public max-age=3600,
+        Accept-Ranges bytes); one `Range: bytes=` answers 206 with
+        Content-Range, an unsatisfiable one 416; a miss falls through to the
+        item lookup
 ```
 
 `HEAD` returns the same status and headers as `GET` with an empty body, so
 search-console and crawler probes do not fail before issuing a full `GET`.
 
-### Item assets (the social-preview raster)
+### Item assets (the social-preview raster, an item's film)
 
-An item can carry small per-item binaries served next to its page — the
-1200×630 social-preview raster behind `og:image`/`twitter:image` above all.
+An item can carry per-item binaries served next to its page — the 1200×630
+social-preview raster behind `og:image`/`twitter:image` above all, and a film
+(`.mp4`, `.webm`) the page plays in a `<video>` element. A video element
+fetches in byte ranges to seek (Safari plays nothing without them), so the
+route honours one `Range: bytes=first-last`, `first-` or `-suffix` with a
+`206` and `Content-Range`, answers `416` with `Content-Range: bytes */<size>`
+past the end, and serves the whole asset for no range, a malformed one or
+several ranges. An asset is read whole from the registry before the range is
+cut, so keep films short (a news film, not a library).
 `registry.put_item_asset(slug, name, data, mime=…)` stores the bytes in the
 durable tier (backend-native async I/O) with a hot-tier mirror;
 `get_item_asset` reads hot-first with durable fallback and refill. Assets are
