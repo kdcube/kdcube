@@ -1334,8 +1334,8 @@ starts the app's worker again under the same consumer name.
   meanwhile, or one already acknowledged, is not run again. A message already
   running in this worker is not started twice.
 - An app that never becomes ready keeps its messages pending, and the
-  autoclaim sweep stays the fallback, as it is after a process restart, for
-  claims beyond the limit, and for an app that is removed.
+  autoclaim sweep stays the fallback, as it is after a crash, for claims
+  beyond the limit, and for an app that is removed.
 
 **A message that was running when its app reloaded runs again as soon as the
 next worker is ready.** A reload cancels the app's worker at once, and a
@@ -1351,11 +1351,30 @@ ready.
   least once, as it is when the autoclaim sweep takes it, only sooner.
 - A message acknowledged before the cancel is not pending any more, so it is
   not taken back.
-- When an app is removed, its remembered claims are cleared after its worker
-  has stopped, so nothing of it is re-run.
+- When an app is removed (by `remove_bundle`, or because it left the
+  registry), its remembered claims are cleared after its worker has stopped,
+  so nothing of it is re-run. An app that is only not ready, as during a
+  reload, keeps them for its next worker.
 - Nothing is read in the steady state, when no claim was deferred.
 - The deferral log line names the message's operation (the payload's
   `operation`, for example `control.pull`), never the payload.
+
+**A message the process held when it shut down runs again as soon as the next
+process is ready.** The remembered list lives in the process, and the next
+process runs under another consumer name, so before this a message running or
+deferred at a platform restart waited for the autoclaim sweep: a call made
+across a restart waited 60 s or more. Now, on a graceful shutdown, once every
+worker has stopped, the worker manager releases each remembered claim to its
+group: one atomic script that, only while the entry is still pending for the
+consumer that took it, sets its idle time to `DATA_BUS_AUTOCLAIM_IDLE_MS`
+(`XCLAIM ... IDLE`, with `JUSTID`, so the delivery count is not raised). The
+next autoclaim by any consumer of the group, in the next process or another
+replica, takes it at once.
+- The release takes at most 3 s of the shutdown; what it does not reach, and
+  everything after a crash, waits for the sweep, as before.
+- An entry another consumer already took, or one acknowledged, is not
+  released.
+- The handler runs again from the start, as with any redelivery.
 
 A terminal result is completed in this order: result record, optional DLQ
 record, correlated reply, stream acknowledgement. If result persistence or

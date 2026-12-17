@@ -253,6 +253,20 @@ end
 return redis.call('XCLAIM', KEYS[1], ARGV[1], ARGV[2], 0, ARGV[3])
 """
 
+# Hand a message this consumer holds but will not finish back to its group, at once (a graceful process shutdown).
+# One atomic call: only while the entry is still pending for this exact consumer, set its idle time to ARGV[4]
+# (the autoclaim idle threshold), so the next XAUTOCLAIM by any consumer of the group takes it at once instead of
+# after the threshold. JUSTID: the delivery count is not raised. An entry another consumer already took, or that
+# was acknowledged, is left as it is. Returns 1 when released, 0 otherwise.
+_RELEASE_OWN_SCRIPT = """
+local pending = redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[3], ARGV[3], 1)
+if (not pending[1]) or pending[1][2] ~= ARGV[2] then
+  return 0
+end
+redis.call('XCLAIM', KEYS[1], ARGV[1], ARGV[2], 0, ARGV[3], 'IDLE', ARGV[4], 'JUSTID')
+return 1
+"""
+
 
 @dataclass(frozen=True)
 class DataBusClaim:
@@ -401,6 +415,22 @@ class RedisDataBusStream:
             return None
         claimed_id, fields = items[0]
         return await self._claim_from_item(consumer_name, claimed_id, fields)
+
+    async def release_own(self, *, consumer_name: str, stream_id: str,
+                          idle_ms: int = DATA_BUS_AUTOCLAIM_IDLE_MS) -> bool:
+        """Make a message this consumer holds but will not finish takeable by the group's next autoclaim at once.
+
+        Used on a graceful process shutdown: the process forgets what it held, and its successor runs under another
+        consumer name, so before this only the autoclaim sweep took the message again, after ``idle_ms``. True when
+        released; False when it was taken by another consumer, acknowledged or trimmed, or when the client has no
+        scripts (the sweep then stays the only path, as before).
+        """
+        evaluate = getattr(self.redis, "eval", None)
+        if not callable(evaluate) or not str(stream_id or "").strip():
+            return False
+        released = await evaluate(_RELEASE_OWN_SCRIPT, 1, self.messages_key, self.group_name, consumer_name,
+                                  stream_id, max(1, int(idle_ms or 1)))
+        return bool(int(released or 0))
 
     async def _claim_from_item(
         self,

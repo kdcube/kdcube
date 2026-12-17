@@ -136,6 +136,9 @@ DATA_BUS_PROPS_RETRY_DELAYS_SECONDS = (0.2, 0.5)
 # How many deferred claims this process remembers per application while it is not ready. Beyond it a deferred
 # claim is not remembered and waits for the autoclaim sweep, as every deferred claim did before.
 DATA_BUS_DEFERRED_CLAIMS_MAX = 1000
+# On a graceful process shutdown, how long the worker manager spends handing the messages this process holds but
+# did not finish back to their groups (beyond it the rest wait for the autoclaim sweep, as before).
+DATA_BUS_RELEASE_ON_SHUTDOWN_SECONDS = 3.0
 
 
 @dataclass(frozen=True)
@@ -157,8 +160,10 @@ class DeferredClaims:
     again, after DATA_BUS_AUTOCLAIM_IDLE_MS (60 s), which is as long as a client waits for the outcome. The worker
     takes the remembered ones back as soon as the readiness registry reports the application ready (within one claim
     wait, about 1 s), the remembered list is then cleared. It lives in the process, not in the worker, because a
-    reload restarts the application's worker under the same consumer name. Bounded per application; a process
-    restart forgets it and the autoclaim sweep stays the fallback.
+    reload restarts the application's worker under the same consumer name. Bounded per application. A process
+    restart would forget it, and the next process runs under another consumer name: on a graceful shutdown the
+    worker manager releases every remembered claim to its group (RedisDataBusStream.release_own), so the next
+    worker of any process takes it at once; after a crash the autoclaim sweep stays the fallback.
     """
 
     def __init__(self, limit: int = DATA_BUS_DEFERRED_CLAIMS_MAX) -> None:
@@ -198,6 +203,13 @@ class DeferredClaims:
     def clear(self, app: tuple[str, str, str]) -> None:
         self._by_app.pop(app, None)
         self._full_warned.discard(app)
+
+    def take_scope(self, tenant: str, project: str) -> list[tuple[tuple[str, str, str], DeferredClaim]]:
+        """Remove and return every remembered claim of every application of one tenant and project."""
+        taken: list[tuple[tuple[str, str, str], DeferredClaim]] = []
+        for app in [key for key in self._by_app if key[0] == str(tenant) and key[1] == str(project)]:
+            taken.extend((app, claim) for claim in self.take(app))
+        return taken
 
 
 deferred_claims = DeferredClaims()
@@ -1628,6 +1640,7 @@ class DataBusRuntimeManager:
         from kdcube_ai_app.infra.plugin.bundle_store import get_bundle_props
 
         desired: Dict[_DataBusWorkerKey, Tuple[str, BundleSpec, Any, Dict[str, DataBusHandlerSpec], Tuple[str, ...]]] = {}
+        registered = {str(bundle_id) for bundle_id in (getattr(registry, "bundles", None) or {})}
         for bundle_id, entry in (getattr(registry, "bundles", None) or {}).items():
             try:
                 application_readiness_registry.require_ready(
@@ -1727,6 +1740,14 @@ class DataBusRuntimeManager:
                 worker.stop()
                 task.cancel()
                 del self._workers[key]
+                if key.bundle_id not in registered:
+                    # Removed from the registry: its remembered claims are not re-run here, as with remove_bundle.
+                    # A claim cancelled in flight is remembered on the worker's way out, after this cancel, so they
+                    # are cleared again once its task has ended. An application that is only not ready (a reload)
+                    # keeps them: its next worker takes them back once it is ready.
+                    self._forget_removed_claims(key.bundle_id)
+                    task.add_done_callback(
+                        lambda _task, bundle_id=key.bundle_id: self._forget_removed_claims(bundle_id))
             elif desired[key][0] != old_signature:
                 _log.info("[data_bus] Handler signature changed; restarting worker: bundle=%s", key.bundle_id)
                 worker.stop()
@@ -1806,6 +1827,52 @@ class DataBusRuntimeManager:
             await asyncio.gather(*removed_tasks, return_exceptions=True)
         deferred_claims.clear(app_key)
 
+    def _forget_removed_claims(self, bundle_id: str) -> None:
+        """Clear a removed application's remembered claims, unless a worker for it runs again meanwhile."""
+        if any(key.bundle_id == bundle_id for key in self._workers):
+            return
+        deferred_claims.clear((str(self._tenant), str(self._project), str(bundle_id)))
+
+    async def _release_remembered_claims(self) -> None:
+        """Hand every message this process holds but did not finish back to its group, for the next process.
+
+        Called on shutdown once every worker has stopped: a claim cancelled in flight, or deferred while its
+        application was not ready, is then remembered only in this process, which is about to exit, and the next
+        process runs under another consumer name. Each is released (its idle time set to the autoclaim threshold)
+        only while it is still pending for the consumer that took it, so the next worker of any process takes it
+        at once instead of after DATA_BUS_AUTOCLAIM_IDLE_MS. Bounded by DATA_BUS_RELEASE_ON_SHUTDOWN_SECONDS; what is
+        not released waits for the sweep, as before.
+        """
+        remembered = deferred_claims.take_scope(self._tenant, self._project)
+        if not remembered:
+            return
+        streams: dict[str, RedisDataBusStream] = {}
+        released = 0
+
+        async def release_all() -> None:
+            nonlocal released
+            for app, claim in remembered:
+                stream = streams.get(app[2])
+                if stream is None:
+                    stream = streams[app[2]] = RedisDataBusStream(
+                        self._worker_redis, tenant=self._tenant, project=self._project, bundle_id=app[2])
+                if claim.stream_key != stream.messages_key or claim.group_name != stream.group_name:
+                    continue
+                try:
+                    if await stream.release_own(consumer_name=claim.consumer_name, stream_id=claim.stream_id):
+                        released += 1
+                except Exception as exc:
+                    _log.warning("[data_bus] Could not release a claim on shutdown; the autoclaim sweep takes it: "
+                                 "bundle=%s stream_id=%s error=%s", app[2], claim.stream_id, type(exc).__name__)
+
+        try:
+            await asyncio.wait_for(release_all(), timeout=DATA_BUS_RELEASE_ON_SHUTDOWN_SECONDS)
+        except asyncio.TimeoutError:
+            _log.warning("[data_bus] Releasing claims on shutdown took too long; the autoclaim sweep takes the rest: "
+                         "released=%s remembered=%s", released, len(remembered))
+        _log.info("[data_bus] Released unfinished claims for the next process: released=%s remembered=%s",
+                  released, len(remembered))
+
     async def shutdown(self) -> None:
         _log.info("[data_bus] Shutting down %d worker(s)", len(self._workers))
         for _key, (task, _signature, worker) in list(self._workers.items()):
@@ -1814,6 +1881,11 @@ class DataBusRuntimeManager:
         if self._workers:
             await asyncio.gather(*[task for task, _signature, _worker in self._workers.values()], return_exceptions=True)
         self._workers.clear()
+        try:
+            await self._release_remembered_claims()
+        except Exception:
+            _log.warning("[data_bus] Releasing claims on shutdown failed; the autoclaim sweep takes them",
+                         exc_info=True)
         if self._owns_worker_redis:
             try:
                 await self._worker_redis.close()
