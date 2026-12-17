@@ -272,6 +272,8 @@ async def lifespan(app: FastAPI):
     )
     app.state.shutting_down = False
     app.state.draining = False
+    from kdcube_ai_app.apps.utils.loop_lag import start_loop_lag_watch
+    app.state.loop_lag_task = start_loop_lag_watch("chat-proc")
 
     # Platform key presence, read through the selected secrets provider (never a value).
     await log_secret_statuses_async(force=True)
@@ -753,6 +755,9 @@ async def lifespan(app: FastAPI):
     # mark draining so /health returns 503 during graceful shutdown window
     app.state.draining = True
     app.state.shutting_down = True
+    if getattr(app.state, "loop_lag_task", None):
+        app.state.loop_lag_task.cancel()
+        app.state.loop_lag_task = None
     if getattr(app.state, "processor", None):
         logger.info(
             "Starting processor drain: metadata=%s",
