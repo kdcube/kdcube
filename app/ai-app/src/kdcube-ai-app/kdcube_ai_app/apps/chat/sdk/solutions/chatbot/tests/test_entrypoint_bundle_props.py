@@ -169,3 +169,49 @@ def test_custom_model_props_support_shared_endpoint_with_per_model_context():
     assert entrypoint.config.custom_model_overrides == {}
     assert entrypoint.config.custom_model_num_ctx is None
     assert entrypoint.rebuild_count == 2
+
+
+class _EntrypointWithApplyHook(BaseEntrypoint):
+    async def on_apply_props(self, props):
+        self.applied_props = props
+        props["mutated_by_hook"] = True
+        return None
+
+
+def _bare(cls, props):
+    entrypoint = cls.__new__(cls)
+    entrypoint.bundle_props = props
+    return entrypoint
+
+
+@pytest.mark.asyncio
+async def test_invoke_on_apply_props_skips_the_copy_when_the_hook_is_the_base_no_op(monkeypatch):
+    copies = []
+    real_deepcopy = copy.deepcopy
+
+    def _counting_deepcopy(value, *args, **kwargs):
+        copies.append(value)
+        return real_deepcopy(value, *args, **kwargs)
+
+    monkeypatch.setattr(
+        "kdcube_ai_app.apps.chat.sdk.solutions.chatbot.entrypoint.copy.deepcopy",
+        _counting_deepcopy,
+    )
+    entrypoint = _bare(_EntrypointForPropsTest, {"tree": {"leaf": 1}})
+
+    await entrypoint._invoke_on_apply_props()
+
+    assert copies == []
+    assert entrypoint.bundle_props == {"tree": {"leaf": 1}}
+
+
+@pytest.mark.asyncio
+async def test_invoke_on_apply_props_gives_an_overriding_app_its_own_copy():
+    props = {"tree": {"leaf": 1}}
+    entrypoint = _bare(_EntrypointWithApplyHook, props)
+
+    await entrypoint._invoke_on_apply_props()
+
+    assert entrypoint.applied_props == {"tree": {"leaf": 1}, "mutated_by_hook": True}
+    assert entrypoint.applied_props is not entrypoint.bundle_props
+    assert entrypoint.bundle_props == {"tree": {"leaf": 1}}
