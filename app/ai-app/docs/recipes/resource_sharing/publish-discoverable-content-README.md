@@ -180,8 +180,10 @@ await registry.publish(item)
 ```
 
 - The route serves `…/{alias}/{slug}/<name>` for image extensions
-  (png/jpg/webp/svg) with cache headers; `item.images` drives `og:image`,
-  `twitter:image`, and JSON-LD `image` on the crawlable page.
+  (png/jpg/webp/svg) and films (mp4/webm, with byte ranges for a `<video>`
+  element) with cache headers; `item.images` drives `og:image`,
+  `twitter:image`, and JSON-LD `image` on the crawlable page. Details:
+  [Public Content → Item assets](../../sdk/solutions/cdn-pub/public-content-solution-README.md#item-assets-the-social-preview-raster-an-items-film).
 - **Store the asset before publishing the item that references it** — never
   point a live page at bytes that are not servable yet.
 - Crawlers do not render SVG: author the card however you like, but the URL
