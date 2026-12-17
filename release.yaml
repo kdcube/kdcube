@@ -1,51 +1,29 @@
 platform:
   repo: "kdcube-ai-app"
-  ref: "2026.12.16.1114"
+  ref: "2026.12.17.0243"
   description: |
-    Platform and kdcube-cli 2026.12.16.1114 follow 2026.12.12.1408. The source is
-    exactly ceae9481a, the commit the platform was tested on. The
-    2026.12.12.1408 release was dispatched from its own branch, so main
-    still named 2026.12.11.0436 before this record.
+    Platform and kdcube-cli 2026.12.17.0243 follow 2026.12.16.1114. The source is
+    exactly 44f757973, the commit the platform was tested on.
 
-    Security. Application sites are bound by Host, never by a client-sent
-    X-Forwarded-Host; a differing X-Forwarded-Host is refused (#592).
-    Callback, redirect, issuer and audience URLs take their host from Host
-    or a configured public origin, never from X-Forwarded-Host or
-    Forwarded, and their scheme only as http or https (#595, #597).
-    A Socket.IO connection or /sse/stream attaches to a named
-    user_session_id only for the caller its own credentials prove (#594).
-    A response a shared cache may store carries no caller headers (#593).
-    Gateway refusals name nobody and are sent with Cache-Control: no-store
-    (#598).
+    Visitors. The caller's address is read from the right of X-Forwarded-For,
+    by a descriptor hop count (trusted_proxy_hops for ingress and proc), so
+    behind a load balancer each anonymous visitor gets their own rate limit.
+    The all-in-one ingress and proc ports bind to loopback (#600).
 
-    Gateway. Registered build files are served through an ASSET route on
-    their own finite budget, anonymous visitors included, decided once on
-    the raw path; the gateway descriptor documents asset_routes (#591,
-    #566). A changed gateway.yaml reaches running services only when the
-    rendered gateway configuration is re-rendered; a refresh alone keeps
-    the earlier rendering.
+    Data Bus. Retention is a descriptor setting, six hours by default, and so
+    is Redis's snapshot rule (#601).
 
-    Sign-in. Cloudflare Turnstile can guard the password and reset steps,
-    and the account is counted only after the Turnstile check (#587, #588).
+    Sites. A sign-in-only site's files are sent with a private cache scope
+    (#602).
 
-    Data Bus. A delegated Card's credential is renewed on the live socket
-    (#583); owner rooms signal readiness only once the Card can answer
-    (#581) and fence browser input across a Card replacement (#582); a
-    claim deferred during an app reload runs as soon as the app is ready
-    (#589); sampled send and deliver timing lines, off unless configured
-    (#586).
-
-    Also: economics plan metadata survives the write-back (#584); public
-    content root_redirect: newest (#585); artifact streams close their
-    backend when a caller stops reading (#580); the capability control
-    publish guard (#578); media fitted to the article width on public
-    pages (#579); SVG preflight refuses external references written as
-    CSS (#575).
+    Public content. An item's film (.mp4, .webm) is served with byte ranges:
+    one range answers 206 with Content-Range, a range past the end answers
+    416, and every asset says Accept-Ranges: bytes (#603).
 
     The platform image requirement files consume connection-hub and
-    app-foundation[mcp] from 2026.12.11.1837, below 2027. Installed
-    package versions and immutable image identities are recorded at
-    publication.
+    app-foundation[mcp] from 2026.12.11.1837, below 2027, unchanged since
+    2026.12.16.1114. Installed package versions and immutable image
+    identities are recorded at publication.
 
 config:
-  version: "2026.12.16.1114"
+  version: "2026.12.17.0243"
