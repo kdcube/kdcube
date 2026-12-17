@@ -57,6 +57,8 @@ logger = logging.getLogger("kdcube.request")
 timing_logger = logging.getLogger("kdcube.request.timing")
 
 DEFAULT_SLOW_REQUEST_SEC = 1.0
+# The request's arrival, on ``time.monotonic()``, in the ASGI scope's ``state``.
+STATE_RECEIVED_MONOTONIC = "received_monotonic"
 
 
 def slow_request_threshold() -> float:
@@ -144,6 +146,8 @@ class RequestTraceMiddleware:
         state = scope.setdefault("state", {})
         if isinstance(state, dict):
             state["request_id"] = request_id
+            # On the monotonic clock, so a handler can split a slow request into what came before it and its phases.
+            state[STATE_RECEIVED_MONOTONIC] = time.monotonic()
 
         response_started = False
         received_at = time.perf_counter()
