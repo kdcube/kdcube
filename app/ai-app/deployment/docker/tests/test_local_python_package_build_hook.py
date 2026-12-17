@@ -98,3 +98,60 @@ def test_platform_source_is_the_last_copy_in_every_image():
         dockerfile = (DOCKER_ROOT / relative_path).read_text(encoding="utf-8")
         source_copy = "src/kdcube-ai-app/ "
         assert dockerfile.index(SOURCES_COPY) < dockerfile.rindex(source_copy), relative_path
+
+
+CHAT_PROC_DOCKERFILES = (
+    "all_in_one_kdcube/Dockerfile_Chatproc",
+    "custom-ui-managed-infra/Dockerfile_Chatproc",
+)
+EXEC_DOCKERFILES = (
+    "all_in_one_kdcube/Dockerfile_Exec",
+    "custom-ui-managed-infra/Dockerfile_Exec",
+)
+
+
+def _run_instruction(dockerfile: str, needle: str) -> str:
+    """The whole RUN instruction (with its continued lines) that contains needle."""
+    at = dockerfile.index(needle)
+    start = dockerfile.rindex("\nRUN ", 0, at + len(needle)) + 1
+    end = start
+    while True:
+        newline = dockerfile.index("\n", end)
+        if not dockerfile[start:newline].endswith("\\"):
+            return dockerfile[start:newline]
+        end = newline + 1
+
+
+def test_chat_proc_installs_the_browser_once():
+    """kdcube-chat-proc carried Chromium twice (about 4.55 GB, 17 Dec 2026).
+
+    The bootstrap's Playwright must be the venv's, so the reconcile step finds
+    the browser in place; and the reconcile step must not chmod the whole tree,
+    because a chmod copies every browser file into a new layer even when no
+    mode changes."""
+    for relative_path in CHAT_PROC_DOCKERFILES:
+        dockerfile = (DOCKER_ROOT / relative_path).read_text(encoding="utf-8")
+        production = dockerfile.index("AS production")
+        version_file = "> /opt/playwright-version"
+        version_copy = "COPY --from=builder /opt/playwright-version /tmp/playwright-version"
+        pinned_bootstrap = 'pip install --no-cache-dir "playwright==$(cat /tmp/playwright-version)"'
+        venv_copy = "COPY --from=builder /opt/venv /opt/venv"
+
+        assert dockerfile.count(version_file) == 1, relative_path
+        assert dockerfile.index(LOCAL_REAPPLY) < dockerfile.index(version_file) < production, relative_path
+        assert dockerfile.count(pinned_bootstrap) == 1, relative_path
+        assert production < dockerfile.index(version_copy) < dockerfile.index(pinned_bootstrap), relative_path
+
+        after_venv = dockerfile[dockerfile.index(venv_copy):]
+        assert "chmod -R a+rX /opt/ms-playwright" not in after_venv, relative_path
+        reconcile = _run_instruction(dockerfile, "RUN python -m playwright install chromium")
+        assert "-exec chmod a+rX {} +" in reconcile, relative_path
+
+
+def test_package_tests_are_dropped_in_the_layer_that_installs_them():
+    """A later RUN that deletes files only hides them: the bytes stay in the
+    installing layer. The removal shares the ordinary install's RUN."""
+    removal = "find /opt/venv/lib -mindepth 4 -type d -name tests -prune -exec rm -rf {} +"
+    for relative_path in CHAT_PROC_DOCKERFILES + EXEC_DOCKERFILES:
+        dockerfile = (DOCKER_ROOT / relative_path).read_text(encoding="utf-8")
+        assert removal in _run_instruction(dockerfile, ORDINARY_INSTALL), relative_path

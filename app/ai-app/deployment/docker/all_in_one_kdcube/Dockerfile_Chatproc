@@ -46,8 +46,11 @@ RUN python /usr/local/bin/kdcube-local-packages-plan \
       --requirements requirements.txt \
       --stage /tmp/kdcube-local-python-packages \
       --out /tmp/kdcube-pip
+# Package test suites never run in the image: dropped in the layer that
+# installs them, they keep about 0.1 GB out of the venv.
 RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install -r /tmp/kdcube-pip/requirements.txt
+    pip install -r /tmp/kdcube-pip/requirements.txt \
+    && find /opt/venv/lib -mindepth 4 -type d -name tests -prune -exec rm -rf {} +
 # The selected sources arrive last: this is the only venv layer a maintainer
 # edit re-runs. First with their declared dependencies, resolved against the
 # installed set; then the exact sources again without dependencies, so what
@@ -58,6 +61,10 @@ RUN --mount=type=cache,target=/root/.cache/pip \
       pip install -r /tmp/kdcube-pip/local-install.txt && \
       pip install --no-deps --force-reinstall -r /tmp/kdcube-pip/local-install.txt; \
     fi
+
+# The venv's Playwright version, for the runtime stage's browser layer.
+RUN /opt/venv/bin/python -c "import importlib.metadata as m; print(m.version('playwright'))" \
+      > /opt/playwright-version
 
 # The browser launcher: a setuid-root program that can only start the image's
 # Chromium as nobody (kdcube_ai_app/infra/rendering/unprivileged_browser.py).
@@ -125,11 +132,14 @@ RUN npm install -g @anthropic-ai/claude-code \
     && npm cache clean --force \
     && claude --version
 
-# Chromium and its OS libraries BEFORE the venv, from a throwaway venv, so a
-# venv change (a dependency bump, a maintainer-selected source) never repeats
-# the browser download. The app venv's own playwright reconciles below.
+# Chromium and its OS libraries BEFORE the venv, from a throwaway venv pinned to
+# the app venv's Playwright version, so the browser is installed once and a
+# venv change (a dependency bump, a maintainer-selected source) repeats the
+# download only when that version changes. BuildKit keys the COPY on the file's
+# content, so an unchanged version keeps this layer cached.
+COPY --from=builder /opt/playwright-version /tmp/playwright-version
 RUN python -m venv /opt/playwright-bootstrap \
-    && /opt/playwright-bootstrap/bin/pip install --no-cache-dir playwright \
+    && /opt/playwright-bootstrap/bin/pip install --no-cache-dir "playwright==$(cat /tmp/playwright-version)" \
     && /opt/playwright-bootstrap/bin/python -m playwright install --with-deps chromium \
     && rm -rf /opt/playwright-bootstrap \
     && chmod -R a+rX /opt/ms-playwright
@@ -150,11 +160,14 @@ RUN mkdir -p /exec-workspace && \
 
 COPY --from=builder /opt/venv /opt/venv
 
-# The venv's playwright decides the browser build. When it matches the
-# bootstrap above this is a no-op; when it does not, only then is a build
-# downloaded.
+# The venv's playwright drives the browser installed above, so this finds it in
+# place and downloads nothing; it stays as a guard that a mismatch is fixed at
+# build time, not at the first render. Only entries missing the read bits are
+# changed: a chmod -R over the whole tree would copy every browser file into
+# this layer (about 0.7 GB).
 RUN python -m playwright install chromium && \
-    chmod -R a+rX /opt/ms-playwright
+    find /opt/ms-playwright \( ! -perm -a+r -o \( -type d ! -perm -a+x \) -o \( -type f -perm -u+x ! -perm -a+x \) \) \
+      -exec chmod a+rX {} +
 
 # The platform source is the most volatile input, so it is the last layer.
 # --chown sets ownership at copy time; a chown -R afterwards would duplicate
