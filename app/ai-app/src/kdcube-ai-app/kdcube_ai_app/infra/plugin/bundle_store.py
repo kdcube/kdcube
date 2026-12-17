@@ -379,8 +379,14 @@ def cleanup_old_shared_example_bundles(
 # self-heals instead of pinning a dangling path. Admin/runtime mutations never
 # rewrite the shared code copy in place (bundle props/refs live in the
 # descriptor file), so no other invalidation channel is needed.
-_EXAMPLE_SHARE_CACHE: Dict[str, Tuple[Tuple, Path]] = {}
+_EXAMPLE_SHARE_CACHE: Dict[str, Tuple[Tuple, Path, float]] = {}
 _EXAMPLE_SHARE_CACHE_LOCK = threading.Lock()
+# How long a memoized share is trusted before the source tree is walked again. Every registry
+# read in Docker reaches here once per built-in example, and the stat walk of each example tree
+# was about 4-5% of chat-proc's samples under agent load (py-spy, 17 Dec 2026). The
+# examples ship in the image, so within one process they change only in development, where a
+# change is picked up after at most this many seconds.
+EXAMPLE_SHARE_RECHECK_SECONDS = 30.0
 
 
 def clear_example_share_cache() -> None:
@@ -415,25 +421,39 @@ def _ensure_example_bundle_shared(bundle_root: Path) -> Path:
         return bundle_root
 
     cache_key = str(bundle_root)
-    signature = _dir_stat_signature(bundle_root)
     with _EXAMPLE_SHARE_CACHE_LOCK:
         cached = _EXAMPLE_SHARE_CACHE.get(cache_key)
+    now = time.monotonic()
+    if cached is not None and now - cached[2] < EXAMPLE_SHARE_RECHECK_SECONDS:
+        # Trusted without walking the source tree: one stat of the shared copy, so a removed
+        # copy still heals on the next read.
+        if _shared_copy_present(cached[1]):
+            return cached[1]
+        with _EXAMPLE_SHARE_CACHE_LOCK:
+            _EXAMPLE_SHARE_CACHE.pop(cache_key, None)
+        cached = None
+    signature = _dir_stat_signature(bundle_root)
     if cached is not None and cached[0] == signature:
-        cached_path = cached[1]
-        try:
-            if (cached_path / "entrypoint.py").exists():
-                return cached_path
-        except OSError:
-            pass
+        if _shared_copy_present(cached[1]):
+            with _EXAMPLE_SHARE_CACHE_LOCK:
+                _EXAMPLE_SHARE_CACHE[cache_key] = (signature, cached[1], now)
+            return cached[1]
         with _EXAMPLE_SHARE_CACHE_LOCK:
             _EXAMPLE_SHARE_CACHE.pop(cache_key, None)
 
     shared = _share_example_bundle(bundle_root)
     if shared is not None:
         with _EXAMPLE_SHARE_CACHE_LOCK:
-            _EXAMPLE_SHARE_CACHE[cache_key] = (signature, shared)
+            _EXAMPLE_SHARE_CACHE[cache_key] = (signature, shared, time.monotonic())
         return shared
     return bundle_root
+
+
+def _shared_copy_present(path: Path) -> bool:
+    try:
+        return (path / "entrypoint.py").exists()
+    except OSError:
+        return False
 
 
 def _share_example_bundle(bundle_root: Path) -> Path | None:
