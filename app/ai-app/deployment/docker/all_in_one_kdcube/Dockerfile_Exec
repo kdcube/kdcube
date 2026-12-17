@@ -41,8 +41,11 @@ RUN python /usr/local/bin/kdcube-local-packages-plan \
       --requirements requirements.txt \
       --stage /tmp/kdcube-local-python-packages \
       --out /tmp/kdcube-pip
+# Package test suites never run in the image: dropped in the layer that
+# installs them, they keep about 0.1 GB out of the venv.
 RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install -r /tmp/kdcube-pip/requirements.txt
+    pip install -r /tmp/kdcube-pip/requirements.txt \
+    && find /opt/venv/lib -mindepth 4 -type d -name tests -prune -exec rm -rf {} +
 
 # Browser and its OS libraries right after the ordinary requirements: the
 # venv's playwright is fixed here, before any maintainer-selected source.
