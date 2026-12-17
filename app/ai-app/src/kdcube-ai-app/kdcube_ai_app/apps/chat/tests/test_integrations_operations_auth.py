@@ -328,6 +328,12 @@ def _patch_bundle_runtime(monkeypatch):
         integrations, "store_get_bundle_props_from_authority", lambda **kwargs: {}
     )
 
+    async def _read_bundle_props(**scope):
+        assert scope == {"tenant": "tenant-a", "project": "project-a", "bundle_id": "bundle.demo"}
+        return None
+
+    monkeypatch.setattr(integrations, "store_read_bundle_props_from_authority", _read_bundle_props)
+
 
 async def _dispatch(
     operation: str,

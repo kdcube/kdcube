@@ -374,6 +374,8 @@ def test_example_share_memo_detects_source_change(monkeypatch, tmp_path):
     monkeypatch.setattr(bundle_store, "_shared_bundles_root", lambda: shared)
     monkeypatch.setattr(bundle_store, "_is_running_in_docker", lambda: True)
 
+    # Recheck on every read here; the trusted window has its own tests below.
+    monkeypatch.setattr(bundle_store, "EXAMPLE_SHARE_RECHECK_SECONDS", 0.0)
     first = bundle_store._ensure_example_bundle_shared(src)
     # Mutate the source (different content → different stat signature): the
     # memo must NOT freeze the old share.
@@ -429,3 +431,87 @@ def test_example_share_failure_is_not_memoized(monkeypatch, tmp_path):
     recovered = bundle_store._ensure_example_bundle_shared(src)
     assert recovered != src
     assert recovered.parent == shared
+
+
+# ── (g) the trusted window: no source walk per read (17 Dec 2026 profile) ───
+
+class _Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+def _counting_walk(monkeypatch):
+    calls = {"n": 0}
+    real = bundle_store._dir_stat_signature
+
+    def counting(root):
+        calls["n"] += 1
+        return real(root)
+
+    monkeypatch.setattr(bundle_store, "_dir_stat_signature", counting)
+    return calls
+
+
+def test_example_share_is_not_walked_again_inside_the_recheck_window(monkeypatch, tmp_path):
+    src = tmp_path / "example@1-0"
+    _write_example_bundle(src, "v1")
+    monkeypatch.setattr(bundle_store, "_shared_bundles_root", lambda: tmp_path / "shared")
+    monkeypatch.setattr(bundle_store, "_is_running_in_docker", lambda: True)
+    clock = _Clock()
+    monkeypatch.setattr(bundle_store.time, "monotonic", clock)
+    walks = _counting_walk(monkeypatch)
+
+    first = bundle_store._ensure_example_bundle_shared(src)
+    assert walks["n"] == 1
+    for _ in range(50):
+        clock.now += 0.5
+        assert bundle_store._ensure_example_bundle_shared(src) == first
+    # 25 s of reads, inside the 30 s window: the source tree was walked once, at the first read.
+    assert walks["n"] == 1
+
+
+def test_example_share_change_is_seen_after_the_recheck_window(monkeypatch, tmp_path):
+    src = tmp_path / "example@1-0"
+    _write_example_bundle(src, "v1")
+    monkeypatch.setattr(bundle_store, "_shared_bundles_root", lambda: tmp_path / "shared")
+    monkeypatch.setattr(bundle_store, "_is_running_in_docker", lambda: True)
+    clock = _Clock()
+    monkeypatch.setattr(bundle_store.time, "monotonic", clock)
+
+    first = bundle_store._ensure_example_bundle_shared(src)
+    _write_example_bundle(src, "v2-with-longer-marker")
+    clock.now += 1
+    assert bundle_store._ensure_example_bundle_shared(src) == first  # still trusted
+    clock.now += bundle_store.EXAMPLE_SHARE_RECHECK_SECONDS
+    second = bundle_store._ensure_example_bundle_shared(src)
+    assert second != first
+    assert (second / "entrypoint.py").read_text(encoding="utf-8").startswith('BUNDLE_ID = "v2')
+
+
+def test_example_share_unchanged_after_the_window_is_not_shared_again(monkeypatch, tmp_path):
+    src = tmp_path / "example@1-0"
+    _write_example_bundle(src, "v1")
+    monkeypatch.setattr(bundle_store, "_shared_bundles_root", lambda: tmp_path / "shared")
+    monkeypatch.setattr(bundle_store, "_is_running_in_docker", lambda: True)
+    clock = _Clock()
+    monkeypatch.setattr(bundle_store.time, "monotonic", clock)
+    hashes = {"n": 0}
+    real_hash = bundle_store.compute_dir_sha256
+
+    def counting_hash(*args, **kwargs):
+        hashes["n"] += 1
+        return real_hash(*args, **kwargs)
+
+    monkeypatch.setattr(bundle_store, "compute_dir_sha256", counting_hash)
+    first = bundle_store._ensure_example_bundle_shared(src)
+    clock.now += bundle_store.EXAMPLE_SHARE_RECHECK_SECONDS + 1
+    walks = _counting_walk(monkeypatch)
+    assert bundle_store._ensure_example_bundle_shared(src) == first
+    # The window ran out: one walk confirms the source is unchanged, and no new share pass runs.
+    assert walks["n"] == 1 and hashes["n"] == 1
+    clock.now += 1
+    assert bundle_store._ensure_example_bundle_shared(src) == first
+    assert walks["n"] == 1  # trusted again for a new window
