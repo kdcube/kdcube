@@ -24,6 +24,13 @@ keeping the response contract, and sends that response with the id; without
 a handler it logs the error and sends Starlette's plain 500. When the
 response had already started, it logs and re-raises.
 
+A client that went away is not a server error. When the request fails with
+Starlette's ``ClientDisconnect`` (for example reading the body of a request
+whose client gave up while it waited), this middleware records it as a client
+disconnect: one info line and status 499 ("client closed request"), before any
+application handler, so a catch-all ``Exception`` handler does not turn it into
+a 500. A disconnect after the response started ends the request the same way.
+
 It also logs one line for a slow request: when the response starts, or the
 request ends without one, ``log.slow_request_sec`` (default 1 s) or more
 after the request reached this middleware. The line gives the method, the path
@@ -37,6 +44,8 @@ import inspect
 import logging
 import time
 from typing import Any, Awaitable, Callable, MutableMapping, Optional
+
+from starlette.requests import ClientDisconnect
 
 from kdcube_ai_app.apps.utils.request_trace import (
     REQUEST_ID_HEADER,
@@ -55,6 +64,18 @@ _HEADER_KEY = REQUEST_ID_HEADER.lower().encode("latin-1")
 
 logger = logging.getLogger("kdcube.request")
 timing_logger = logging.getLogger("kdcube.request.timing")
+
+# Not a standard HTTP status: the status proxies record for a client that closed the request.
+CLIENT_CLOSED_REQUEST = 499
+
+
+def is_client_disconnect(exc: BaseException) -> bool:
+    """Whether ``exc`` is the client going away: ``ClientDisconnect``, alone or as every member of a group."""
+    if isinstance(exc, ClientDisconnect):
+        return True
+    if isinstance(exc, BaseExceptionGroup):
+        return bool(exc.exceptions) and all(is_client_disconnect(e) for e in exc.exceptions)
+    return False
 
 DEFAULT_SLOW_REQUEST_SEC = 1.0
 # The request's arrival, on ``time.monotonic()``, in the ASGI scope's ``state``.
@@ -174,6 +195,22 @@ class RequestTraceMiddleware:
             try:
                 await self.app(scope, receive, send_with_request_id)
             except Exception as exc:
+                if is_client_disconnect(exc):
+                    logger.info(
+                        "Client disconnected %s the response in %s %s",
+                        "after" if response_started else "before",
+                        scope.get("method", ""),
+                        scope.get("path", ""),
+                    )
+                    if not response_started:
+                        # Nobody reads it; it records the outcome in the trace and the slow-request line.
+                        await send_with_request_id({
+                            "type": "http.response.start",
+                            "status": CLIENT_CLOSED_REQUEST,
+                            "headers": [(b"content-type", b"text/plain; charset=utf-8")],
+                        })
+                        await send_with_request_id({"type": "http.response.body", "body": b""})
+                    return
                 if response_started:
                     logger.exception(
                         "Unhandled error after the response started in %s %s",

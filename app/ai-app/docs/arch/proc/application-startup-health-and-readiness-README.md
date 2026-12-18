@@ -239,7 +239,8 @@ generation-keyed module namespaces, which the loader does not have yet.
 
 An MCP client that stops waiting before the app is ready leaves nobody to
 answer. The proc records it as a client disconnect (`499`), not as a server
-error.
+error. The same holds for a client that leaves at any point of any request
+(the request tracing page, "Where a slow request spent its time").
 
 The supervisor owns every task reference and observes every completion. One
 slow or retrying application therefore leaves other application tasks and

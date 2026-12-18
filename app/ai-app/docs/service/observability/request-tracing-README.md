@@ -172,6 +172,17 @@ start the request yet. Two log lines tell them apart.
   seconds or more late (default 0.5). That is time during which no request on
   that worker could start or continue. Set it to 0 to turn the sampler off.
 
+**A client that went away is not a server error.** When a client gives up
+while its request still waits (for example an MCP call queued behind the
+integrations limit) and the handler then reads the body, Starlette raises
+`ClientDisconnect`. The request trace middleware records it as a client
+disconnect: one info line on `kdcube.request` ("Client disconnected before the
+response") and status `499` ("client closed request", as proxies record it) in
+the `Slow request` line. It does this before any handler of the service's own,
+so a catch-all `Exception` handler doesn't turn it into a `500`. A run of `499`s
+with a long `to_response_start` means clients timed out waiting; look at what
+held the requests, not at the handler.
+
 Compare them with the request time the proxy in front of the service records
 (nginx `$request_time`):
 
