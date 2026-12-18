@@ -403,18 +403,29 @@ sequenceDiagram
 When Stripe attempts to charge for a subscription renewal but the card is declined:
 
 1. Stripe fires `customer.subscription.updated` with `status=past_due`.
-2. The webhook handler syncs the status to `past_due` in `user_plans`;
-   `next_charge_at` stays unchanged.
+2. The webhook handler maps every Stripe status other than `active`, `trialing` and
+   `canceled` to `suspended` (`map_stripe_subscription_status_to_cp`), and writes
+   `status='suspended'` to `user_plans`; `next_charge_at` stays unchanged.
+   `user_plans.status` holds only `active`, `canceled` and `suspended`.
 3. Stripe retries the charge according to its retry schedule (typically 3–4 attempts
-   over several days). If all retries fail, Stripe fires `customer.subscription.deleted`.
+   over several days). What happens after the last failure is a Stripe setting:
+   cancel the subscription (`customer.subscription.deleted`), or leave it
+   `past_due` or mark it `unpaid` (the row then stays `suspended`).
 4. On `customer.subscription.deleted` — the webhook handler **rolls over** the unused
    balance to project budget and marks the subscription as `canceled`.
 
-**Rollover during the `past_due` window:**
-While the subscription is `past_due`, `next_charge_at` is already in the past.
-The subscription rollover job picks up `past_due` (and `unpaid`) subscriptions
-alongside `active` ones — so unused balance is moved to project budget even if
-Stripe's retries are still in progress.
+**Rollover while the payment is failing:**
+While the subscription is `suspended`, `next_charge_at` is already in the past and
+nothing can spend from that period (`subscription_provides_plan_budget` is false).
+The subscription rollover job picks up Stripe rows in `suspended` alongside `active`
+ones, so the unused balance is moved to project budget at the period end, even while
+Stripe's retries are still in progress, and even if Stripe never cancels.
+
+The job skips a row whose current period is already closed (a
+`user_plan_period_budget` row with that `period_end` and `status='closed'`). A
+`suspended` row keeps its old `next_charge_at`, so without that check, rows already
+rolled over would be selected again on every pass, ahead of newly due rows in the
+oldest-first window. A rollover that failed leaves the period open, so it is retried.
 
 ```mermaid
 sequenceDiagram
@@ -426,28 +437,29 @@ sequenceDiagram
     Note over Stripe: Renewal date arrives — charge attempt fails (insufficient funds)
 
     Stripe->>WH: customer.subscription.updated (status=past_due)
-    WH->>DB: UPDATE user_plans SET status='past_due'
+    WH->>DB: UPDATE user_plans SET status='suspended'
     Note over WH: next_charge_at unchanged (already in the past)
 
-    Note over Job: Runs on cron — sweeps status IN (active, past_due, unpaid)<br/>where next_charge_at <= now
+    Note over Job: Runs on cron — sweeps active, and suspended Stripe rows,<br/>where next_charge_at <= now and that period is not closed
 
-    Job->>DB: Find subscription (status=past_due, next_charge_at <= now)
+    Job->>DB: Find subscription (status=suspended, next_charge_at <= now)
     Job->>DB: Rollover unused balance → project budget (idempotent by period_key)
 
     alt Stripe retries succeed
         Stripe->>WH: invoice.paid (new period)
+        WH->>DB: Rollover the old period (no-op: already done by the job)
         WH->>DB: Top up new subscription period budget
         WH->>DB: UPDATE user_plans (status=active, new next_charge_at)
-    else All retries exhausted
+    else All retries exhausted, Stripe cancels
         Stripe->>WH: customer.subscription.deleted
-        WH->>DB: Rollover unused balance (idempotent — may already be done by job)
+        WH->>DB: Rollover unused balance (no-op: already done by the job)
         WH->>DB: UPDATE user_plans SET status='canceled', next_charge_at=NULL
     end
 ```
 
-> **Note:** If Stripe retries succeed and `invoice.paid` arrives, the rollover for
-> the old period is already idempotent — running it again is a no-op.
-> The new period budget is topped up normally as in the happy path.
+> **Note:** The rollover is applied once per `period_key` (an internal
+> `subscription_rollover` event). Whichever of the job, `invoice.paid` and the cancel
+> handler runs first moves the balance; the others move nothing.
 
 
 ---
