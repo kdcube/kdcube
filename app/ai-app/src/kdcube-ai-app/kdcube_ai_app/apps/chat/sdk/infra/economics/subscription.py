@@ -4,7 +4,7 @@
 # apps/chat/sdk/infra/economics/subscription.py
 from __future__ import annotations
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any, Tuple
 import asyncpg
@@ -124,6 +124,22 @@ class Subscription:
     created_at: datetime
     updated_at: datetime
     rl_month_anchor_at: Optional[datetime] = None
+    # Stripe's own subscription status (past_due, unpaid, ...), which `status`
+    # folds into `suspended`, and when the current payment-failure episode began.
+    stripe_status: Optional[str] = None
+    payment_failed_at: Optional[datetime] = None
+
+
+_SUBSCRIPTION_FIELDS = frozenset(f.name for f in fields(Subscription))
+
+
+def subscription_from_row(row: Any) -> Subscription:
+    """Build a Subscription from a `user_plans` row, ignoring columns it does not know.
+
+    Reads use `SELECT *`, so a column added to the table must never break a reader
+    that predates it: on a rolling deploy, old and new tasks read the same table.
+    """
+    return Subscription(**{k: v for k, v in dict(row).items() if k in _SUBSCRIPTION_FIELDS})
 
 
 @dataclass(frozen=True)
@@ -237,7 +253,7 @@ class SubscriptionManager:
         return _project_schema(tenant, project)
 
     def _from_row(self, row: asyncpg.Record) -> Subscription:
-        return Subscription(**dict(row))
+        return subscription_from_row(row)
 
     def _plan_from_row(self, row: asyncpg.Record) -> SubscriptionPlan:
         data = dict(row)
