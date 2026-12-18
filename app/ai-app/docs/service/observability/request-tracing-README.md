@@ -52,6 +52,15 @@ fields lose control characters and are cut to 256 characters, so no carried
 value can forge or split a log line. A UUID, or a test run id
 such as `run-20261202.step-3`, is fine.
 
+### Browser Origin on chat and Data Bus sockets
+
+The socket transport checks the browser's `Origin` during polling and WebSocket
+handshakes. The socket connect handler applies the same policy before authentication.
+An explicit `cors.allow_origins` list admits its exact origins. When the list is
+unset, empty, or includes `*`, the socket accepts only the gateway origin (scheme,
+host and port). Proxies must preserve the public `Host` and set `X-Forwarded-Proto`
+to the public scheme. A handshake without `Origin` proceeds to socket authentication.
+
 ## 3. How it travels
 
 ```text

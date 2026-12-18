@@ -37,6 +37,7 @@ from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.federated_tokens.da
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.live_sessions import (
     DataBusLiveSessionRegistry,
 )
+from kdcube_ai_app.apps.chat.ingress.socketio.origin import socket_origin_allowed
 from kdcube_ai_app.apps.chat.ingress.socketio.live_lease import DataBusSocketLeases
 
 from kdcube_ai_app.apps.chat.sdk.protocol import (
@@ -181,7 +182,7 @@ class SocketIOChatHandler:
             heartbeat = get_settings().PLATFORM.SERVICE.SOCKETIO
 
             sio = socketio.AsyncServer(
-                cors_allowed_origins=self.allowed_origins,
+                cors_allowed_origins=self._origin_allowed,
                 async_mode="asgi",
                 client_manager=mgr,
                 logger=True,
@@ -356,19 +357,16 @@ class SocketIOChatHandler:
 
     # ---------- CONNECT with GATING (restored) ----------
 
+    def _origin_allowed(self, origin, environ):
+        return socket_origin_allowed(origin, environ, self.allowed_origins)
+
     async def _handle_connect(self, sid, environ, auth):
         logger.info("WS connect attempt sid=%s", sid)
 
-        # origin allowlist
         origin = environ.get("HTTP_ORIGIN")
-        if self.allowed_origins not in (None, [], ["*"]):
-            # Browsers commonly omit Origin on same-origin Engine.IO polling
-            # handshakes. Engine.IO already validates any Origin that is
-            # present, and the federated token remains the authentication
-            # boundary, so only reject an explicitly disallowed origin here.
-            if origin and origin not in self.allowed_origins and "*" not in self.allowed_origins:
-                logger.warning("WS connect rejected: origin '%s' not allowed", origin)
-                return False
+        if not self._origin_allowed(origin, environ):
+            logger.warning("WS connect rejected: origin '%s' not allowed", origin)
+            return False
 
         auth = auth or {}
         user_session_id = auth.get("user_session_id")

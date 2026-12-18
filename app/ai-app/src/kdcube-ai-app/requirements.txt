@@ -53,6 +53,7 @@ marker-pdf
 Flask[async]
 flask-socketio
 eventlet
+python-engineio>=4.12.0
 python-socketio
 python-multipart
 python-socketio[asyncio_server]
