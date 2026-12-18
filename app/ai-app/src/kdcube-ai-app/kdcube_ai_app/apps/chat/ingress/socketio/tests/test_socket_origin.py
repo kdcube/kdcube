@@ -48,12 +48,20 @@ def test_engineio_handshake_and_connect_share_the_policy(configured):
 
 
 @pytest.mark.asyncio
-async def test_connect_rejects_cross_site_before_authentication():
+async def test_connect_rejects_cross_site_before_authentication(monkeypatch):
     from kdcube_ai_app.apps.chat.ingress.socketio.chat import SocketIOChatHandler
 
     handler = SocketIOChatHandler.__new__(SocketIOChatHandler)
     handler.allowed_origins = ["*"]
+
+    def authentication_started(*args):
+        raise RuntimeError("authentication started")
+
+    from kdcube_ai_app.apps.chat.ingress.socketio import chat
+    monkeypatch.setattr(chat, "build_ws_connect_request_context", authentication_started)
     assert await handler._handle_connect("sid", dict(GATEWAY, HTTP_ORIGIN=APP_ORIGIN), None) is False
+    with pytest.raises(RuntimeError, match="authentication started"):
+        await handler._handle_connect("sid", dict(GATEWAY, HTTP_ORIGIN=SAME_ORIGIN), None)
 
 
 def test_forwarded_host_cannot_change_the_gateway_origin():
