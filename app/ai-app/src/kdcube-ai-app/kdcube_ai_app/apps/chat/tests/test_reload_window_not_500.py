@@ -121,6 +121,8 @@ def test_only_an_import_error_naming_an_evicted_app_package_is_not_ready(generat
     assert evicted_generation_not_ready(loaded_error.value, **scope) is None
     generation.evict()
     assert evicted_generation_not_ready(ModuleNotFoundError("x", name=PACKAGE), **scope) is not None
+    # "cannot import name … from <root>" comes from a loaded root: the app's own defect.
+    assert evicted_generation_not_ready(ImportError("cannot import name 'x'", name=PACKAGE), **scope) is None
     assert evicted_generation_not_ready(
         ModuleNotFoundError("x", name=PACKAGE), tenant="", project="project-a", application_id="bundle.demo",
     ) is None

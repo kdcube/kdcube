@@ -3414,7 +3414,9 @@ def evicted_generation_not_ready(
     An import error inside a loaded package (it names the package or module
     that lacks the name), or for any other module, is the app's own and stays
     an error."""
-    if not isinstance(exc, ImportError):
+    # Eviction always surfaces as "No module named 'kdcube_bundle_…'". A plain
+    # ImportError naming the root ("cannot import name …") came from a loaded root.
+    if not isinstance(exc, ModuleNotFoundError):
         return None
     if not (tenant and project and application_id):
         return None
