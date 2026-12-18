@@ -162,7 +162,7 @@ Special handling for wallet users with no subscription:
 - When the free token quota is insufficient and a wallet exists, the over‑quota remainder is covered by the **wallet** via the unified split.
 
 **What "active subscription" means** (`subscription_is_active`): a **chargeable**
-(`monthly_price_cents > 0`), `status='active'`, **not `past_due`** row within its
+(`monthly_price_cents > 0`), `status='active'` (not `suspended` for a failing payment) row within its
 billing period. Zero‑cost baseline rows (`free`/`admin`) are intentionally *not*
 "active" here — only a chargeable plan flips a user onto a subscription plan.
 
@@ -172,7 +172,7 @@ post‑session‑create hook. Resolution always reads the current row; anonymous
 get no row.
 
 **No downgrade sweep.** The plan is computed **live** from the row on every
-request. A `canceled` or `past_due` subscription therefore resolves to `free`
+request. A `canceled` or `suspended` subscription therefore resolves to `free`
 everywhere (widget, enforcement, profile) immediately — the row stays for history,
 but no background job is needed to "downgrade" users.
 

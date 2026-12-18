@@ -955,6 +955,13 @@ class SubscriptionManager:
         Internal plans carry no plan budget and are never scheduled (next_charge_at is
         NULL), so they are excluded both by the schedule predicate and explicitly by
         provider.
+
+        A Stripe row whose payment is failing is `suspended` (every Stripe status but
+        active, trialing and canceled maps there). Its period is swept too: nothing can
+        spend from it, and Stripe may never cancel it. A row whose current period is
+        already closed is skipped: a suspended row keeps its old next_charge_at, so
+        without that check rows already rolled over would be re-selected on every pass
+        and fill the oldest-first LIMIT window ahead of newly due rows.
         """
         now = now or _now()
         tbl = f"{self._schema(tenant, project)}.{self.TABLE}"
@@ -965,10 +972,17 @@ class SubscriptionManager:
                 FROM {tbl}
                 WHERE tenant=$1 AND project=$2
                   AND provider != 'internal'
-                  AND status IN ('active', 'past_due', 'unpaid')
+                  AND (status = 'active' OR (provider = 'stripe' AND status = 'suspended'))
                   AND monthly_price_cents > 0
                   AND next_charge_at IS NOT NULL
                   AND next_charge_at <= $3
+                  AND NOT EXISTS (
+                      SELECT 1 FROM {self._schema(tenant, project)}.{SubscriptionBudgetLimiter.BUDGET_TABLE} b
+                      WHERE b.tenant = {tbl}.tenant AND b.project = {tbl}.project
+                        AND b.user_id = {tbl}.user_id
+                        AND b.period_end = {tbl}.next_charge_at
+                        AND b.status = 'closed'
+                  )
                 ORDER BY next_charge_at ASC
                 LIMIT {int(limit)}
             """, tenant, project, now)

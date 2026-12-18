@@ -140,7 +140,7 @@ operator may grant `admin`/`free` or move an `admin` user).
 
 **Internal grant vs an existing Stripe row.** Granting an internal plan **does not
 touch an `active` `provider='stripe'` subscription** (the operation no‑ops and
-returns the unchanged row). A **non‑active** Stripe row (`canceled`/`past_due`/…)
+returns the unchanged row). A **non‑active** Stripe row (`canceled`/`suspended`)
 **can** be overridden onto an internal plan — the row flips to `provider='internal'`
 and its Stripe ids are cleared. So to move a Stripe subscriber to internal, cancel
 the Stripe subscription first, then grant internal.
