@@ -16,6 +16,24 @@ This document covers the full Stripe integration in the economics subsystem:
 routes, payment flows, webhook handling, the reconcile job, local development setup,
 and configuration prerequisites.
 
+
+## Identity sent to Stripe
+
+New Customer, Checkout Session, PaymentIntent, Subscription and Refund metadata
+carry the tenant, project and an opaque `kdcube_customer_ref`. Checkout also
+carries the operation kind and plan where applicable. The platform stores the
+Customer-to-user mapping in `user_plans.stripe_customer_id` before creating a
+Checkout Session. Webhook handlers resolve the user within that tenant and
+project through this mapping.
+
+Older Stripe objects may carry `user_id`. Handlers continue to accept that
+metadata. When both the mapping and legacy metadata identify a user, they must
+agree. A disagreement fails processing before a payment effect is applied.
+Refund requests verify the PaymentIntent Customer against the requested user's
+mapping. A missing mapping on a new object leaves it unprocessed, while a
+database lookup error fails processing so Stripe can retry.
+
+
 ## What Stripe Is Used For
 
 1. **Wallet top-ups** — one-time lifetime credit purchases via Checkout.

@@ -377,3 +377,110 @@ async def test_wallet_refund_debits_what_the_top_up_credited(
         f"SELECT amount_cents, metadata FROM {db.events_table} WHERE source='internal' AND kind='wallet_refund'")
     assert row["amount_cents"] == expected_wallet_debit
     assert row["metadata"]["refund_cents"] == money_cents
+
+@pytest.mark.parametrize("kind", ["checkout", "payment", "invoice", "subscription", "refund"])
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_payment_handlers_resolve_customer_mapping(econ_pg, monkeypatch, kind, legacy):
+    db = econ_pg
+    await _seed_plan(db, "pro", price_cents=2000)
+    await db.pool.execute(
+        f"INSERT INTO {db.schema}.user_plans (tenant, project, user_id, status, provider, stripe_customer_id)"
+        " VALUES ($1,$2,$3,'active','internal','cus_mapped')", db.tenant, db.project, USER)
+    handler, _ = _handler(db, monkeypatch, user_credits_mgr=_credits_manager(db))
+    meta = {"tenant": db.tenant, "project": db.project, "plan_id": "pro",
+            "kdcube_customer_ref": "cu_opaque", "kdcube_invoice_kind": "subscription"}
+    if legacy:
+        meta["user_id"] = USER
+    event = {"id": "evt_mapping"}
+    if kind == "checkout":
+        obj = {"id": "cs_mapping", "customer": "cus_mapped", "subscription": "sub_mapping", "metadata": meta}
+        result = await handler._handle_checkout_session_completed(event, obj)
+    elif kind == "payment":
+        obj = _payment_intent(db, received=NET_CENTS)
+        obj.update(customer="cus_mapped", metadata={**meta, "kdcube_invoice_kind": "wallet_topup"})
+        result = await handler._handle_payment_intent_succeeded(event, obj)
+    elif kind == "invoice":
+        obj = _invoice(db, plan_id="pro", amount_paid=2000)
+        obj.update(customer="cus_mapped", metadata=meta)
+        obj["lines"] = {"data": []}
+        result = await handler._handle_invoice_paid(event, obj)
+    elif kind == "subscription":
+        obj = {"id": "sub_mapping", "customer": "cus_mapped", "metadata": meta,
+               "status": "active", "items": {"data": []}}
+        result = await handler._handle_subscription_event(event, obj)
+    else:
+        obj = {"id": "re_mapping", "payment_intent": "pi_mapping", "metadata": meta,
+               "status": "succeeded", "amount": 100, "currency": "usd"}
+        handler._stripe = lambda: _FakeStripe({"customer": "cus_mapped"})
+        result = await handler._handle_refund_updated(event, obj)
+    assert result.status == "ok", result
+    assert result.user_id == USER
+
+
+async def test_customer_mapping_rejects_disagreeing_legacy_user(econ_pg):
+    db = econ_pg
+    await db.pool.execute(
+        f"INSERT INTO {db.schema}.user_plans (tenant, project, user_id, status, provider, stripe_customer_id)"
+        " VALUES ($1,$2,$3,'active','internal','cus_mapped')", db.tenant, db.project, USER)
+    with pytest.raises(ValueError, match="disagrees"):
+        await stripe_mod.user_for_stripe_customer(db.pool, db.tenant, db.project, "cus_mapped", "someone-else")
+    assert await stripe_mod.user_for_stripe_customer(db.pool, db.tenant, db.project, "cus_unknown") is None
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_refund_uses_customer_mapping_and_sends_opaque_metadata(econ_pg, monkeypatch, legacy):
+    db = econ_pg
+    await db.pool.execute(
+        f"INSERT INTO {db.schema}.user_plans (tenant, project, user_id, status, provider, stripe_customer_id)"
+        " VALUES ($1,$2,$3,'active','internal','cus_mapped')", db.tenant, db.project, USER)
+    pi = _payment_intent(db, received=NET_CENTS)
+    pi["customer"] = "cus_mapped"
+    if not legacy:
+        pi["metadata"].pop("user_id", None)
+    handler, _ = _handler(db, monkeypatch, user_credits_mgr=_credits_manager(db))
+    await _pi_succeeded(handler, pi)
+    fake = _FakeStripe({**pi, "charges": {"data": []}})
+    svc = _admin_service(db, monkeypatch, fake)
+    await svc.request_wallet_refund(tenant=db.tenant, project=db.project, user_id=USER,
+                                    payment_intent_id=pi["id"])
+    metadata = fake.refunds[0]["metadata"]
+    assert "user_id" not in metadata and metadata["kdcube_customer_ref"]
+    assert USER not in metadata.values()
+
+
+async def test_admin_subscription_metadata_is_opaque_and_mapping_is_saved(econ_pg, monkeypatch):
+    from types import SimpleNamespace
+    db = econ_pg
+    await _seed_plan(db, "pro", price_cents=2000)
+    sent = []
+    fake = SimpleNamespace(
+        Customer=SimpleNamespace(create=lambda **kw: {"id": "cus_admin"}),
+        Subscription=SimpleNamespace(create=lambda **kw: (
+            sent.append(kw) or {"id": "sub_admin", "status": "incomplete", "latest_invoice": {}})))
+    service = stripe_mod.StripeSubscriptionService(
+        pg_pool=db.pool, subscription_mgr=SubscriptionManager(db.pool),
+        default_tenant=db.tenant, default_project=db.project, stripe_api_key="sk_test")
+    monkeypatch.setattr(service, "_stripe", lambda: fake)
+    await service.create_subscription(
+        tenant=db.tenant, project=db.project, user_id=USER, plan_id="pro",
+        stripe_price_id="price_pro", metadata={"user_id": USER})
+    assert "user_id" not in sent[0]["metadata"]
+    assert sent[0]["metadata"]["kdcube_customer_ref"]
+    assert await stripe_mod.user_for_stripe_customer(db.pool, db.tenant, db.project, "cus_admin") == USER
+
+
+async def test_refund_rejects_another_customers_payment_before_debit(econ_pg, monkeypatch):
+    db = econ_pg
+    await db.pool.execute(
+        f"INSERT INTO {db.schema}.user_plans (tenant, project, user_id, status, provider, stripe_customer_id)"
+        " VALUES ($1,$2,$3,'active','internal','cus_mapped')", db.tenant, db.project, USER)
+    pi = _payment_intent(db, received=NET_CENTS)
+    pi["customer"] = "cus_mapped"
+    pi["metadata"].pop("user_id", None)
+    fake = _FakeStripe({**pi, "charges": {"data": []}})
+    svc = _admin_service(db, monkeypatch, fake)
+    with pytest.raises(ValueError, match="Customer does not match"):
+        await svc.request_wallet_refund(tenant=db.tenant, project=db.project,
+                                        user_id="someone-else", payment_intent_id=pi["id"])
+    assert fake.refunds == []
+    assert await db.pool.fetchval(f"SELECT count(*) FROM {db.events_table}") == 0

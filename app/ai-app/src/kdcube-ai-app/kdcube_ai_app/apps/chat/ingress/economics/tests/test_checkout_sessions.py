@@ -11,6 +11,7 @@ from __future__ import annotations
 import types
 
 import pytest
+from kdcube_ai_app.apps.chat.sdk.infra.economics.tests.conftest import econ_pg  # noqa: F401
 
 from kdcube_ai_app.apps.chat.ingress.economics import checkout
 from kdcube_ai_app.apps.chat.sdk.infra.economics.stripe import TOPUP_NET_AMOUNT_METADATA_KEY
@@ -157,3 +158,48 @@ async def test_topup_product_data_names_no_user(stripe_client, economics_yaml):
     await _topup()
     product = stripe_client.sessions[0]["line_items"][0]["price_data"]["product_data"]
     assert _SESSION.user_id not in repr(product)
+
+
+@pytest.mark.parametrize("mode", ["topup", "subscription"])
+async def test_checkout_sends_opaque_metadata_after_customer_mapping(
+        econ_pg, monkeypatch, stripe_client, mode):
+    from kdcube_ai_app.apps.chat.ingress.economics import stripe_router
+    db = econ_pg
+    monkeypatch.setattr(checkout, "get_settings",
+                        lambda: types.SimpleNamespace(TENANT=db.tenant, PROJECT=db.project))
+    monkeypatch.setattr(stripe_router.router, "state", types.SimpleNamespace(pg_pool=db.pool), raising=False)
+    stripe_client.Customer = types.SimpleNamespace(
+        create=lambda **kw: types.SimpleNamespace(id="cus_before_checkout"))
+    order = []
+
+    async def resolve(*args):
+        customer = await stripe_router._resolve_stripe_customer(*args)
+        user = await db.pool.fetchval(
+            f"SELECT user_id FROM {db.schema}.user_plans WHERE stripe_customer_id=$1", customer)
+        assert user == _SESSION.user_id
+        order.append("mapped")
+        return customer
+
+    create = stripe_client.checkout.Session.create
+
+    def create_after_mapping(**kw):
+        assert order == ["mapped"]
+        return create(**kw)
+
+    monkeypatch.setattr(checkout, "_resolve_stripe_customer", resolve)
+    monkeypatch.setattr(stripe_client.checkout.Session, "create", create_after_mapping)
+    if mode == "topup":
+        await checkout.create_checkout_topup(
+            checkout.CreateCheckoutTopupRequest(amount_usd=5, success_url="https://ok", cancel_url="https://cancel"),
+            session=_SESSION)
+        nested = "payment_intent_data"
+    else:
+        await checkout.create_checkout_subscription(
+            checkout.CreateCheckoutSubscriptionRequest(plan_id="pro", success_url="https://ok", cancel_url="https://cancel"),
+            session=_SESSION)
+        nested = "subscription_data"
+    sent = stripe_client.sessions[0]
+    assert sent["customer"] == "cus_before_checkout"
+    for meta in (sent["metadata"], sent[nested]["metadata"]):
+        assert "user_id" not in meta and meta["kdcube_customer_ref"]
+        assert _SESSION.user_id not in meta.values()
