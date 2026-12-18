@@ -1185,6 +1185,14 @@ CREATE TABLE IF NOT EXISTS <SCHEMA>.user_plans (
 
     rl_month_anchor_at timestamptz NULL,
 
+    -- Stripe's own subscription status (status folds past_due/unpaid/... into
+    -- 'suspended'), the creation time of the Stripe event that set it (a late
+    -- event never overwrites a newer one), and when the current payment-failure
+    -- episode began (NULL when paid).
+    stripe_status text NULL,
+    stripe_status_at timestamptz NULL,
+    payment_failed_at timestamptz NULL,
+
     provider text NOT NULL DEFAULT 'internal',
     stripe_customer_id text NULL,
     stripe_subscription_id text NULL,

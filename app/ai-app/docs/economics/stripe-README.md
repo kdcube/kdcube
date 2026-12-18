@@ -118,7 +118,9 @@ throttled and Stripe will retry — causing duplicate processing attempts.
 - Create products and prices in Stripe Dashboard.
 - Store `stripe_price_id` in `plans` table for each plan.
 - Configure webhook endpoint: `POST https://<your-domain>/api/economics/webhooks/stripe`
-- Select events to listen for (see "Webhook Events Handled" below).
+- Select events to listen for: every event in "Webhook Events Handled" below.
+  An existing endpoint that predates `invoice.payment_failed` needs it added;
+  without it `payment_failed_at` is never set (the rest works as before).
 - Copy signing secret → `platform.services.stripe.webhook_secret` in `secrets.yaml`.
 
 ---
@@ -147,7 +149,8 @@ If metadata is missing, the webhook handler attempts fallback lookups via the DB
 | `invoice.paid`                      | Top up subscription period budget; update subscription record |
 | `refund.created` / `refund.updated` | Finalize wallet refund pending event                          |
 | `checkout.session.completed`        | Write `stripe_subscription_id` to DB immediately after checkout; prevents a gap where `invoice.paid` arrives before the subscription ID is stored |
-| `customer.subscription.updated`     | Sync subscription status, `next_charge_at`                    |
+| `invoice.payment_failed`            | Record when the payment-failure episode began (`payment_failed_at`) |
+| `customer.subscription.updated`     | Sync subscription status and Stripe's own status (`stripe_status`) |
 | `customer.subscription.deleted`     | Mark subscription as canceled                                 |
 
 All events are idempotent via `external_economics_events` table (keyed by Stripe event ID).
@@ -159,6 +162,29 @@ All events are idempotent via `external_economics_events` table (keyed by Stripe
 
 The reconcile job fetches Stripe events sorted ascending by `created` and processes
 them in that order.
+
+### Failed-payment state on `user_plans`
+
+`user_plans.status` folds every Stripe status other than `active`, `trialing` and
+`canceled` into `suspended`. Three columns keep what Stripe said:
+
+| Column | Set by | Meaning |
+|---|---|---|
+| `stripe_status` | `customer.subscription.updated` / `.deleted`; `invoice.paid` sets `active` | Stripe's own status (`past_due`, `unpaid`, `paused`, ...) |
+| `stripe_status_at` | the same events | the `created` time of the event that last set `stripe_status` |
+| `payment_failed_at` | `invoice.payment_failed`; cleared by `invoice.paid` | when the current payment-failure episode began |
+
+Webhooks arrive out of order, so the writers check what they would overwrite:
+
+- a subscription event older than `stripe_status_at` changes nothing, so a late
+  `past_due` never marks a subscription that has since been paid. A cancel is
+  recorded whatever arrived before it;
+- `payment_failed_at` is set only when it is empty, so a retry's failure keeps the
+  first time; and only when the failed invoice bills the period the subscription is
+  on (its line item's `period.start` is at or after `next_charge_at`), so a late
+  failure for a period since paid changes nothing. The invoice-level `period_start`
+  is not used: on a renewal it is the previous period;
+- `invoice.paid` clears `payment_failed_at` only for the current period or a later one.
 
 ---
 
