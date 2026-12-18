@@ -61,7 +61,7 @@ def stripe_customer_ref(secret: str, user_id: str) -> str:
     return "cu_" + digest[:_CUSTOMER_REF_HEX_DIGITS]
 
 
-async def _customer_ref_for(user_id: str) -> str:
+async def stripe_customer_reference(user_id: str) -> str:
     try:
         secret = await get_secret(_CUSTOMER_REF_SECRET, default=None)
     except Exception:
@@ -78,11 +78,53 @@ async def _customer_ref_for(user_id: str) -> str:
 async def stripe_customer_fields(tenant: str, project: str, user_id: str) -> Dict[str, Any]:
     """Keyword arguments for `stripe.Customer.create`: routing metadata and a
     description, with no platform user id in either."""
-    ref = await _customer_ref_for(user_id)
+    ref = await stripe_customer_reference(user_id)
     return {
         "metadata": {"tenant": tenant, "project": project, CUSTOMER_REF_METADATA_KEY: ref},
         "description": f"Customer {ref} from {tenant}/{project}",
     }
+
+
+async def user_for_stripe_customer(
+        pg_pool: Optional[asyncpg.Pool], tenant: str, project: str,
+        customer_id: Any, legacy_user_id: Optional[str] = None) -> Optional[str]:
+    """Resolve a scoped Customer mapping and validate legacy routing metadata."""
+    if isinstance(customer_id, dict):
+        customer_id = customer_id.get("id")
+    mapped = None
+    if customer_id and pg_pool is not None:
+        async with pg_pool.acquire() as conn:
+            rows = await conn.fetch(
+                f"SELECT user_id FROM {_project_schema(tenant, project)}.{SubscriptionManager.TABLE} "
+                "WHERE tenant=$1 AND project=$2 AND stripe_customer_id=$3 LIMIT 2",
+                tenant, project, str(customer_id))
+        if len(rows) > 1:
+            raise ValueError("Stripe Customer maps to multiple users")
+        mapped = str(rows[0]["user_id"]) if rows else None
+    legacy = str(legacy_user_id) if legacy_user_id else None
+    if mapped and legacy and mapped != legacy:
+        raise ValueError("Stripe Customer mapping disagrees with legacy user metadata")
+    return mapped or legacy
+
+
+
+async def link_stripe_customer(pg_pool, tenant, project, user_id, customer_id):
+    """Persist the local mapping before a Stripe payment object is created."""
+    if pg_pool is None:
+        raise RuntimeError("Stripe Customer mapping requires the project database")
+    await user_for_stripe_customer(pg_pool, tenant, project, customer_id, user_id)
+    schema = _project_schema(tenant, project)
+    async with pg_pool.acquire() as conn:
+        return await conn.fetchval(f"""
+            INSERT INTO {schema}.user_plans
+                (tenant, project, user_id, status, provider, stripe_customer_id, updated_at)
+            VALUES ($1, $2, $3, 'active', 'internal', $4, NOW())
+            ON CONFLICT (tenant, project, user_id) DO UPDATE SET
+                stripe_customer_id = COALESCE({schema}.user_plans.stripe_customer_id,
+                                             EXCLUDED.stripe_customer_id),
+                updated_at = NOW()
+            RETURNING stripe_customer_id
+        """, tenant, project, user_id, customer_id)
 
 
 def _configured_stripe_secret(key: str) -> str:
@@ -323,7 +365,8 @@ class StripeSubscriptionService:
         md = dict(metadata or {})
         md.setdefault("tenant", tenant or self.default_tenant)
         md.setdefault("project", project or self.default_project)
-        md.setdefault("user_id", user_id)
+        md.pop("user_id", None)
+        md[CUSTOMER_REF_METADATA_KEY] = await stripe_customer_reference(user_id)
         md.setdefault("plan_id", plan.plan_id)
         md.setdefault("kdcube_invoice_kind", "subscription")
 
@@ -406,10 +449,12 @@ class StripeSubscriptionService:
                 )
 
         # Ensure customer
-        customer_id = stripe_customer_id
+        customer_id = stripe_customer_id or getattr(existing_sub, "stripe_customer_id", None)
         if not customer_id:
             customer = stripe.Customer.create(**await stripe_customer_fields(tenant, project, user_id))
             customer_id = str(customer["id"])
+
+        customer_id = await link_stripe_customer(self.pg_pool, tenant, project, user_id, customer_id)
 
         # If you want invoice.paid to be resolvable without relying on invoice.metadata,
         # it’s enough that subscription/customer have metadata; webhook will fetch them.
@@ -732,6 +777,7 @@ class StripeEconomicsWebhookHandler:
     async def _handle_checkout_session_completed(self, event: Dict[str, Any], session_obj: Dict[str, Any]) -> StripeHandleResult:
         meta = self._meta(session_obj)
         tenant, project, user_id = self._resolve_tenant_project_user(meta)
+        user_id = await self._event_user(tenant, project, session_obj, user_id)
         if not user_id:
             return StripeHandleResult(status="ok", action="ignored", message="Missing user_id in session metadata")
 
@@ -781,6 +827,7 @@ class StripeEconomicsWebhookHandler:
     async def _handle_payment_intent_succeeded(self, event: Dict[str, Any], pi: Dict[str, Any]) -> StripeHandleResult:
         meta = self._meta(pi)
         tenant, project, user_id = self._resolve_tenant_project_user(meta)
+        user_id = await self._event_user(tenant, project, pi, user_id)
         if not user_id:
             return StripeHandleResult(status="ok", action="ignored", message="Missing user_id in payment_intent metadata")
 
@@ -855,26 +902,15 @@ class StripeEconomicsWebhookHandler:
     async def _user_for_stripe_customer(self, tenant: str, project: str, customer_id: Any) -> Optional[str]:
         """Our side of the customer mapping: the user whose `user_plans` row holds
         this Stripe customer id. Customers carry no user id in their metadata."""
-        if not customer_id or self.pg_pool is None:
-            return None
-        try:
-            async with self.pg_pool.acquire() as conn:
-                row = await conn.fetchrow(
-                    f"SELECT user_id FROM {_project_schema(tenant, project)}.{SubscriptionManager.TABLE} "
-                    "WHERE tenant=$1 AND project=$2 AND stripe_customer_id=$3 LIMIT 1",
-                    tenant, project, str(customer_id),
-                )
-        except Exception:
-            logger.exception("user_plans lookup by Stripe customer failed: %s", customer_id)
-            return None
-        return str(row["user_id"]) if row and row["user_id"] else None
+        return await user_for_stripe_customer(self.pg_pool, tenant, project, customer_id)
+
+    async def _event_user(self, tenant, project, obj, legacy_user_id=None):
+        return await user_for_stripe_customer(
+            self.pg_pool, tenant, project, obj.get("customer"), legacy_user_id)
 
     async def _handle_invoice_paid(self, event: Dict[str, Any], invoice: Dict[str, Any]) -> StripeHandleResult:
         meta, tenant, project, user_id = self._resolve_invoice_context(invoice)
-        if not user_id:
-            user_id = await self._user_for_stripe_customer(tenant, project, invoice.get("customer"))
-            if user_id:
-                meta = {**meta, "user_id": user_id}
+        user_id = await self._event_user(tenant, project, invoice, user_id)
         if not user_id:
             return StripeHandleResult(status="ok", action="ignored", message="Missing user_id (invoice/lines/subscription/customer metadata)")
 
@@ -1118,6 +1154,16 @@ class StripeEconomicsWebhookHandler:
         project = meta.get("project") or self.default_project
 
         # record stripe event idempotently
+        customer_id = refund.get("customer")
+        if not customer_id and payment_intent_id:
+            stripe = self._stripe()
+            if stripe:
+                payment_intent = stripe.PaymentIntent.retrieve(payment_intent_id)
+                customer_id = payment_intent.get("customer")
+        user_id = await user_for_stripe_customer(
+            self.pg_pool, tenant, project, customer_id, meta.get("user_id"))
+        if not user_id:
+            raise ValueError("Refund Customer mapping could not be resolved")
         stripe_event_id = str(event.get("id") or "")
         async with self.pg_pool.acquire() as conn:
             async with conn.transaction():
@@ -1125,7 +1171,7 @@ class StripeEconomicsWebhookHandler:
                                     external_id=refund_id)
                 claim = await self.ledger.claim(
                     conn=conn, key=ext_key, tenant=tenant, project=project,
-                    user_id=meta.get("user_id"), amount_cents=amount_cents,
+                    user_id=user_id, amount_cents=amount_cents,
                     tokens=None, currency=(refund.get("currency") or "usd"),
                     provider_event_id=stripe_event_id, metadata=meta,
                 )
@@ -1192,7 +1238,7 @@ class StripeEconomicsWebhookHandler:
             external_id=refund_id,
             tenant=meta.get("tenant"),
             project=meta.get("project"),
-            user_id=meta.get("user_id"),
+            user_id=user_id,
         )
 
     async def _handle_subscription_event(self, event: Dict[str, Any], sub: Dict[str, Any]) -> StripeHandleResult:
@@ -1204,6 +1250,7 @@ class StripeEconomicsWebhookHandler:
         tenant = meta.get("tenant") or self.default_tenant
         project = meta.get("project") or self.default_project
         user_id = meta.get("user_id")
+        user_id = await self._event_user(tenant, project, sub, user_id)
 
         # fallback lookup by stripe id if metadata missing
         if not user_id:
@@ -1405,11 +1452,15 @@ class StripeEconomicsAdminService:
 
         refund_usd = float(refund_cents) / 100.0
 
-        # If payment intent has metadata user_id, validate
-        meta = (pi.get("metadata") or {})
-        pi_user_id = meta.get("user_id")
-        if pi_user_id and str(pi_user_id) != str(user_id):
-            raise ValueError("payment_intent user_id does not match requested user_id")
+        meta = pi.get("metadata") or {}
+        owner = await user_for_stripe_customer(
+            self.pg_pool, tenant, project, pi.get("customer"), meta.get("user_id"))
+        if owner != str(user_id):
+            raise ValueError("payment_intent Customer does not match requested user")
+        for key, expected in (("tenant", tenant), ("project", project)):
+            if meta.get(key) and meta[key] != expected:
+                raise ValueError("payment_intent routing scope does not match request")
+        customer_ref = await stripe_customer_reference(user_id)
 
         # The wallet was credited the top-up's pre-tax price, not the amount
         # received (see net_topup_cents). A refund returns money in proportion,
@@ -1488,7 +1539,7 @@ class StripeEconomicsAdminService:
                 metadata={
                     "tenant": tenant,
                     "project": project,
-                    "user_id": user_id,
+                    CUSTOMER_REF_METADATA_KEY: customer_ref,
                     "kdcube_refund_kind": "wallet",
                     "refund_request_id": external_id,
                     "refund_usd": str(refund_usd),

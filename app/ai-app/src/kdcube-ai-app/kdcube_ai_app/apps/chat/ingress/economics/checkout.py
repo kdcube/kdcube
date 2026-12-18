@@ -16,6 +16,7 @@ from kdcube_ai_app.apps.chat.sdk.config_scopes import economics_stripe_checkout
 from kdcube_ai_app.apps.chat.sdk.infra.economics.stripe import TOPUP_NET_AMOUNT_METADATA_KEY
 from kdcube_ai_app.apps.chat.sdk.infra.economics.subscription import PlanChangeNotAllowed
 
+from kdcube_ai_app.apps.chat.sdk.infra.economics.stripe import stripe_customer_reference
 from kdcube_ai_app.apps.chat.ingress.economics.stripe_router import router, _get_stripe, _get_control_plane_manager, _resolve_stripe_customer
 
 logger = logging.getLogger(__name__)
@@ -83,7 +84,7 @@ async def create_checkout_topup(
     md = {
         "tenant": tenant,
         "project": project,
-        "user_id": user_id,
+        "kdcube_customer_ref": await stripe_customer_reference(user_id),
         "kdcube_invoice_kind": "wallet_topup",
         TOPUP_NET_AMOUNT_METADATA_KEY: str(amount_cents),
     }
@@ -157,7 +158,7 @@ async def create_checkout_subscription(
     md = {
         "tenant": tenant,
         "project": project,
-        "user_id": user_id,
+        "kdcube_customer_ref": await stripe_customer_reference(user_id),
         "plan_id": plan.plan_id,
         "kdcube_invoice_kind": "subscription",
     }

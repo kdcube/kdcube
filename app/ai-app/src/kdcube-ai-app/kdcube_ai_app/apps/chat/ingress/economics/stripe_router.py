@@ -12,8 +12,7 @@ from fastapi import HTTPException, APIRouter, FastAPI
 import stripe
 
 from kdcube_ai_app.apps.chat.sdk.config import get_settings, get_secret
-from kdcube_ai_app.ops.deployment.sql.db_deployment import project_schema as _project_schema
-from kdcube_ai_app.apps.chat.sdk.infra.economics.stripe import stripe_customer_fields
+from kdcube_ai_app.apps.chat.sdk.infra.economics.stripe import stripe_customer_fields, link_stripe_customer
 
 logger = logging.getLogger(__name__)
 
@@ -109,23 +108,8 @@ async def _resolve_stripe_customer(mgr, stripe_client, tenant: str, project: str
         )
         stripe_customer_id = customer.id
 
-        pg_pool = getattr(router.state, "pg_pool", None)
-        if pg_pool:
-            _schema = _project_schema(tenant, project)
-            async with pg_pool.acquire() as conn:
-                # provider stays 'internal' while only a Stripe Customer exists; it
-                # flips to 'stripe' on invoice-paid, together with stripe_subscription_id
-                # (upsert_from_stripe_invoice_paid). A customer-only row is an internal
-                # baseline with a payment artifact attached, not an active subscription.
-                await conn.execute(f"""
-                    INSERT INTO {_schema}.user_plans (
-                        tenant, project, user_id, status, provider, stripe_customer_id, updated_at
-                    ) VALUES ($1, $2, $3, 'active', 'internal', $4, NOW())
-                    ON CONFLICT (tenant, project, user_id)
-                    DO UPDATE SET
-                        stripe_customer_id = EXCLUDED.stripe_customer_id,
-                        updated_at = NOW()
-                    WHERE {_schema}.user_plans.stripe_customer_id IS NULL
-                """, tenant, project, user_id, stripe_customer_id)
+
+    stripe_customer_id = await link_stripe_customer(
+        getattr(router.state, "pg_pool", None), tenant, project, user_id, stripe_customer_id)
 
     return stripe_customer_id
