@@ -25,6 +25,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel
 from starlette.datastructures import UploadFile as StarletteUploadFile
+from starlette.requests import ClientDisconnect
 
 from kdcube_ai_app.infra.secrets import records as secret_records
 from kdcube_ai_app.apps.utils.request_trace import request_id_or_new
@@ -124,6 +125,7 @@ from kdcube_ai_app.infra.plugin.bundle_loader import (
     canonical_provider_surface_path,
     discover_bundle_interface_manifest,
     evict_bundle_scope,
+    evicted_generation_not_ready,
     get_cached_manifest,
     get_workflow_instance,
     get_workflow_instance_async,
@@ -1091,8 +1093,18 @@ def _mcp_application_not_ready_payload(
 async def _mcp_application_not_ready_response(
         request: Request,
         exc: ApplicationNotReadyError,
-) -> JSONResponse:
-    body = await request.body()
+) -> Response:
+    try:
+        body = await request.body()
+    except ClientDisconnect:
+        # The client stopped waiting before the app was ready. Nobody is left to
+        # answer: record a client disconnect (499), not a server error.
+        logger.info(
+            "MCP client disconnected while the application was not ready path=%s application=%s",
+            request.url.path,
+            exc.public_payload.get("application_id"),
+        )
+        return Response(status_code=499)
     protocol_payload = _mcp_application_not_ready_payload(
         body,
         diagnosis=exc.public_payload,
@@ -4907,6 +4919,12 @@ async def _fetch_bundle_widget_payload(
     except ApplicationNotReadyError:
         raise
     except Exception as e:
+        _raise_if_evicted_generation(
+            e,
+            tenant=tenant_id,
+            project=project_id,
+            application_id=spec_resolved.id,
+        )
         logger.exception(
             "Bundle widget failed tenant=%s project=%s bundle=%s widget=%s method=%s",
             tenant_id,
@@ -5630,6 +5648,24 @@ def _callable_accepts_kwarg(fn: Any, name: str) -> bool:
     )
 
 
+def _raise_if_evicted_generation(
+        exc: BaseException,
+        *,
+        tenant: str,
+        project: str,
+        application_id: str,
+) -> None:
+    """Answer a call that ran into its evicted app generation as not ready (503), not as a failure."""
+    not_ready = evicted_generation_not_ready(
+        exc,
+        tenant=tenant,
+        project=project,
+        application_id=application_id,
+    )
+    if not_ready is not None:
+        raise not_ready from exc
+
+
 async def _invoke_bundle_callable(fn: Any, **kwargs: Any) -> Any:
     if inspect.iscoroutinefunction(fn):
         return await fn(**kwargs)
@@ -6140,6 +6176,12 @@ async def _call_bundle_mcp_inner(
     except ApplicationNotReadyError:
         raise
     except Exception as e:
+        _raise_if_evicted_generation(
+            e,
+            tenant=tenant_id,
+            project=project_id,
+            application_id=spec_resolved.id,
+        )
         logger.exception(
             "Bundle MCP endpoint failed tenant=%s project=%s bundle=%s route=%s endpoint=%s method=%s",
             tenant_id,
@@ -6932,6 +6974,12 @@ async def _call_bundle_op_phases(
     except HTTPException:
         raise
     except Exception as e:
+        _raise_if_evicted_generation(
+            e,
+            tenant=tenant_id,
+            project=project_id,
+            application_id=spec_resolved.id,
+        )
         logger.exception(
             "Bundle operation failed tenant=%s project=%s bundle=%s route=%s method=%s operation=%s endpoint=%s",
             tenant_id,
