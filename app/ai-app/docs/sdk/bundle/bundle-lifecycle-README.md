@@ -121,7 +121,8 @@ Both modes deny this app's REST, MCP, UI, turn, job, event, and peer-call doors
 until its desired generation is ready.
 
 HTTP callers receive a retryable `503` with `type: application_not_ready`,
-also when a reload invalidates the `on_bundle_load` they were waiting on.
+also when a reload invalidates the `on_bundle_load` they were waiting on, or
+evicts the generation a running call imports from.
 Queue-backed work remains unacknowledged for later delivery. The admission
 check is side-effect-free: callers do not start initialization or deployment
 repair.

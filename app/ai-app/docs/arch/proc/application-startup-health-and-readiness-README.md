@@ -226,6 +226,21 @@ never as a server error. Its retry resolves the current generation afresh. The
 supervisor loads without readiness enforcement, still sees the invalidation and
 prepares the app again on its own retry.
 
+A reload also evicts the old generation's virtual package (`kdcube_bundle_*`)
+from `sys.modules` while calls admitted before it may still run that
+generation's code. When such a call reaches a function-level import of its own
+package, the import fails with `ModuleNotFoundError` naming the evicted
+package. The REST, MCP and widget routes answer that call with the same
+retryable `503 application_not_ready` (`error_code: generation_evicted`), and
+its retry reaches the current generation. An import error for a package that
+is still loaded is the app's own defect and stays a `500`. Keeping an old
+generation's modules resolvable until its last call ends would need
+generation-keyed module namespaces, which the loader does not have yet.
+
+An MCP client that stops waiting before the app is ready leaves nobody to
+answer. The proc records it as a client disconnect (`499`), not as a server
+error.
+
 The supervisor owns every task reference and observes every completion. One
 slow or retrying application therefore leaves other application tasks and
 processor work running. The readiness mode changes only aggregate `/health`:

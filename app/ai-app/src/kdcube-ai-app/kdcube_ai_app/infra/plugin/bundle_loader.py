@@ -3347,6 +3347,7 @@ def _invalidated_load_not_ready(
         tenant: str,
         project: str,
         application_id: str,
+        error_code: str = "load_invalidated",
 ) -> ApplicationNotReadyError:
     """The not-ready answer for a request whose app load was invalidated mid-run.
 
@@ -3371,7 +3372,7 @@ def _invalidated_load_not_ready(
             desired_generation="invalidated",
             ready_generation=None,
             attempt=0,
-            error_code="load_invalidated",
+            error_code=error_code,
             error_message=None,
             retry_at=None,
             started_at=None,
@@ -3389,10 +3390,49 @@ def _invalidated_load_not_ready(
             ready_generation=(
                 None if current.state is ApplicationLifecycleState.READY else current.ready_generation
             ),
-            error_code=current.error_code or "load_invalidated",
+            error_code=current.error_code or error_code,
             updated_at=now,
         )
     return ApplicationNotReadyError(snapshot)
+
+
+def evicted_generation_not_ready(
+        exc: BaseException,
+        *,
+        tenant: str,
+        project: str,
+        application_id: str,
+) -> Optional[ApplicationNotReadyError]:
+    """The not-ready answer for a call whose app generation was evicted under it, or None.
+
+    A reload evicts the old generation's virtual package (``kdcube_bundle_*``)
+    from ``sys.modules`` while calls admitted before it may still run that
+    generation's code. Such a call's first function-level import of its own
+    package then fails with ``ModuleNotFoundError`` naming the evicted package.
+    That is not an app defect: the call is told the app is not ready (503 with
+    Retry-After on every route), and its retry reaches the current generation.
+    An import error for a package that is still loaded, or for any other
+    module, is the app's own and stays an error."""
+    if not isinstance(exc, ImportError):
+        return None
+    if not (tenant and project and application_id):
+        return None
+    root = str(getattr(exc, "name", None) or "").split(".", 1)[0]
+    if not root.startswith("kdcube_bundle_") or root in sys.modules:
+        return None
+    _log.warning(
+        "[bundle.loader] call hit an evicted app generation: app=%s tenant=%s project=%s module=%s",
+        application_id,
+        tenant,
+        project,
+        getattr(exc, "name", None),
+    )
+    return _invalidated_load_not_ready(
+        tenant=tenant,
+        project=project,
+        application_id=application_id,
+        error_code="generation_evicted",
+    )
 
 
 async def get_workflow_instance_async(
