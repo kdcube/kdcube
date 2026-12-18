@@ -120,6 +120,33 @@ def map_stripe_subscription_status_to_cp(status: str) -> str:
     return "suspended"
 
 
+def _stripe_event_time(event: Dict[str, Any]) -> datetime:
+    """When Stripe created the event (its `created`), else now.
+
+    Webhooks arrive out of order; the creation time orders them.
+    """
+    return _extract_stripe_timestamp(event, "created") or datetime.now(timezone.utc)
+
+
+def _invoice_subscription_id(invoice: Dict[str, Any]) -> Optional[str]:
+    parent = (invoice.get("parent") or {}).get("subscription_details") or {}
+    sub_id = parent.get("subscription") or invoice.get("subscription")
+    return str(sub_id) if sub_id else None
+
+
+def _invoice_billed_period_start(invoice: Dict[str, Any]) -> Optional[datetime]:
+    """The start of the period the invoice bills, from its line item.
+
+    On a renewal the invoice-level `period_start` is the previous period; the line
+    item's `period.start` is the period being billed.
+    """
+    for line in _extract_stripe_data_list(invoice, "lines"):
+        start = _extract_stripe_timestamp(line.get("period") or {}, "start")
+        if start:
+            return start
+    return None
+
+
 @dataclass(frozen=True)
 class StripeHandleResult:
     status: str
@@ -557,6 +584,8 @@ class StripeEconomicsWebhookHandler:
                 return await self._handle_payment_intent_succeeded(event, obj)
             elif etype == "invoice.paid":
                 return await self._handle_invoice_paid(event, obj)
+            elif etype == "invoice.payment_failed":
+                return await self._handle_invoice_payment_failed(event, obj)
             elif etype == "checkout.session.completed":
                 return await self._handle_checkout_session_completed(event, obj)
             elif etype in ("refund.updated", "refund.created"):
@@ -1018,6 +1047,22 @@ class StripeEconomicsWebhookHandler:
                         conn=conn,
                     )
 
+                    # A paid invoice for the period the row is on (not a late one for an
+                    # older period) ends the payment-failure episode.
+                    if (
+                        next_charge_at is None
+                        or prev_sub is None
+                        or prev_sub.next_charge_at is None
+                        or next_charge_at >= prev_sub.next_charge_at
+                    ):
+                        await self.subscription_mgr.clear_stripe_payment_failure(
+                            tenant=tenant,
+                            project=project,
+                            user_id=user_id,
+                            event_at=_stripe_event_time(event),
+                            conn=conn,
+                        )
+
                     await self._mark_ext_event_applied(conn, tenant=tenant, project=project, kind="subscription_topup", external_id=topup_external_id)
                 except Exception as e:
                     await self._mark_ext_event_failed(conn, tenant=tenant, project=project, kind="subscription_topup", external_id=topup_external_id, error=str(e))
@@ -1055,6 +1100,64 @@ class StripeEconomicsWebhookHandler:
             tenant=tenant,
             project=project,
             user_id=user_id,
+        )
+
+    async def _handle_invoice_payment_failed(self, event: Dict[str, Any], invoice: Dict[str, Any]) -> StripeHandleResult:
+        """Record when a subscription's payment-failure episode began.
+
+        Sets `payment_failed_at` once per episode (a retry's failure keeps the first
+        time), and only for the period the row is on: a late failure for a period
+        since paid changes nothing. `status` is left to customer.subscription.updated.
+        """
+        stripe_sub_id = _invoice_subscription_id(invoice)
+        if not stripe_sub_id:
+            return StripeHandleResult(status="ok", action="ignored", message="invoice.payment_failed without a subscription")
+
+        meta = self._merge_meta(self._meta(invoice), self._meta_from_invoice_lines(invoice))
+        tenant, project, user_id = self._resolve_tenant_project_user(meta)
+        stripe_event_id = str(event.get("id") or "")
+        external_id = stripe_event_id or f"{invoice.get('id') or stripe_sub_id}:{invoice.get('attempt_count') or ''}"
+        failed_at = _stripe_event_time(event)
+        billed_period_start = _invoice_billed_period_start(invoice)
+
+        async with self.pg_pool.acquire() as conn:
+            async with conn.transaction():
+                status = await self._lock_or_create_ext_event(
+                    conn=conn,
+                    kind="subscription_payment_failed",
+                    external_id=external_id,
+                    tenant=tenant,
+                    project=project,
+                    user_id=user_id,
+                    amount_cents=None,
+                    tokens=None,
+                    currency=None,
+                    stripe_event_id=stripe_event_id,
+                    metadata=meta,
+                )
+                if status == "applied":
+                    return StripeHandleResult(status="ok", action="duplicate", message="Already applied (idempotent)")
+
+                row = await self.subscription_mgr.record_stripe_payment_failed(
+                    tenant=tenant,
+                    project=project,
+                    stripe_subscription_id=stripe_sub_id,
+                    failed_at=failed_at,
+                    billed_period_start=billed_period_start,
+                    conn=conn,
+                )
+                await self._mark_ext_event_applied(conn, tenant=tenant, project=project, kind="subscription_payment_failed", external_id=external_id)
+
+        return StripeHandleResult(
+            status="ok",
+            action="applied" if row else "ignored",
+            message=("Payment failure recorded" if row else
+                     "Payment failure not recorded (already recorded for this episode, a past period, or no matching subscription)"),
+            kind="subscription_payment_failed",
+            external_id=external_id,
+            tenant=tenant,
+            project=project,
+            user_id=user_id or (row.user_id if row else None),
         )
 
     async def _handle_refund_updated(self, event: Dict[str, Any], refund: Dict[str, Any]) -> StripeHandleResult:
@@ -1251,6 +1354,17 @@ class StripeEconomicsWebhookHandler:
                         next_charge_at=None,
                         conn=conn,
                     )
+                    # A cancel is final: record Stripe's status whatever arrived before it.
+                    await self.subscription_mgr.record_stripe_status(
+                        tenant=tenant,
+                        project=project,
+                        stripe_subscription_id=stripe_sub_id,
+                        status="canceled",
+                        stripe_status=stripe_status,
+                        event_at=_stripe_event_time(event),
+                        only_if_newer=False,
+                        conn=conn,
+                    )
                     # mark cancel request (if any)
                     internal = await self._fetch_internal_event_for_update(
                         conn=conn,
@@ -1266,12 +1380,15 @@ class StripeEconomicsWebhookHandler:
                     # DO NOT update next_charge_at here! Advancing next_charge_at before
                     # invoice.paid tops up the new budget causes a "0 balance" gap.
                     # invoice.paid will definitively update next_charge_at.
-                    await self.subscription_mgr.update_status_by_stripe_id(
+                    # Stripe delivers webhooks out of order: a status from an event older
+                    # than the one that last set it changes nothing.
+                    await self.subscription_mgr.record_stripe_status(
                         tenant=tenant,
                         project=project,
                         stripe_subscription_id=stripe_sub_id,
                         status=cp_status,
-                        next_charge_at=None,
+                        stripe_status=stripe_status,
+                        event_at=_stripe_event_time(event),
                         conn=conn,
                     )
 

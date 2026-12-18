@@ -40,6 +40,13 @@
 --    provider flips to 'stripe' with the subscription id on invoice-paid. Same
 --    constraint name, relaxed body. `CREATE TABLE IF NOT EXISTS` never alters an
 --    existing constraint, so an already-deployed table needs this explicit ALTER.
+--
+-- 4) Keep Stripe's failed-payment state on `user_plans`: Stripe's own status,
+--    the time of the event that set it, and when the current payment-failure
+--    episode began. Additive and nullable. Ship only in a release after every
+--    running task reads `user_plans` through the tolerant row reader
+--    (`subscription_from_row`): an older task builds a Subscription from
+--    `SELECT *` and fails on a column it does not know.
 
 -- 0) table renames -> `plans` naming
 DO $$
@@ -108,3 +115,9 @@ BEGIN
       );
   END IF;
 END $$;
+
+-- 4) Stripe failed-payment state (on the renamed user_plans)
+ALTER TABLE IF EXISTS <SCHEMA>.user_plans
+  ADD COLUMN IF NOT EXISTS stripe_status text NULL,
+  ADD COLUMN IF NOT EXISTS stripe_status_at timestamptz NULL,
+  ADD COLUMN IF NOT EXISTS payment_failed_at timestamptz NULL;

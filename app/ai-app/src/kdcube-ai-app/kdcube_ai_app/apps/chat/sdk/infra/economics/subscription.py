@@ -755,6 +755,104 @@ class SubscriptionManager:
                 row = await c.fetchrow(sql, stripe_subscription_id, status, next_charge_at)
         return self._from_row(row) if row else None
 
+    async def _fetchrow(self, conn: Optional[asyncpg.Connection], sql: str, *args: Any):
+        if conn:
+            return await conn.fetchrow(sql, *args)
+        async with self.pg_pool.acquire() as c:
+            return await c.fetchrow(sql, *args)
+
+    async def record_stripe_status(
+            self,
+            *,
+            tenant: str,
+            project: str,
+            stripe_subscription_id: str,
+            status: str,
+            stripe_status: str,
+            event_at: datetime,
+            only_if_newer: bool = True,
+            conn: Optional[asyncpg.Connection] = None,
+    ) -> Optional[Subscription]:
+        """Write `status` and Stripe's own status from a subscription event.
+
+        Stripe does not deliver webhooks in order. With `only_if_newer`, an event
+        created before the one that last set the status changes nothing, so a late
+        `past_due` never marks a subscription that has since been paid. Returns None
+        when nothing was written.
+        """
+        if not stripe_subscription_id:
+            return None
+        newer = "AND (stripe_status_at IS NULL OR stripe_status_at <= $4)" if only_if_newer else ""
+        row = await self._fetchrow(conn, f"""
+            UPDATE {self._schema(tenant, project)}.{self.TABLE}
+            SET status=$2,
+                stripe_status=$3,
+                stripe_status_at=GREATEST(COALESCE(stripe_status_at, $4), $4),
+                updated_at=NOW()
+            WHERE provider='stripe' AND stripe_subscription_id=$1
+              {newer}
+            RETURNING *
+        """, stripe_subscription_id, status, stripe_status, event_at)
+        return self._from_row(row) if row else None
+
+    async def record_stripe_payment_failed(
+            self,
+            *,
+            tenant: str,
+            project: str,
+            stripe_subscription_id: str,
+            failed_at: datetime,
+            billed_period_start: Optional[datetime],
+            conn: Optional[asyncpg.Connection] = None,
+    ) -> Optional[Subscription]:
+        """Mark when the current payment-failure episode began.
+
+        `payment_failed_at` is set only when it is NULL, so a retry's failure does not
+        restart it. The failure counts only for the period the row is on: the failed
+        invoice bills a period starting at or after `next_charge_at`. A late failure
+        for a period the row has already moved past (paid since) changes nothing.
+        Returns None when nothing was written.
+        """
+        if not stripe_subscription_id:
+            return None
+        row = await self._fetchrow(conn, f"""
+            UPDATE {self._schema(tenant, project)}.{self.TABLE}
+            SET payment_failed_at=$2,
+                updated_at=NOW()
+            WHERE provider='stripe' AND stripe_subscription_id=$1
+              AND status <> 'canceled'
+              AND payment_failed_at IS NULL
+              AND ($3::timestamptz IS NULL OR next_charge_at IS NULL OR next_charge_at <= $3)
+            RETURNING *
+        """, stripe_subscription_id, failed_at, billed_period_start)
+        return self._from_row(row) if row else None
+
+    async def clear_stripe_payment_failure(
+            self,
+            *,
+            tenant: str,
+            project: str,
+            user_id: str,
+            event_at: datetime,
+            conn: Optional[asyncpg.Connection] = None,
+    ) -> Optional[Subscription]:
+        """End the payment-failure episode after a paid invoice for the current period.
+
+        Clears `payment_failed_at`, and sets Stripe's status to `active` unless a newer
+        subscription event has already set it.
+        """
+        row = await self._fetchrow(conn, f"""
+            UPDATE {self._schema(tenant, project)}.{self.TABLE}
+            SET payment_failed_at=NULL,
+                stripe_status=CASE WHEN stripe_status_at IS NULL OR stripe_status_at <= $4
+                                   THEN 'active' ELSE stripe_status END,
+                stripe_status_at=GREATEST(COALESCE(stripe_status_at, $4), $4),
+                updated_at=NOW()
+            WHERE tenant=$1 AND project=$2 AND user_id=$3 AND provider='stripe'
+            RETURNING *
+        """, tenant, project, user_id, event_at)
+        return self._from_row(row) if row else None
+
     async def list_due_internal_paid_subscriptions(
             self,
             *,
