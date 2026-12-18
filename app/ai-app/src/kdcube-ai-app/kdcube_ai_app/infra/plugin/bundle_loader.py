@@ -3411,14 +3411,19 @@ def evicted_generation_not_ready(
     package then fails with ``ModuleNotFoundError`` naming the evicted package.
     That is not an app defect: the call is told the app is not ready (503 with
     Retry-After on every route), and its retry reaches the current generation.
-    An import error for a package that is still loaded, or for any other
-    module, is the app's own and stays an error."""
+    An import error inside a loaded package (it names the package or module
+    that lacks the name), or for any other module, is the app's own and stays
+    an error."""
     if not isinstance(exc, ImportError):
         return None
     if not (tenant and project and application_id):
         return None
-    root = str(getattr(exc, "name", None) or "").split(".", 1)[0]
-    if not root.startswith("kdcube_bundle_") or root in sys.modules:
+    # The import failed on the virtual package itself: it was missing when the
+    # call imported from it. A loaded generation never fails to import its own
+    # root, and the reload's next generation may register the same root before
+    # this runs, so the error's own name decides, not the current sys.modules.
+    name = str(getattr(exc, "name", None) or "")
+    if "." in name or not name.startswith("kdcube_bundle_"):
         return None
     _log.warning(
         "[bundle.loader] call hit an evicted app generation: app=%s tenant=%s project=%s module=%s",
