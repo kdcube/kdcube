@@ -426,6 +426,9 @@ The job skips a row whose current period is already closed (a
 `suspended` row keeps its old `next_charge_at`, so without that check, rows already
 rolled over would be selected again on every pass, ahead of newly due rows in the
 oldest-first window. A rollover that failed leaves the period open, so it is retried.
+One row whose rollover fails does not stop the others: the job logs it, goes on, and
+leaves it out of the rest of that run, so rows that keep failing never crowd out newly
+due ones.
 
 ```mermaid
 sequenceDiagram

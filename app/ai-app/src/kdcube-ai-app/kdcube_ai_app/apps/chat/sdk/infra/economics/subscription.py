@@ -4,6 +4,7 @@
 # apps/chat/sdk/infra/economics/subscription.py
 from __future__ import annotations
 import json
+import logging
 from dataclasses import dataclass, fields
 from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any, Tuple
@@ -13,6 +14,8 @@ from calendar import monthrange
 from kdcube_ai_app.apps.chat.sdk.infra.economics.subscription_budget import SubscriptionBudgetLimiter
 from kdcube_ai_app.apps.chat.sdk.infra.economics.project_budget import ProjectBudgetLimiter
 from kdcube_ai_app.ops.deployment.sql.db_deployment import project_schema as _project_schema
+
+logger = logging.getLogger(__name__)
 
 
 def jsonb_mapping(value: Any) -> Optional[Dict[str, Any]]:
@@ -964,9 +967,16 @@ class SubscriptionManager:
             limit: int = 500,
             project_budget_factory: Optional[callable] = None,
             actor: Optional[str] = None,
+            exclude_user_ids: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """
         Sweep unused balances for EXTERNAL subscriptions whose next_charge_at <= now.
+
+        One row's failure does not stop the others: it is logged and reported in
+        `failed_user_ids`, and its period stays open, so a later sweep retries it.
+        A caller that sweeps page after page passes the users that failed in this run
+        as `exclude_user_ids`, so rows that keep failing (and sort first) never fill
+        the LIMIT window ahead of the rest. `selected` is the page size, for paging.
 
         Internal plans carry no plan budget and are never scheduled (next_charge_at is
         NULL), so they are excluded both by the schedule predicate and explicitly by
@@ -992,6 +1002,7 @@ class SubscriptionManager:
                   AND monthly_price_cents > 0
                   AND next_charge_at IS NOT NULL
                   AND next_charge_at <= $3
+                  AND NOT (user_id = ANY($4::text[]))
                   AND NOT EXISTS (
                       SELECT 1 FROM {self._schema(tenant, project)}.{SubscriptionBudgetLimiter.BUDGET_TABLE} b
                       WHERE b.tenant = {tbl}.tenant AND b.project = {tbl}.project
@@ -1001,54 +1012,69 @@ class SubscriptionManager:
                   )
                 ORDER BY next_charge_at ASC
                 LIMIT {int(limit)}
-            """, tenant, project, now)
+            """, tenant, project, now, list(exclude_user_ids or []))
 
         if not rows:
-            return {"status": "ok", "count": 0, "moved_usd": 0.0}
+            return {"status": "ok", "count": 0, "moved_usd": 0.0, "selected": 0, "failed_user_ids": []}
 
         moved_total = 0.0
         processed = 0
+        failed_user_ids: List[str] = []
 
         for r in rows:
             uid = str(r["user_id"])
-            period_end = r["next_charge_at"]
-            period_desc = build_subscription_period_descriptor(
-                tenant=tenant,
-                project=project,
-                user_id=uid,
-                provider=str(r["provider"] or "internal"),
-                stripe_subscription_id=r["stripe_subscription_id"],
-                period_end=period_end,
-                period_start=r["last_charged_at"],
-            )
-            period_key = period_desc["period_key"]
-            period_start = period_desc["period_start"]
-            period_end = period_desc["period_end"]
+            try:
+                period_end = r["next_charge_at"]
+                period_desc = build_subscription_period_descriptor(
+                    tenant=tenant,
+                    project=project,
+                    user_id=uid,
+                    provider=str(r["provider"] or "internal"),
+                    stripe_subscription_id=r["stripe_subscription_id"],
+                    period_end=period_end,
+                    period_start=r["last_charged_at"],
+                )
+                period_key = period_desc["period_key"]
+                period_start = period_desc["period_start"]
+                period_end = period_desc["period_end"]
 
-            subscription_budget = SubscriptionBudgetLimiter(
-                pg_pool=self.pg_pool,
-                tenant=tenant,
-                project=project,
-                user_id=uid,
-                period_key=period_key,
-                period_start=period_start,
-                period_end=period_end,
-            )
-            project_budget = project_budget_factory(tenant, project) if project_budget_factory else ProjectBudgetLimiter(
-                redis=None, pg_pool=self.pg_pool, tenant=tenant, project=project
-            )
+                subscription_budget = SubscriptionBudgetLimiter(
+                    pg_pool=self.pg_pool,
+                    tenant=tenant,
+                    project=project,
+                    user_id=uid,
+                    period_key=period_key,
+                    period_start=period_start,
+                    period_end=period_end,
+                )
+                project_budget = project_budget_factory(tenant, project) if project_budget_factory else ProjectBudgetLimiter(
+                    redis=None, pg_pool=self.pg_pool, tenant=tenant, project=project
+                )
 
-            res = await self.rollover_unused_balance_once(
-                tenant=tenant,
-                project=project,
-                user_id=uid,
-                subscription_budget=subscription_budget,
-                project_budget=project_budget,
-                period_key=period_key,
-                period_end=period_end,
-                actor=actor,
-            )
+                res = await self.rollover_unused_balance_once(
+                    tenant=tenant,
+                    project=project,
+                    user_id=uid,
+                    subscription_budget=subscription_budget,
+                    project_budget=project_budget,
+                    period_key=period_key,
+                    period_end=period_end,
+                    actor=actor,
+                )
+            except Exception:
+                logger.exception(
+                    "[sweep_due_subscription_rollovers] rollover failed tenant=%s project=%s user_id=%s period_end=%s",
+                    tenant, project, uid, r["next_charge_at"],
+                )
+                failed_user_ids.append(uid)
+                continue
             moved_total += float(res.get("moved_usd") or 0.0)
             processed += 1
 
-        return {"status": "ok", "count": processed, "moved_usd": moved_total}
+        return {
+            "status": "ok",
+            "count": processed,
+            "moved_usd": moved_total,
+            "selected": len(rows),
+            "failed_user_ids": failed_user_ids,
+        }
