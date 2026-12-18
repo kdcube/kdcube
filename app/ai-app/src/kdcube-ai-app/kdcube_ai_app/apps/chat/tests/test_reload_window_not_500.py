@@ -54,14 +54,18 @@ def generation():
         for name in loaded:
             sys.modules.pop(name, None)
 
-    yield SimpleGeneration(machines=machines, evict=evict)
+    def reload():
+        sys.modules.update(loaded)
+
+    yield SimpleGeneration(machines=machines, evict=evict, reload=reload)
     evict()
 
 
 class SimpleGeneration:
-    def __init__(self, *, machines, evict):
+    def __init__(self, *, machines, evict, reload):
         self.machines = machines
         self.evict = evict
+        self.reload = reload
 
 
 def _workflow_running(generation):
@@ -111,7 +115,10 @@ def test_only_an_import_error_naming_an_evicted_app_package_is_not_ready(generat
     scope = {"tenant": "tenant-a", "project": "project-a", "application_id": "bundle.demo"}
     assert evicted_generation_not_ready(RuntimeError("boom"), **scope) is None
     assert evicted_generation_not_ready(ModuleNotFoundError("x", name="requests_toolbelt"), **scope) is None
-    assert evicted_generation_not_ready(ModuleNotFoundError("x", name=PACKAGE), **scope) is None  # still loaded
+    # A loaded generation that lacks a module names the parent package, not the root: the app's own defect.
+    with pytest.raises(ImportError) as loaded_error:
+        generation.machines.list_machines()
+    assert evicted_generation_not_ready(loaded_error.value, **scope) is None
     generation.evict()
     assert evicted_generation_not_ready(ModuleNotFoundError("x", name=PACKAGE), **scope) is not None
     assert evicted_generation_not_ready(
@@ -164,3 +171,18 @@ async def test_an_mcp_client_still_waiting_gets_the_protocol_not_ready_answer():
     assert response.status_code == 503
     assert response.headers["Retry-After"] == "2"
     assert b'"id":7' in response.body
+
+
+def test_the_answer_holds_when_the_next_generation_registers_the_same_package_before_the_check(generation):
+    """The virtual package's name is stable per app path: the next generation may register it again first."""
+    generation.evict()
+    with pytest.raises(ModuleNotFoundError) as evicted_error:
+        generation.machines.list_machines()
+    generation.reload()  # the next generation registers the same root package
+
+    not_ready = evicted_generation_not_ready(
+        evicted_error.value, tenant="tenant-a", project="project-a", application_id="bundle.demo",
+    )
+
+    assert not_ready is not None
+    assert not_ready.snapshot.error_code == "generation_evicted"
