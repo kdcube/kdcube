@@ -92,6 +92,8 @@ def _proj_budget(pool):
 
 def _handler(pool):
     h = StripeEconomicsWebhookHandler.__new__(StripeEconomicsWebhookHandler)
+    from kdcube_ai_app.apps.chat.sdk.infra.economics.external_events import ExternalEconomicsLedger
+    h.ledger = ExternalEconomicsLedger(pg_pool=pool)
     h.pg_pool = pool
     h.user_credits_mgr = None
     h.subscription_budget_factory = _sub_budget(pool)
