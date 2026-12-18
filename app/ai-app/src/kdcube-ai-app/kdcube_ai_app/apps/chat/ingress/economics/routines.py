@@ -7,7 +7,7 @@ import asyncio
 import uuid
 import logging
 from datetime import datetime, timezone
-from typing import Optional
+from typing import List, Optional
 from zoneinfo import ZoneInfo
 
 import redis.asyncio as aioredis
@@ -290,6 +290,9 @@ async def run_subscription_rollover_sweep_once(*, actor: str = "scheduler") -> d
 
         total = 0
         moved_total = 0.0
+        # Each page either closes its rows' periods (no longer selected) or adds them
+        # to `failed`, which the next page excludes, so the loop always ends.
+        failed: List[str] = []
         while True:
             res = await mgr.sweep_due_subscription_rollovers(
                 tenant=tenant,
@@ -298,17 +301,24 @@ async def run_subscription_rollover_sweep_once(*, actor: str = "scheduler") -> d
                 limit=limit,
                 project_budget_factory=project_budget_factory,
                 actor=actor,
+                exclude_user_ids=failed,
             )
             total += int(res.get("count") or 0)
             moved_total += float(res.get("moved_usd") or 0.0)
-            if int(res.get("count") or 0) < int(limit):
+            failed.extend(res.get("failed_user_ids") or [])
+            if int(res.get("selected") or 0) < int(limit):
                 break
 
+        if failed:
+            logger.error(
+                "[Subscription Rollover] %s rollover(s) failed and stay open for the next sweep tenant=%s project=%s user_ids=%s",
+                len(failed), tenant, project, failed,
+            )
         logger.info(
-            "[Subscription Rollover] Sweep done tenant=%s project=%s count=%s moved_usd=%.2f",
-            tenant, project, total, moved_total,
+            "[Subscription Rollover] Sweep done tenant=%s project=%s count=%s failed=%s moved_usd=%.2f",
+            tenant, project, total, len(failed), moved_total,
         )
-        return {"status": "ok", "count": total, "moved_usd": moved_total}
+        return {"status": "ok", "count": total, "failed": len(failed), "moved_usd": moved_total}
 
     except Exception:
         logger.exception("[Subscription Rollover] Sweep failed")

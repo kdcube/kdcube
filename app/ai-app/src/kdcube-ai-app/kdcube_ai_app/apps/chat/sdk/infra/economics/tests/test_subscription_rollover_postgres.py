@@ -249,3 +249,66 @@ def test_d_stuck_suspended_rows_do_not_starve_a_newly_due_active_row():
         await _sweep(pool, limit=3)
         assert await _rolled(pool, "uN") == 1000, "the newly due active row is rolled over with limit=3"
     run(body)
+
+
+def _fail_rollover_for(monkeypatch, failing: set):
+    real = SubscriptionManager.rollover_unused_balance_once
+
+    async def rollover(self, **kw):
+        if kw["user_id"] in failing:
+            raise RuntimeError("rollover failed (test)")
+        return await real(self, **kw)
+    monkeypatch.setattr(SubscriptionManager, "rollover_unused_balance_once", rollover)
+
+
+def test_e_one_failing_row_does_not_stop_the_others(monkeypatch):
+    _fail_rollover_for(monkeypatch, {"uF"})
+
+    async def body(pool):
+        for user, days in (("uF", 5), ("uG", 4)):
+            end = NOW - timedelta(days=days)
+            await _fund(pool, user=user, sub=f"sub_{user}", period_end=end)
+            await _row(pool, user=user, sub=f"sub_{user}", status="suspended", next_charge_at=end)
+        res = await _sweep(pool)
+        assert res["failed_user_ids"] == ["uF"] and res["count"] == 1 and res["selected"] == 2
+        assert await _rolled(pool, "uG") == 1000, "the row after the failing one is rolled over"
+        assert await _rolled(pool, "uF") == 0
+        again = await _sweep(pool)
+        assert again["failed_user_ids"] == ["uF"], "the failed period stays open and is retried"
+    run(body)
+
+
+def test_f_the_routine_pages_past_rows_that_keep_failing(monkeypatch):
+    from kdcube_ai_app.apps.chat.ingress import resolvers
+    from kdcube_ai_app.apps.chat.ingress.economics import routines
+
+    failing = {"uF0", "uF1"}
+    _fail_rollover_for(monkeypatch, failing)
+
+    async def body(pool):
+        users = [("uF0", 9), ("uF1", 8), ("uH0", 7), ("uH1", 6), ("uH2", 5)]
+        for user, days in users:
+            end = NOW - timedelta(days=days)
+            await _fund(pool, user=user, sub=f"sub_{user}", period_end=end)
+            await _row(pool, user=user, sub=f"sub_{user}", status="suspended", next_charge_at=end)
+
+        async def _pool():
+            return pool
+
+        async def _no_redis():
+            return None
+
+        class _Settings:
+            TENANT, PROJECT = T, P
+
+        monkeypatch.setattr(routines, "subscription_rollover_enabled", lambda: True)
+        monkeypatch.setattr(routines, "get_settings", lambda: _Settings)
+        monkeypatch.setattr(routines, "_subscription_rollover_sweep_limit", lambda: 2)
+        monkeypatch.setattr(routines, "_get_redis", _no_redis)
+        monkeypatch.setattr(resolvers, "get_pg_pool", _pool)
+
+        res = await asyncio.wait_for(routines.run_subscription_rollover_sweep_once(actor="test"), timeout=30)
+        assert res["count"] == 3 and res["failed"] == 2, res
+        for user in ("uH0", "uH1", "uH2"):
+            assert await _rolled(pool, user) == 1000, f"{user} is rolled over past the failing rows"
+    run(body)
