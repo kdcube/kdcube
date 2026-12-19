@@ -20,6 +20,9 @@ allows nothing and ends nothing (a code ending in ``_unavailable``).
 
 When Connection Hub announces a changed Card or Control, the replica that holds the owner's socket checks the links
 concerned at once. That makes a stop faster; the owner's own checks are what bounds it.
+
+A link that nobody renews or closes is gone from the store without a word. Every replica looks for the links it holds
+whose time is over, and tells its member.
 """
 
 from __future__ import annotations
@@ -44,6 +47,9 @@ MAX_LINKS_PER_SOCKET = 256
 SPREAD_SECONDS = 0.5
 _CHECKS_AT_ONCE = 8
 _RESUBSCRIBE_SECONDS = 1.0
+EXPIRY_SWEEP_SECONDS = 5.0
+# One member's messages wait for each other, so that they leave in the order they came; at most this many.
+MAX_WAITING_SENDS = LINK_RATE_BURST
 
 
 @dataclass(slots=True)
@@ -54,6 +60,9 @@ class LinkMember:
     role: str
     session_id: str
     access_ids: frozenset[str]
+    expires_at: int  # as last read; only says when to look again, never that the link lives
+    sending: asyncio.Lock = field(default_factory=asyncio.Lock)
+    waiting: int = 0
     tokens: float = float(LINK_RATE_BURST)
     filled_at: float = field(default_factory=time.monotonic)
 
@@ -83,6 +92,7 @@ class DataBusLinkIngress:
         self._listeners: dict[tuple[str, str], asyncio.Task] = {}  # (tenant, project) -> change listener
         self._spreading: set[tuple[str, str]] = set()
         self._work: set[asyncio.Task] = set()
+        self._sweeper: asyncio.Task | None = None
         self._slots = asyncio.Semaphore(_CHECKS_AT_ONCE)
 
     @property
@@ -157,13 +167,26 @@ class DataBusLinkIngress:
             return _refuse("link_request_invalid")
         if size > LINK_MESSAGE_MAX_BYTES:
             return _refuse("link_message_too_large")
+        if member.waiting >= MAX_WAITING_SENDS:
+            return _refuse("link_rate_limited")
+        # Nothing above waits: the messages of one member enter here in the order its socket sent them.
+        member.waiting += 1
+        try:
+            async with member.sending:
+                return await self._forward(sid, member, n, data.get("data"))
+        finally:
+            member.waiting -= 1
+
+    async def _forward(self, sid: str, member: LinkMember, n: int | None, content: Any) -> dict[str, Any]:
+        if self.member(sid, member.link_id) is not member:
+            return _refuse("link_not_joined")  # ended, or joined again, while this message waited
         link, code = await self._allowed(sid, member)
         if link is None:
             return _refuse(code)
         other = PEER if member.role == OWNER else OWNER
         try:
             received = await publish_to_member(self.handler._comm, link, other, LINK_MESSAGE_EVENT,
-                                               {"from": member.role, "n": n, "data": data.get("data")})
+                                               {"from": member.role, "n": n, "data": content})
         except Exception:
             return _refuse("link_unavailable")
         return {"ok": True} if received else _refuse("link_peer_absent")
@@ -201,6 +224,7 @@ class DataBusLinkIngress:
             if held is None or held.socket_id != sid:
                 self._forget(sid, member.link_id)  # this member joined again from another socket
                 return None, "link_member_moved"
+            member.expires_at = link.expires_at
             await self._require_authority(registry, link)
         except DataBusLinkError as exc:
             return None, exc.code
@@ -259,7 +283,10 @@ class DataBusLinkIngress:
         cards = (link.owner, link.peer_card)
         self.members.setdefault(sid, {})[link.link_id] = LinkMember(
             tenant=link.tenant, project=link.project, link_id=link.link_id, role=role,
-            session_id=session_id, access_ids=frozenset(card.access_id for card in cards if card is not None))
+            session_id=session_id, access_ids=frozenset(card.access_id for card in cards if card is not None),
+            expires_at=link.expires_at)
+        if self._sweeper is None:
+            self._sweeper = asyncio.create_task(self._sweep())
         scope = (link.tenant, link.project)
         if role == OWNER and scope not in self._listeners:
             self._listeners[scope] = asyncio.create_task(self._listen(scope))
@@ -288,9 +315,10 @@ class DataBusLinkIngress:
                 LOGGER.warning("Data Bus link leave not stored reason=%s", exc.code)
 
     def stop(self) -> None:
-        for task in (*self._listeners.values(), *self._work):
+        for task in (*self._listeners.values(), *self._work, *([self._sweeper] if self._sweeper else [])):
             task.cancel()
         self._listeners.clear()
+        self._sweeper = None
 
     async def deliver(self, message: Mapping[str, Any]) -> None:
         """From the shared relay listener, in the order sent. The sender's request read both authorities."""
@@ -305,6 +333,33 @@ class DataBusLinkIngress:
         if binding.get("close") is True:
             self._forget(sid, link_id)
         await self.handler.sio.emit(message.get("event"), message.get("data") or {}, room=sid, ignore_queue=True)
+
+    # ---------- a link whose time is over ----------
+
+    async def _sweep(self) -> None:
+        """While links are held here: one read for each whose time, as last read, is over."""
+        while self.members:
+            await asyncio.sleep(EXPIRY_SWEEP_SECONDS)
+            now = int(time.time())
+            await asyncio.gather(*(self._look_again(sid, member) for sid, held in tuple(self.members.items())
+                                   for member in tuple(held.values()) if member.expires_at <= now))
+        self._sweeper = None
+
+    async def _look_again(self, sid: str, member: LinkMember) -> None:
+        async with self._slots:
+            try:
+                link = await self._registry().read(tenant=member.tenant, project=member.project,
+                                                   link_id=member.link_id)
+                if self.member(sid, member.link_id) is not member:
+                    return
+                if link is None:
+                    await self._end_here(sid, member.link_id, "link_expired")
+                elif (held := link.socket(member.role)) is None or held.socket_id != sid:
+                    self._forget(sid, member.link_id)  # this member joined again from another socket
+                else:
+                    member.expires_at = link.expires_at
+            except Exception as exc:  # noqa: BLE001 - the next sweep looks again
+                LOGGER.warning("Data Bus link not looked at again error_type=%s", type(exc).__name__)
 
     # ---------- a changed Card or Control ----------
 

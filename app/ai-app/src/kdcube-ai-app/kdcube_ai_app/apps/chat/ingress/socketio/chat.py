@@ -272,6 +272,8 @@ class SocketIOChatHandler:
         if links is None:
             from kdcube_ai_app.apps.chat.ingress.socketio.links import DataBusLinkIngress
 
+            # The room ingress records which socket's credential is being renewed right now; links wait for that too.
+            self._data_bus_rooms()
             links = self._links = DataBusLinkIngress(self)
         return links
 

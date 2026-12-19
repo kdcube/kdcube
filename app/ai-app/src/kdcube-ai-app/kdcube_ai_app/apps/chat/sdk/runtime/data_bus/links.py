@@ -54,7 +54,9 @@ LINK_MESSAGE_EVENT = "data_bus.link.message"
 LINK_PEER_JOINED_EVENT = "data_bus.link.peer_joined"
 LINK_CLOSED_EVENT = "data_bus.link.closed"
 OWNER, PEER = "owner", "peer"
-# A credential renewed in place, or a reconnect, can be between its two writes for a moment.
+# The Card is live (it is read first), but the credential its socket uses is not: renewed in place, replaced by a
+# rotation, or between the two writes of a reconnect. Waited for once, then answered as ``_unavailable``: nothing is
+# allowed meanwhile and the link does not end for it. It cannot be renewed either, so it ends by itself if it stays so.
 _SETTLING = frozenset({"exact_credential_session_inactive", "exact_registration_mismatch",
                        "exact_credential_binding_missing"})
 _SETTLE_SECONDS = 0.3
@@ -93,7 +95,7 @@ class DataBusLinkError(RuntimeError):
 
     @property
     def unavailable(self) -> bool:
-        """The answer could not be determined: nothing ends, and nothing is allowed."""
+        """No answer, or a credential that is being replaced: nothing is allowed, and nothing ends."""
         return self.code.endswith("_unavailable")
 
 
@@ -188,14 +190,15 @@ class DataBusLinkRegistry:
                    about: str = "", peer_card: str = "", peer_page: DataBusRoomPage | None = None) -> DataBusLinkOpened:
         """Open a link between the owner's Card and one peer; Cards are named by principal (``card:<access id>``).
 
-        ``purpose`` is the kind of use and ``about`` the one thing it was allowed for (this terminal, this project). Both
-        are the application's words: each member gets them at its join and the owner again with every check, and the
-        owner serves nothing else on this link. Both members are current now. ``link_owner_absent`` and ``link_peer_absent`` say that a Card has no live
-        registration in this scope.
+        ``purpose`` is the kind of use and ``about`` the one thing it was allowed for (this terminal, this project).
+        Both are the application's words: each member gets them at its join and the owner again with every check, and
+        the owner serves nothing else on this link. Both members are current now. ``link_owner_absent`` and
+        ``link_peer_absent`` say that a Card has no live registration in this scope.
         """
         if not data_bus_links_enabled():
             raise DataBusLinkError("link_disabled")
-        if not _text(purpose, limit=64) or (about and not _text(about, limit=512)) or bool(peer_card) == (peer_page is not None) or owner == peer_card:
+        if (not _text(purpose, limit=64) or (about and not _text(about, limit=512))
+                or bool(peer_card) == (peer_page is not None) or owner == peer_card):
             raise DataBusLinkError("link_request_invalid")
         scope = dict(tenant=tenant, project=project, bundle_id=bundle_id)
         owner_route = await self._registered(OWNER, owner, **scope)
@@ -337,7 +340,8 @@ class DataBusLinkRegistry:
             await asyncio.sleep(_SETTLE_SECONDS)
             return await self._card_now(route, joined)
         except DataBusExactRouteError as exc:
-            raise DataBusLinkError(f"link_{role}_{exc.code}") from None
+            code = "credential_unavailable" if exc.code in _SETTLING else exc.code
+            raise DataBusLinkError(f"link_{role}_{code}") from None
 
     async def _card_now(self, route: DataBusExactRoute, joined: DataBusLinkSocket | None) -> int:
         """The Card is live now, with the credential it uses now.

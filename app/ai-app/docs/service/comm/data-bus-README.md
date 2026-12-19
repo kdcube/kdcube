@@ -856,7 +856,10 @@ a member's credential.
 both members' authority from its source: each live Card with the credential its
 socket uses, and the person's sign-in. No answer is kept on the server. A
 refusal closes the link for both members. An authority that does not answer
-gives a code ending in `_unavailable`: nothing is allowed and nothing ends.
+gives a code ending in `_unavailable`: nothing is allowed and nothing ends. The
+same holds for a live Card whose socket credential is being replaced
+(`link_<owner or peer>_credential_unavailable`); such a link cannot be renewed
+either, so it runs out if that lasts.
 
 **What the owner does with a check.** On a direct connection the server sees no
 message, so the owner's machine asks for it: before it acts on what arrives and
@@ -867,7 +870,8 @@ server stops by itself.
 
 **The stop.** `data_bus.link.closed` is final: a link id is never used again,
 and a yes that arrives after it does not count. It is sent when the application
-closes the link, when a request finds a refused authority, and when Connection
+closes the link, when a request finds a refused authority, when the link ran
+out (`link_expired`, within about 5 seconds), and when Connection
 Hub announces a changed Card or Control: the replica that holds the owner's
 socket then reads the authority at once. That makes the stop faster than the
 next check. A sign-out is not announced; the next check finds it.
@@ -877,15 +881,16 @@ one while the link lives, a page with the same token and session. The other
 member hears `peer_joined` again, and the socket before is refused with
 `link_member_moved`.
 
-Delivery is at most once and in order for each sender; `n` is carried untouched.
-Each member may send 64 messages and checks a second with a burst of 256, and
-one socket may be in 256 links. `data` is never read, stored or logged; members
+Delivery is at most once and in order for each sender, also when it sends without
+waiting for the answers; `n` is carried untouched. A check does not wait for
+messages. Each member may send 64 messages and checks a second with a burst of
+256, at most 256 messages wait at once, and one socket may be in 256 links. `data` is never read, stored or logged; members
 that do not want the server to be able to read it encrypt it themselves.
 Refusals and logs carry fixed codes only, among them `link_disabled`,
 `link_closed`, `link_not_joined`, `link_member_mismatch`, `link_member_moved`,
 `link_token_invalid`, `link_origin_not_allowed`, `link_owner_absent`,
 `link_peer_absent`, `link_check_owner_only`, `link_rate_limited`,
-`link_message_too_large`, `link_limit`, `link_page_session_inactive` and
+`link_message_too_large`, `link_limit`, `link_expired`, `link_page_session_inactive` and
 `link_<owner or peer>_<exact code>`.
 
 ## Core Envelope

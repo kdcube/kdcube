@@ -348,6 +348,96 @@ async def test_a_socket_whose_credential_was_retired_is_refused_though_another_s
 
 
 @pytest.mark.asyncio
+async def test_messages_sent_without_waiting_for_the_answers_arrive_in_order(world, monkeypatch):
+    link_id, owner, peer = await _pair(world, machines=True)
+    ingress, real = world.replicas[1].handler._links, ingress_links.DataBusLinkIngress._allowed
+    first = True
+
+    async def slow_first(self, sid, member):
+        nonlocal first
+        if self is ingress and first:
+            first = False
+            await asyncio.sleep(0.3)
+        return await real(self, sid, member)
+
+    monkeypatch.setattr(ingress_links.DataBusLinkIngress, "_allowed", slow_first)
+    for n in range(40):
+        await peer.sio.emit("data_bus.link.send", {"link_id": link_id, "n": n, "data": "x"})
+    started = time.monotonic()
+    assert await until(lambda: len(owner.of("message")) == 40, 5)
+    assert [item["n"] for item in owner.of("message")] == list(range(40))
+    assert time.monotonic() - started < 3
+
+
+@pytest.mark.asyncio
+async def test_messages_that_pile_up_behind_a_slow_one_are_bounded(world, monkeypatch):
+    link_id, owner, peer = await _pair(world, machines=True)
+    monkeypatch.setattr(ingress_links, "MAX_WAITING_SENDS", 5)
+    ingress = world.replicas[1].handler._links
+    member = ingress.member(peer.sio.get_sid(), link_id)
+    async with member.sending:
+        calls = [asyncio.create_task(peer.call("send", link_id=link_id, n=n, data="x")) for n in range(8)]
+        assert await until(lambda: sum(call.done() for call in calls) == 3, 2)
+        # The owner's question never waits for its messages, nor for anybody else's.
+        assert (await owner.call("check", link_id=link_id, q=1))["ok"] is True
+    answers = await asyncio.gather(*calls)
+    assert [answer.get("error") for answer in answers] == [None] * 5 + ["link_rate_limited"] * 3
+    assert member.waiting == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("machines", [False, True], ids=["page-and-machine", "two-machines"])
+async def test_a_link_that_nobody_renews_is_forgotten_and_both_hear_it(world, machines, monkeypatch):
+    monkeypatch.setattr(ingress_links, "EXPIRY_SWEEP_SECONDS", 0.1)
+    monkeypatch.setattr("kdcube_ai_app.apps.chat.sdk.runtime.data_bus.links.LINK_TTL_SECONDS", 3)
+    link_id, owner, peer = await _pair(world, machines=machines)
+    ingresses = [replica.handler._links for replica in world.replicas]
+    await world.registry.renew(**world.scope, link_id=link_id)
+    await asyncio.sleep(1.2)
+    await world.registry.renew(**world.scope, link_id=link_id)  # nobody told ingress; it looks and finds it alive
+    await asyncio.sleep(1.9)  # past the time ingress read at the join
+    assert not owner.of("closed") and not peer.of("closed")
+    expected = [{"link_id": link_id, "code": "link_expired"}]
+    assert await until(lambda: owner.of("closed") == expected and peer.of("closed") == expected, 4)
+    assert [ingress.members for ingress in ingresses] == [{}, {}]
+    assert await until(lambda: all(ingress._sweeper is None for ingress in ingresses), 2)
+
+
+@pytest.mark.asyncio
+async def test_a_credential_that_is_being_replaced_allows_nothing_and_ends_nothing(world):
+    link_id, owner, peer = await _pair(world, machines=True)
+    world.authority.retired.add("bsn-other")
+    refused = {"link_peer_credential_unavailable"}
+    assert {(await peer.call("send", link_id=link_id, data=MARKER))["error"],
+            (await owner.call("send", link_id=link_id, data=MARKER))["error"],
+            (await owner.call("check", link_id=link_id, q=1))["error"]} == refused
+    with pytest.raises(DataBusLinkError, match="link_peer_credential_unavailable"):
+        await world.registry.renew(**world.scope, link_id=link_id)  # so it ends by itself if this lasts
+    assert not owner.of("message") and not peer.of("message") and not owner.of("closed")
+    world.authority.retired.clear()
+    assert (await owner.call("check", link_id=link_id, q=2))["ok"] is True
+    # A Card that was taken away as well is refused as such: the link ends at once.
+    world.authority.retired.add("bsn-other")
+    world.authority.cards["other"] = False
+    assert (await owner.call("check", link_id=link_id, q=3))["error"] == "link_peer_exact_card_authority_refused"
+    assert await until(lambda: bool(owner.of("closed")) and bool(peer.of("closed")), 2)
+
+
+@pytest.mark.asyncio
+async def test_a_message_waits_for_the_renewal_of_its_sockets_credential_without_any_room(world):
+    link_id, owner, peer = await _pair(world, machines=True)
+    rooms, sid = world.replicas[1].handler._rooms, peer.sio.get_sid()
+    rooms.begin_renewal(sid)
+    world.authority.retired.add("bsn-other")
+    sending = asyncio.create_task(peer.call("send", link_id=link_id, data="x"))
+    await asyncio.sleep(0.6)  # longer than the one short wait
+    assert not sending.done()
+    world.authority.retired.clear()
+    rooms.end_renewal(sid)
+    assert await sending == {"ok": True}
+
+
+@pytest.mark.asyncio
 async def test_close_tells_both_and_renew_keeps_a_link_alive(world):
     link_id, owner, peer = await _pair(world, machines=False)
     key = link_key(world.tenant, PROJECT, link_id)
