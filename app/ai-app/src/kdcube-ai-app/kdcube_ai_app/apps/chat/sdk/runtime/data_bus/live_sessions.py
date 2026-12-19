@@ -22,7 +22,7 @@ from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.exact_route_store import read_
 from connection_hub.delegated_credentials.live_grant import (
     LiveGrantCardError,
     live_grants_for_resource,
-    resolve_live_grant_card,
+    resolve_live_grant_for,
 )
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.serving import (
     delegated_card_store,
@@ -539,8 +539,9 @@ class DataBusLiveSessionRegistry:
             # A record written before the grantor was kept resolves without
             # the store; a missing projection then reads as unknown, not
             # revoked.
-            card = await resolve_live_grant_card(
+            card = await resolve_live_grant_for(
                 self.redis,
+                operations=(),  # only whether the Card is valid and covers the resource
                 tenant=tenant,
                 project=project,
                 access_id=access_id,

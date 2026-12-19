@@ -91,9 +91,9 @@ browser/widget/service client
 
 Ingress owns transport concerns: socket authentication, tenant/project/session
 normalization, payload bounds, delegated Card or federated token verification,
-and stream admission. For a delegated Card it carries the server-resolved Card
-operation selection in the actor context; it does not load application code to
-map a subject to an operation.
+and stream admission. For a delegated Card it carries the Card's binding and its
+grants on the resource in the actor context, and no operation selection; it does
+not load application code to map a subject to an operation.
 
 Proc owns bundle execution concerns: loading bundle code, discovering
 `@data_bus_handler(...)`, applying effective bundle props, enforcing an
@@ -1130,6 +1130,11 @@ The worker admits every message before its handler runs: it reads the sender's
 live delegated Card, writes the fresh roles, grants and operations onto the
 actor, and refuses what the Card, the application operation policy, the
 platform's own authority or the handler's visibility no longer allows.
+
+Ingress and the live-session, room and link checks decide on no operation: they
+ask only whether the Card is valid and what it grants on the resource, so Redis
+sends them no list of operations. A message therefore reaches the worker without
+any operation, on the durable and on the transient lane.
 
 A handler that first waits, for a work slot for example, and must decide on the
 Card as it is when it acts would read the Card a second time. It can make the

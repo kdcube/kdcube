@@ -143,7 +143,7 @@ async def test_actual_redis_delivery_rechecks_authority_and_revocation(routing_r
     redis, _, keys, tag = routing_redis
     resource = "https://resource.example/data-bus"
     resolver = AsyncMock(side_effect=[SimpleNamespace(resource_grants={resource: ("work:relay",)}), None])
-    monkeypatch.setattr(live_sessions, "resolve_live_grant_card", resolver)
+    monkeypatch.setattr(live_sessions, "resolve_live_grant_for", resolver)
     registry = DataBusLiveSessionRegistry(redis)
     scope = dict(tenant="test-" + tag, project="project", bundle_id="bundle")
     await registry.register(**scope, principal="principal", session_id="session", socket_id=tag,

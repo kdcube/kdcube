@@ -1253,7 +1253,7 @@ async def test_data_bus_publish_refreshes_live_card_authority(monkeypatch):
         resource_grants={resource: ("work:relay", "work:journal:view")},
         resource_operations={resource: ("worker.heartbeat", "journal.view.publish")},
     )
-    monkeypatch.setattr(pub, "resolve_live_grant_card", _async_return(card))
+    monkeypatch.setattr(pub, "resolve_live_grant_for", _async_return(card))
     socket_session = _socket_session()
     socket_session["user_session"].update(
         {
@@ -1342,7 +1342,7 @@ async def test_data_bus_publish_carries_selected_operation_and_card_role(monkeyp
             APPLICATION_OPERATION_POLICY_PROPERTY: application_operation_policy(),
         },
     )
-    monkeypatch.setattr(pub, "resolve_live_grant_card", _async_return(card))
+    monkeypatch.setattr(pub, "resolve_live_grant_for", _async_return(card))
     socket_session = _socket_session()
     socket_session["user_session"].update(
         {
@@ -1431,7 +1431,7 @@ async def test_data_bus_publish_carries_unselected_operation_to_worker_guard(mon
             APPLICATION_OPERATION_POLICY_PROPERTY: application_operation_policy(),
         },
     )
-    monkeypatch.setattr(pub, "resolve_live_grant_card", _async_return(card))
+    monkeypatch.setattr(pub, "resolve_live_grant_for", _async_return(card))
     socket_session = _socket_session()
     socket_session["data_bus_scope"] = {
         "credential_kind": "delegated_card",
@@ -1479,7 +1479,7 @@ async def test_data_bus_publish_rejects_revoked_card_before_stream_write(monkeyp
         "https://board.example/api/integrations/bundles/tenant-a/project-a/"
         "task-tracker@1-0/public/mcp/problem_board"
     )
-    monkeypatch.setattr(pub, "resolve_live_grant_card", _async_return(None))
+    monkeypatch.setattr(pub, "resolve_live_grant_for", _async_return(None))
     socket_session = _socket_session()
     socket_session["data_bus_scope"] = {
         "credential_kind": "delegated_card",
@@ -1562,7 +1562,7 @@ async def test_publish_card_lookup_reads_through_the_durable_store(monkeypatch):
         seen.update(kwargs)
         return None
 
-    monkeypatch.setattr(pub, "resolve_live_grant_card", resolve)
+    monkeypatch.setattr(pub, "resolve_live_grant_for", resolve)
     monkeypatch.setattr(pub, "delegated_card_store", lambda **scope: store)
 
     card, error = await pub._live_delegated_card(
@@ -1581,6 +1581,23 @@ async def test_publish_card_lookup_reads_through_the_durable_store(monkeypatch):
     assert card is None and error is not None
     assert seen["card_store"] is store
     assert seen["expected_grantor_subject"] == "grantor-a"
+    assert tuple(seen["operations"]) == ()  # the door decides on no operation, so Redis sends none
+
+
+def test_the_door_gives_a_message_no_operation_neither_fresh_nor_from_the_sign_in():
+    resource = "https://runtime.example/problem-board"
+    old = {"operations": ["old.operation"], "resource_operations": {resource: ["old.operation"]},
+           APPLICATION_OPERATION_POLICY_PROPERTY: {"old": True}, "client_id": "client-a", "grants": ["old:grant"]}
+    session = pub._session_from_socket_meta({"user_session": {"identity_authority": old}})
+    card = SimpleNamespace(access_id="card-a", client_id="client-a", grantor_subject="grantor-a",
+                           delegate_subject="worker-a", expires_at=1, resource_grants={resource: ("work:use",)})
+
+    pub._apply_live_delegated_card(session, card=card, resource=resource)  # an answer without operations is enough
+
+    authority = pub._actor_from_session(session)["identity_authority"]
+    assert authority["grants"] == ["work:use"] and authority["client_id"] == "client-a"
+    assert not set(authority) & {"operations", "resource_operations", APPLICATION_OPERATION_POLICY_PROPERTY}
+    assert old["operations"] == ["old.operation"]  # the socket's own copy is left alone
 
 
 @pytest.mark.asyncio
