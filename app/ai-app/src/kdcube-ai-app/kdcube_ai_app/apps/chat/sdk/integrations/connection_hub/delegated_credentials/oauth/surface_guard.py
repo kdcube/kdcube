@@ -1157,7 +1157,11 @@ async def _authorize_delegated_managed_request(
     token: str = "",
     request_resource: str = "",
     match_request_resource: bool = True,
-) -> tuple[JSONResponse | None, dict[str, Any], CredentialEnvelope, Mapping[str, Any]]:
+) -> tuple[
+    JSONResponse | None, dict[str, Any], CredentialEnvelope, Mapping[str, Any], ActiveCatalogCapabilities | None
+]:
+    """The shared part of one managed check. The last value is the catalog it read for this
+    request: the caller decides the rest of the same check on it, not on a second read."""
     effective_token = token or _extract_bearer(request)
     effective_resource = request_resource or _request_resource(request)
     if not effective_token:
@@ -1176,6 +1180,7 @@ async def _authorize_delegated_managed_request(
             {},
             CredentialEnvelope(),
             {},
+            None,
         )
 
     try:
@@ -1198,6 +1203,7 @@ async def _authorize_delegated_managed_request(
             {},
             CredentialEnvelope(),
             {},
+            None,
         )
     if user is None:
         logger.info(
@@ -1215,6 +1221,7 @@ async def _authorize_delegated_managed_request(
             {},
             CredentialEnvelope(),
             {},
+            None,
         )
 
     principal = authorize_principal_boundary(
@@ -1236,6 +1243,7 @@ async def _authorize_delegated_managed_request(
             user,
             CredentialEnvelope(),
             {},
+            None,
         )
 
     grant_record, unavailable = await _access_grant_record(
@@ -1246,7 +1254,7 @@ async def _authorize_delegated_managed_request(
         request_resource=effective_resource,
     )
     if unavailable is not None:
-        return unavailable, user, CredentialEnvelope(), {}
+        return unavailable, user, CredentialEnvelope(), {}, None
     try:
         grant_record = await _live_grant_record(request, grant_record)
     except LiveGrantCardError as exc:
@@ -1261,6 +1269,7 @@ async def _authorize_delegated_managed_request(
             user,
             CredentialEnvelope(),
             {},
+            None,
         )
     envelope = _grant_record_credential(grant_record)
     try:
@@ -1287,6 +1296,7 @@ async def _authorize_delegated_managed_request(
             user,
             envelope,
             grant_record or {},
+            catalog,
         )
     if match_request_resource:
         boundary = authorize_credential_boundary(
@@ -1325,6 +1335,7 @@ async def _authorize_delegated_managed_request(
             user,
             envelope,
             grant_record or {},
+            catalog,
         )
 
     try:
@@ -1344,9 +1355,9 @@ async def _authorize_delegated_managed_request(
                 "Current grantor authority does not admit this request",
                 reason=exc.reason,
             ),
-            user, envelope, grant_record or {},
+            user, envelope, grant_record or {}, catalog,
         )
-    return None, user, envelope, grant_record or {}
+    return None, user, envelope, grant_record or {}, catalog
 
 
 async def resolve_delegated_card_session_projection(
@@ -1363,7 +1374,7 @@ async def resolve_delegated_card_session_projection(
     carry the same service-owned operation ID to that boundary.
     """
 
-    denial, _user, envelope, grant_record = await _authorize_delegated_managed_request(
+    denial, _user, envelope, grant_record, _catalog = await _authorize_delegated_managed_request(
         request=request,
         auth=None,
         authority_id=authority_id,
@@ -1426,7 +1437,7 @@ async def authorize_delegated_mcp_proxy_request(
             "invalid_request",
             "JSON-RPC batch requests are not supported by this MCP transport",
         )
-    denial, user, envelope, grant_record = await _authorize_delegated_managed_request(
+    denial, user, envelope, grant_record, _catalog = await _authorize_delegated_managed_request(
         request=request,
         auth=auth,
         authority_id=policy.authority_id,
@@ -1470,7 +1481,7 @@ async def authorize_delegated_mcp_request(
             "JSON-RPC batch requests are not supported by this MCP transport",
         )
 
-    denial, user, envelope, grant_record = await _authorize_delegated_managed_request(
+    denial, user, envelope, grant_record, catalog = await _authorize_delegated_managed_request(
         request=request,
         auth=auth,
         authority_id=policy.authority_id,
@@ -1483,15 +1494,6 @@ async def authorize_delegated_mcp_request(
         return denial
 
     request_resource = _request_resource(request)
-    catalog, unavailable = await _active_catalog(request)
-    if catalog is None:
-        LOGGER.warning(
-            "[connection-hub.oauth.mcp_guard] denied reason=catalog_%s resource=%s",
-            unavailable,
-            request_resource,
-        )
-        return _catalog_unavailable_response(unavailable)
-
     boundary = authorize_credential_boundary(
         authority_id=policy.authority_id,
         required_roles=policy.roles,
@@ -1621,7 +1623,7 @@ async def evaluate_delegated_rest_admission(
     effective_resource = request_resource or _request_resource(request)
     operation_name = str(operation or "").strip()
 
-    denial, user, envelope, grant_record = await _authorize_delegated_managed_request(
+    denial, user, envelope, grant_record, catalog = await _authorize_delegated_managed_request(
         request=request,
         auth=auth,
         authority_id=policy.authority_id,
@@ -1636,24 +1638,6 @@ async def evaluate_delegated_rest_admission(
     if denial is not None:
         return DelegatedRestAdmissionResult(
             denial=denial,
-            user=user,
-            envelope=envelope,
-            grant_record=grant_record,
-            card_composition=card_composition,
-            request_resource=effective_resource,
-            operation=operation_name,
-        )
-
-    catalog, unavailable = await _active_catalog(request)
-    if catalog is None:
-        REST_LOGGER.warning(
-            "[connection-hub.oauth.rest_guard] denied reason=catalog_%s resource=%s operation=%s",
-            unavailable,
-            effective_resource,
-            operation_name,
-        )
-        return DelegatedRestAdmissionResult(
-            denial=_catalog_unavailable_response(unavailable),
             user=user,
             envelope=envelope,
             grant_record=grant_record,
@@ -1830,7 +1814,7 @@ async def authorize_delegated_application_operation_request(
             )
         if authenticated is None:
             return None
-        denial, _user, _envelope, _grant_record = (
+        denial, _user, _envelope, _grant_record, _catalog = (
             await _authorize_delegated_managed_request(
                 request=request,
                 auth=None,

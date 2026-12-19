@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 import time
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -200,6 +201,9 @@ _REDIS_MUTATING_METHODS = {
 }
 
 
+_WRITING_SCRIPT = re.compile(r"""redis\.p?call\(\s*['"](?!(?:M?GET|HM?GET|EXISTS|P?TTL)['"])""", re.IGNORECASE)
+
+
 class _RedisPipeline:
     def __init__(self, redis: "_Redis") -> None:
         self._redis = redis
@@ -208,8 +212,10 @@ class _RedisPipeline:
         if name not in _REDIS_MUTATING_METHODS:
             raise AttributeError(name)
 
-        def _mutation(*_args, **_kwargs):
-            self._redis.write_count += 1
+        def _mutation(*args, **_kwargs):
+            # A script that only reads is not a write; Redis runs both through EVAL.
+            if name != "eval" or _WRITING_SCRIPT.search(str(args[0])):
+                self._redis.write_count += 1
             return self
 
         return _mutation
@@ -1027,6 +1033,31 @@ def test_repeated_whole_card_guard_calls_read_once_and_never_write(monkeypatch):
     assert second.status_code == 200
     assert redis.read_count == 2
     assert writes_after_first == redis.write_count == 0
+
+
+@pytest.mark.parametrize("surface", ["mcp", "rest"])
+def test_one_check_reads_the_catalog_once_and_the_next_check_reads_it_again(monkeypatch, surface):
+    """The catalog is the limit of what the deployment offers: every check reads it, none reads it twice."""
+    record = {"operations": ["records_export"], "credential": _authority()}
+    make, body = (_client, _rpc_tool_call()) if surface == "mcp" else (_rest_client, None)
+    client = make(monkeypatch, grant_record=record)
+
+    def send():
+        return client.post("/guard", json=body, headers={"Authorization": "Bearer reader"})
+
+    resolver = getattr(client.app.state, "delegated_serving_resolvers").catalog
+    reads, real = [], resolver.resolve_active
+
+    async def counted():
+        reads.append(1)
+        return await real()
+
+    monkeypatch.setattr(resolver, "resolve_active", counted)
+    for checks in (1, 2):
+        assert send().status_code == 200
+        assert len(reads) == checks
+    resolver._unavailable = "cache_unavailable"
+    assert send().status_code == 503, "a catalog that cannot be read refuses the very next call"
 
 
 def test_whole_card_guard_denies_an_operation_granted_only_at_another_surface(
