@@ -743,16 +743,8 @@ class DataBusLiveSessionRegistry:
         bundle_id: str, principal: str,
     ) -> DataBusExactRoute:
         """Recheck registration, lease, original session and current Card authority."""
-        if type(route) is not DataBusExactRoute:
-            raise DataBusExactRouteError("exact_route_invalid")
-        if (route.tenant, route.project, route.bundle_id, route.principal) != (
-                tenant, project, bundle_id, principal):
-            raise DataBusExactRouteError("exact_route_scope_mismatch")
-        expected = {name: getattr(route, name) for name in (
-            "tenant", "project", "bundle_id", "principal", "session_id", "socket_id", "registration_id")}
-        current = await self._exact_record(**expected)
-        if not route.same_binding(current):
-            raise DataBusExactRouteError("exact_registration_mismatch")
+        scope = {"tenant": tenant, "project": project, "bundle_id": bundle_id, "principal": principal}
+        await self.current_exact_registration(route, **scope)
         live = await self._live_authority(socket_id=route.socket_id)
         if live is not True:
             raise DataBusExactRouteError("exact_card_authority_unavailable" if live is None
@@ -760,7 +752,23 @@ class DataBusLiveSessionRegistry:
         await require_current_credential_session(route)
         # A disconnect/reconnect or expiry during either authority await fences
         # this invocation, even when it kept the same principal/session/socket.
-        current = await self._exact_record(**expected)
+        return await self.current_exact_registration(route, **scope)
+
+    async def current_exact_registration(
+        self, route: DataBusExactRoute, *, tenant: str, project: str,
+        bundle_id: str, principal: str,
+    ) -> DataBusExactRoute:
+        """The route as registered now, in this scope and with the same binding.
+
+        Says nothing about the Card: whoever acts on the route runs ``validate_exact``.
+        """
+        if type(route) is not DataBusExactRoute:
+            raise DataBusExactRouteError("exact_route_invalid")
+        if (route.tenant, route.project, route.bundle_id, route.principal) != (
+                tenant, project, bundle_id, principal):
+            raise DataBusExactRouteError("exact_route_scope_mismatch")
+        current = await self._exact_record(**{name: getattr(route, name) for name in (
+            "tenant", "project", "bundle_id", "principal", "session_id", "socket_id", "registration_id")})
         if not route.same_binding(current):
             raise DataBusExactRouteError("exact_registration_mismatch")
         return current
@@ -896,8 +904,9 @@ class DataBusLiveSessionPublisher:
     ) -> None:
         """Queue transient delivery to one current registration through Redis.
 
-        Return means queued, not delivered. The holding replica independently
-        validates the proof immediately before emitting to that socket.
+        Return means queued, not delivered. The replica holding the socket checks
+        the Card, the session and the registration immediately before it emits;
+        the Card is read there and not here, so a refused Card is dropped there.
         """
         if not exact_delivery_enabled():
             raise DataBusExactRouteError("exact_delivery_disabled")
@@ -910,7 +919,9 @@ class DataBusLiveSessionPublisher:
             private_data = json.loads(payload)
         except Exception:
             raise DataBusExactRouteError("exact_payload_invalid") from None
-        current = await self.registry.validate_exact(
+        await require_current_credential_session(route)
+        # Last, so a registration replaced during the session read is refused.
+        current = await self.registry.current_exact_registration(
             route, tenant=self.tenant, project=self.project,
             bundle_id=self.bundle_id, principal=route.principal,
         )
