@@ -100,6 +100,15 @@ def actor_before_admission(actor: Mapping[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def _operation_names(operations: Iterable[str]) -> tuple[str, ...]:
+    if isinstance(operations, (str, bytes)):
+        raise TypeError("ctx.admit(operations=...) takes a list of operation names")
+    names = tuple(operations)
+    if any(not isinstance(name, str) or not name.strip() for name in names):
+        raise ValueError("ctx.admit(operations=...) takes non-empty operation names")
+    return tuple(dict.fromkeys(name.strip() for name in names))
+
+
 @dataclass(frozen=True)
 class DataBusAdmission:
     """The answer of ``ctx.admit()``: the admitted actor, or the finished result the handler returns instead."""
@@ -115,7 +124,7 @@ class LateAdmission:
         self,
         *,
         sender: dict[str, Any],
-        admit: Callable[[], Awaitable[tuple[dict[str, Any] | None, DataBusResult | None]]],
+        admit: Callable[[tuple[str, ...] | None], Awaitable[tuple[dict[str, Any] | None, DataBusResult | None]]],
         apply: Callable[[dict[str, Any]], None],
     ) -> None:
         self._sender = sender
@@ -123,11 +132,11 @@ class LateAdmission:
         self._apply = apply
         self.admitted = False
 
-    async def __call__(self) -> DataBusAdmission:
+    async def __call__(self, operations: Iterable[str] | None = None) -> DataBusAdmission:
         # An earlier answer never outlives the next question: without its own success this call leaves no rights.
         self.admitted = False
         self._apply(dict(self._sender))
-        actor, rejection = await self._admit()
+        actor, rejection = await self._admit(None if operations is None else _operation_names(operations))
         if rejection is not None or actor is None:
             return DataBusAdmission(actor=dict(self._sender), rejection=rejection)
         self._apply(actor)

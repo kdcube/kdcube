@@ -8,6 +8,7 @@ import inspect
 import json
 import logging
 import os
+from functools import partial
 from dataclasses import dataclass, replace
 from typing import Any, Dict, Mapping, Optional, Tuple
 
@@ -15,6 +16,7 @@ from connection_hub.delegated_credentials.live_grant import (
     LiveGrantCardError,
     live_grants_for_resource,
     resolve_live_grant_card,
+    resolve_live_grant_for,
 )
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.serving import (
     delegated_card_store,
@@ -57,6 +59,7 @@ from kdcube_ai_app.apps.chat.sdk.infra.bundle_operations import (
     make_local_bundle_named_service_caller,
 )
 from kdcube_ai_app.apps.chat.sdk.runtime.comm_ctx import bind_current_request_context
+from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.actor_compaction import OPERATIONS_ASKED
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.handler_admission import (
     HANDLER_NOT_ADMITTED,
     LateAdmission,
@@ -332,14 +335,23 @@ def _delegated_card_context(
     return authority, binding, resource
 
 
+def _own_operation(message: DataBusMessage, handler_spec: DataBusHandlerSpec) -> str:
+    return data_bus_application_operation_ref(
+        application_id=message.bundle_id, subject=handler_spec.subject, operation_id=handler_spec.operation_id)
+
+
 async def _resolve_live_delegated_actor(
     redis: Any,
     *,
     tenant: str,
     project: str,
     actor: Mapping[str, Any] | None,
+    operations: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
-    """Project the current effective Card onto a queued Data Bus actor."""
+    """Project the current effective Card onto a queued Data Bus actor.
+
+    ``operations`` names the only ones the caller decides on; the actor then says so (``operations_asked``).
+    """
 
     current_actor = dict(actor or {})
     context = _delegated_card_context(current_actor)
@@ -348,7 +360,9 @@ async def _resolve_live_delegated_actor(
     authority, binding, resource = context
     access_id = str(binding.get("access_id") or "").strip()
     try:
-        card = await resolve_live_grant_card(
+        read_card = resolve_live_grant_card if operations is None else partial(
+            resolve_live_grant_for, operations=operations)
+        card = await read_card(
             redis,
             tenant=tenant,
             project=project,
@@ -393,7 +407,19 @@ async def _resolve_live_delegated_actor(
             details={"resource": resource},
         )
 
-    operations = operations_for_resource(card.resource_operations, resource)
+    if operations is None:
+        resource_operations, policies = card.resource_operations, getattr(card, "properties", None)
+    else:
+        # The roles of other operations are left out with the operations: their policy can only be read together.
+        resource_operations, policies = card.resource_operations_among(operations), {}
+        policy = card.application_policy_for("*")
+        if policy is not None:
+            known = resource_operations.get("*") or ()
+            roles = policy.get("operation_roles") if isinstance(policy, Mapping) else None
+            policies = {APPLICATION_OPERATION_POLICY_PROPERTY: {
+                **policy, "operation_roles": {name: role for name, role in roles.items() if name in known},
+            } if isinstance(roles, Mapping) else policy}
+    selected = operations_for_resource(resource_operations, resource)
     role_projection = delegated_role_projection(
         grants,
         fallback_roles=current_actor.get("roles") or (),
@@ -407,14 +433,14 @@ async def _resolve_live_delegated_actor(
             "delegated_resource": resource,
             "grants": list(grants),
             "scopes": list(grants),
-            "operations": list(operations),
+            "operations": list(selected),
             "resource_grants": {
                 key: list(values)
                 for key, values in card.resource_grants.items()
             },
             "resource_operations": {
                 key: list(values)
-                for key, values in card.resource_operations.items()
+                for key, values in resource_operations.items()
             },
             "roles": list(current_actor.get("roles") or []),
             "permissions": list(current_actor.get("permissions") or []),
@@ -430,9 +456,12 @@ async def _resolve_live_delegated_actor(
             },
         }
     )
-    card_properties = getattr(card, "properties", None)
-    if application_operation_policy_declared(card_properties):
-        raw_policy = card_properties.get(APPLICATION_OPERATION_POLICY_PROPERTY)
+    if operations is None:
+        authority.pop(OPERATIONS_ASKED, None)
+    else:
+        authority[OPERATIONS_ASKED] = sorted(operations)
+    if application_operation_policy_declared(policies):
+        raw_policy = policies.get(APPLICATION_OPERATION_POLICY_PROPERTY)
         authority[APPLICATION_OPERATION_POLICY_PROPERTY] = (
             dict(raw_policy) if isinstance(raw_policy, Mapping) else raw_policy
         )
@@ -1319,13 +1348,19 @@ class DataBusBundleWorker:
         self,
         message: DataBusMessage,
         handler_spec: DataBusHandlerSpec,
+        operations: tuple[str, ...] | None = None,
     ) -> tuple[DataBusMessage, DataBusResult | None, str | None]:
         """The actor admission both lanes share: live delegated Card, application operation policy, native target
         authority, application and handler visibility, required idempotency key.
 
+        ``operations`` are the only ones the handler decides on, when it named them. The operation of the handler
+        itself is decided here, so it is asked as well.
+
         Returns the admitted message (its actor projected), or the message as far as it got with the rejection
         result and the DLQ reason the durable lane records.
         """
+        if operations is not None and handler_spec.operation_id_explicit:
+            operations = tuple(dict.fromkeys((*operations, _own_operation(message, handler_spec))))
         try:
             observe(Phase.AUTHORITY_START)
             current_actor = await _resolve_live_delegated_actor(
@@ -1333,6 +1368,7 @@ class DataBusBundleWorker:
                 tenant=message.tenant,
                 project=message.project,
                 actor=message.actor,
+                operations=operations,
             )
         except _DelegatedCardDenial as exc:
             observe(Phase.AUTHORITY_END, Outcome.REJECTED)
@@ -1361,11 +1397,7 @@ class DataBusBundleWorker:
             )
             return message, result, None
         if application_operations is not None and handler_spec.operation_id_explicit:
-            operation_ref = data_bus_application_operation_ref(
-                application_id=message.bundle_id,
-                subject=handler_spec.subject,
-                operation_id=handler_spec.operation_id,
-            )
+            operation_ref = _own_operation(message, handler_spec)
             if operation_ref not in application_operations:
                 result = DataBusResult.error_result(
                     message,
@@ -1564,8 +1596,9 @@ class DataBusBundleWorker:
                 if reply_comm is not None:
                     reply_comm.user_type = actor.get("user_type")
 
-            async def admit_queued() -> tuple[dict[str, Any] | None, DataBusResult | None]:
-                admitted, rejection, _dlq_reason = await self._admit_message(claim.message, handler_spec)
+            async def admit_queued(operations: tuple[str, ...] | None) -> tuple[dict[str, Any] | None, DataBusResult | None]:
+                admitted, rejection, _dlq_reason = await self._admit_message(
+                    claim.message, handler_spec, operations)
                 return dict(admitted.actor or {}), rejection
 
             late_admission = LateAdmission(sender=dict(message.actor), admit=admit_queued, apply=apply_actor)

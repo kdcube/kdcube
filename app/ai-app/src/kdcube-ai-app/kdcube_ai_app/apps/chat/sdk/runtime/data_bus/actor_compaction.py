@@ -26,10 +26,12 @@ from typing import Any, Mapping
 
 from kdcube_ai_app.apps.chat.sdk.application_operations import APPLICATION_OPERATION_POLICY_PROPERTY
 
+# Present only when a check named its operations: then the operation lists hold nothing about any other operation.
+OPERATIONS_ASKED = "operations_asked"
 # Keys the worker overwrites from the live Card (worker._resolve_live_delegated_actor).
 REBUILT_FROM_CARD = frozenset({
     "grants", "scopes", "operations", "resource_grants", "resource_operations", "roles", "permissions",
-    "delegated_roles_selected", APPLICATION_OPERATION_POLICY_PROPERTY,
+    "delegated_roles_selected", APPLICATION_OPERATION_POLICY_PROPERTY, OPERATIONS_ASKED,
 })
 # The binding fields the re-check passes to resolve_live_grant_card; the rest of the binding is rebuilt.
 BINDING_INPUTS = ("access_id", "client_id", "grantor_user_id", "delegate_identity")
@@ -50,4 +52,4 @@ def compact_card_actor(actor: Mapping[str, Any] | None) -> dict[str, Any]:
     return current
 
 
-__all__ = ["BINDING_INPUTS", "REBUILT_FROM_CARD", "compact_card_actor"]
+__all__ = ["BINDING_INPUTS", "OPERATIONS_ASKED", "REBUILT_FROM_CARD", "compact_card_actor"]

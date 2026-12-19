@@ -8,6 +8,11 @@ from types import SimpleNamespace
 
 import pytest
 
+from connection_hub.delegated_credentials.live_grant import LiveGrantAnswer
+
+from kdcube_ai_app.apps.chat.sdk.application_operations import (
+    APPLICATION_OPERATION_POLICY_PROPERTY, APPLICATION_OPERATION_POLICY_SCHEMA_V2, data_bus_application_operation_ref,
+)
 from kdcube_ai_app.apps.chat.sdk.identity_authority import PlatformAuthorityResolutionError
 from kdcube_ai_app.apps.chat.sdk.infra.auth_context import AUTH_CONTEXT_CV
 from kdcube_ai_app.apps.chat.sdk.infra.bundle_operations import get_current_bundle_operation_caller
@@ -29,6 +34,19 @@ def _card(**changes):
         card_revision=7, expires_at=int(time.time()) + 3600, resource_grants={RESOURCE: (GRANT,)},
         resource_operations={RESOURCE: ("board.get", "board.write")}, properties={},
     ), **changes})
+
+
+def _answer(card, operations):
+    """What Connection Hub answers for this Card to a check that names its operations."""
+    asked = frozenset({*operations, "*"})
+    facts = {name: getattr(card, name) for name in (
+        "access_id", "client_id", "grantor_subject", "delegate_subject", "card_revision", "expires_at",
+        "resource_grants")}
+    return LiveGrantAnswer(
+        **facts, asked=asked, card_kind="agent", identity_scope="grantor", entry_resource="", properties={},
+        _operations={key: tuple(name for name in names if name in asked)
+                     for key, names in card.resource_operations.items()},
+        _application_policy=card.properties.get(APPLICATION_OPERATION_POLICY_PROPERTY))
 
 
 def _actor():
@@ -166,6 +184,94 @@ async def test_the_admitted_actor_is_the_one_the_worker_would_have_given(monkeyp
     for actor in actors:
         actor["identity_authority"]["delegated_card_binding"].pop("expires_at")
     assert actors[0] == actors[1]
+
+
+@pytest.mark.asyncio
+async def test_a_handler_that_names_its_operations_gets_those_and_the_mark(monkeypatch):
+    seen, asked = [], []
+
+    async def handle(ctx, message):
+        for operations in (["board.write", "board.erase"], (), None):
+            seen.append((await ctx.admit(operations=operations)).actor["identity_authority"])
+        return DataBusResult.ok(message)
+
+    world = _World(monkeypatch, handle)
+
+    async def read_short(*args, operations, **kwargs):
+        asked.append(operations)
+        return _answer(world.card, operations)
+
+    monkeypatch.setattr(worker_module, "resolve_live_grant_for", read_short)
+    assert (await world.run()).status == "ok"
+    named, nothing, whole = seen
+    assert asked == [("board.write", "board.erase"), ()] and world.reads == 1
+    assert named["operations"] == ["board.write"] and named["resource_operations"] == {RESOURCE: ["board.write"]}
+    assert named["operations_asked"] == ["board.erase", "board.write"]
+    assert (nothing["operations"], nothing["operations_asked"]) == ([], [])
+    assert whole["operations"] == ["board.get", "board.write"] and "operations_asked" not in whole
+    for key in ("grants", "resource_grants", "roles", "permissions", "delegated_card_binding"):
+        assert named[key] == whole[key]
+    # Such an actor, stored again, is stored without the lists and without the mark.
+    stored = compact_card_actor({"identity_authority": named})["identity_authority"]
+    assert not {"operations", "resource_operations", "operations_asked"} & set(stored)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrong", ["board.get", [""], [None]])
+async def test_wrong_names_are_a_fault_of_the_handler_and_leave_no_rights(monkeypatch, wrong):
+    seen = []
+
+    async def handle(ctx, message):
+        assert (await ctx.admit()).rejection is None
+        with pytest.raises((TypeError, ValueError)):
+            await ctx.admit(operations=wrong)
+        seen.append(_rights(ctx.actor))
+        return DataBusResult.ok(message, {"secret": 1})
+
+    assert (await _World(monkeypatch, handle).run()).error["code"] == "handler_not_admitted"
+    assert seen == [([], [], "anonymous", None, None)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held, policy, code", [
+    (True, {}, None),
+    (True, {"operation_roles": {"other": "kdcube:role:paid"}}, None),  # not asked: its role is no fault of this one
+    (True, {"operation_roles": {"own": "kdcube:role:paid"}}, None),
+    (False, {}, "application_operation_not_granted"),
+    (True, {"default_role": "nobody"}, "application_operation_policy_invalid"),
+    (True, {"mode": ""}, "application_operation_policy_invalid"),
+])
+async def test_the_handlers_own_operation_is_asked_and_decided_as_from_the_whole_list(monkeypatch, held, policy, code):
+    own = data_bus_application_operation_ref(application_id="b@1", subject=SUBJECT, operation_id="own")
+    other = data_bus_application_operation_ref(application_id="b@1", subject="x", operation_id="other")
+    roles = {{"own": own, "other": other}[name]: role for name, role in policy.get("operation_roles", {}).items()}
+    card = _card(
+        resource_grants={RESOURCE: (GRANT,), "*": ("kdcube:role:registered",)},
+        resource_operations={RESOURCE: ("board.get",), "*": tuple(sorted((*((own,) if held else ()), other)))},
+        properties={APPLICATION_OPERATION_POLICY_PROPERTY: {
+            "schema": APPLICATION_OPERATION_POLICY_SCHEMA_V2, "mode": "selected",
+            "default_role": "kdcube:role:registered", **policy, "operation_roles": roles}})
+    answers = []
+
+    async def handle(ctx, message):
+        for operations in (None, ["board.get"]):
+            admission = await ctx.admit(operations=operations)
+            actor = copy.deepcopy(admission.actor)
+            for key in ("operations_asked", "card_resource_operations", APPLICATION_OPERATION_POLICY_PROPERTY):
+                actor["identity_authority"].pop(key, None)
+            answers.append((actor, admission.rejection and admission.rejection.error["code"]))
+        return admission.rejection or DataBusResult.ok(message)
+
+    world = _World(monkeypatch, handle, spec=DataBusHandlerSpec(
+        method_name="handle", subject=SUBJECT, admission="handler", operation_id="own", operation_id_explicit=True))
+    world.card = card
+
+    async def read_short(*args, operations, **kwargs):
+        return _answer(card, operations)
+
+    monkeypatch.setattr(worker_module, "resolve_live_grant_for", read_short)
+    await world.run()
+    assert answers[0] == answers[1] and answers[0][1] == code
 
 
 @pytest.mark.asyncio

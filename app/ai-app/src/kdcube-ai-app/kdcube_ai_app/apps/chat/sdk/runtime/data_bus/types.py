@@ -10,7 +10,7 @@ import json
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.timing import Phase, Outcome, observe
 
 
@@ -421,17 +421,21 @@ class DataBusContext:
         False when the worker has admitted the message, as for every handler that declares nothing."""
         return self.late_admission is not None
 
-    async def admit(self) -> Any:
+    async def admit(self, *, operations: Iterable[str] | None = None) -> Any:
         """Read the sender's live Card now and admit the message: ``.actor`` with the fresh rights, or
         ``.rejection``, the finished result to return.
 
         Await it in the handler's own task, right before the act. It also gives the fresh rights to ``ctx.actor``,
         to the bound auth context and to calls from this handler to other applications. Nothing is kept: each call
         reads the Card again.
+
+        ``operations`` names everything this act decides on, so that only those leave Redis. The actor's operation
+        lists then hold those of them the Card has, and ``operations_asked`` beside them says which were asked: an
+        operation that is not there is unknown, not refused. Without names the lists are whole.
         """
         if self.late_admission is None:
             raise RuntimeError("The worker has admitted this message; ask ctx.admits_late before ctx.admit()")
-        return await self.late_admission()
+        return await self.late_admission(operations)
 
 
 def coerce_data_bus_result(result: Any, message: DataBusMessage) -> DataBusResult:

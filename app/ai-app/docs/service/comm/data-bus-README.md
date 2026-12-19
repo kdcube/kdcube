@@ -1176,6 +1176,20 @@ data_bus:
   raises nothing for a Card that cannot be read, so the message is not retried.
   It also gives the fresh rights to `ctx.actor`, the bound auth context and
   calls to other applications; `message.actor` stays without rights.
+- **`ctx.admit(operations=[...])` asks only for what this act decides on.** The
+  Card's list of operations is most of what a check reads, and the named ones
+  are all that leaves Redis. Everything else is checked as without names.
+  - The actor's `operations` and `resource_operations` then hold those of the
+    named ones the Card has, and `*` if it has that. `operations_asked` beside
+    them lists the named ones.
+  - **What is not in `operations_asked` is unknown, not refused.** Put the
+    question into one function that raises an error for such an operation, and
+    read the lists nowhere else. Without names there is no `operations_asked`
+    and the lists are whole.
+  - The operation of the handler itself (`operation_id`) is asked as well,
+    without being named.
+  - An application that also runs on a platform without this asks first:
+    `"operations" in inspect.signature(ctx.admit).parameters`.
 - **Await it in the handler's own task.** A task started before it keeps the
   context without rights.
 - **Nothing is kept.** A second call reads the Card again, and a refusal takes
