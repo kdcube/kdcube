@@ -476,6 +476,9 @@ class ServiceConfig(BaseModel):
     DATA_BUS_ROOMS_ENABLED: bool = False
     # Data Bus links (two members the server introduces): descriptor-only, off by default.
     DATA_BUS_LINKS_ENABLED: bool = False
+    # Ingress: tell a socket that signed in with a Card when Connection Hub announces a change of it; descriptor-only,
+    # off by default.
+    DATA_BUS_ACCESS_CHANGED_ENABLED: bool = False
     # Origins whose page sockets may join a room or a link: exact values, never "*"; empty refuses every page member.
     DATA_BUS_ROOM_ALLOWED_ORIGINS: tuple[str, ...] = ()
     # Ingress: one sampled timing line per room for sends and deliveries; descriptor-only, off by default.

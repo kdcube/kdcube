@@ -277,6 +277,22 @@ class SocketIOChatHandler:
             links = self._links = DataBusLinkIngress(self)
         return links
 
+    def _authority_changes(self):
+        changes = getattr(self, "_changes", None)
+        if changes is None:
+            from kdcube_ai_app.apps.chat.ingress.socketio.authority_changes import AuthorityChanges
+
+            changes = self._changes = AuthorityChanges(lambda: getattr(self.app.state, "redis_async", None))
+        return changes
+
+    def _access_changed_sockets(self):
+        sockets = getattr(self, "_access_changed", None)
+        if sockets is None:
+            from kdcube_ai_app.apps.chat.ingress.socketio.authority_changes import AccessChangedSockets
+
+            sockets = self._access_changed = AccessChangedSockets(self.sio, self._authority_changes())
+        return sockets
+
     # ---------- Relay (pub/sub -> socket) ----------
 
     @exact_live_delivery_listener
@@ -376,6 +392,10 @@ class SocketIOChatHandler:
                 self._exact_live_delivery = None
             if getattr(self, "_links", None) is not None:
                 self._links.stop()
+            if getattr(self, "_access_changed", None) is not None:
+                self._access_changed.stop()
+            if getattr(self, "_changes", None) is not None:
+                self._changes.stop()
             heard, self._presence_heard_task = getattr(self, "_presence_heard_task", None), None
             if heard is not None:
                 heard.cancel()
@@ -671,6 +691,9 @@ class SocketIOChatHandler:
                 "connected_at": datetime.utcnow().isoformat() + "Z"
             }, to=sid)
 
+            if isinstance(data_bus_scope, Mapping):
+                self._access_changed_sockets().connected(
+                    sid, tenant=str(tenant or ""), project=str(project or ""), data_bus_scope=data_bus_scope)
             logger.info("WS connected: sid=%s -> room=%s role=%s", sid, session.session_id, client_role)
             return True
 
@@ -714,6 +737,8 @@ class SocketIOChatHandler:
             await self._rooms.disconnect_owner_clients(sid)
         if getattr(self, "_links", None) is not None:
             await self._links.disconnected(sid)
+        if getattr(self, "_access_changed", None) is not None:
+            self._access_changed.disconnected(sid)
         registration_id = None
         if getattr(self, "_live_leases", None) is not None:
             registration_id = self._live_leases.registration_id(sid)

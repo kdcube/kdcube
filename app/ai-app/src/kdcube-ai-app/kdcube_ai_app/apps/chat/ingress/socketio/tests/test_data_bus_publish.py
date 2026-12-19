@@ -1031,8 +1031,12 @@ async def test_socketio_connect_accepts_scoped_federated_data_bus_token(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_socketio_connect_uses_card_bearer_directly_for_data_bus():
+async def test_socketio_connect_uses_card_bearer_directly_for_data_bus(monkeypatch):
     handler, calls = await _delegated_handler()
+    noted = []
+    monkeypatch.setattr(handler, "_access_changed", SimpleNamespace(
+        connected=lambda sid, **scope: noted.append((sid, scope["tenant"], scope["project"],
+                                                     scope["data_bus_scope"]["access_id"]))), raising=False)
     resource = (
         "https://board.example/api/integrations/bundles/tenant-a/project-a/"
         "task-tracker@1-0/public/mcp/problem_board"
@@ -1078,6 +1082,8 @@ async def test_socketio_connect_uses_card_bearer_directly_for_data_bus():
     # A delegated-Card socket is told it may renew its credential in place.
     info = [data for event, data, *_ in handler.sio.emitted if event == "session_info"]
     assert info and info[-1]["capabilities"] == ["data_bus.credential_renew.v1"]
+    # And it is noted as a socket to tell when this Card changes.
+    assert noted == [("socket-card-1", "tenant-a", "project-a", "worker-card-a")]
 
 
 @pytest.mark.asyncio

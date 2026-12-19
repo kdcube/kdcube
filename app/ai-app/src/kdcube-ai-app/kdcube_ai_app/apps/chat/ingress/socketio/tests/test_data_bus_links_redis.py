@@ -101,6 +101,8 @@ class Replica(rooms_suite.Replica):
         links = getattr(self.handler, "_links", None)
         if links is not None:
             links.stop()
+        if getattr(self.handler, "_changes", None) is not None:
+            self.handler._changes.stop()
         await super().stop()
 
 
