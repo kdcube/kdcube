@@ -358,10 +358,7 @@ class RedisDataBusStream:
     async def publish(self, message: DataBusMessage) -> DataBusPublishResult:
         # The handler group exists before the first entry, so retention always has a group that must read and
         # acknowledge it; a stream without a group is never trimmed.
-        marker = (id(self.redis), self.messages_key, self.group_name)
-        if marker not in _GROUP_READY:
-            await self.ensure_group()
-            _GROUP_READY.add(marker)
+        await self._ensure_group_once()
         # A Card-bound actor's Card-rebuilt copies are not stored (the worker re-reads the Card).
         if message.actor:
             message = replace(message, actor=compact_card_actor(message.actor))
@@ -380,19 +377,28 @@ class RedisDataBusStream:
         block_ms: int = 1000,
         autoclaim_idle_ms: int = DATA_BUS_AUTOCLAIM_IDLE_MS,
     ) -> DataBusClaim | None:
-        await self.ensure_group()
+        await self._ensure_group_once()
         await self.prune_idle_consumers(keep=consumer_name)
-        raw_items = await self._xreadgroup(
-            consumer_name=consumer_name,
-            count=count,
-            block_ms=block_ms,
-        )
-        if not raw_items:
-            raw_items = await self._xautoclaim(
+        try:
+            raw_items = await self._xreadgroup(
                 consumer_name=consumer_name,
-                min_idle_ms=autoclaim_idle_ms,
                 count=count,
+                block_ms=block_ms,
             )
+            if not raw_items:
+                raw_items = await self._xautoclaim(
+                    consumer_name=consumer_name,
+                    min_idle_ms=autoclaim_idle_ms,
+                    count=count,
+                )
+        except Exception as exc:
+            if "NOGROUP" not in str(exc):
+                raise
+            # Redis no longer has the stream or its group: make it again; the next claim reads from the start.
+            logger.warning("[data_bus.claim] The consumer group is gone and is created again stream=%s",
+                           self.messages_key)
+            await self.ensure_group()
+            return None
         if not raw_items:
             return None
         stream_id, fields = raw_items[0]
@@ -637,7 +643,6 @@ class RedisDataBusStream:
         stream_id = str(stream_id or "").strip()
         if not stream_id:
             return
-        await self.ensure_group()
         try:
             await self.redis.xack(self.messages_key, self.group_name, stream_id)
         except Exception:
@@ -702,6 +707,15 @@ class RedisDataBusStream:
         except Exception as exc:
             if "BUSYGROUP" not in str(exc):
                 raise
+        _GROUP_READY.add(self._group_marker())
+
+    def _group_marker(self) -> tuple[int, str, str]:
+        return (id(self.redis), self.messages_key, self.group_name)
+
+    async def _ensure_group_once(self) -> None:
+        """Create the group on this process's first use of the stream; ``claim_next`` restores a lost one."""
+        if self._group_marker() not in _GROUP_READY:
+            await self.ensure_group()
 
     async def _xadd(self, stream_key: str, fields: dict[str, str], *, maxlen: int = 0) -> str:
         # The message stream passes no maxlen: a count cap would drop unread or pending entries; its
