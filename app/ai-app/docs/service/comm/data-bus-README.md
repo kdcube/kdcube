@@ -172,7 +172,8 @@ await fetch(`${baseUrl}/sse/data_bus.publish?stream_id=${encodeURIComponent(stre
 ```
 
 Handler replies still arrive as `chat_service` events on the existing SSE
-stream, targeted by the same `stream_id` when present.
+stream, targeted by the same `stream_id` when present. The answer is in `data`;
+a reply has no `event.markdown`, which would carry the same data a second time.
 
 Choose the transport before publishing. If a client publishes a mutation over
 Socket.IO, receives an ack, and then loses the socket while waiting for the

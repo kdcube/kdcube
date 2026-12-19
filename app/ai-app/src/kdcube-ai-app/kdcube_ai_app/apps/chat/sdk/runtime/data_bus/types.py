@@ -378,6 +378,7 @@ class DataBusReply:
                 data=payload,
                 agent="data_bus",
                 broadcast=broadcast,
+                auto_markdown=False,  # the caller reads data; the readable text would carry it a second time
             )
             if inspect.isawaitable(result):
                 await result
