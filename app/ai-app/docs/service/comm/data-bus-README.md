@@ -818,7 +818,8 @@ Links are off by default. After every ingress and processor replica carries
 this implementation, set `platform.services.ingress.service.data_bus_links_enabled`
 and `platform.services.proc.service.data_bus_links_enabled` to `true` (descriptor
 only, no environment fallback). A page also needs its exact Origin in
-`data_bus_room_allowed_origins`, as for rooms.
+`data_bus_room_allowed_origins`, as for rooms. Members in two different networks
+also need an [address service](address-service-README.md) to find a direct way.
 
 ```python
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.links import DataBusLinkRegistry
