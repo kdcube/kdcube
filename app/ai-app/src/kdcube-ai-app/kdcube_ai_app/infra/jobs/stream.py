@@ -172,6 +172,8 @@ class RedisBackgroundJobStream:
         self.project = project
         self.group_name = group_name
         self.stream_maxlen = max(0, int(stream_maxlen or 0))
+        # Streams whose group this object has created or found; a lost one is restored by claim_next.
+        self._groups_ready: set[str] = set()
 
     def stream_key(self, queue_label: str | None = None) -> str:
         base = ns_key(REDIS.BACKGROUND.JOB_STREAM_PREFIX, tenant=self.tenant, project=self.project)
@@ -270,15 +272,25 @@ class RedisBackgroundJobStream:
         consumer = str(consumer_name or "background-worker").strip() or "background-worker"
         for queue_label in queue_order:
             stream_key = self.stream_key(queue_label)
-            await self._ensure_group(stream_key)
-            raw_items = await self._xreadgroup(stream_key, consumer_name=consumer, count=count, block_ms=block_ms)
-            if not raw_items:
-                raw_items = await self._xautoclaim(
-                    stream_key,
-                    consumer_name=consumer,
-                    min_idle_ms=autoclaim_idle_ms,
-                    count=count,
-                )
+            if stream_key not in self._groups_ready:
+                await self._ensure_group(stream_key)
+            try:
+                raw_items = await self._xreadgroup(stream_key, consumer_name=consumer, count=count, block_ms=block_ms)
+                if not raw_items:
+                    raw_items = await self._xautoclaim(
+                        stream_key,
+                        consumer_name=consumer,
+                        min_idle_ms=autoclaim_idle_ms,
+                        count=count,
+                    )
+            except Exception as exc:
+                if "NOGROUP" not in str(exc):
+                    raise
+                # Redis no longer has the stream or its group: make it again; the next claim reads from the start.
+                logger.warning("[background_jobs.claim] The consumer group is gone and is created again stream=%s",
+                               stream_key)
+                await self._ensure_group(stream_key)
+                continue
             if not raw_items:
                 continue
             stream_id, fields = raw_items[0]
@@ -304,7 +316,6 @@ class RedisBackgroundJobStream:
         stream_id = str(stream_id or "").strip()
         if not stream_id:
             return
-        await self._ensure_group(stream_key)
         try:
             await self.redis.xack(stream_key, self.group_name, stream_id)
         except Exception:
@@ -330,6 +341,7 @@ class RedisBackgroundJobStream:
         except Exception as exc:
             if "BUSYGROUP" not in str(exc):
                 raise
+        self._groups_ready.add(stream_key)
 
     async def _xreadgroup(
         self,

@@ -1275,6 +1275,10 @@ The runtime consumes the bundle stream with a Redis consumer group:
 kdcube:data-bus:{tenant}:{project}:{bundle_id}:handlers
 ```
 
+A process creates the group on its first use of the stream, not before every read.
+When Redis has lost the stream or the group, the read says so; the worker creates
+the group again and reads the stream from its start.
+
 The group is created lazily by the processor-owned Data Bus runtime when a
 bundle with `@data_bus_handler(...)` methods is active.
 
