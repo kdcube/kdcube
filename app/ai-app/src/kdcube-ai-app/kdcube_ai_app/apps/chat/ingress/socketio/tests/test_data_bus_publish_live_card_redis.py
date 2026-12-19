@@ -20,6 +20,8 @@ from kdcube_ai_app.apps.chat.ingress.socketio.data_bus import publish as pub
 from kdcube_ai_app.apps.chat.ingress.socketio.tests.test_data_bus_publish import (
     _app, _patch_registered_bundle, _socket_session,
 )
+from kdcube_ai_app.apps.chat.sdk.runtime.data_bus import worker as worker_module
+from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.worker import _DelegatedCardDenial, _resolve_live_delegated_actor
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("CONNECTION_HUB_TEST_DISPOSABLE_REDIS") != "1" or not os.environ.get("REDIS_URL"),
@@ -55,6 +57,14 @@ class _World:
     async def save(self, card):
         assert await self.cache.commit_projection(card, mutation_id=uuid.uuid4().hex, ttl_seconds=600)
 
+    async def actor(self, *operations):
+        """The sender as a handler gets it that names these operations, or the whole actor without names."""
+        return (await _resolve_live_delegated_actor(
+            self.redis, tenant=self.tenant, project="p", operations=operations or None, actor={
+                "user_id": "owner", "identity_authority": {"delegated_resource": RESOURCE, "delegated_card_binding": {
+                    "access_id": CARD, "client_id": "client", "grantor_user_id": "owner",
+                    "delegate_identity": "agent"}}}))["identity_authority"]
+
     async def command(self):
         session = {**_socket_session(), "tenant": self.tenant, "project": "p", "data_bus_scope": {
             "credential_kind": "delegated_card", "tenant": self.tenant, "project": "p", "bundle_id": "task-tracker@1-0",
@@ -70,7 +80,8 @@ async def world(monkeypatch):
     import redis.asyncio as redis_asyncio
 
     _patch_registered_bundle(monkeypatch)
-    monkeypatch.setattr(pub, "delegated_card_store", lambda **scope: None)
+    for module in (pub, worker_module):
+        monkeypatch.setattr(module, "delegated_card_store", lambda **scope: None)
     redis = redis_asyncio.from_url(os.environ["REDIS_URL"])
     yield await _World(redis).start()
     await redis.aclose()
@@ -110,3 +121,22 @@ async def test_a_stored_message_has_no_operation_of_the_card(world):
     assert keys
     stored = b"".join([repr(await world.redis.xrange(key)).encode() for key in keys])
     assert b"thing:1" in stored and b"made.up.1" not in stored
+
+
+@pytest.mark.asyncio
+async def test_a_handler_that_names_its_operations_is_decided_by_the_cards_as_they_are_now(world):
+    whole = await world.actor()
+    assert set(whole["operations"]) == set(OPERATIONS)
+    for _ in range(2):
+        named = await world.actor("made.up.1", "not.held")
+        assert named.pop("operations_asked") == ["made.up.1", "not.held"]
+        assert named["operations"] == ["made.up.1"] and named["resource_operations"] == {RESOURCE: ["made.up.1"]}
+        lists = ("operations", "resource_operations")
+        assert {k: v for k, v in named.items() if k not in lists} == {k: v for k, v in whole.items() if k not in lists}
+    await world.save(dataclasses.replace(
+        world.control, card_revision=world.control.card_revision + 1, resource_operations={RESOURCE: OPERATIONS[2:]}))
+    assert (await world.actor("made.up.1", "made.up.2"))["operations"] == ["made.up.2"]
+    assert await world.cache.commit_tombstone(
+        CARD, card_revision=world.card.card_revision + 1, mutation_id="m", ttl_seconds=600)
+    with pytest.raises(_DelegatedCardDenial):
+        await world.actor("made.up.2")
