@@ -1,10 +1,10 @@
 ---
 id: repo:kdcube-ai-app/app/ai-app/docs/service/comm/data-bus-README.md
 title: "Data Bus"
-summary: "Runtime contract for bundle-scoped Data Bus messages, delegated-Card admission, handlers, correlated results, live-session fanout, exact socket delivery and two-member rooms."
+summary: "Runtime contract for bundle-scoped Data Bus messages, delegated-Card admission, handlers, correlated results, live-session fanout, exact socket delivery, two-member rooms and links that introduce two members."
 status: active
 tags: ["service", "comm", "data-bus", "socketio", "sse", "redis-streams", "bundle-runtime"]
-updated_at: 2026-12-13
+updated_at: 2026-12-19
 keywords:
   [
     "data bus",
@@ -19,6 +19,7 @@ keywords:
     "document patch",
     "domain state",
     "data bus room",
+    "data bus link",
   ]
 see_also:
   - repo:kdcube-ai-app/app/ai-app/docs/service/comm/README-comm.md
@@ -800,6 +801,92 @@ state (for example "reconnecting") and falls back to its ordinary path until
 the member joins again. Room messages cross Redis Pub/Sub in transit, as
 other live events do: deployments that carry keystrokes or other private input
 through rooms run Redis with TLS and ACLs.
+
+### Links: The Server Introduces Two Members
+
+A link lets two members find each other and then talk directly, without their
+content passing the server. The server does three things: it introduces them, it
+says who may connect, and it says stop. It is separate from a room: exactly two
+members, no browser-window state, and a check that a room does not have.
+
+- The **owner** is the delegated Card of the machine that owns what the link
+  reaches: a terminal, a file, an inbox.
+- The **peer** is one page of a signed-in person, or another delegated Card.
+
+Links are off by default. After every ingress and processor replica carries
+this implementation, set `platform.services.ingress.service.data_bus_links_enabled`
+and `platform.services.proc.service.data_bus_links_enabled` to `true` (descriptor
+only, no environment fallback). A page also needs its exact Origin in
+`data_bus_room_allowed_origins`, as for rooms.
+
+```python
+from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.links import DataBusLinkRegistry
+from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.rooms import DataBusRoomPage
+
+links = DataBusLinkRegistry(redis, session_manager=...)
+# The application applied its own rule first: may this person type in this terminal?
+opened = await links.open(tenant=..., project=..., bundle_id=..., owner="card:<access id>",
+                          purpose="terminal", about="<this terminal>",
+                          peer_page=DataBusRoomPage(session_id=..., user_id=..., platform_session_id=...))
+# or a second Card: peer_card="card:<access id>"
+# Give opened.page_token to the page in the application's own HTTPS response; it is empty for a Card.
+await links.renew(tenant=..., project=..., link_id=opened.link.link_id)   # within LINK_TTL_SECONDS, rule applied again
+await links.close(tenant=..., project=..., link_id=..., code="person_left", relay=relay)
+```
+
+`purpose` (at most 64 characters) and `about` (at most 512) are the
+application's words for what it allowed. **The owner serves nothing else on this
+link:** what the peer asks for by itself is not proof. A link ends 45 seconds
+after it was opened or last renewed, also while it is in use, and never outlives
+a member's credential.
+
+| A member sends | With | It gets |
+|---|---|---|
+| `data_bus.link.join` | `link_id`, a page also `token` | `role`, `purpose`, `about`, `expires_at`, `peer_joined` |
+| `data_bus.link.send` | `link_id`, `n?`, `data` (at most 16 KiB of JSON) | `ok` |
+| `data_bus.link.check` (owner only) | `link_id`, `q` (a counter of its own) | the same `q`, `purpose`, `about`, `expires_at`, `valid_ms` |
+
+| A member hears | With |
+|---|---|
+| `data_bus.link.message` | `link_id`, `from` (`owner` or `peer`), `n`, `data` |
+| `data_bus.link.peer_joined` | `link_id` |
+| `data_bus.link.closed` | `link_id`, `code` |
+
+**What the server decides, and when.** Every join, send, check and renewal reads
+both members' authority from its source: each live Card with the credential its
+socket uses, and the person's sign-in. No answer is kept on the server. A
+refusal closes the link for both members. An authority that does not answer
+gives a code ending in `_unavailable`: nothing is allowed and nothing ends.
+
+**What the owner does with a check.** On a direct connection the server sees no
+message, so the owner's machine asks for it: before it acts on what arrives and
+before it sends anything out. A yes counts for `valid_ms` (5 seconds) from the
+moment it asked, not from the moment the answer came. Without a current yes it
+does neither. This is the bound on every stop: an owner that cannot reach the
+server stops by itself.
+
+**The stop.** `data_bus.link.closed` is final: a link id is never used again,
+and a yes that arrives after it does not count. It is sent when the application
+closes the link, when a request finds a refused authority, and when Connection
+Hub announces a changed Card or Control: the replica that holds the owner's
+socket then reads the authority at once. That makes the stop faster than the
+next check. A sign-out is not announced; the next check finds it.
+
+**Joining again.** A member whose socket ended joins the same link from its next
+one while the link lives, a page with the same token and session. The other
+member hears `peer_joined` again, and the socket before is refused with
+`link_member_moved`.
+
+Delivery is at most once and in order for each sender; `n` is carried untouched.
+Each member may send 64 messages and checks a second with a burst of 256, and
+one socket may be in 256 links. `data` is never read, stored or logged; members
+that do not want the server to be able to read it encrypt it themselves.
+Refusals and logs carry fixed codes only, among them `link_disabled`,
+`link_closed`, `link_not_joined`, `link_member_mismatch`, `link_member_moved`,
+`link_token_invalid`, `link_origin_not_allowed`, `link_owner_absent`,
+`link_peer_absent`, `link_check_owner_only`, `link_rate_limited`,
+`link_message_too_large`, `link_limit`, `link_page_session_inactive` and
+`link_<owner or peer>_<exact code>`.
 
 ## Core Envelope
 

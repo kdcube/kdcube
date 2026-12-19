@@ -377,7 +377,7 @@ class SSEHub:
         """
         # Exact Socket.IO bindings belong to that transport's final admission.
         # An SSE client's caller-chosen stream id is never that socket proof.
-        if "delivery_binding" in message or "room_binding" in message:
+        if any(name in message for name in ("delivery_binding", "room_binding", "link_binding")):
             return
         try:
             event = message.get("event")

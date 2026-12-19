@@ -29,6 +29,7 @@ def test_p8_stock_descriptor_turns_every_new_behaviour_off(descriptor, component
     settings = descriptor({}, component=component)
     service = settings.PLATFORM.SERVICE
     assert service.DATA_BUS_ROOMS_ENABLED is False
+    assert service.DATA_BUS_LINKS_ENABLED is False
     assert service.DATA_BUS_TRANSIENT.enabled is False
     assert type(service.DATA_BUS_TRANSIENT.max_bytes) is int and service.DATA_BUS_TRANSIENT.max_bytes > 0
     if component == "ingress":
@@ -62,11 +63,13 @@ def test_p8_hidden_environment_turns_nothing_on(descriptor, monkeypatch):
         "DATA_BUS_TRANSIENT_ENABLED": "true", "KDCUBE_DATA_BUS_TRANSIENT_ENABLED": "true",
         "DATA_BUS_SEEN_TTL_SECONDS": "5", "SOCKETIO_PING_INTERVAL": "1", "PING_INTERVAL": "1",
         "DATA_BUS_ROOMS_ENABLED": "true", "KDCUBE_DATA_BUS_ROOMS_ENABLED": "true",
+        "DATA_BUS_LINKS_ENABLED": "true", "KDCUBE_DATA_BUS_LINKS_ENABLED": "true",
     }.items():
         monkeypatch.setenv(name, value)
     service = descriptor({}, component="ingress").PLATFORM.SERVICE
     assert service.DATA_BUS_TRANSIENT.enabled is False
     assert service.DATA_BUS_ROOMS_ENABLED is False
+    assert service.DATA_BUS_LINKS_ENABLED is False
     assert service.DATA_BUS_PRESENCE.seen_ttl_seconds == 3600
     assert service.SOCKETIO.ping_interval_seconds == 25
 

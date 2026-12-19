@@ -224,7 +224,7 @@ class ChatRelayCommunicator:
 
     # ---------- publish ----------
     async def publish_guarded(self, *, session_id: str, tenant: str, project: str, message: dict) -> int:
-        """A guarded envelope (``delivery_binding`` or ``room_binding``) on one session's channel.
+        """A guarded envelope (``delivery_binding``, ``room_binding`` or ``link_binding``) on one session's channel.
 
         Only listeners marked ``exact_live_delivery_listener`` receive it; returns the receiver count.
         """
@@ -387,7 +387,7 @@ class ChatRelayCommunicator:
         self._listener_started = True
 
     async def _dispatch(self, message: dict):
-        guarded = "delivery_binding" in message or "room_binding" in message
+        guarded = any(name in message for name in ("delivery_binding", "room_binding", "link_binding"))
         for cb in list(self._callbacks):
             if guarded and getattr(getattr(cb, "__func__", cb), "_kdcube_exact_live_delivery", False) is not True:
                 continue
