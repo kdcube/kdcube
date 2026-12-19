@@ -91,9 +91,9 @@ browser/widget/service client
 
 Ingress owns transport concerns: socket authentication, tenant/project/session
 normalization, payload bounds, delegated Card or federated token verification,
-and stream admission. For a delegated Card it carries the server-resolved Card
-operation selection in the actor context; it does not load application code to
-map a subject to an operation.
+and stream admission. For a delegated Card it carries the Card's binding and its
+grants on the resource in the actor context, and no operation selection; it does
+not load application code to map a subject to an operation.
 
 Proc owns bundle execution concerns: loading bundle code, discovering
 `@data_bus_handler(...)`, applying effective bundle props, enforcing an
