@@ -463,6 +463,34 @@ async def test_every_other_message_is_admitted_by_the_worker(monkeypatch, listed
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("listed", [True, False], ids=["handler-admits", "worker-admits"])
+async def test_the_handler_gets_what_the_card_allows_never_the_card_itself(monkeypatch, listed):
+    seen = []
+
+    async def handle(ctx, message):
+        if ctx.admits_late:
+            seen.append((await ctx.admit()).actor)
+        user = get_current_request_context().user
+        seen.extend([ctx.actor, message.actor, user.model_dump(mode="python"), vars(AUTH_CONTEXT_CV.get())])
+        return DataBusResult.ok(message)
+
+    world = _World(monkeypatch, handle, listed=listed)
+
+    def holds_the_card(value):
+        if value is world.card:
+            return True
+        if isinstance(value, dict):
+            return any(map(holds_the_card, value.values()))
+        if isinstance(value, (list, tuple, set, frozenset)):
+            return any(map(holds_the_card, value))
+        return not isinstance(value, (str, int, float, bool, type(None)))  # any other object could carry it
+
+    assert (await world.run()).status == "ok"
+    assert len(seen) == (5 if listed else 4) and world.reads == 1
+    assert not any(map(holds_the_card, seen))
+
+
+@pytest.mark.asyncio
 async def test_a_broken_card_binding_is_refused_by_the_worker(monkeypatch):
     async def handle(ctx, message):
         raise AssertionError("ran")

@@ -1185,10 +1185,12 @@ data_bus:
 
 - **Both are needed,** the argument in the code and the subject in the property.
   With one of them missing the worker admits the message, as for every other
-  handler, and logs why (`handler_admitted_subject_not_declared`,
+  handler. For a listed subject it logs why
+  (`handler_admitted_subject_not_declared`,
   `handler_admitted_subject_without_handler`,
-  `handler_admitted_subjects_invalid`). Taking the subject out of the property
-  is the way back; a change restarts that application's worker.
+  `handler_admitted_subjects_invalid`). A handler that declares it and isn't
+  listed logs nothing: that is how it is switched off. Taking the subject out of
+  the property is the way back; a change restarts that application's worker.
 - **`ctx.admits_late`** says whether the handler has to admit this message. It
   is false for a sender without a delegated Card: the worker has admitted it.
 - **Before `ctx.admit()` the actor has no rights.** It names who sent the
@@ -1222,7 +1224,8 @@ data_bus:
 - **An answer without an admission is not sent.** When such a handler returns
   anything but a refusal and its latest `ctx.admit()` did not succeed, the
   caller gets `rejected` with `handler_not_admitted`. This holds back the
-  answer, not what the handler already did: act only after the admission.
+  answer, not what the handler already did: act only after the admission. What
+  it sends itself before that, with `ctx.reply` or `ctx.comm`, goes out at once.
 - A missing idempotency key is still refused before the handler runs.
 - Only a durable async handler can declare it. An application that also runs on
   a platform without this option asks first:
