@@ -261,6 +261,10 @@ class SocketIOChatHandler:
         """
         Relay events published by workers/processors to connected sockets.
         { event, data, target_sid?, session_id? }
+
+        Every replica that holds a socket of the session is subscribed to its
+        channel and receives the event itself, so each emits to its own sockets
+        (ignore_queue) instead of sending it through Redis a second time.
         """
         if "room_binding" in message:
             # A Data Bus room: final delivery to one member socket held here, ordered per socket.
@@ -295,7 +299,7 @@ class SocketIOChatHandler:
                         session_id,
                         (data.get("data") or {}).get("message_id") if isinstance(data.get("data"), dict) else None,
                     )
-                await self.sio.emit(event, data, room=target_sid)
+                await self.sio.emit(event, data, room=target_sid, ignore_queue=True)
             elif session_id:
                 if log_level is not None:
                     logger.log(
@@ -305,7 +309,7 @@ class SocketIOChatHandler:
                         session_id,
                         (data.get("data") or {}).get("message_id") if isinstance(data.get("data"), dict) else None,
                     )
-                await self.sio.emit(event, data, room=session_id)
+                await self.sio.emit(event, data, room=session_id, ignore_queue=True)
         except Exception as e:
             logger.error("[chat relay] emit failed: %s", e)
 
