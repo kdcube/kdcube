@@ -1094,6 +1094,67 @@ Data Bus-only operation. New delegated handlers should declare the operation
 explicitly. Do not reuse one explicit id for handlers that have different
 effects or authorization requirements.
 
+### A handler that admits its own message (opt-in)
+
+The worker admits every message before its handler runs: it reads the sender's
+live delegated Card, writes the fresh roles, grants and operations onto the
+actor, and refuses what the Card, the application operation policy, the
+platform's own authority or the handler's visibility no longer allows.
+
+A handler that first waits, for a work slot for example, and must decide on the
+Card as it is when it acts would read the Card a second time. It can make the
+worker's admission itself instead, once, at that moment:
+
+```python
+@data_bus_handler(subject="board.command.v1", idempotency="required", admission="handler")
+async def command(self, ctx, message):
+    async with self.work_slot():
+        actor = ctx.actor
+        if ctx.admits_late:
+            admission = await ctx.admit()
+            if admission.rejection is not None:
+                return admission.rejection
+            actor = admission.actor
+        return await self.run_command(actor, message.payload)
+```
+
+```yaml
+# bundles.yaml, the app's props
+data_bus:
+  handler_admitted_subjects: [board.command.v1]
+```
+
+- **Both are needed,** the argument in the code and the subject in the property.
+  With one of them missing the worker admits the message, as for every other
+  handler, and logs why (`handler_admitted_subject_not_declared`,
+  `handler_admitted_subject_without_handler`,
+  `handler_admitted_subjects_invalid`). Taking the subject out of the property
+  is the way back; a change restarts that application's worker.
+- **`ctx.admits_late`** says whether the handler has to admit this message. It
+  is false for a sender without a delegated Card: the worker has admitted it.
+- **Before `ctx.admit()` the actor has no rights.** It names who sent the
+  message (the user, the session, the Card's id, client, grantor and delegate)
+  and has no roles, permissions, grants or operations, in `ctx.actor`,
+  `message.actor`, the bound auth context and calls to other applications.
+- **`ctx.admit()`** returns `.actor`, the admitted actor, or `.rejection`, the
+  finished result to return: the same refusal and code the worker gives. It
+  raises nothing for a Card that cannot be read, so the message is not retried.
+  It also gives the fresh rights to `ctx.actor`, the bound auth context and
+  calls to other applications; `message.actor` stays without rights.
+- **Await it in the handler's own task.** A task started before it keeps the
+  context without rights.
+- **Nothing is kept.** A second call reads the Card again, and a refusal takes
+  the rights of the first call back. A message queued again after a failure
+  starts without rights.
+- **An answer without an admission is not sent.** When such a handler returns
+  anything but a refusal and its latest `ctx.admit()` did not succeed, the
+  caller gets `rejected` with `handler_not_admitted`. This holds back the
+  answer, not what the handler already did: act only after the admission.
+- A missing idempotency key is still refused before the handler runs.
+- Only a durable async handler can declare it. An application that also runs on
+  a platform without this option asks first:
+  `"handler" in getattr(bundle_loader, "DATA_BUS_ADMISSION_MODES", ())`.
+
 ## The Transient Lane
 
 Some subjects are light signals that are worth nothing a moment later: a
@@ -1616,6 +1677,10 @@ Proc must:
 - enforce handler idempotency and partition policy before invoking bundle code;
 - write result/DLQ records for handler admission or execution failures.
 
+For a handler that admits its own message (`admission="handler"`, see above),
+the operation and visibility checks run inside its `ctx.admit()`; until then its
+actor has no rights.
+
 Handlers must still perform domain authorization. For example, a board handler
 must verify that the actor can read or mutate the selected board.
 
@@ -1794,6 +1859,9 @@ Core tests should cover:
   at once, each handler keeping to its own limit, and drain or cancel on stop;
 - the application's `data_bus.handler_timeout_seconds` being read, checked and
   honoured;
+- a handler with `admission="handler"` having no rights before `ctx.admit()`,
+  deciding on the Card as it is then, and every other handler still admitted by
+  the worker;
 - a message running past the autoclaim idle time not being taken by a second
   worker, and a late refresh never taking back a message another worker took;
 - a claim deferred while its app was not ready running within about a second

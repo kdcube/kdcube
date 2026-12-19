@@ -47,7 +47,7 @@ from kdcube_ai_app.apps.chat.sdk.protocol import (
     ExternalEventUser,
     ServiceCtx,
 )
-from kdcube_ai_app.apps.chat.sdk.infra.auth_context import AuthContext, bind_auth_context
+from kdcube_ai_app.apps.chat.sdk.infra.auth_context import AUTH_CONTEXT_CV, AuthContext, bind_auth_context
 from kdcube_ai_app.apps.chat.sdk.infra.bundle_operations import (
     bind_bundle_operation_caller,
     bind_bundle_operation_stream_caller,
@@ -57,6 +57,12 @@ from kdcube_ai_app.apps.chat.sdk.infra.bundle_operations import (
     make_local_bundle_named_service_caller,
 )
 from kdcube_ai_app.apps.chat.sdk.runtime.comm_ctx import bind_current_request_context
+from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.handler_admission import (
+    HANDLER_NOT_ADMITTED,
+    LateAdmission,
+    actor_before_admission,
+    resolve_handler_admission,
+)
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.locks import (
     RedisDataBusPartitionLocker,
     renew_lock_until_cancelled,
@@ -544,6 +550,21 @@ def _make_comm_context(message: DataBusMessage) -> ExternalEventPayload:
     )
 
 
+def _handler_auth_context(message: DataBusMessage, *, stream_id: str | None) -> AuthContext:
+    """The auth context a handler runs with: the message's actor, as far as it is admitted."""
+    return AuthContext.from_mapping(
+        {
+            "tenant": message.tenant,
+            "project": message.project,
+            "bundle_id": message.bundle_id,
+            "stream_id": stream_id,
+            "actor": dict(message.actor or {}),
+            "request_id": message.message_id,
+        },
+        source="data_bus",
+    )
+
+
 def _make_reply_comm(
     *,
     message: DataBusMessage,
@@ -628,6 +649,7 @@ class DataBusBundleWorker:
         instance_id: str,
         handler_timeout_seconds: float | None = None,
         transient_subjects: Any = None,
+        handler_admitted: Any = None,
     ) -> None:
         self.redis = redis
         self.redis_url = redis_url
@@ -643,6 +665,8 @@ class DataBusBundleWorker:
         self.handler_timeout_seconds = handler_timeout_seconds
         # The transient subjects proc resolved as active for this application (None: every transient handler).
         self._active_transient = None if transient_subjects is None else frozenset(transient_subjects)
+        # The subjects whose handlers admit their messages themselves (none: the worker admits every message).
+        self._handler_admitted = frozenset(handler_admitted or ())
         self.consumer_name = f"{instance_id or os.getpid()}:{os.getpid()}:{bundle_id}"
         self.stream = RedisDataBusStream(
             redis,
@@ -1166,7 +1190,12 @@ class DataBusBundleWorker:
                 message_text="This subject is delivered on the transient lane only", status="rejected"))
             await self.stream.ack(claim)
             return
-        message, rejection, dlq_reason = await self._admit_message(message, handler_spec)
+        admits_late = self._admits_late(message, handler_spec)
+        if admits_late:
+            # The handler admits this message itself, once, when it acts. What needs no Card is refused here.
+            rejection, dlq_reason = self._missing_idempotency_key(message, handler_spec)
+        else:
+            message, rejection, dlq_reason = await self._admit_message(message, handler_spec)
         if message is not claim.message:
             claim = replace(claim, message=message)
         if rejection is not None:
@@ -1233,7 +1262,10 @@ class DataBusBundleWorker:
 
             try:
                 observe(Phase.INVOKE_START)
-                result, reply_sent = await self._invoke_handler(claim, handler_spec)
+                if admits_late:
+                    result, reply_sent = await self._invoke_handler(claim, handler_spec, admits_late=True)
+                else:
+                    result, reply_sent = await self._invoke_handler(claim, handler_spec)
             except Exception as exc:
                 observe(Phase.INVOKE_END, Outcome.FAILED)
                 await self._handle_handler_failure(claim, exc)
@@ -1258,6 +1290,30 @@ class DataBusBundleWorker:
                     await self.locker.release(lock)
                 except Exception:
                     _log.debug("[data_bus] Failed to release partition lock: key=%s", lock.key, exc_info=True)
+
+    def _admits_late(self, message: DataBusMessage, handler_spec: DataBusHandlerSpec) -> bool:
+        """Whether this handler admits this message itself: its subject is active for that, and the sender has a
+        Card to read. A malformed Card binding stays with the worker, which refuses it."""
+        if handler_spec.subject not in (getattr(self, "_handler_admitted", None) or ()):
+            return False
+        try:
+            return _delegated_card_context(message.actor) is not None
+        except _DelegatedCardDenial:
+            return False
+
+    @staticmethod
+    def _missing_idempotency_key(
+        message: DataBusMessage, handler_spec: DataBusHandlerSpec,
+    ) -> tuple[DataBusResult | None, str | None]:
+        """The refusal and DLQ reason when the handler requires an idempotency key and the message has none."""
+        if handler_spec.idempotency != DATA_BUS_IDEMPOTENCY_REQUIRED or message.idempotency_key:
+            return None, None
+        return DataBusResult.error_result(
+            message,
+            code="idempotency_key_required",
+            message_text="Data Bus handler requires idempotency_key",
+            status="rejected",
+        ), "idempotency_key_required"
 
     async def _admit_message(
         self,
@@ -1364,15 +1420,8 @@ class DataBusBundleWorker:
                 status="rejected",
             )
             return message, result, None
-        if handler_spec.idempotency == DATA_BUS_IDEMPOTENCY_REQUIRED and not message.idempotency_key:
-            result = DataBusResult.error_result(
-                message,
-                code="idempotency_key_required",
-                message_text="Data Bus handler requires idempotency_key",
-                status="rejected",
-            )
-            return message, result, "idempotency_key_required"
-        return message, None, None
+        rejection, dlq_reason = self._missing_idempotency_key(message, handler_spec)
+        return message, rejection, dlq_reason
 
     async def _handle_handler_failure(
         self,
@@ -1451,9 +1500,14 @@ class DataBusBundleWorker:
             return f"{message.tenant}:{message.project}:{message.bundle_id}:{message.subject}:{object_ref}"
         return f"{message.tenant}:{message.project}:{message.bundle_id}:{message.subject}"
 
-    async def _invoke_handler(self, claim: DataBusClaim, handler_spec: DataBusHandlerSpec) -> tuple[DataBusResult, bool]:
+    async def _invoke_handler(
+        self, claim: DataBusClaim, handler_spec: DataBusHandlerSpec, *, admits_late: bool = False,
+    ) -> tuple[DataBusResult, bool]:
         observe(Phase.PREPARATION_START)
         message = claim.message
+        if admits_late:
+            # The claim keeps the message as it was queued: a retry starts from it, again without rights.
+            message = replace(message, actor=actor_before_admission(message.actor))
         comm_context = _make_comm_context(message)
         pg_pool = None
         try:
@@ -1482,17 +1536,7 @@ class DataBusBundleWorker:
 
         reply_comm = _make_reply_comm(message=message, relay=self.relay)
         reply = DataBusReply(message=message, comm=reply_comm)
-        auth_context = AuthContext.from_mapping(
-            {
-                "tenant": message.tenant,
-                "project": message.project,
-                "bundle_id": message.bundle_id,
-                "stream_id": claim.stream_id,
-                "actor": dict(message.actor or {}),
-                "request_id": message.message_id,
-            },
-            source="data_bus",
-        )
+        auth_context = _handler_auth_context(message, stream_id=claim.stream_id)
         ctx = DataBusContext(
             tenant=message.tenant,
             project=message.project,
@@ -1506,6 +1550,26 @@ class DataBusBundleWorker:
             consumer_name=claim.consumer_name,
             handler=handler_spec,
         )
+        late_admission = None
+        if admits_late:
+            def apply_actor(actor: dict[str, Any]) -> None:
+                # Everything this run holds gets the same rights: the context, the bound auth context (in the task
+                # that awaits ctx.admit()) and the one request context the callers below were made with.
+                admitted = replace(message, actor=actor)
+                fresh_auth_context = _handler_auth_context(admitted, stream_id=claim.stream_id)
+                object.__setattr__(ctx, "actor", dict(actor))
+                object.__setattr__(ctx, "auth_context", fresh_auth_context)
+                AUTH_CONTEXT_CV.set(fresh_auth_context)
+                comm_context.user = _make_comm_context(admitted).user
+                if reply_comm is not None:
+                    reply_comm.user_type = actor.get("user_type")
+
+            async def admit_queued() -> tuple[dict[str, Any] | None, DataBusResult | None]:
+                admitted, rejection, _dlq_reason = await self._admit_message(claim.message, handler_spec)
+                return dict(admitted.actor or {}), rejection
+
+            late_admission = LateAdmission(sender=dict(message.actor), admit=admit_queued, apply=apply_actor)
+            object.__setattr__(ctx, "late_admission", late_admission)
         named_service_caller = make_local_bundle_named_service_caller(
             redis=self.redis,
             pg_pool=pg_pool,
@@ -1554,7 +1618,16 @@ class DataBusBundleWorker:
                 raise
             else:
                 observe(Phase.HANDLER_END)
-            return coerce_data_bus_result(result, message), reply.sent_count > 0
+            result = coerce_data_bus_result(result, message)
+            if (late_admission is not None and not late_admission.admitted
+                    and result.status not in {"rejected", "error"}):
+                _log.error("[data_bus] Handler answered %s without admitting its message; refused: bundle=%s "
+                           "subject=%s message=%s code=%s", result.status, message.bundle_id, message.subject,
+                           message.message_id, HANDLER_NOT_ADMITTED)
+                result = DataBusResult.error_result(
+                    message, code=HANDLER_NOT_ADMITTED, status="rejected",
+                    message_text="The Data Bus handler did not admit this message")
+            return result, reply.sent_count > 0
 
     async def _send_default_reply(self, message: DataBusMessage, result: DataBusResult) -> None:
         if not message.reply:
@@ -1694,6 +1767,10 @@ class DataBusRuntimeManager:
             for code, subject in problems:
                 _log.warning("[data_bus] Transient subject inactive: bundle=%s subject=%s code=%s",
                              bundle_id, subject, code)
+            handler_admitted, problems = resolve_handler_admission(handler_specs.values(), props)
+            for code, subject in problems:
+                _log.warning("[data_bus] The worker admits this subject: bundle=%s subject=%s code=%s",
+                             bundle_id, subject, code)
             if not active_transient and all(
                     getattr(item, "delivery", "durable") == DATA_BUS_DELIVERY_TRANSIENT
                     for item in handler_specs.values()):
@@ -1709,6 +1786,8 @@ class DataBusRuntimeManager:
                 signature = f"{signature}|bundle_roles={','.join(bundle_allowed_roles)}"
             # A change in the active transient subjects (a props read recovering, a fixed property) restarts it.
             signature = f"{signature}|transient={','.join(sorted(active_transient))}"
+            if handler_admitted:
+                signature = f"{signature}|handler_admitted={','.join(sorted(handler_admitted))}"
             handler_timeout = _application_handler_timeout(bundle_id, props)
             if handler_timeout is not None:
                 # A changed timeout restarts this application's worker with it.
@@ -1731,6 +1810,7 @@ class DataBusRuntimeManager:
                 bundle_allowed_roles,
                 handler_timeout,
                 active_transient,
+                handler_admitted,
             )
 
         for key in list(self._workers.keys()):
@@ -1755,7 +1835,7 @@ class DataBusRuntimeManager:
                 del self._workers[key]
 
         for key, (signature, spec, bundle_config, handler_specs, bundle_allowed_roles, handler_timeout,
-                  active_transient) in desired.items():
+                  active_transient, handler_admitted) in desired.items():
             if key in self._workers:
                 continue
             worker = DataBusBundleWorker(
@@ -1771,6 +1851,7 @@ class DataBusRuntimeManager:
                 instance_id=self._instance_id,
                 handler_timeout_seconds=handler_timeout,
                 transient_subjects=active_transient,
+                handler_admitted=handler_admitted,
             )
             task = asyncio.create_task(worker.run(), name=f"data-bus:{key.bundle_id}")
             self._workers[key] = (task, signature, worker)

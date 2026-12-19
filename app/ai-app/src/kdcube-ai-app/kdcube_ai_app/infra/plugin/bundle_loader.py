@@ -41,8 +41,10 @@ from kdcube_ai_app.apps.chat.sdk.protocol import (
     ExternalEventUser,
 )
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.types import (
+    DATA_BUS_ADMISSION_MODES as _DATA_BUS_ADMISSION_MODES,
     DATA_BUS_DELIVERY_MODES as _DATA_BUS_DELIVERY_MODES,
     DataBusHandlerSpec,
+    validate_handler_admission,
     validate_handler_delivery_values,
     validate_handler_runtime_values,
     validate_handler_spec_values,
@@ -1366,6 +1368,8 @@ def cron(
 # The values data_bus_handler(delivery=...) accepts. An application that must also load on an older platform reads
 # it with getattr(bundle_loader, "DATA_BUS_DELIVERY_MODES", ()) before passing delivery=.
 DATA_BUS_DELIVERY_MODES = _DATA_BUS_DELIVERY_MODES
+# The same for admission=: a platform without it has no DATA_BUS_ADMISSION_MODES.
+DATA_BUS_ADMISSION_MODES = _DATA_BUS_ADMISSION_MODES
 
 
 def data_bus_handler(
@@ -1379,6 +1383,7 @@ def data_bus_handler(
         roles: List[str] | Tuple[str, ...] | None = None,
         max_concurrency: int = 1,
         delivery: str = "durable",
+        admission: str = "worker",
 ):
     """
     Mark a bundle method as a Data Bus subject handler.
@@ -1398,6 +1403,11 @@ def data_bus_handler(
     replicas and is stored nowhere (no stream entry, result record, retry or DLQ). A transient subject must also be
     listed in the application's ``data_bus.transient_subjects`` property; on a mismatch proc leaves that subject
     inactive on the transient lane (the durable handlers keep running). Any other value is refused here.
+
+    ``admission`` is one of ``DATA_BUS_ADMISSION_MODES``: ``"worker"`` (default) reads the sender's live Card before
+    the handler runs; with ``"handler"`` the handler does it itself, once, with ``await ctx.admit()`` right before it
+    acts, and has no rights until then. The subject must also be listed in the application's
+    ``data_bus.handler_admitted_subjects`` property, else the worker admits as before. Durable async handlers only.
     """
     resolved_max_concurrency = validate_handler_runtime_values(max_concurrency=max_concurrency)
     resolved_subject, resolved_partition_by, resolved_ordering, resolved_idempotency = (
@@ -1420,6 +1430,8 @@ def data_bus_handler(
 
     def _wrap(fn):
         method_name = getattr(fn, "__name__", "data_bus_handler")
+        resolved_admission = validate_handler_admission(
+            admission=admission, delivery=resolved_delivery, is_async=inspect.iscoroutinefunction(fn))
         setattr(
             fn,
             DATA_BUS_HANDLER_ATTR,
@@ -1435,6 +1447,7 @@ def data_bus_handler(
                 roles=resolved_roles,
                 max_concurrency=resolved_max_concurrency,
                 delivery=resolved_delivery,
+                admission=resolved_admission,
             ),
         )
         return fn
@@ -3099,6 +3112,11 @@ def discover_bundle_interface_manifest(target: Any, *, bundle_id: str | None = N
                 delivery=validate_handler_delivery_values(
                     delivery=getattr(data_bus_spec, "delivery", "durable"),
                     ordering=ordering,
+                ),
+                admission=validate_handler_admission(
+                    admission=getattr(data_bus_spec, "admission", "worker"),
+                    delivery=getattr(data_bus_spec, "delivery", "durable"),
+                    is_async=inspect.iscoroutinefunction(fn),
                 ),
             ))
 
