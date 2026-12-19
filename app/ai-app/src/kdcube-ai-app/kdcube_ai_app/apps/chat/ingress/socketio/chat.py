@@ -234,6 +234,19 @@ class SocketIOChatHandler:
         async def _on_data_bus_room_send(sid, data):
             return await self._data_bus_rooms().send(sid=sid, data=data)
 
+        @self.sio.on("data_bus.link.join")
+        async def _on_data_bus_link_join(sid, data):
+            socket_session = await self.sio.get_session(sid)
+            return await self._data_bus_links().join(sid=sid, socket_session=socket_session or {}, data=data)
+
+        @self.sio.on("data_bus.link.send")
+        async def _on_data_bus_link_send(sid, data):
+            return await self._data_bus_links().send(sid=sid, data=data)
+
+        @self.sio.on("data_bus.link.check")
+        async def _on_data_bus_link_check(sid, data):
+            return await self._data_bus_links().check(sid=sid, data=data)
+
         @self.sio.on("data_bus.credential.renew")
         async def _on_data_bus_credential_renew(sid, data):
             return await self._credential_renewal().renew(sid, data)
@@ -254,6 +267,16 @@ class SocketIOChatHandler:
             rooms = self._rooms = DataBusRoomIngress(self)
         return rooms
 
+    def _data_bus_links(self):
+        links = getattr(self, "_links", None)
+        if links is None:
+            from kdcube_ai_app.apps.chat.ingress.socketio.links import DataBusLinkIngress
+
+            # The room ingress records which socket's credential is being renewed right now; links wait for that too.
+            self._data_bus_rooms()
+            links = self._links = DataBusLinkIngress(self)
+        return links
+
     # ---------- Relay (pub/sub -> socket) ----------
 
     @exact_live_delivery_listener
@@ -270,6 +293,9 @@ class SocketIOChatHandler:
             # A Data Bus room: final delivery to one member socket held here, ordered per socket.
             self._data_bus_rooms().submit(message)
             return  # room envelopes never enter the legacy fan-out path
+        if "link_binding" in message:
+            await self._data_bus_links().deliver(message)
+            return  # link envelopes never enter the legacy fan-out path
         if "delivery_binding" in message:
             if getattr(self, "_exact_delivery_stopped", False):
                 logger.debug("[socketio.relay] exact_delivery_stopped")
@@ -348,6 +374,8 @@ class SocketIOChatHandler:
             if exact is not None:
                 await exact.close()
                 self._exact_live_delivery = None
+            if getattr(self, "_links", None) is not None:
+                self._links.stop()
             heard, self._presence_heard_task = getattr(self, "_presence_heard_task", None), None
             if heard is not None:
                 heard.cancel()
@@ -684,6 +712,8 @@ class SocketIOChatHandler:
         logger.info("Chat client disconnected: %s", sid)
         if getattr(self, "_rooms", None) is not None:
             await self._rooms.disconnect_owner_clients(sid)
+        if getattr(self, "_links", None) is not None:
+            await self._links.disconnected(sid)
         registration_id = None
         if getattr(self, "_live_leases", None) is not None:
             registration_id = self._live_leases.registration_id(sid)

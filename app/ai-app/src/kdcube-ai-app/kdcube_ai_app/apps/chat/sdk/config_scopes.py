@@ -474,7 +474,9 @@ class ServiceConfig(BaseModel):
     DATA_BUS_MESSAGE_RETENTION_SECONDS: int = 21600
     # Data Bus rooms: descriptor-only (no environment fallback), off by default.
     DATA_BUS_ROOMS_ENABLED: bool = False
-    # Origins whose page sockets may join a room: exact values, never "*"; empty refuses every page member.
+    # Data Bus links (two members the server introduces): descriptor-only, off by default.
+    DATA_BUS_LINKS_ENABLED: bool = False
+    # Origins whose page sockets may join a room or a link: exact values, never "*"; empty refuses every page member.
     DATA_BUS_ROOM_ALLOWED_ORIGINS: tuple[str, ...] = ()
     # Ingress: one sampled timing line per room for sends and deliveries; descriptor-only, off by default.
     DATA_BUS_ROOM_TIMING_ENABLED: bool = False
