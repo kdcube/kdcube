@@ -88,6 +88,7 @@ The same rule applies to other atomic Redis operations:
 | Auth session merge/index repair | Lua in `auth/sessions.py` updates session plus index keys | All script-touched keys must be declared as keys and share one slot; constructing key names inside Lua from ARGV is not cluster-ready. |
 | Economics limiter | Multi-key Lua in `apps/chat/sdk/infra/economics/limiter.py` | Subject policy counters, locks, reservation index/map, hourly buckets, and bundle indexes must share a deliberate economics slot or be split into separate atomic domains. |
 | Project budget analytics | Multi-key Lua in `apps/chat/sdk/infra/economics/project_budget.py` | Spend counters and last-spend keys must share one budget slot for the script. |
+| Delegated Card chain | Multi-key Lua in Connection Hub's `delegated_credentials/cards/cache.py` reads a Card and the Controls above it | Not cluster-ready: the script builds the key of each Control from the link stored in the Card below it. The Card, its Controls and the sweep marker must share one slot, or Cards stay on a single Redis. |
 | Lock release helpers | Single-key compare-and-delete Lua | Usually cluster-compatible if the cluster client routes by the one key. |
 
 ## Key Discovery
