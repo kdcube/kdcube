@@ -601,6 +601,13 @@ platform:
           grouping_labels_json: ""         # METRICS_PROM_GROUPING_LABELS_JSON
           scrape_ttl_sec: 10               # METRICS_PROM_SCRAPE_TTL_SEC
 
+    address_service:                       # Tells an end its own outside address (STUN); descriptor only, a process of its own
+      service:
+        enabled: false
+        ports: [3478]                      # UDP, 1 to 4 different ports
+        health_port: 3480                  # TCP; for a load balancer, never open to the internet
+        answers_per_second: 500            # One limit for all askers together
+
 # ---------------------------------------------------------------------------
 # Event recording configuration (platform-level defaults).
 # Per-bundle overrides go in bundles.yaml -> items[].config.events.
