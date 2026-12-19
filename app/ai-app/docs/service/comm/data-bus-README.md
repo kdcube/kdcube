@@ -818,7 +818,8 @@ Links are off by default. After every ingress and processor replica carries
 this implementation, set `platform.services.ingress.service.data_bus_links_enabled`
 and `platform.services.proc.service.data_bus_links_enabled` to `true` (descriptor
 only, no environment fallback). A page also needs its exact Origin in
-`data_bus_room_allowed_origins`, as for rooms.
+`data_bus_room_allowed_origins`, as for rooms. Members in two different networks
+also need an [address service](address-service-README.md) to find a direct way.
 
 ```python
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.links import DataBusLinkRegistry
@@ -868,6 +869,35 @@ before it sends anything out. A yes counts for `valid_ms` (5 seconds) from the
 moment it asked, not from the moment the answer came. Without a current yes it
 does neither. This is the bound on every stop: an owner that cannot reach the
 server stops by itself.
+
+**One question for all links.** An owner with many links doesn't have to ask for
+each one every few seconds. The application may answer all of them in one call,
+for example inside the owner's regular report:
+
+```python
+answers = await links.renew_held(tenant=..., project=..., bundle_id=..., owner="card:<signed-in access id>",
+                                 link_ids=[...], allowed=my_rule, seconds=300,   # my_rule(link) -> bool
+                                 relay=relay)
+```
+
+It applies the application's rule and both members' authority to every link, and
+reads each Card once for the whole question. Each answer has `link_id`,
+`seconds` and `code`:
+
+- **`seconds` above 0:** the owner may go on that long, counted from the moment
+  it asked. It is at most the `seconds` of the call (600 at most), and never
+  longer than a member's credential.
+- **`code` ending in `_unavailable`:** no new time, and nothing ends. What was
+  allowed before runs on to its own end.
+- **Any other `code`:** the link has ended, and both members were told. A link
+  of another owner is `link_closed`, like one that is gone.
+
+The price is the bound on the stop. The message below still stops an owner that
+can be reached at once. One that can't be reached stops when its time is over,
+at most `seconds` after it last asked, instead of 5. Choose per purpose. Take
+`owner` from the admitted message's actor, never from its content. Name only
+links that are in use: each one named here stays, also when its other member is
+long gone.
 
 **The stop.** `data_bus.link.closed` is final: a link id is never used again,
 and a yes that arrives after it does not count. It is sent when the application

@@ -33,7 +33,7 @@ import secrets
 import time
 import uuid
 from dataclasses import asdict, dataclass
-from typing import Any, Mapping
+from typing import Any, Awaitable, Callable, Mapping, Sequence
 
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.exact_route import DataBusExactRoute, DataBusExactRouteError
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.rooms import (
@@ -45,6 +45,10 @@ LINK_TTL_SECONDS = 45
 """A link ends this long after it was opened or last renewed, at the latest."""
 LINK_CHECK_VALID_MS = 5000
 """How long the owner may act on one answered check, counted from the moment it asked."""
+MAX_HELD_SECONDS = 600
+"""The longest an application may let an owner go on without another answer from ``renew_held``."""
+MAX_HELD_LINKS = 256
+"""The most links one ``renew_held`` asks about: as many as one socket may be in."""
 LINK_MESSAGE_MAX_BYTES = 16 * 1024
 """The largest encoded ``data`` of one message."""
 LINK_RATE_PER_SECOND = 64
@@ -170,6 +174,46 @@ class DataBusLinkOpened:
     page_token: str
 
 
+@dataclass(frozen=True, slots=True)
+class DataBusLinkHeld:
+    """One link in the answer of ``renew_held``."""
+
+    link_id: str
+    seconds: int
+    """The owner may go on this long, counted from the moment it asked. 0: no new permission."""
+    code: str = ""
+    """Why not. A reason ending in ``_unavailable`` ends nothing: what was allowed before runs on to its own end.
+    With any other reason the link has ended, and the owner stops at once."""
+
+
+class _ReadOnce:
+    """The live registry for one ``renew_held``: the links of one owner share its Card, and often a peer's.
+
+    Each Card is read for the first link that needs it, and the others use that answer. It lives as long as the one
+    call. A failed read is not kept, so a credential that is just being replaced is really read a second time.
+    """
+
+    def __init__(self, live: Any) -> None:
+        self._live, self._reads = live, {}
+
+    async def _once(self, key: tuple, read: Callable[[], Awaitable[Any]]) -> Any:
+        task = self._reads.get(key)
+        if task is None:
+            task = self._reads[key] = asyncio.ensure_future(read())
+        try:
+            return await task
+        except Exception:
+            if self._reads.get(key) is task:
+                del self._reads[key]
+            raise
+
+    async def exact_routes(self, **scope: str) -> Any:
+        return await self._once(("routes", *sorted(scope.items())), lambda: self._live.exact_routes(**scope))
+
+    async def validate_room_card_authority(self, route: DataBusExactRoute) -> None:
+        await self._once(("card", route), lambda: self._live.validate_room_card_authority(route))
+
+
 class DataBusLinkRegistry:
     """Open, read, renew, check and close links. The caller of ``open`` and ``renew`` has authorized the request."""
 
@@ -234,18 +278,82 @@ class DataBusLinkRegistry:
         if link is None:
             raise DataBusLinkError("link_closed")
         expires_at = await self.require_authority(link)
-        try:
-            renewed = await self.redis.eval(
-                _RENEW, 1, link_key(tenant, project, link_id), str(expires_at),
-                str(max(1, (expires_at - int(time.time())) * 1000)))
-        except Exception:
-            raise DataBusLinkError("link_store_unavailable") from None
-        if renewed != 1:
+        if not await self._keep(link, expires_at):
             raise DataBusLinkError("link_closed")
         current = await self.read(tenant=tenant, project=project, link_id=link_id)
         if current is None:
             raise DataBusLinkError("link_closed")
         return current
+
+    async def renew_held(self, *, tenant: str, project: str, bundle_id: str, owner: str, link_ids: Sequence[str],
+                         allowed: Callable[[DataBusLink], Awaitable[bool]], seconds: int, relay: Any = None,
+                         ) -> tuple[DataBusLinkHeld, ...]:
+        """Answer the owner for all links it holds, in one call, for example inside its regular report.
+
+        ``owner`` is the Card that is signed in on this call; take it from the admitted message, never from what the
+        message says. ``allowed`` is the application's own rule, applied again to every link. A link goes on for
+        ``seconds``, at most ``MAX_HELD_SECONDS``, when the rule and both members' authority allow it now. A refused
+        one ends here, and with ``relay`` both members are told. A link that is gone, or belongs to another owner or application, is
+        ``link_closed``: the answer does not tell them apart.
+
+        The owner may then go on without the server for that long. So a right that is taken away while the owner
+        cannot be reached still works until its time is over, at most ``seconds`` after the owner asked.
+
+        Name only links that are in use: each one named here stays, also when its other member is long gone.
+        """
+        if not data_bus_links_enabled():
+            raise DataBusLinkError("link_disabled")
+        ids = tuple(dict.fromkeys(link_ids))
+        if type(seconds) is not int or not 0 < seconds <= MAX_HELD_SECONDS:
+            raise DataBusLinkError("link_request_invalid")
+        if len(ids) > MAX_HELD_LINKS or not all(_text(value) for value in (tenant, project, bundle_id, owner, *ids)):
+            raise DataBusLinkError("link_request_invalid")
+        if not ids:
+            return ()
+        try:
+            pipe = self.redis.pipeline(transaction=False)
+            for link_id in ids:
+                pipe.hgetall(link_key(tenant, project, link_id))
+            stored = await pipe.execute()
+        except Exception:
+            raise DataBusLinkError("link_store_unavailable") from None
+        once = DataBusLinkRegistry(self.redis, live_registry=_ReadOnce(self.live), session_manager=self.session_manager)
+
+        async def answer(link_id: str, raw: Any) -> DataBusLinkHeld:
+            try:
+                link = self._stored_link(tenant, project, link_id, raw)
+                if link is None or link.bundle_id != bundle_id or link.owner.principal != owner:
+                    return DataBusLinkHeld(link_id, 0, "link_closed")
+                try:
+                    if await allowed(link) is not True:
+                        raise DataBusLinkError("link_not_allowed")
+                    expires_at = await once.require_authority(link, seconds=seconds)
+                except DataBusLinkError as exc:
+                    if not exc.unavailable:
+                        try:
+                            await self.close(tenant=tenant, project=project, link_id=link_id, code=exc.code,
+                                             relay=relay)
+                        except Exception:  # noqa: BLE001 - the owner has to hear the refusal, not that closing failed
+                            pass
+                    raise
+                left = expires_at - int(time.time())
+                if left <= 0 or not await self._keep(link, expires_at):
+                    return DataBusLinkHeld(link_id, 0, "link_closed")
+                return DataBusLinkHeld(link_id, left)
+            except DataBusLinkError as exc:
+                return DataBusLinkHeld(link_id, 0, exc.code)
+            except Exception:  # noqa: BLE001 - one link without an answer must not cost the others theirs
+                return DataBusLinkHeld(link_id, 0, "link_rule_unavailable")
+
+        return tuple(await asyncio.gather(*(answer(link_id, raw) for link_id, raw in zip(ids, stored))))
+
+    async def _keep(self, link: DataBusLink, expires_at: int) -> bool:
+        try:
+            return await self.redis.eval(
+                _RENEW, 1, link_key(link.tenant, link.project, link.link_id), str(expires_at),
+                str(max(1, (expires_at - int(time.time())) * 1000))) == 1
+        except Exception:
+            raise DataBusLinkError("link_store_unavailable") from None
 
     async def close(self, *, tenant: str, project: str, link_id: str, code: str = "link_closed",
                     relay: Any = None) -> bool:
@@ -273,6 +381,10 @@ class DataBusLinkRegistry:
             raw = await self.redis.hgetall(link_key(tenant, project, link_id))
         except Exception:
             raise DataBusLinkError("link_store_unavailable") from None
+        return self._stored_link(tenant, project, link_id, raw)
+
+    @staticmethod
+    def _stored_link(tenant: str, project: str, link_id: str, raw: Any) -> DataBusLink | None:
         fields = {_decoded(name): _decoded(value) for name, value in (raw or {}).items()}
         if "grant" not in fields:
             return None
@@ -309,12 +421,14 @@ class DataBusLinkRegistry:
         except Exception:
             raise DataBusLinkError("link_store_unavailable") from None
 
-    async def require_authority(self, link: DataBusLink) -> int:
+    async def require_authority(self, link: DataBusLink, *, seconds: int = 0) -> int:
         """Both members' authority, read now; returns until when the link may live at most.
+
+        At most is ``seconds`` from now, ``LINK_TTL_SECONDS`` when it is not given.
 
         Raises the first refusal. ``..._unavailable`` means that an authority did not answer.
         """
-        caps = [int(time.time()) + LINK_TTL_SECONDS]
+        caps = [int(time.time()) + (seconds or LINK_TTL_SECONDS)]
         for role in (OWNER, PEER):
             route = link.card(role)
             if route is not None:
