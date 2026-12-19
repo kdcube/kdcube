@@ -11,19 +11,13 @@ from typing import Any, Mapping
 from connection_hub.delegated_credentials.live_grant import (
     LiveGrantCardError,
     live_grants_for_resource,
-    resolve_live_grant_card,
+    resolve_live_grant_for,
 )
 from kdcube_ai_app.apps.utils.request_trace import normalize_request_id, request_id_or_new
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.serving import (
     delegated_card_store,
 )
-from connection_hub.delegated_credentials.resource_operations import (
-    operations_for_resource,
-)
-from kdcube_ai_app.apps.chat.sdk.application_operations import (
-    APPLICATION_OPERATION_POLICY_PROPERTY,
-    application_operation_policy_enabled,
-)
+from kdcube_ai_app.apps.chat.sdk.application_operations import APPLICATION_OPERATION_POLICY_PROPERTY
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
 from kdcube_ai_app.apps.chat.sdk.data_bus_transient_config import (
     TRANSIENT_DISABLED,
@@ -138,8 +132,9 @@ async def _live_delegated_card(
             "status": 401,
         }
     try:
-        card = await resolve_live_grant_card(
+        card = await resolve_live_grant_for(
             redis,
+            operations=(),  # admission decides on none, and the worker reads the Card again for the handler
             tenant=tenant,
             project=project,
             access_id=access_id,
@@ -196,7 +191,6 @@ def _apply_live_delegated_card(
     resource: str,
 ) -> None:
     grants = live_grants_for_resource(card, resource) or ()
-    operations = operations_for_resource(card.resource_operations, resource)
     role_projection = delegated_role_projection(
         grants,
         fallback_roles=session.roles,
@@ -205,20 +199,18 @@ def _apply_live_delegated_card(
         session.roles = list(role_projection.roles)
         session.permissions = list(grants)
         session.user_type = UserType(role_projection.user_type)
-    authority = dict(session.identity_authority or {})
+    # The actor carries no operation: the message is stored without any (``compact_card_actor``), and proc admits it on
+    # the Card as it is then, on both lanes. What the socket session still holds from the sign-in goes as well.
+    authority = {key: value for key, value in (session.identity_authority or {}).items()
+                 if key not in {"operations", "resource_operations", APPLICATION_OPERATION_POLICY_PROPERTY}}
     authority.update(
         {
             "delegated_resource": resource,
             "grants": list(grants),
             "scopes": list(grants),
-            "operations": list(operations),
             "resource_grants": {
                 key: list(values)
                 for key, values in card.resource_grants.items()
-            },
-            "resource_operations": {
-                key: list(values)
-                for key, values in card.resource_operations.items()
             },
             "roles": list(session.roles or []),
             "permissions": list(session.permissions or []),
@@ -233,13 +225,6 @@ def _apply_live_delegated_card(
             },
         }
     )
-    card_properties = getattr(card, "properties", None)
-    if application_operation_policy_enabled(card_properties):
-        authority[APPLICATION_OPERATION_POLICY_PROPERTY] = dict(
-            card_properties[APPLICATION_OPERATION_POLICY_PROPERTY]
-        )
-    else:
-        authority.pop(APPLICATION_OPERATION_POLICY_PROPERTY, None)
     session.identity_authority = authority
     session.rate_limit_subject = f"card:{card.access_id}"
 

@@ -168,11 +168,12 @@ async def test_publisher_targets_only_addressed_principal_sessions() -> None:
 
 @pytest.mark.asyncio
 async def test_revoked_card_is_removed_before_outbound_delivery(monkeypatch) -> None:
-    async def resolve(redis, **kwargs):
+    async def resolve(redis, *, operations, **kwargs):
         del redis, kwargs
+        assert tuple(operations) == ()  # it only asks whether the Card is valid and covers the resource
         return None
 
-    monkeypatch.setattr(live_sessions, "resolve_live_grant_card", resolve)
+    monkeypatch.setattr(live_sessions, "resolve_live_grant_for", resolve)
     redis = _Redis()
     registry = DataBusLiveSessionRegistry(redis)
     await registry.register(
@@ -223,7 +224,7 @@ async def test_active_card_remains_in_outbound_delivery_index(monkeypatch) -> No
         del redis, kwargs
         return SimpleNamespace(resource_grants={resource: ("work:relay",)})
 
-    monkeypatch.setattr(live_sessions, "resolve_live_grant_card", resolve)
+    monkeypatch.setattr(live_sessions, "resolve_live_grant_for", resolve)
     redis = _Redis()
     registry = DataBusLiveSessionRegistry(redis)
     await registry.register(
@@ -265,7 +266,7 @@ async def test_live_session_card_lookup_reads_through_the_durable_store(monkeypa
         seen.update(kwargs)
         return None
 
-    monkeypatch.setattr(live_sessions, "resolve_live_grant_card", resolve)
+    monkeypatch.setattr(live_sessions, "resolve_live_grant_for", resolve)
     monkeypatch.setattr(
         live_sessions, "delegated_card_store", lambda **scope: store
     )
@@ -305,7 +306,7 @@ async def test_live_session_card_lookup_reads_through_the_durable_store(monkeypa
 async def test_crashed_socket_expires_without_card_reads(monkeypatch):
     from unittest.mock import AsyncMock
     resolve = AsyncMock()
-    monkeypatch.setattr(live_sessions, "resolve_live_grant_card", resolve)
+    monkeypatch.setattr(live_sessions, "resolve_live_grant_for", resolve)
     redis = _Redis()
     registry = DataBusLiveSessionRegistry(redis)
     await registry.register(tenant="tenant", project="project", bundle_id="bundle",

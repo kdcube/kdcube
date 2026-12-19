@@ -1101,6 +1101,11 @@ live delegated Card, writes the fresh roles, grants and operations onto the
 actor, and refuses what the Card, the application operation policy, the
 platform's own authority or the handler's visibility no longer allows.
 
+Ingress and the live-session, room and link checks decide on no operation: they
+ask only whether the Card is valid and what it grants on the resource, so Redis
+sends them no list of operations. A message therefore reaches the worker without
+any operation, on the durable and on the transient lane.
+
 A handler that first waits, for a work slot for example, and must decide on the
 Card as it is when it acts would read the Card a second time. It can make the
 worker's admission itself instead, once, at that moment:
