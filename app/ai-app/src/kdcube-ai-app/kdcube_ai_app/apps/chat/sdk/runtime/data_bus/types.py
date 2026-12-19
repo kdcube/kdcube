@@ -50,6 +50,11 @@ DATA_BUS_DELIVERY_DURABLE = "durable"
 DATA_BUS_DELIVERY_TRANSIENT = "transient"
 DATA_BUS_DELIVERY_MODES = (DATA_BUS_DELIVERY_DURABLE, DATA_BUS_DELIVERY_TRANSIENT)
 
+# Who admits a message: the worker before the handler runs, or the handler itself with ctx.admit().
+DATA_BUS_ADMISSION_WORKER = "worker"
+DATA_BUS_ADMISSION_HANDLER = "handler"
+DATA_BUS_ADMISSION_MODES = (DATA_BUS_ADMISSION_WORKER, DATA_BUS_ADMISSION_HANDLER)
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -131,6 +136,8 @@ class DataBusHandlerSpec:
     max_concurrency: int = 1
     # "durable" (the stream) or "transient" (the live channel, at most once, stored nowhere).
     delivery: str = DATA_BUS_DELIVERY_DURABLE
+    # "worker" (before the handler runs) or "handler" (the handler calls ctx.admit(); see handler_admission).
+    admission: str = DATA_BUS_ADMISSION_WORKER
 
 
 DATA_BUS_MAX_CONCURRENCY_LIMIT = 64
@@ -405,6 +412,26 @@ class DataBusContext:
     stream_id: str | None = None
     consumer_name: str | None = None
     handler: DataBusHandlerSpec | None = None
+    # Set only when the worker left its admission to this handler (handler_admission.LateAdmission).
+    late_admission: Any | None = None
+
+    @property
+    def admits_late(self) -> bool:
+        """True when the actor has no rights yet and this handler calls ``await ctx.admit()`` before it acts.
+        False when the worker has admitted the message, as for every handler that declares nothing."""
+        return self.late_admission is not None
+
+    async def admit(self) -> Any:
+        """Read the sender's live Card now and admit the message: ``.actor`` with the fresh rights, or
+        ``.rejection``, the finished result to return.
+
+        Await it in the handler's own task, right before the act. It also gives the fresh rights to ``ctx.actor``,
+        to the bound auth context and to calls from this handler to other applications. Nothing is kept: each call
+        reads the Card again.
+        """
+        if self.late_admission is None:
+            raise RuntimeError("The worker has admitted this message; ask ctx.admits_late before ctx.admit()")
+        return await self.late_admission()
 
 
 def coerce_data_bus_result(result: Any, message: DataBusMessage) -> DataBusResult:
@@ -436,6 +463,18 @@ def validate_handler_delivery(delivery: Any) -> str:
     if not isinstance(delivery, str) or delivery not in DATA_BUS_DELIVERY_MODES:
         raise ValueError(f"Unsupported Data Bus delivery: {delivery!r}; expected one of {DATA_BUS_DELIVERY_MODES}")
     return delivery
+
+
+def validate_handler_admission(*, admission: Any, delivery: str, is_async: bool = True) -> str:
+    """Who admits the handler's messages, checked exactly. Only a durable async handler can admit itself."""
+
+    if not isinstance(admission, str) or admission not in DATA_BUS_ADMISSION_MODES:
+        raise ValueError(f"Unsupported Data Bus admission: {admission!r}; expected one of {DATA_BUS_ADMISSION_MODES}")
+    if admission == DATA_BUS_ADMISSION_HANDLER and delivery != DATA_BUS_DELIVERY_DURABLE:
+        raise ValueError("A transient Data Bus handler cannot use admission='handler'")
+    if admission == DATA_BUS_ADMISSION_HANDLER and not is_async:
+        raise ValueError("A Data Bus handler with admission='handler' must be an async method")
+    return admission
 
 
 def validate_handler_delivery_values(*, delivery: Any, ordering: str) -> str:
