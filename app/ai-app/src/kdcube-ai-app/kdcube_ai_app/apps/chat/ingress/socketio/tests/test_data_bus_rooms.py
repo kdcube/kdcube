@@ -263,6 +263,44 @@ async def test_p2_only_the_two_members_receive_and_strangers_get_nothing(world):
         assert {room for _, _, room in replica.handler.sio.emitted} <= {"card-sid", "page-sid"}
 
 
+# ---------- every page message is checked ----------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ended", ["card", "sign_in"])
+async def test_the_next_page_message_is_refused_once_access_ended(world, ended):
+    """What a page sends acts on the Card's machine: no wait for the 5 s bound, for the Card or the sign-in."""
+    opened, card_side, page_side = await _joined_pair(world)
+    room_id = opened.grant.room_id
+    assert await _send(page_side, "page-sid", room_id, {"keys": "a"}) == {"ok": True}
+    if ended == "card":
+        world.live.refuse = "exact_card_authority_refused"
+    else:
+        world.sessions.active = False
+    assert (await _send(page_side, "page-sid", room_id, {"keys": MARKER}))["ok"] is False
+    await _settle()
+    assert not any(MARKER in json.dumps(m) for m in card_side.handler.sio.to("card-sid", MESSAGE))
+    assert card_side.handler.sio.to("card-sid", CLOSED), "the relay is told the room closed"
+
+
+@pytest.mark.asyncio
+async def test_a_page_message_reads_the_authority_once_and_card_output_stays_on_the_bound(world, monkeypatch):
+    opened, card_side, page_side = await _joined_pair(world)
+    room_id, reads = opened.grant.room_id, []
+    for name in ("validate_room_card_authority", "validate_exact"):
+        def counted(*args, _real=getattr(world.live, name), **kwargs):
+            reads.append(1)
+            return _real(*args, **kwargs)
+        monkeypatch.setattr(world.live, name, counted)
+    for n in range(4):
+        assert await _send(page_side, "page-sid", room_id, {"keys": "a"}, n) == {"ok": True}
+    await _settle()
+    assert len(reads) == 4, "one read for each typed message, none again at its delivery"
+    for n in range(4):
+        assert await _send(card_side, "card-sid", room_id, {"screen": "a"}, n) == {"ok": True}
+    await _settle()
+    assert len(reads) == 4
+
+
 # ---------- P3 and P3b ----------
 
 @pytest.mark.asyncio

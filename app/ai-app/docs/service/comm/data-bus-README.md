@@ -762,10 +762,12 @@ once, so the first screen after the Card reconnects is never dropped, and a
 frame from an older binding is dropped once a newer one has been seen. A frame
 that was valid when sent may still reach the same authorized page before it
 sees the newer epoch. A closed or lapsed room stops at the next send, and at
-the receiving replica's next authority check. Each member's authority (Card revocation, Control narrowing, sign-out)
-is re-read at least every 5 seconds while the room is used, on the sending side
-and on the receiving replica before it emits: that is the bound within which a
-revocation ends a room without an explicit `close()`. The Card's authority is
+the receiving replica's next authority check. Each member's authority covers Card revocation, Control narrowing and sign-out.
+A page's message acts on the Card's machine, so its authority is read for every
+message a page sends: after access ends, the next one is refused. For the Card's
+output it is re-read at least every 5 seconds while the room is used, on the
+sending side and on the receiving replica before it emits: that is the bound
+within which a revocation stops output without an explicit `close()`. The Card's authority is
 re-read on either member's check, and a refused one (or a page's sign-out) ends
 the room for both: the grant is removed and the other member receives
 `data_bus.room.closed` at once. A page's send also checks that the Card's
@@ -1573,7 +1575,7 @@ Data Bus room send timing room_id=... from=page result=ok send_ms=... renewal_wa
   Card liveness, the authority re-check when due, and the publish;
 - `renewal_wait_ms`: the wait for an in-place Card credential renewal of the sending socket;
 - `recheck_ms`: the part of `send_ms` spent in the member's authority re-check,
-  due every `ROOM_AUTHORITY_RECHECK_SECONDS` (0 when not due);
+  on every page send, and for a Card's send every `ROOM_AUTHORITY_RECHECK_SECONDS` (0 when not due);
 - `redis_ms`: the grant, owner-room, Card liveness and page-socket reads;
 - `publish_ms`: the guarded publish (for an owner room, its delivery step);
 - `result`: `ok`, or the refusal code.
