@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import errno
 import json
 import logging
@@ -1654,7 +1655,7 @@ async def test_the_relay_logs_data_bus_replies_at_debug_and_hub_events_at_info(c
     emitted = []
 
     class Sio:
-        async def emit(self, event, data, room=None):
+        async def emit(self, event, data, room=None, ignore_queue=False):
             emitted.append((event, data["type"], room))
 
     handler = SimpleNamespace(sio=Sio())
@@ -1701,3 +1702,42 @@ async def test_a_failed_stream_write_logs_one_warning_without_payload_or_error_t
     line = records[0].getMessage()
     assert "message_id=m1" in line and "index=0" in line and "error=ConnectionError" in line
     assert "payload-marker" not in line and "secret-value-in-error" not in line
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", [{"target_sid": "socket-1"}, {"session_id": "session-1"}])
+async def test_a_relayed_event_reaches_each_replicas_own_sockets_once_without_a_second_redis_trip(target):
+    # Two replicas hold a socket in the same room. Both receive the relay event from the session's channel.
+    import socketio
+    from socketio.async_pubsub_manager import AsyncPubSubManager
+
+    published = []
+
+    class Manager(AsyncPubSubManager):
+        async def _publish(self, data):
+            published.append(data)
+
+        async def _listen(self):
+            await asyncio.Event().wait()
+            yield None
+
+    room = target.get("target_sid") or target["session_id"]
+    delivered = []
+    for replica in ("a", "b"):
+        sio = socketio.AsyncServer(async_mode="asgi", client_manager=Manager())
+        sio.manager_initialized = True
+
+        async def local(sid, *args, replica=replica, **kwargs):
+            delivered.append((replica, sid))
+
+        eio_sid = f"eio-{replica}"
+        sid = await sio.manager.connect(eio_sid, "/")
+        await sio.manager.enter_room(sid, "/", room)
+        sio._send_packet = local
+        sio._send_eio_packet = local
+        await socket_chat.SocketIOChatHandler._on_pubsub_message(SimpleNamespace(sio=sio), {
+            "event": "chat_service", "data": {"type": "kdcube.data_bus.result"}, **target,
+        })
+
+    assert published == []
+    assert sorted(replica for replica, _ in delivered) == ["a", "b"]
