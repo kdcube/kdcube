@@ -11,6 +11,7 @@ import asyncio
 import json
 import time
 import uuid
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -20,7 +21,8 @@ from kdcube_ai_app.apps.chat.emitters import ChatRelayCommunicator
 from kdcube_ai_app.apps.chat.ingress.socketio import links as ingress_links
 from kdcube_ai_app.apps.chat.ingress.socketio.tests import test_data_bus_rooms_redis as rooms_suite
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.links import (
-    LINK_TTL_SECONDS, DataBusLinkError, DataBusLinkRegistry, authority_changed_channel, link_key,
+    LINK_HELD_SECONDS, LINK_TTL_SECONDS, MAX_HELD_LINKS, DataBusLinkError, DataBusLinkRegistry,
+    authority_changed_channel, link_key,
 )
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.live_sessions import DataBusLiveSessionRegistry
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.rooms import DataBusRoomPage
@@ -493,3 +495,125 @@ async def test_a_card_revoked_in_connection_hub_ends_the_link_by_itself(world):
     cache = DelegatedCardRuntimeCache(world.redis, tenant=world.tenant, project=PROJECT)
     assert await cache.commit_tombstone("other", card_revision=2, mutation_id="m1", ttl_seconds=60)
     assert await until(lambda: bool(owner.of("closed")) and bool(peer.of("closed")), 2)
+
+
+async def _held(world, *link_ids, owner="card:owner", bundle_id=BUNDLE, allowed=None):
+    async def yes(link):
+        return True
+
+    answers = await world.registry.renew_held(**world.scope, bundle_id=bundle_id, owner=owner, link_ids=link_ids,
+                                              allowed=allowed or yes, relay=world.relay)
+    assert [answer.link_id for answer in answers] == list(link_ids)
+    return [(answer.seconds, answer.code) for answer in answers]
+
+
+@pytest.mark.asyncio
+async def test_one_question_keeps_all_links_of_an_owner_and_reads_each_card_once(world):
+    link_id, owner, peer = await _pair(world, machines=True)
+    more = [(await world.open(peer_card="card:other")).link.link_id for _ in range(5)]
+    asked = []
+
+    async def rule(link):
+        asked.append((link.link_id, link.purpose, link.about))
+        return True
+
+    world.authority.reads = 0
+    answers = await _held(world, link_id, *more, allowed=rule)
+    assert all(LINK_HELD_SECONDS - 2 <= seconds <= LINK_HELD_SECONDS and not code for seconds, code in answers)
+    assert sorted(asked) == sorted((name, "terminal", "terminal-7") for name in (link_id, *more))
+    # The joined link is judged by its own socket, the others by the newest registration: here it is the same one.
+    assert world.authority.reads == 2
+    assert await world.redis.pttl(link_key(world.tenant, PROJECT, link_id)) > (LINK_HELD_SECONDS - 3) * 1000
+    world.authority.reads = 0
+    await _held(world, link_id)
+    assert world.authority.reads == 2  # nothing is kept from one question to the next
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lost", ["owner", "other", "rule"])
+async def test_what_is_refused_ends_at_once_for_both_and_the_others_go_on(world, lost):
+    link_id, owner, peer = await _pair(world, machines=True)
+    page = (await world.open()).link.link_id
+    code = {"owner": "link_owner_exact_card_authority_refused", "other": "link_peer_exact_card_authority_refused",
+            "rule": "link_not_allowed"}[lost]
+    world.authority.cards[lost] = False
+
+    async def rule(link):
+        return not (lost == "rule" and link.link_id == link_id)
+
+    first, second = await _held(world, link_id, page, allowed=rule)
+    assert first == (0, code)
+    assert second == (0, code) if lost == "owner" else second[0] > 0 and not second[1]
+    expected = [{"link_id": link_id, "code": code}]
+    assert await until(lambda: owner.of("closed") == expected and peer.of("closed") == expected, 2)
+    assert await world.registry.read(**world.scope, link_id=link_id) is None
+    assert await _held(world, link_id) == [(0, "link_closed")]
+
+
+@pytest.mark.asyncio
+async def test_what_does_not_answer_gives_no_new_time_and_ends_nothing(world):
+    link_id, owner, peer = await _pair(world, machines=True)
+    key = link_key(world.tenant, PROJECT, link_id)
+    before = await world.redis.hgetall(key)
+
+    async def broken(link):
+        raise RuntimeError(MARKER)
+
+    assert await _held(world, link_id, allowed=broken) == [(0, "link_rule_unavailable")]
+    world.authority.cards["other"] = None
+    assert await _held(world, link_id) == [(0, "link_peer_exact_card_authority_unavailable")]
+    world.authority.cards.clear()
+    world.authority.retired.add("bsn-other")
+    assert await _held(world, link_id) == [(0, "link_peer_credential_unavailable")]
+    asking = asyncio.create_task(_held(world, link_id))
+    await asyncio.sleep(0.1)
+    world.authority.retired.clear()  # replaced while the question waits: read again, not remembered
+    ((seconds, code),) = await asking
+    assert seconds > 0 and not code
+    assert not owner.of("closed") and not peer.of("closed")
+    assert {**before, b"expires_at": b""} == {**await world.redis.hgetall(key), b"expires_at": b""}
+
+
+@pytest.mark.asyncio
+async def test_a_link_of_somebody_else_looks_like_one_that_is_gone_and_stays_untouched(world):
+    link_id, owner, peer = await _pair(world, machines=True)
+    key = link_key(world.tenant, PROJECT, link_id)
+    before = await world.redis.hgetall(key)
+    asked = []
+
+    async def rule(link):
+        asked.append(link)
+        return True
+
+    closed = [(0, "link_closed")]
+    assert await _held(world, link_id, owner="card:other", allowed=rule) == closed  # its own peer
+    assert await _held(world, link_id, bundle_id="another-app", allowed=rule) == closed
+    assert await _held(world, uuid.uuid4().hex, allowed=rule) == closed
+    assert not asked and await world.redis.hgetall(key) == before
+    assert await _held(world) == []
+    for bad in ([""], ["x"] * 2 + [7], [uuid.uuid4().hex for _ in range(MAX_HELD_LINKS + 1)]):
+        with pytest.raises(DataBusLinkError, match="link_request_invalid"):
+            await _held(world, *bad)
+
+
+@pytest.mark.asyncio
+async def test_no_answer_lasts_longer_than_a_members_credential(world):
+    link_id, owner, peer = await _pair(world, machines=True)
+    real = DataBusLiveSessionRegistry.exact_routes
+
+    async def short(self, **scope):
+        return [replace(route, expires_at=int(time.time()) + 20) if route.principal == "card:other" else route
+                for route in await real(self, **scope)]
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(DataBusLiveSessionRegistry, "exact_routes", short)
+        ((seconds, code),) = await _held(world, link_id)
+    assert 18 <= seconds <= 20 and not code
+
+
+@pytest.mark.asyncio
+async def test_switched_off_no_question_is_answered(world, descriptor):
+    link_id, owner, peer = await _pair(world, machines=True)
+    descriptor({}, component="ingress")
+    with pytest.raises(DataBusLinkError, match="link_disabled"):
+        await _held(world, link_id)
