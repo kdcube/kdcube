@@ -91,6 +91,27 @@ class _FixedCatalogResolver:
         return self._document if version == self._document.version else None
 
 
+try:
+    from connection_hub.delegated_credentials.catalog import check_view as _check_view
+except ImportError:  # a Connection Hub package from before the check form existed
+    _check_view = None
+
+
+async def _resolve_for_check(self, resources):
+    """The real index and the real rows of the fixed generation, encoded and read back."""
+    document = await self.resolve_active()
+    fields = _check_view.check_view_fields(document, redis_run_id="run")
+    index = _check_view.parse_index(fields[_check_view.INDEX_FIELD], current_run_id="run")
+    return _check_view.CheckCatalog(index, {
+        position: _check_view.parse_row(index, position, fields[_check_view.row_field(position)])
+        for position in index.positions_for([item for item in resources if item])
+    })
+
+
+if _check_view is not None:
+    _FixedCatalogResolver.resolve_for_check = _resolve_for_check
+
+
 def bind_delegated_catalog(app, connections, *, unavailable: str = "", cards=None) -> None:
     """Install the serving resolvers over a fixed catalog generation.
 
