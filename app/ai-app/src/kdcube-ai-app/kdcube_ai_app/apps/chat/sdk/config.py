@@ -1442,6 +1442,8 @@ class Settings(PLATFORM_CONFIG):
                     f"{svc_p}.data_bus_message_retention_seconds", 21600)),
                 DATA_BUS_ROOMS_ENABLED=_load_assembly_plain(f"{svc_p}.data_bus_rooms_enabled") is True,
                 DATA_BUS_LINKS_ENABLED=_load_assembly_plain(f"{svc_p}.data_bus_links_enabled") is True,
+                DATA_BUS_ACCESS_CHANGED_ENABLED=_load_assembly_plain(
+                    f"{svc_p}.data_bus_access_changed_enabled") is True,
                 DATA_BUS_ROOM_ALLOWED_ORIGINS=_room_origins(_load_assembly_plain(f"{svc_p}.data_bus_room_allowed_origins")),
                 DATA_BUS_ROOM_TIMING_ENABLED=_load_assembly_plain(f"{svc_p}.data_bus_room_timing_enabled") is True,
                 TRUSTED_PROXY_HOPS=_trusted_proxy_hops(_load_assembly_plain(f"{svc_p}.trusted_proxy_hops")),

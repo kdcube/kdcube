@@ -803,6 +803,30 @@ the member joins again. Room messages cross Redis Pub/Sub in transit, as
 other live events do: deployments that carry keystrokes or other private input
 through rooms run Redis with TLS and ACLs.
 
+### A Socket Hears That Its Access Changed
+
+A client that signed in with a delegated Card can keep what it knows about its
+access fresh without asking often. When Connection Hub announces a change,
+ingress sends that Card's sockets one event:
+
+```json
+{"event": "delegated_card.changed", "data": {"access_id": "<the Card, or empty>"}}
+```
+
+- **It is a hint to ask again, never an answer.** It says nothing about what the
+  Card allows now. It can be lost or come twice, so the client still asks at its
+  own interval.
+- **`access_id` is empty** when the change can concern any Card (a Control that
+  stands over many), and after ingress could not hear changes for a while. These
+  events are spread over three seconds.
+- **Changes shortly after each other** are one event for a socket.
+- **Nothing is read or stored for it.** Each ingress replica has one Redis
+  subscription for a tenant and project and tells the sockets it holds.
+
+Off by default: set
+`platform.services.ingress.service.data_bus_access_changed_enabled` to `true`
+(descriptor only).
+
 ### Links: The Server Introduces Two Members
 
 A link lets two members find each other and then talk directly, without their

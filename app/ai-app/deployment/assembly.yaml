@@ -446,6 +446,7 @@ platform:
         data_bus_message_retention_seconds: 21600  # Acknowledged messages kept on the stream (s, min 60); dev runtimes: 3600
         data_bus_rooms_enabled: false              # Descriptor only; enable after all ingress/proc replicas support rooms
         data_bus_links_enabled: false              # Descriptor only; enable after all ingress/proc replicas support links
+        data_bus_access_changed_enabled: false     # Descriptor only; tell a Card's sockets when its access changed (delegated_card.changed)
         data_bus_room_allowed_origins: []          # Exact page Origins allowed to join a room; never "*"
         data_bus_room_timing_enabled: false        # Descriptor only; one sampled timing line per room for sends and deliveries
         cb_relay_identity: "kdcube.relay.chatbot"  # CB_RELAY_IDENTITY

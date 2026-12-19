@@ -38,7 +38,7 @@ from typing import Any, Mapping
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.links import (
     LINK_CHECK_VALID_MS, LINK_CLOSED_EVENT, LINK_MESSAGE_EVENT, LINK_MESSAGE_MAX_BYTES, LINK_PEER_JOINED_EVENT,
     LINK_RATE_BURST, LINK_RATE_PER_SECOND, OWNER, PEER, DataBusLink, DataBusLinkError, DataBusLinkRegistry,
-    DataBusLinkSocket, authority_changed_channel, data_bus_links_enabled, publish_to_member,
+    DataBusLinkSocket, data_bus_links_enabled, publish_to_member,
 )
 
 LOGGER = logging.getLogger("kdcube.data_bus.links")
@@ -46,7 +46,6 @@ MAX_LINKS_PER_SOCKET = 256
 # A change that can concern any Card is spread over this long, so that many links do not all read at once.
 SPREAD_SECONDS = 0.5
 _CHECKS_AT_ONCE = 8
-_RESUBSCRIBE_SECONDS = 1.0
 EXPIRY_SWEEP_SECONDS = 5.0
 # One member's messages wait for each other, so that they leave in the order they came; at most this many.
 MAX_WAITING_SENDS = LINK_RATE_BURST
@@ -89,11 +88,12 @@ class DataBusLinkIngress:
         self._allowed_origins = allowed_origins
         self._live_registry = live_registry
         self.members: dict[str, dict[str, LinkMember]] = {}  # socket id -> link id -> membership
-        self._listeners: dict[tuple[str, str], asyncio.Task] = {}  # (tenant, project) -> change listener
         self._spreading: set[tuple[str, str]] = set()
         self._work: set[asyncio.Task] = set()
         self._sweeper: asyncio.Task | None = None
         self._slots = asyncio.Semaphore(_CHECKS_AT_ONCE)
+        self._changes = handler._authority_changes()
+        self._changes.add(wants=lambda scope: bool(self._owners(scope)), heard=self._changed)
 
     @property
     def redis(self) -> Any:
@@ -287,9 +287,8 @@ class DataBusLinkIngress:
             expires_at=link.expires_at)
         if self._sweeper is None:
             self._sweeper = asyncio.create_task(self._sweep())
-        scope = (link.tenant, link.project)
-        if role == OWNER and scope not in self._listeners:
-            self._listeners[scope] = asyncio.create_task(self._listen(scope))
+        if role == OWNER:
+            self._changes.listen((link.tenant, link.project))
 
     def _forget(self, sid: str, link_id: str) -> bool:
         held = self.members.get(sid)
@@ -315,9 +314,8 @@ class DataBusLinkIngress:
                 LOGGER.warning("Data Bus link leave not stored reason=%s", exc.code)
 
     def stop(self) -> None:
-        for task in (*self._listeners.values(), *self._work, *([self._sweeper] if self._sweeper else [])):
+        for task in (*self._work, *([self._sweeper] if self._sweeper else [])):
             task.cancel()
-        self._listeners.clear()
         self._sweeper = None
 
     async def deliver(self, message: Mapping[str, Any]) -> None:
@@ -367,47 +365,6 @@ class DataBusLinkIngress:
         return [(sid, member) for sid, held in self.members.items() for member in held.values()
                 if member.role == OWNER and (member.tenant, member.project) == scope
                 and (not access_id or access_id in member.access_ids)]
-
-    async def _listen(self, scope: tuple[str, str]) -> None:
-        """Hear this scope's changes while an owner's link of it is held here."""
-        channel, missed = authority_changed_channel(*scope), False
-        try:
-            while self._owners(scope):
-                pubsub = None
-                try:
-                    pubsub = self.redis.pubsub()
-                    await pubsub.subscribe(channel)
-                    if missed:
-                        self._changed(scope, "")  # a change may have passed while nobody listened
-                    while self._owners(scope):
-                        message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=5.0)
-                        if message is not None:
-                            self._changed(scope, self._access_id(message.get("data")))
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    missed = True
-                    LOGGER.warning("Data Bus link change listener unavailable")
-                    await asyncio.sleep(_RESUBSCRIBE_SECONDS)
-                finally:
-                    if pubsub is not None:
-                        try:
-                            await pubsub.aclose()
-                        except Exception:  # noqa: BLE001 - the connection is gone already
-                            pass
-        finally:
-            if self._listeners.get(scope) is asyncio.current_task():
-                self._listeners.pop(scope, None)
-
-    @staticmethod
-    def _access_id(raw: Any) -> str:
-        """The Card a change names; empty (any Card) when it names none or cannot be read."""
-        try:
-            value = json.loads(raw)
-        except (TypeError, ValueError):
-            return ""
-        access_id = value.get("access_id") if isinstance(value, Mapping) else None
-        return access_id if isinstance(access_id, str) else ""
 
     def _changed(self, scope: tuple[str, str], access_id: str) -> None:
         if not access_id:
