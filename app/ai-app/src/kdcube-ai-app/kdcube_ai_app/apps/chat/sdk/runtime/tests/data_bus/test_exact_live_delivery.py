@@ -204,6 +204,33 @@ async def test_changes_after_publish_are_checked_on_holding_replica(authority, c
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("card,reason", [
+    (True, ""),
+    (False, "exact_card_authority_refused"),
+    (None, "exact_card_authority_unavailable"),
+])
+async def test_one_send_reads_the_card_once_where_the_socket_is(authority, caplog, card, reason):
+    wire = Wire()
+    live, route = await register(DataBusLiveSessionRegistry(wire))
+    holder, other = replica(wire, live), replica(wire)
+    reads = []
+
+    async def read_card(self, **kwargs):
+        reads.append(kwargs)
+        return card
+
+    authority.monkeypatch.setattr(DataBusLiveSessionRegistry, "_live_authority", read_card)
+    await publisher(wire).publish_exact(route=route, event_type="example.answer", data={"answer": MARKER})
+    assert not reads
+    await receive(other, wire.messages[-1][1])
+    assert not reads and not other.sent
+    await receive(holder, wire.messages[-1][1])
+    assert len(reads) == 1
+    assert len(holder.sent) == (1 if card else 0)
+    assert reason in caplog.text and MARKER not in caplog.text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("coordinate", ["tenant", "project", "bundle_id", "principal"])
 async def test_another_scope_cannot_send_to_captured_route(authority, coordinate):
     wire = Wire()

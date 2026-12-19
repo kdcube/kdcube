@@ -607,12 +607,15 @@ registration, read through the principal's own lease index (no scan), never
 from caller JSON. A registration that fails its binding (replaced, lease ended,
 malformed, not a delegated Card) is skipped; a store failure raises
 `exact_route_store_unavailable`, never an empty answer. It writes nothing and
-does not check the Card's current authority: `validate_exact` (run by a send
+does not check the Card's current authority: `validate_exact` (run by a delivery
 and by a room's `open`) does that on the route the application picks.
 
-Each send checks the scoped shared Redis record, exact registration and index
+Each delivery checks the scoped shared Redis record, exact registration and index
 lease, current Card/Control resource authority, and original credential session
-against the scoped authoritative session store. A revoked or expired original
+against the scoped authoritative session store. The replica holding the socket
+makes this check immediately before it emits, and only there is the Card read.
+`publish_exact()` itself checks the registration, lease and credential session,
+so a send to a refused Card is queued and then dropped by the holding replica. A revoked or expired original
 session fails even when a reissued Card keeps its access id. A registration
 replaced during an authority lookup also fails. The original-session metadata
 lookup resolves no bearer or signing key. An unavailable authoritative store,
@@ -621,7 +624,7 @@ including a migration-only deployment without that store, refuses exact sends.
 A Card issued without a credential session has none to check. Connection Hub's
 standard Card issuance mints no session, so ingress records none and the route's
 `credential_session_id` is empty. Such a route skips only the session lookup.
-Its authority is the current Card, which every send and every room `open` check
+Its authority is the current Card, which every delivery and every room `open` check
 first: an unknown or unavailable Card refuses with
 `exact_card_authority_unavailable`, and a revoked Card or one with no grant on
 the resource refuses with `exact_card_authority_refused`. The value comes only
