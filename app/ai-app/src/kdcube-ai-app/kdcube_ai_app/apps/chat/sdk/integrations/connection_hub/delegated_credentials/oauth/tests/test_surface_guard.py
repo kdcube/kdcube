@@ -1060,6 +1060,34 @@ def test_one_check_reads_the_catalog_once_and_the_next_check_reads_it_again(monk
     assert send().status_code == 503, "a catalog that cannot be read refuses the very next call"
 
 
+@pytest.mark.parametrize("surface", ["mcp", "rest"])
+@pytest.mark.parametrize("package", ["with_check_form", "before_it"])
+def test_a_check_names_its_resource_and_works_with_an_older_hub_package(monkeypatch, surface, package):
+    record = {"operations": ["records_export"], "credential": _authority()}
+    make, body = (_client, _rpc_tool_call()) if surface == "mcp" else (_rest_client, None)
+    client = make(monkeypatch, grant_record=record)
+    resolvers = client.app.state.delegated_serving_resolvers
+    fixed, asked = resolvers.catalog, []
+
+    class Resolver:
+        async def resolve_active(self):
+            assert package == "before_it", "the whole catalog was read although the check form exists"
+            return await fixed.resolve_active()
+
+    async def resolve_for_check(resources):
+        asked.append(tuple(resources))
+        return await fixed.resolve_active()
+
+    stand_in = Resolver()
+    if package == "with_check_form":
+        stand_in.resolve_for_check = resolve_for_check
+    monkeypatch.setattr(client.app.state, "delegated_serving_resolvers", dataclasses.replace(resolvers, catalog=stand_in))
+    response = client.post("/guard", json=body, headers={"Authorization": "Bearer reader"})
+    assert response.status_code == 200
+    assert len(asked) == (1 if package == "with_check_form" else 0)
+    assert all(all(resource for resource in resources) for resources in asked)
+
+
 def test_whole_card_guard_denies_an_operation_granted_only_at_another_surface(
     monkeypatch,
 ):

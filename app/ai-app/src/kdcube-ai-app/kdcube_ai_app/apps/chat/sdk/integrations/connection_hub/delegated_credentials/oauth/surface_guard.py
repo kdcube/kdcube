@@ -338,8 +338,13 @@ def _credential_grants_for_resource(envelope: CredentialEnvelope, request_resour
     return DelegatedCredentialView.from_envelope(envelope).grants_for_resource(request_resource)
 
 
-async def _active_catalog(request: Request) -> tuple[ActiveCatalogCapabilities | None, str]:
-    """The active catalog, or the reason it could not be established.
+async def _active_catalog(
+    request: Request, *, resource: str
+) -> tuple[ActiveCatalogCapabilities | None, str]:
+    """The active catalog for this check, read now, or the reason it could not be established.
+
+    It holds the rows that can answer for ``resource`` and for the request's own resource;
+    asking it about any other row raises instead of answering.
 
     Absent readers are a composition failure, not an absence of requirements:
     the caller denies rather than proceeding uncontrolled.
@@ -348,7 +353,13 @@ async def _active_catalog(request: Request) -> tuple[ActiveCatalogCapabilities |
     if resolvers is None:
         return None, "delegated_serving_resolvers_absent"
     try:
-        document = await resolvers.catalog.resolve_active()
+        for_check = getattr(resolvers.catalog, "resolve_for_check", None)
+        if for_check is None:
+            # A Connection Hub package from before the check form existed: the whole catalog,
+            # with the same answers. Drop this once the requirement names a later package.
+            document = await resolvers.catalog.resolve_active()
+        else:
+            document = await for_check((resource, _request_resource(request)))
     except CatalogUnavailable as exc:
         return None, exc.reason
     except Exception as exc:  # noqa: BLE001 - resolution failure is unavailability
@@ -1072,7 +1083,7 @@ async def delegated_platform_admin_runtime_projection(
         return {}
     envelope = _grant_record_credential(grant_record)
     request_resource = _request_resource(request)
-    catalog, _unavailable = await _active_catalog(request)
+    catalog, _unavailable = await _active_catalog(request, resource=request_resource)
     boundary = authorize_credential_boundary(
         authority_id=authority_id,
         required_roles=(),
@@ -1283,7 +1294,7 @@ async def _authorize_delegated_managed_request(
 
     # The boundary reads each matched row's entry binding from the active catalog, so
     # it is loaded first; without it the request is refused as the MCP and REST guards do.
-    catalog, catalog_unavailable = await _active_catalog(request)
+    catalog, catalog_unavailable = await _active_catalog(request, resource=effective_resource)
     if catalog is None:
         logger.info(
             "[connection-hub.oauth.%s_guard] denied reason=catalog_%s resource=%s",
