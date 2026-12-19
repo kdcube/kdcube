@@ -17,9 +17,10 @@ Owner-browser joins advertise peer readiness. A Card's first authorized send
 marks its current binding ready and signals waiting members. A browser that
 joins later learns the current ready epoch in its join response.
 
-Each send reads the grant (so a closed room stops at once), caps size and rate,
-and re-reads the sender's authority at least every
-``ROOM_AUTHORITY_RECHECK_SECONDS``. The holding replica of the receiver checks
+Each send reads the grant (so a closed room stops at once) and caps size and
+rate. A page's send reads its authority every time, because what it sends acts
+on the Card's machine: the Card's and the person's sign-in. A Card's send
+re-reads its own at least every ``ROOM_AUTHORITY_RECHECK_SECONDS``. The holding replica of the receiver checks
 its local membership, and re-reads that member's authority on the same bound,
 before emitting to that one socket. Nothing is stored and no payload is logged.
 With ``data_bus_room_timing_enabled`` on, a send and a delivery each log at most
@@ -528,6 +529,11 @@ class DataBusRoomIngress:
             room_id, role, result, pubsub * 1000.0, queue * 1000.0, deliver * 1000.0, self._loop_lag.lag_ms,
         )
 
+    def _send_check_due(self, member: RoomMember) -> bool:
+        """A page's message acts on the Card's machine, so its authority (the Card's and the person's sign-in) is
+        read for each one. The Card's own output is checked on the amortized bound."""
+        return member.role == "page" or time.monotonic() - member.checked_at >= self.recheck_seconds
+
     async def _send(self, *, sid: str, data: Any, timing: _SendTiming) -> dict[str, Any]:
         t0 = time.monotonic()
         await self._await_renewal(sid)
@@ -568,7 +574,7 @@ class DataBusRoomIngress:
                 return _refuse("room_member_moved")
             member.expires_at = grant.expires_at
             if clients is not None:
-                if time.monotonic() - member.checked_at >= self.recheck_seconds:
+                if self._send_check_due(member):
                     t0 = time.monotonic()
                     try:
                         await self._check_member(sid, member, grant)
@@ -590,7 +596,7 @@ class DataBusRoomIngress:
                     # never answered ok for a message nobody holds. The room stays until the app closes or
                     # re-grants it.
                     return _refuse("room_peer_absent")
-            if time.monotonic() - member.checked_at >= self.recheck_seconds:
+            if self._send_check_due(member):
                 t0 = time.monotonic()
                 try:
                     await self._check_member(sid, member, grant)

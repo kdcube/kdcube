@@ -45,8 +45,8 @@ ROOM_TTL_SECONDS = 45
 ROOM_MESSAGE_MAX_BYTES = 16 * 1024
 """The largest encoded ``data`` one member sends in one room message."""
 ROOM_AUTHORITY_RECHECK_SECONDS = 5
-"""Ingress re-reads each member's authority at least this often while the room is used:
-the bound within which a Card revocation, a Control narrowing or a sign-out closes it."""
+"""Ingress reads a page's authority for each message it sends, and for a Card's output at least this often:
+the bound within which a Card revocation, a Control narrowing or a sign-out stops output."""
 ROOM_RATE_PER_SECOND = 64
 ROOM_RATE_BURST = 256
 ROOM_MESSAGE_EVENT = "data_bus.room.message"
