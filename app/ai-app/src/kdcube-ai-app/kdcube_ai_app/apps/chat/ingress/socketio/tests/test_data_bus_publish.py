@@ -1709,10 +1709,11 @@ async def test_a_failed_stream_write_logs_one_warning_without_payload_or_error_t
 async def test_a_relayed_event_reaches_each_replicas_own_sockets_once_without_a_second_redis_trip(target):
     # Two replicas hold a socket in the same room. Both receive the relay event from the session's channel.
     import socketio
+    from socketio.async_pubsub_manager import AsyncPubSubManager
 
     published = []
 
-    class Manager(socketio.AsyncPubSubManager):
+    class Manager(AsyncPubSubManager):
         async def _publish(self, data):
             published.append(data)
 
