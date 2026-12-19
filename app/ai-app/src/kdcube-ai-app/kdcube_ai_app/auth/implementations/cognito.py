@@ -159,10 +159,6 @@ class CognitoAuthManager(OAuthManager):
                         user.username,
                     )
 
-                # Cache under access token key since that's what we'll use for API calls
-                user_data = user.model_dump()
-                self._cache_put(access_token, user_data, id_payload.get("exp"))
-
                 return user
 
             except Exception as e:
