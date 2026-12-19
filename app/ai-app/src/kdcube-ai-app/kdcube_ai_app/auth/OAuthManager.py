@@ -11,7 +11,7 @@ import time
 import hashlib
 import logging
 import os
-from typing import Optional, Dict, Any, Tuple
+from typing import Optional, Dict, Any
 
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
 
@@ -102,8 +102,7 @@ class OAuthManager(AuthManager):
     def __init__(self, oauth_config, send_validation_error_details: bool = False):
         super().__init__(send_validation_error_details)
         self.oauth_config = oauth_config
-        # small in-proc caches
-        self._user_cache: dict[str, Tuple[dict, float]] = {}      # token_hash -> (user_dict, exp_ts)
+        # small in-proc caches: refusals and public signing keys, never an allowed user
         self._negative_cache: dict[str, float] = {}               # token_hash -> exp_ts (inactive/revoked)
         self._jwks_cache: Optional[dict] = None
         self._jwks_cache_exp: float = 0.0
@@ -122,23 +121,6 @@ class OAuthManager(AuthManager):
     @staticmethod
     def _th(token: str) -> str:
         return hashlib.sha256(token.encode("utf-8")).hexdigest()
-
-    def _cache_get(self, token: str) -> Optional[dict]:
-        th = self._th(token)
-        rec = self._user_cache.get(th)
-        if not rec:
-            return None
-        user_dict, exp_ts = rec
-        if exp_ts and exp_ts > time.time():
-            return user_dict
-        self._user_cache.pop(th, None)
-        return None
-
-    def _cache_put(self, token: str, user_data: dict, exp: Optional[int]):
-        ttl = exp or (int(time.time()) + self.oauth_config.CACHE_TTL_FALLBACK_SECS)
-        if len(self._user_cache) > 512:
-            self._user_cache.clear()
-        self._user_cache[self._th(token)] = (user_data, ttl)
 
     def _neg_hit(self, token: str) -> bool:
         th = self._th(token)
@@ -319,10 +301,8 @@ class OAuthManager(AuthManager):
         if not token:
             raise AuthenticationError("No token provided")
 
-        cached = self._cache_get(token)
-        if cached:
-            return OAuthUser(**cached)
-
+        # Verified on every call: a kept user would stay signed in past the token's
+        # own expiry or a revocation.
         payload = await self._verify_access_token(token)
 
         user_data = {
@@ -347,7 +327,6 @@ class OAuthManager(AuthManager):
         if not user_data.get("sub"):
             raise AuthenticationError("Invalid token payload")
 
-        self._cache_put(token, user_data, payload.get("exp"))
         return OAuthUser(**user_data)
 
     async def authenticate_with_both(self, access_token: str, id_token: Optional[str]) -> OAuthUser:
@@ -380,8 +359,6 @@ class OAuthManager(AuthManager):
         if id_payload.get("email_verified") is not None:
             merged["email_verified"] = email_verified_claim(id_payload.get("email_verified"))
 
-        # cache merged view under the access token key
-        self._cache_put(access_token, merged, id_payload.get("exp"))
         if _auth_debug_enabled():
             logger.info(
                 "OAuth auth: merged user roles=%s perms=%s",
