@@ -21,7 +21,7 @@ from kdcube_ai_app.apps.chat.emitters import ChatRelayCommunicator
 from kdcube_ai_app.apps.chat.ingress.socketio import links as ingress_links
 from kdcube_ai_app.apps.chat.ingress.socketio.tests import test_data_bus_rooms_redis as rooms_suite
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.links import (
-    LINK_HELD_SECONDS, LINK_TTL_SECONDS, MAX_HELD_LINKS, DataBusLinkError, DataBusLinkRegistry,
+    LINK_TTL_SECONDS, MAX_HELD_LINKS, MAX_HELD_SECONDS, DataBusLinkError, DataBusLinkRegistry,
     authority_changed_channel, link_key,
 )
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.live_sessions import DataBusLiveSessionRegistry
@@ -497,12 +497,12 @@ async def test_a_card_revoked_in_connection_hub_ends_the_link_by_itself(world):
     assert await until(lambda: bool(owner.of("closed")) and bool(peer.of("closed")), 2)
 
 
-async def _held(world, *link_ids, owner="card:owner", bundle_id=BUNDLE, allowed=None):
+async def _held(world, *link_ids, owner="card:owner", bundle_id=BUNDLE, allowed=None, seconds=300):
     async def yes(link):
         return True
 
     answers = await world.registry.renew_held(**world.scope, bundle_id=bundle_id, owner=owner, link_ids=link_ids,
-                                              allowed=allowed or yes, relay=world.relay)
+                                              allowed=allowed or yes, seconds=seconds, relay=world.relay)
     assert [answer.link_id for answer in answers] == list(link_ids)
     return [(answer.seconds, answer.code) for answer in answers]
 
@@ -519,14 +519,16 @@ async def test_one_question_keeps_all_links_of_an_owner_and_reads_each_card_once
 
     world.authority.reads = 0
     answers = await _held(world, link_id, *more, allowed=rule)
-    assert all(LINK_HELD_SECONDS - 2 <= seconds <= LINK_HELD_SECONDS and not code for seconds, code in answers)
+    assert all(298 <= seconds <= 300 and not code for seconds, code in answers)
     assert sorted(asked) == sorted((name, "terminal", "terminal-7") for name in (link_id, *more))
     # The joined link is judged by its own socket, the others by the newest registration: here it is the same one.
     assert world.authority.reads == 2
-    assert await world.redis.pttl(link_key(world.tenant, PROJECT, link_id)) > (LINK_HELD_SECONDS - 3) * 1000
+    assert await world.redis.pttl(link_key(world.tenant, PROJECT, link_id)) > 297_000
     world.authority.reads = 0
     await _held(world, link_id)
     assert world.authority.reads == 2  # nothing is kept from one question to the next
+    ((seconds, code),) = await _held(world, link_id, seconds=60)  # the application says how long
+    assert 58 <= seconds <= 60 and not code
 
 
 @pytest.mark.asyncio
@@ -548,6 +550,27 @@ async def test_what_is_refused_ends_at_once_for_both_and_the_others_go_on(world,
     assert await until(lambda: owner.of("closed") == expected and peer.of("closed") == expected, 2)
     assert await world.registry.read(**world.scope, link_id=link_id) is None
     assert await _held(world, link_id) == [(0, "link_closed")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("broken", ["store", "message"])
+async def test_a_refusal_is_answered_as_one_also_when_closing_fails(world, monkeypatch, broken):
+    link_id, owner, peer = await _pair(world, machines=True)
+
+    async def fails(*args, **kwargs):
+        raise ConnectionError(MARKER)
+
+    async def no(link):
+        return False
+
+    if broken == "store":
+        monkeypatch.setattr(world.redis, "delete", fails)
+    else:
+        monkeypatch.setattr(world.relay, "publish_guarded", fails)
+    assert await _held(world, link_id, allowed=no) == [(0, "link_not_allowed")]
+    world.authority.cards["other"] = False
+    assert await _held(world, link_id) == [
+        (0, "link_peer_exact_card_authority_refused" if broken == "store" else "link_closed")]
 
 
 @pytest.mark.asyncio
@@ -594,6 +617,9 @@ async def test_a_link_of_somebody_else_looks_like_one_that_is_gone_and_stays_unt
     for bad in ([""], ["x"] * 2 + [7], [uuid.uuid4().hex for _ in range(MAX_HELD_LINKS + 1)]):
         with pytest.raises(DataBusLinkError, match="link_request_invalid"):
             await _held(world, *bad)
+    for bad in (0, -1, True, 1.5, MAX_HELD_SECONDS + 1):
+        with pytest.raises(DataBusLinkError, match="link_request_invalid"):
+            await _held(world, link_id, seconds=bad)
 
 
 @pytest.mark.asyncio

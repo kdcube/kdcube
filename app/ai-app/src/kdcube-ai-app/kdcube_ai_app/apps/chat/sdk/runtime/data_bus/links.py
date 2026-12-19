@@ -45,8 +45,8 @@ LINK_TTL_SECONDS = 45
 """A link ends this long after it was opened or last renewed, at the latest."""
 LINK_CHECK_VALID_MS = 5000
 """How long the owner may act on one answered check, counted from the moment it asked."""
-LINK_HELD_SECONDS = 300
-"""How long the owner may go on without another answer from ``renew_held``, counted from the moment it asked."""
+MAX_HELD_SECONDS = 600
+"""The longest an application may let an owner go on without another answer from ``renew_held``."""
 MAX_HELD_LINKS = 256
 """The most links one ``renew_held`` asks about: as many as one socket may be in."""
 LINK_MESSAGE_MAX_BYTES = 16 * 1024
@@ -286,22 +286,26 @@ class DataBusLinkRegistry:
         return current
 
     async def renew_held(self, *, tenant: str, project: str, bundle_id: str, owner: str, link_ids: Sequence[str],
-                         allowed: Callable[[DataBusLink], Awaitable[bool]], relay: Any = None,
+                         allowed: Callable[[DataBusLink], Awaitable[bool]], seconds: int, relay: Any = None,
                          ) -> tuple[DataBusLinkHeld, ...]:
         """Answer the owner for all links it holds, in one call, for example inside its regular report.
 
         ``owner`` is the Card that is signed in on this call; take it from the admitted message, never from what the
         message says. ``allowed`` is the application's own rule, applied again to every link. A link goes on for
-        ``LINK_HELD_SECONDS`` when the rule and both members' authority allow it now. A refused one ends here, and
-        with ``relay`` both members are told. A link that is gone, or belongs to another owner or application, is
+        ``seconds``, at most ``MAX_HELD_SECONDS``, when the rule and both members' authority allow it now. A refused
+        one ends here, and with ``relay`` both members are told. A link that is gone, or belongs to another owner or application, is
         ``link_closed``: the answer does not tell them apart.
 
         The owner may then go on without the server for that long. So a right that is taken away while the owner
-        cannot be reached still works until its time is over, at most ``LINK_HELD_SECONDS`` after the owner asked.
+        cannot be reached still works until its time is over, at most ``seconds`` after the owner asked.
+
+        Name only links that are in use: each one named here stays, also when its other member is long gone.
         """
         if not data_bus_links_enabled():
             raise DataBusLinkError("link_disabled")
         ids = tuple(dict.fromkeys(link_ids))
+        if type(seconds) is not int or not 0 < seconds <= MAX_HELD_SECONDS:
+            raise DataBusLinkError("link_request_invalid")
         if len(ids) > MAX_HELD_LINKS or not all(_text(value) for value in (tenant, project, bundle_id, owner, *ids)):
             raise DataBusLinkError("link_request_invalid")
         if not ids:
@@ -323,15 +327,19 @@ class DataBusLinkRegistry:
                 try:
                     if await allowed(link) is not True:
                         raise DataBusLinkError("link_not_allowed")
-                    expires_at = await once.require_authority(link, seconds=LINK_HELD_SECONDS)
+                    expires_at = await once.require_authority(link, seconds=seconds)
                 except DataBusLinkError as exc:
                     if not exc.unavailable:
-                        await self.close(tenant=tenant, project=project, link_id=link_id, code=exc.code, relay=relay)
+                        try:
+                            await self.close(tenant=tenant, project=project, link_id=link_id, code=exc.code,
+                                             relay=relay)
+                        except Exception:  # noqa: BLE001 - the owner has to hear the refusal, not that closing failed
+                            pass
                     raise
-                seconds = expires_at - int(time.time())
-                if seconds <= 0 or not await self._keep(link, expires_at):
+                left = expires_at - int(time.time())
+                if left <= 0 or not await self._keep(link, expires_at):
                     return DataBusLinkHeld(link_id, 0, "link_closed")
-                return DataBusLinkHeld(link_id, seconds)
+                return DataBusLinkHeld(link_id, left)
             except DataBusLinkError as exc:
                 return DataBusLinkHeld(link_id, 0, exc.code)
             except Exception:  # noqa: BLE001 - one link without an answer must not cost the others theirs

@@ -875,7 +875,8 @@ for example inside the owner's regular report:
 
 ```python
 answers = await links.renew_held(tenant=..., project=..., bundle_id=..., owner="card:<signed-in access id>",
-                                 link_ids=[...], allowed=my_rule, relay=relay)   # my_rule(link) -> bool
+                                 link_ids=[...], allowed=my_rule, seconds=300,   # my_rule(link) -> bool
+                                 relay=relay)
 ```
 
 It applies the application's rule and both members' authority to every link, and
@@ -883,7 +884,8 @@ reads each Card once for the whole question. Each answer has `link_id`,
 `seconds` and `code`:
 
 - **`seconds` above 0:** the owner may go on that long, counted from the moment
-  it asked. It is at most 300, and never longer than a member's credential.
+  it asked. It is at most the `seconds` of the call (600 at most), and never
+  longer than a member's credential.
 - **`code` ending in `_unavailable`:** no new time, and nothing ends. What was
   allowed before runs on to its own end.
 - **Any other `code`:** the link has ended, and both members were told. A link
@@ -891,8 +893,10 @@ reads each Card once for the whole question. Each answer has `link_id`,
 
 The price is the bound on the stop. The message below still stops an owner that
 can be reached at once. One that can't be reached stops when its time is over,
-at most 300 seconds after it last asked, instead of 5. Choose per purpose. Take
-`owner` from the admitted message's actor, never from its content.
+at most `seconds` after it last asked, instead of 5. Choose per purpose. Take
+`owner` from the admitted message's actor, never from its content. Name only
+links that are in use: each one named here stays, also when its other member is
+long gone.
 
 **The stop.** `data_bus.link.closed` is final: a link id is never used again,
 and a yes that arrives after it does not count. It is sent when the application
