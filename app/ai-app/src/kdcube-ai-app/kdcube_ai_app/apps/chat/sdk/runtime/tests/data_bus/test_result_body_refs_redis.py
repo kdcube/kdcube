@@ -19,6 +19,8 @@ from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.stream import (
     RedisDataBusStream,
     result_body_key,
     result_body_ttl_seconds,
+    result_key,
+    result_ttl_seconds,
 )
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.types import DataBusMessage, DataBusResult
 
@@ -50,8 +52,8 @@ def _publisher(redis):
 
 
 async def _entry(redis, stream):
-    (_, fields), = await redis.xrevrange(stream.results_key, count=1)
-    return json.loads(fields[b"json"])
+    [key] = await redis.keys(f"{stream.results_key[:-len(':results')]}:result:*")
+    return json.loads(await redis.get(key))
 
 
 def test_the_body_ttl_covers_the_callers_declared_wait_and_is_capped():
@@ -61,6 +63,20 @@ def test_the_body_ttl_covers_the_callers_declared_wait_and_is_capped():
     assert result_body_ttl_seconds(7_200_000) == 7_200 + stream_module.RESULT_BODY_WAIT_MARGIN_SECONDS
     assert result_body_ttl_seconds(10**12) == stream_module.RESULT_BODY_TTL_CAP_SECONDS
     assert result_body_ttl_seconds("junk") == base
+
+
+def test_a_result_lives_for_its_callers_wait_plus_the_margin_at_least_a_minute_and_capped():
+    margin = stream_module.RESULT_BODY_WAIT_MARGIN_SECONDS
+    assert result_ttl_seconds(0) == margin
+    assert result_ttl_seconds(20_000) == 20 + margin
+    assert result_ttl_seconds(7_200_000) == 7_200 + margin
+    assert result_ttl_seconds(10**12) == stream_module.RESULT_BODY_TTL_CAP_SECONDS
+    assert result_ttl_seconds("junk") == margin
+    assert result_ttl_seconds(-5) >= stream_module.RESULT_MIN_TTL_SECONDS
+
+
+def test_the_result_key_sits_in_its_own_results_streams_scope():
+    assert result_key("kdcube:data-bus:t:p:b@1:results", "m1") == "kdcube:data-bus:t:p:b@1:result:m1"
 
 
 def test_the_body_key_sits_in_its_own_results_streams_scope():
@@ -74,6 +90,40 @@ async def test_a_small_result_stays_inline(redis):
     await stream.write_result(DataBusResult(message_id="m1", subject="s", data={"ok": True}), wait_ms=1_000)
     entry = await _entry(redis, stream)
     assert entry["data"] == {"ok": True} and "data_ref" not in entry
+
+
+@needs_redis
+@pytest.mark.asyncio
+async def test_a_result_is_kept_under_its_own_key_for_its_callers_wait_and_in_no_stream(redis):
+    stream = _stream(redis)
+    key = await stream.write_result(DataBusResult(message_id="m9", subject="s", data={"ok": True}), wait_ms=20_000)
+
+    assert key == result_key(stream.results_key, "m9")
+    assert 20 < await redis.ttl(key) <= 20 + stream_module.RESULT_BODY_WAIT_MARGIN_SECONDS
+    assert not await redis.exists(stream.results_key), "no results stream: nothing is kept past its caller's wait"
+    found = await _publisher(redis)._find_result(stream.results_key, "m9", count=1)
+    assert found["data"] == {"ok": True}
+
+
+@needs_redis
+@pytest.mark.asyncio
+async def test_a_result_an_earlier_version_appended_to_the_stream_is_still_found(redis):
+    """During a rollout a worker of the earlier version still appends to the results stream."""
+    stream = _stream(redis)
+    await redis.xadd(stream.results_key, {"json": json.dumps({"message_id": "m10", "status": "ok", "data": {"v": 1}})})
+
+    found = await _publisher(redis)._find_result(stream.results_key, "m10", count=10)
+
+    assert found["data"] == {"v": 1}
+
+
+@needs_redis
+@pytest.mark.asyncio
+async def test_a_result_under_another_messages_key_is_never_returned(redis):
+    stream = _stream(redis)
+    await redis.set(result_key(stream.results_key, "m11"), json.dumps({"message_id": "other", "data": {"v": 2}}))
+
+    assert await _publisher(redis)._find_result(stream.results_key, "m11", count=10) is None
 
 
 @needs_redis
@@ -152,7 +202,7 @@ async def test_a_reference_naming_another_message_is_refused(redis):
     await stream.write_result(DataBusResult(message_id="victim", subject="s", data=LARGE), wait_ms=1_000)
     victim = await _entry(redis, stream)
     forged = {**victim, "message_id": "attacker"}
-    await redis.xadd(stream.results_key, {"json": json.dumps(forged)})
+    await redis.set(result_key(stream.results_key, "attacker"), json.dumps(forged))
 
     with pytest.raises(DataBusResultBodyUnavailable):
         await _publisher(redis)._find_result(stream.results_key, "attacker", count=10)
@@ -186,15 +236,16 @@ async def test_publish_and_wait_declares_its_wait_and_gets_the_whole_large_resul
 
 
 class _SetRefused:
+    """Refuses the body write; records the result itself, which is stored under its own key."""
+
     def __init__(self):
         self.added = []
 
-    async def set(self, *args, **kwargs):
-        raise ConnectionError("refused")
-
-    async def xadd(self, key, fields, **kwargs):
-        self.added.append(json.loads(fields["json"]))
-        return "1-1"
+    async def set(self, key, value, **kwargs):
+        if ":result-body:" in key:
+            raise ConnectionError("refused")
+        self.added.append(json.loads(value))
+        return True
 
 
 @pytest.mark.asyncio

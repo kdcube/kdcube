@@ -1767,6 +1767,9 @@ class DataBusRuntimeManager:
         self._workers: Dict[_DataBusWorkerKey, Tuple[asyncio.Task, str, DataBusBundleWorker]] = {}
         # Each application's last props read that succeeded, used when a later read fails.
         self._last_good_props: Dict[str, Dict[str, Any]] = {}
+        # The apps deployed on this service as of the last reconcile, for the retention sweep (retention_sweep.py).
+        self._deployed_bundle_ids: set[str] = set()
+        self._sweep_task: Optional[asyncio.Task] = None
         _log.info(
             "[data_bus] Manager initialised: tenant=%s project=%s instance=%s",
             tenant,
@@ -1784,6 +1787,8 @@ class DataBusRuntimeManager:
 
         desired: Dict[_DataBusWorkerKey, Tuple[str, BundleSpec, Any, Dict[str, DataBusHandlerSpec], Tuple[str, ...]]] = {}
         registered = {str(bundle_id) for bundle_id in (getattr(registry, "bundles", None) or {})}
+        self._deployed_bundle_ids = set(registered)
+        self._start_retention_sweep()
         for bundle_id, entry in (getattr(registry, "bundles", None) or {}).items():
             try:
                 application_readiness_registry.require_ready(
@@ -2024,8 +2029,33 @@ class DataBusRuntimeManager:
         _log.info("[data_bus] Released unfinished claims for the next process: released=%s remembered=%s",
                   released, len(remembered))
 
+    def _start_retention_sweep(self) -> None:
+        if self._sweep_task is None or self._sweep_task.done():
+            self._sweep_task = asyncio.create_task(self._retention_sweep_loop(), name="data-bus-retention-sweep")
+
+    async def _retention_sweep_loop(self) -> None:
+        """Every interval, one replica of this tenant and project holds every Data Bus stream to its age rule."""
+        from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.retention_sweep import (
+            DATA_BUS_SWEEP_INTERVAL_SECONDS,
+            sweep_data_bus_streams,
+        )
+
+        while True:
+            try:
+                await sweep_data_bus_streams(self._redis, tenant=self._tenant, project=self._project,
+                                             deployed_bundle_ids=self._deployed_bundle_ids)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                _log.warning("[data_bus.sweep] retention sweep failed; the next interval retries", exc_info=True)
+            await asyncio.sleep(DATA_BUS_SWEEP_INTERVAL_SECONDS)
+
     async def shutdown(self) -> None:
         _log.info("[data_bus] Shutting down %d worker(s)", len(self._workers))
+        if self._sweep_task is not None:
+            self._sweep_task.cancel()
+            await asyncio.gather(self._sweep_task, return_exceptions=True)
+            self._sweep_task = None
         for _key, (task, _signature, worker) in list(self._workers.items()):
             worker.stop()
             task.cancel()

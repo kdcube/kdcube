@@ -20,6 +20,7 @@ from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.stream import (
     RESULT_WAIT_MAX_MS,
     RedisDataBusStream,
     result_body_key,
+    result_key,
 )
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.types import (
     DataBusMessage,
@@ -210,28 +211,44 @@ class DataBusPublisher:
             await asyncio.sleep(interval)
 
     async def _find_result(self, results_key: str, message_id: str, *, count: int) -> dict[str, Any] | None:
+        """This caller's own result: its key (``result_key``), else, while a worker of the earlier version still
+        runs during a rollout, an entry of the results stream that worker appended."""
+        stored = await self._redis_client().get(result_key(results_key, message_id))
+        if stored is not None:
+            payload = self._result_payload(stored)
+            if isinstance(payload, Mapping) and str(payload.get("message_id") or "") == message_id:
+                return await self._resolved(results_key, message_id, payload)
         raw_items = await self._redis_client().xrevrange(results_key, count=max(1, int(count or 1)))
         for _stream_id, fields in raw_items or []:
             raw_json = None
             for key, value in dict(fields or {}).items():
                 key_text = key.decode("utf-8") if isinstance(key, bytes) else str(key)
                 if key_text == "json":
-                    raw_json = value.decode("utf-8") if isinstance(value, bytes) else str(value)
+                    raw_json = value
                     break
-            if not raw_json:
-                continue
-            try:
-                payload = json.loads(raw_json)
-            except Exception:
-                continue
+            payload = self._result_payload(raw_json)
             if isinstance(payload, Mapping) and str(payload.get("message_id") or "") == message_id:
-                found = dict(payload)
-                if "data_unavailable" in found:
-                    raise DataBusResultBodyUnavailable("the result body could not be stored")
-                if "data_ref" in found:
-                    found["data"] = await self._result_body(results_key, message_id, found.pop("data_ref"))
-                return found
+                return await self._resolved(results_key, message_id, payload)
         return None
+
+    @staticmethod
+    def _result_payload(raw: Any) -> Any:
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8")
+        if not raw:
+            return None
+        try:
+            return json.loads(raw)
+        except Exception:
+            return None
+
+    async def _resolved(self, results_key: str, message_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        found = dict(payload)
+        if "data_unavailable" in found:
+            raise DataBusResultBodyUnavailable("the result body could not be stored")
+        if "data_ref" in found:
+            found["data"] = await self._result_body(results_key, message_id, found.pop("data_ref"))
+        return found
 
     async def _result_body(self, results_key: str, message_id: str, ref: Any) -> Any:
         """The whole original ``data`` of a large result, verified against its reference; never empty data."""

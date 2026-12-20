@@ -168,15 +168,16 @@ async def test_publish_never_trims_by_count(redis):
 
 
 @pytest.mark.asyncio
-async def test_results_and_dlq_keep_their_existing_count_caps(redis):
-    """Results and DLQ have no consumer group; their documented count caps are unchanged by the message-stream retention."""
+async def test_results_go_to_no_stream_and_the_dlq_keeps_its_count_cap(redis):
+    """The DLQ has no consumer group; its documented count cap is unchanged. Results are kept per caller, by key."""
     from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.types import DataBusResult
 
     stream = _stream(redis, result_stream_maxlen=128, dlq_stream_maxlen=128)
-    for _ in range(400):
-        await stream.write_result(DataBusResult(message_id="m", status="ok", subject="s"), wait_ms=1_000)
+    for n in range(400):
+        await stream.write_result(DataBusResult(message_id=f"m{n}", status="ok", subject="s"), wait_ms=1_000)
         await stream.write_dlq(MESSAGE, reason="r")
-    assert 128 <= await redis.xlen(stream.results_key) < 400
+    assert not await redis.exists(stream.results_key)
+    assert len(await redis.keys("*:result:m*")) == 400
     assert 128 <= await redis.xlen(stream.dlq_key) < 400
 
 
