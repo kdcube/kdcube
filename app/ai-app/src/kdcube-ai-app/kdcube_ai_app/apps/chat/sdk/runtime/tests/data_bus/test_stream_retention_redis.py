@@ -240,6 +240,7 @@ async def test_a_finished_message_stays_while_a_second_group_needs_it(redis):
     await redis.xack(stream.messages_key, "second", claim.stream_id)
     await stream.publish(MESSAGE)
     await _read(redis, stream, "second", 1)
+    await asyncio.sleep(0.01)   # as below: past the millisecond of the entries
     await stream.ack(await stream.claim_next(consumer_name="c1", block_ms=1))
     assert claim.stream_id not in await _ids(redis, stream.messages_key)
 
