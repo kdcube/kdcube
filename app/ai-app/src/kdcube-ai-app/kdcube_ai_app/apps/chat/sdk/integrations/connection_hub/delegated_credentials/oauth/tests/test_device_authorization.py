@@ -394,6 +394,128 @@ def test_device_flow_uses_existing_card_editor_and_token_issuer(
     assert replay.json()["error"] == "device_code_replayed"
 
 
+class _Catalog:
+    """The active catalog version a reload of an application moves."""
+
+    def __init__(self, monkeypatch, version: str) -> None:
+        self.version = version
+
+        async def _active(_request):
+            return self.version
+
+        monkeypatch.setattr(oauth_routes, "_active_catalog_version_for_consent", _active)
+
+
+def _read_draft(client: TestClient, draft_id: str):
+    return client.get(
+        "/oauth/authorize/consent/draft",
+        params={"draft_id": draft_id},
+        headers={"Authorization": "Bearer admin-tok"},
+    )
+
+
+def _approve(client: TestClient, draft: Mapping[str, Any], **changes: Any):
+    body = {
+        "draft_id": draft["draft_id"],
+        "decision": "approve",
+        "label": "Headless worker",
+        **draft["selection"],
+        "expected_card_revision": draft["card_revision"],
+        "expected_catalog_version": draft["catalog_version"],
+        **changes,
+    }
+    return client.post(
+        "/oauth/authorize/consent/decision",
+        json={key: value for key, value in body.items() if value is not None},
+        headers={"Authorization": "Bearer admin-tok"},
+    )
+
+
+@pytest.mark.parametrize("moved", ["before the link is opened", "before the page is read"])
+def test_a_waiting_request_survives_a_changed_catalog(device_client, monkeypatch, moved):
+    """An application reload between the request and the page must not end the request."""
+    client, device_store = device_client
+    catalog = _Catalog(monkeypatch, "catalog-1")
+    prompt = _start(client).json()
+    if moved == "before the link is opened":
+        catalog.version = "catalog-2"
+    draft_id = _open_draft(client, prompt)
+    catalog.version = "catalog-2"
+
+    shown = _read_draft(client, draft_id)
+    assert shown.status_code == 200, shown.text
+    assert shown.json()["catalog_version"] == "catalog-2"
+
+    approved = _approve(client, shown.json())
+    assert approved.status_code == 200, approved.text
+    assert device_store.authorization["catalog_version"] == "catalog-2"
+
+
+def test_an_approval_counts_only_for_the_catalog_the_page_showed(device_client, monkeypatch):
+    """The catalog moves while the page is open: refused, and the same request shows the current choices."""
+    client, device_store = device_client
+    catalog = _Catalog(monkeypatch, "catalog-1")
+    draft_id = _open_draft(client, _start(client).json())
+    first = _read_draft(client, draft_id).json()
+    catalog.version = "catalog-2"
+
+    refused = _approve(client, first)
+    assert refused.status_code == 409
+    assert refused.json()["error"] == "consent_catalog_changed"
+    assert "Reload the page" in refused.json()["error_description"]
+    assert device_store.authorization is None and device_store.terminal_error == ""
+
+    unnamed = _approve(client, first, expected_catalog_version=None)
+    assert unnamed.status_code == 409 and device_store.authorization is None
+
+    again = _read_draft(client, draft_id)
+    assert again.status_code == 200 and again.json()["catalog_version"] == "catalog-2"
+    assert _approve(client, again.json()).status_code == 200
+
+
+def test_a_catalog_that_moves_while_the_page_is_built_is_caught_at_approval(device_client, monkeypatch):
+    """The page names the version read first, so content of a later catalog is never approved unseen."""
+    client, device_store = device_client
+    catalog = _Catalog(monkeypatch, "catalog-1")
+    draft_id = _open_draft(client, _start(client).json())
+    built = oauth_routes._consent_config
+
+    async def _moves_meanwhile(request, **owner):
+        catalog.version = "catalog-2"
+        return await built(request, **owner)
+
+    monkeypatch.setattr(oauth_routes, "_consent_config", _moves_meanwhile)
+    shown = _read_draft(client, draft_id).json()
+    assert shown["catalog_version"] == "catalog-1"
+    assert _approve(client, shown).status_code == 409
+    assert device_store.authorization is None
+
+
+def test_a_request_can_be_denied_after_the_catalog_changed(device_client, monkeypatch):
+    client, device_store = device_client
+    catalog = _Catalog(monkeypatch, "catalog-1")
+    draft_id = _open_draft(client, _start(client).json())
+    catalog.version = "catalog-2"
+    denied = client.post(
+        "/oauth/authorize/consent/decision",
+        json={"draft_id": draft_id, "decision": "deny"},
+        headers={"Authorization": "Bearer admin-tok"},
+    )
+    assert denied.status_code == 200, denied.text
+    assert device_store.terminal_error == "access_denied"
+
+
+def test_an_unreadable_catalog_shows_nothing_to_approve(device_client, monkeypatch):
+    client, device_store = device_client
+    catalog = _Catalog(monkeypatch, "catalog-1")
+    draft_id = _open_draft(client, _start(client).json())
+    shown = _read_draft(client, draft_id).json()
+    catalog.version = ""
+    assert _read_draft(client, draft_id).status_code == 503
+    assert _approve(client, shown).status_code == 503
+    assert device_store.authorization is None
+
+
 def test_discovery_and_dynamic_registration_enable_device_requests(device_client):
     client, device_store = device_client
     metadata = client.get("/.well-known/oauth-authorization-server").json()

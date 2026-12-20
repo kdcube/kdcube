@@ -1912,6 +1912,13 @@ async def _request_from_consent_draft(
     subject: str,
     context: Mapping[str, Any],
 ) -> tuple[AuthorizeRequest | None, OAuthDelegatedClientConfig | None, Response | None]:
+    """The waiting request, judged by the catalog as it is now.
+
+    The catalog version the request was opened with decides nothing here: an
+    application reload may move the catalog while the person is still on the
+    way, and nobody has approved anything yet. The page is built from the
+    current catalog, and the approval is bound to the version that page
+    showed (``resolve_oauth_consent_authority``)."""
     if str(context.get("schema") or "") != _CONSENT_DRAFT_SCHEMA:
         return None, None, JSONResponse(
             status_code=400,
@@ -1954,21 +1961,6 @@ async def _request_from_consent_draft(
             "invalid_client_metadata",
             "client metadata changed after authorization began; restart authorization",
         ))
-    active_catalog_version = await _active_catalog_version_for_consent(request)
-    expected_catalog_version = str(context.get("catalog_version") or "")
-    if (
-        not active_catalog_version
-        or active_catalog_version != expected_catalog_version
-    ):
-        return None, None, JSONResponse(
-            status_code=409,
-            content={
-                "error": "consent_catalog_changed",
-                "error_description": "the service catalog changed; restart authorization",
-                "expected_catalog_version": expected_catalog_version,
-                "active_catalog_version": active_catalog_version,
-            },
-        )
     return req, cfg, None
 
 
@@ -2049,6 +2041,12 @@ async def authorize_consent_draft(request: Request) -> Response:
     device_binding = device_consent_binding(context)
     if context.get("device_authorization") is not None and device_binding is None:
         return _consent_draft_error("invalid")
+    # Read before anything the page shows. If the catalog moves while this
+    # answer is built, the page names the older version and its approval is
+    # refused, never the other way round.
+    shown_catalog_version = await _active_catalog_version_for_consent(request)
+    if not shown_catalog_version:
+        return _catalog_unavailable_response()
     req, cfg, invalid = await _request_from_consent_draft(
         request,
         subject=subject,
@@ -2195,7 +2193,7 @@ async def authorize_consent_draft(request: Request) -> Response:
     payload = {
         "ok": True,
         "draft_id": draft_id,
-        "catalog_version": str(context.get("catalog_version") or ""),
+        "catalog_version": shown_catalog_version,
         "card_revision": int(seed.get("card_revision") or 0),
         "grantor": {
             "subject": subject,
@@ -2387,6 +2385,27 @@ async def authorize_consent_decision(request: Request) -> Response:
                 "error_description": _DEVICE_CONTINUITY_REFUSAL,
             },
             headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+        )
+
+    # What a person approves is what the page showed: the version it names has
+    # to be the current one. The request stays open, so a reload of the page
+    # shows the current choices.
+    shown_catalog_version = str(payload.get("expected_catalog_version") or "").strip()
+    active_catalog_version = await _active_catalog_version_for_consent(request)
+    if not active_catalog_version:
+        return _catalog_unavailable_response()
+    if shown_catalog_version != active_catalog_version:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "error": "consent_catalog_changed",
+                "error_description": (
+                    "What can be allowed changed after this page was shown. "
+                    "Reload the page to see the current choices."
+                ),
+                "expected_catalog_version": shown_catalog_version,
+                "active_catalog_version": active_catalog_version,
+            },
         )
 
     service = get_automation_access(request)
