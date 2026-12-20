@@ -150,6 +150,7 @@ from kdcube_ai_app.apps.chat.proc.app_deployment.delegated_catalog import (
     check_authoritative_delegated_catalog,
 )
 from kdcube_ai_app.apps.chat.proc.app_deployment.modes import static_widget_delivery_mode
+from kdcube_ai_app.apps.chat.proc.app_deployment.properties_heal import request_properties_reprepare
 from kdcube_ai_app.apps.chat.proc.app_deployment.policy import (
     enabled_section as _enabled_section,
     is_bundle_enabled,
@@ -5219,8 +5220,19 @@ async def _try_serve_deployed_static_widget_app(
         project=project_id,
         bundle_id=bundle_id,
     ) or {}
-    if manifest.props_fingerprint != props_fingerprint(props):
+    live_props_fingerprint = props_fingerprint(props)
+    if manifest.props_fingerprint != live_props_fingerprint:
         if application_generation:
+            # The properties changed after the app was prepared. A write that published no
+            # update (a descriptor file edited in place) would leave the page refused until a
+            # reload; ask once, across processes, for the app to be prepared again.
+            await request_properties_reprepare(
+                _get_app_redis(request),
+                tenant=tenant_id,
+                project=project_id,
+                bundle_id=bundle_id,
+                props_fingerprint=live_props_fingerprint,
+            )
             raise _deployed_widget_unavailable(
                 bundle_id=bundle_id,
                 widget_alias=widget_alias,

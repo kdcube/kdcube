@@ -107,6 +107,7 @@ class CONFIG:
         UPDATE_CHANNEL = "kdcube:config:bundles:update:{tenant}:{project}"
         PROPS_KEY_FMT = "kdcube:config:bundles:props:{tenant}:{project}:{bundle_id}"
         PROPS_UPDATE_CHANNEL = "kdcube:config:bundles:props:update:{tenant}:{project}"
+        PROPS_HEAL_CLAIM_FMT = "kdcube:config:bundles:props:heal:{tenant}:{project}:{bundle_id}:{props_fingerprint}"
         SECRETS_KEYS_FMT = "kdcube:config:bundles:secrets:{tenant}:{project}:{bundle_id}"
         USER_SECRETS_KEYS_FMT = "kdcube:config:bundles:user-secrets:{tenant}:{project}:{bundle_id}:{user_id}"
         SECRETS_UPDATE_CHANNEL = "kdcube:config:bundles:secrets:update:{tenant}:{project}"

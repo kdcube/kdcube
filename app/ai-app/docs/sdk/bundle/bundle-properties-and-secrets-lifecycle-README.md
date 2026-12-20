@@ -403,6 +403,7 @@ bundle code.
 | `await set_bundle_prop(path, value)` | Persists deployment-scoped non-secret bundle prop through the configured bundle descriptor authority, updates Redis cache, and publishes `bundles.props.update`. |
 | Bundle Admin props merge | Same authority/cache/update path, with admin actor metadata. |
 | `kdcube bundle --set-config ...` | Patches the staged runtime descriptor for the active workdir and should be followed by reload when runtime behavior must change. |
+| A descriptor file edited in place (a sync tool, an editor) | Changes what the authority reads, but publishes nothing: running code sees the new values on its next read, while a deployed widget's first fresh load publishes `bundles.props.update` itself, so the app is prepared again ([Static Widget Serving](ui-components-lifecycle-README.md#when-the-apps-properties-changed-after-it-was-prepared)). Prefer `kdcube bundle config apply` or a reload. |
 | `kdcube bundle config apply --descriptors-location ...` | Reapplies seed `bundles.yaml` and optional `bundles.secrets.yaml` into an existing runtime. This is a user/operator descriptor-authority action, not a platform refresh. |
 | `kdcube config export --out-dir ...` | Exports deployment-scoped live bundle descriptors back to `bundles.yaml` and `bundles.secrets.yaml` for review or seed descriptor updates. |
 | `await set_bundle_secret(path, value)` | Persists deployment-scoped bundle secret through the configured secrets provider. |
