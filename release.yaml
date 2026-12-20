@@ -1,29 +1,54 @@
 platform:
   repo: "kdcube-ai-app"
-  ref: "2026.12.17.0243"
+  ref: "2026.12.20.1345"
   description: |
-    Platform and kdcube-cli 2026.12.17.0243 follow 2026.12.16.1114. The source is
-    exactly 44f757973, the commit the platform was tested on.
+    Platform and kdcube-cli 2026.12.20.1345 follow 2026.12.17.0243. The source is exactly
+    c44f1a80, the commit the platform was tested on.
 
-    Visitors. The caller's address is read from the right of X-Forwarded-For,
-    by a descriptor hop count (trusted_proxy_hops for ingress and proc), so
-    behind a load balancer each anonymous visitor gets their own rate limit.
-    The all-in-one ingress and proc ports bind to loopback (#600).
+    Access checks. Connection Hub's managed access check reads the catalogue
+    once, and only the rows that can answer for the request (#635, #636).
+    Sign-in verifies the access token on every call and keeps no verified
+    user (#633).
 
-    Data Bus. Retention is a descriptor setting, six hours by default, and so
-    is Redis's snapshot rule (#601).
+    Data Bus. An exact send reads the Card once, where the socket is (#631);
+    a handler's answer travels once (#638); a handler can admit its message
+    itself, right before it acts, and name the operations it decides on
+    (#639, #644, #640); ingress and the link checks ask a Card for no
+    operation (#643). A socket is told when Connection Hub announces a change
+    of its Card (#645). Rooms read a page's authority for every message it
+    sends (#634).
 
-    Sites. A sign-in-only site's files are sent with a private cache scope
-    (#602).
+    Direct links. The server introduces two members, checks the owner and
+    says stop (#637); one question keeps all links of an owner (#642). An
+    optional address service (STUN) tells a machine its outside address
+    (#641, #647).
 
-    Public content. An item's film (.mp4, .webm) is served with byte ranges:
-    one range answers 206 with Content-Range, a range past the end answers
-    416, and every asset says Accept-Ranges: bytes (#603).
+    Reliability. Unfinished messages go back to the group on shutdown, and
+    a message cancelled by an app reload runs again on the next ready worker
+    (#607, #609). A request on an evicted app generation, or whose app load
+    was invalidated, is answered without a 500 (#618 to #621). A client that
+    went away is recorded as 499 (#626). Relayed socket events are emitted
+    once (#629); a consumer group is created once (#630). A socket's Origin
+    is checked against the gateway when no CORS list is set (#627).
+
+    Performance and diagnostics. Fewer Redis writes and copies on the request
+    path (#605, #608, #611, #615); slow requests, event-loop lag and slow app
+    operations are logged by phase (#612, #614). OAuth consent survives a
+    changed service catalogue (#648).
+
+    Billing. A failing Stripe subscription's period rolls over without
+    starving the sweep, and the sweep goes past a failing row (#622, #623,
+    #625).
+
+    Images. chat-proc installs Chromium once; installed packages keep their
+    test modules (#613, #616). Local compose gives chat-proc its stop window
+    (#610).
 
     The platform image requirement files consume connection-hub and
-    app-foundation[mcp] from 2026.12.11.1837, below 2027, unchanged since
-    2026.12.16.1114. Installed package versions and immutable image
-    identities are recorded at publication.
+    app-foundation[mcp] from 2026.12.11.1837, below 2027, unchanged; the
+    images install 2026.12.20.1340, the App Ecosystem source the platform was
+    tested with. Installed package versions and immutable image identities
+    are recorded at publication.
 
 config:
-  version: "2026.12.17.0243"
+  version: "2026.12.20.1345"
