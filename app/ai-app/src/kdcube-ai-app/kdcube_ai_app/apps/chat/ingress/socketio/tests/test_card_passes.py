@@ -43,6 +43,10 @@ class _Sio:
     def __init__(self) -> None:
         self.sessions: dict[str, dict] = {}
         self.closed: list[str] = []
+        self.frames: list[tuple] = []  # (event, data, to, room, the socket's pass when it was sent)
+
+    async def emit(self, event, data=None, *, to=None, room=None, **kwargs):
+        self.frames.append((event, data, to, room, (self.sessions.get(to) or {}).get(SESSION_PASS)))
 
     async def get_session(self, sid):
         return dict(self.sessions[sid])

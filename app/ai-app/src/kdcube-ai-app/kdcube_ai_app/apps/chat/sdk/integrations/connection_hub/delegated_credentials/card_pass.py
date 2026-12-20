@@ -174,6 +174,12 @@ def _key_id(key: ec.EllipticCurvePublicKey) -> str:
     return hashlib.sha256(der).hexdigest()[:16]
 
 
+def pass_end(card: Any, moment: int) -> int:
+    """When a pass of ``card`` issued at ``moment`` ends: with the pass's lifetime or the Card, whichever comes first."""
+    return min(moment + PASS_LIFETIME_SECONDS,
+               int(getattr(card, "expires_at", 0) or 0) or moment + PASS_LIFETIME_SECONDS)
+
+
 def issue_pass(keys: PassKeys, card: Any, *, connection_id: str, resource: str, number: int,
                now: float | None = None) -> str | None:
     """A pass of ``card`` (a ``resolve_live_grant_card`` answer) for this socket, or None when none is given: a
@@ -182,7 +188,7 @@ def issue_pass(keys: PassKeys, card: Any, *, connection_id: str, resource: str, 
     It ends with the pass's lifetime or the Card, whichever comes first.
     """
     moment = int(time.time() if now is None else now)
-    end = min(moment + PASS_LIFETIME_SECONDS, int(getattr(card, "expires_at", 0) or 0) or moment + PASS_LIFETIME_SECONDS)
+    end = pass_end(card, moment)
     if end <= moment:
         return None
     properties = dict(getattr(card, "properties", None) or {})

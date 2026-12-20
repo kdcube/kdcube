@@ -19,6 +19,19 @@ of the scope:
 
 What is remembered here is only which sockets this process holds; the pass itself is in the socket's session, and the
 Card stays in Redis. Without a signing key nothing is issued, and the commands are checked on the Card as before.
+
+**The socket is told about its own pass**, so a client may answer a read from its own copy only when the
+server would answer it too. Each is a ``chat_service`` frame to that socket alone, one per change of its pass and never
+per command:
+
+- ``kdcube.card_pass`` when it gets a pass: its number, the Card (``aid``, ``rev``), when it ends (``exp``), the
+  resource, the Card's grants for it (``grants``, the ``g`` the pass signs) and, when the Card declares an application
+  policy, the application operations it selects (``selected``; null without one). Never the pass, its signature or a
+  key: the socket's own authenticated connection is what the client trusts.
+- ``kdcube.card_pass_withdrawn`` with its number, before the pass is deleted here, whichever way it ends (a change,
+  an ended Card, ``close_all``, a failed renewal, a pass that no longer fits, a close). A withdrawal that can't be sent
+  closes the socket, so a client never holds a pass this process dropped; a ``card_pass`` that can't be sent changes
+  nothing here, and the client, holding none, asks the server.
 """
 
 from __future__ import annotations
@@ -35,11 +48,13 @@ from connection_hub.delegated_credentials.live_grant import (
     live_grants_for_resource,
     resolve_live_grant_card,
 )
+from kdcube_ai_app.apps.chat.sdk.application_operations import APPLICATION_OPERATION_POLICY_PROPERTY
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.card_pass import (
     PassCard,
     PassKeys,
     PassNotUsable,
     issue_pass,
+    pass_end,
     pass_keys,
     read_pass,
 )
@@ -51,6 +66,9 @@ LOGGER = logging.getLogger("kdcube.data_bus.card_passes")
 # Where the pass lives in the socket's session, and its number (one more with each new pass of the socket).
 SESSION_PASS = "card_pass"
 SESSION_PASS_NUMBER = "card_pass_number"
+# The frames that tell a socket about its own pass, as the type of a ``chat_service`` event.
+PASS_FRAME = "kdcube.card_pass"
+PASS_WITHDRAWN_FRAME = "kdcube.card_pass_withdrawn"
 # The new passes a change gives are spread over this long, so that the Cards are not all read at once.
 RENEW_SPREAD_SECONDS = 3.0
 # A Card in the middle of a change ("updating") gives no pass yet: the socket stays on the Card, and its pass is asked
@@ -66,6 +84,15 @@ _UPDATING = frozenset({"card_updating", "card_projection_reconciling", "control_
 _READ_BLOCK_MS = 5000
 _RETRY_SECONDS = 1.0
 Scope = tuple[str, str]  # (tenant, project)
+
+
+def _pass_facts(card: Any, grants: Any, *, resource: str, number: int, end: int) -> dict[str, Any]:
+    """What a socket is told of its new pass: what a read is decided on, never the pass itself."""
+    properties = dict(getattr(card, "properties", None) or {})
+    selected = (list((getattr(card, "resource_operations", None) or {}).get("*") or ())
+                if APPLICATION_OPERATION_POLICY_PROPERTY in properties else None)
+    return {"n": int(number), "aid": _text(card.access_id), "rev": int(card.card_revision), "exp": int(end),
+            "res": resource, "grants": [str(grant) for grant in grants], "selected": selected}
 
 
 def _text(value: Any) -> str:
@@ -198,21 +225,29 @@ class CardPasses:
         if card is None:
             await self._close(sid, reason="card_ended")
             return False
-        if live_grants_for_resource(card, _text(data_bus_scope.get("resource"))) is None:
+        resource = _text(data_bus_scope.get("resource"))
+        grants = live_grants_for_resource(card, resource)
+        if grants is None:
             # Its Controls no longer allow the resource: no pass, so each command is refused on the Card as it is.
             LOGGER.info("[card_passes] Card no longer covers the resource sid=%s; no pass", sid)
             await self._forget_pass(sid)
             return False
         session = dict(await self._sio.get_session(sid) or {})
         number = int(session.get(SESSION_PASS_NUMBER) or 0) + 1
-        token = issue_pass(keys, card, connection_id=sid, resource=_text(data_bus_scope.get("resource")),
-                           number=number)
+        moment = int(time.time())
+        token = issue_pass(keys, card, connection_id=sid, resource=resource, number=number, now=moment)
         if token is None:
             LOGGER.info("[card_passes] no pass fits sid=%s; its commands are checked on the Card", sid)
+            if session.get(SESSION_PASS) is not None and not await self._withdrawn(sid, session):
+                return False  # it couldn't be told, so it is closed: a closed socket's session can't be saved
             session.pop(SESSION_PASS, None)
         else:
             session[SESSION_PASS], session[SESSION_PASS_NUMBER] = token, number
         await self._sio.save_session(sid, session)
+        if token is not None:
+            # After it is kept here, so the socket never hears of a pass this process doesn't hold.
+            await self._tell(sid, PASS_FRAME, _pass_facts(card, grants, resource=resource, number=number,
+                                                          end=pass_end(card, moment)))
         return token is not None
 
     async def _forget_pass(self, sid: str) -> None:
@@ -220,8 +255,37 @@ class CardPasses:
             session = dict(await self._sio.get_session(sid) or {})
         except Exception:  # noqa: BLE001 - the socket may be gone
             return
-        if session.pop(SESSION_PASS, None) is not None:
+        if session.get(SESSION_PASS) is None:
+            return
+        # The socket hears it before the pass goes here, so it never holds a pass this process dropped.
+        if not await self._withdrawn(sid, session):
+            return  # closed: its session, pass and all, went with it, and engineio refuses to save it
+        session.pop(SESSION_PASS, None)
+        try:
             await self._sio.save_session(sid, session)
+        except Exception:  # noqa: BLE001 - the socket went meanwhile, and its session with it
+            LOGGER.debug("[card_passes] save_session failed sid=%s", sid, exc_info=True)
+
+    async def _withdrawn(self, sid: str, session: Mapping[str, Any]) -> bool:
+        """Tell the socket its pass is taken away; False when it couldn't be told and is closed (it reconnects with
+        no pass), so its session is no longer there to save."""
+        if await self._tell(sid, PASS_WITHDRAWN_FRAME, {"n": int(session.get(SESSION_PASS_NUMBER) or 0)}):
+            return True
+        self.disconnected(sid)
+        try:
+            await self._sio.disconnect(sid)
+        except Exception:  # noqa: BLE001 - it may be gone already
+            LOGGER.debug("[card_passes] disconnect failed sid=%s", sid, exc_info=True)
+        return False
+
+    async def _tell(self, sid: str, kind: str, data: Mapping[str, Any]) -> bool:
+        """Send one frame about the socket's own pass to that socket only, from this process, which holds it."""
+        try:
+            await self._sio.emit("chat_service", {"type": kind, "data": dict(data)}, to=sid, ignore_queue=True)
+        except Exception:  # noqa: BLE001 - nothing here depends on it
+            LOGGER.warning("[card_passes] telling the socket failed sid=%s frame=%s", sid, kind, exc_info=True)
+            return False
+        return True
 
     def _renew_later(self, sid: str, *, keys: PassKeys, data_bus_scope: Mapping[str, Any], delay: float,
                      retries: int = UPDATING_RETRIES) -> None:
@@ -261,6 +325,14 @@ class CardPasses:
         except Exception:  # noqa: BLE001 - it may be gone already
             LOGGER.debug("[card_passes] disconnect failed sid=%s", sid, exc_info=True)
 
+    async def _close_quietly(self, sid: str, *, reason: str) -> None:
+        """Close one socket of a change; a failure there never stops the change for the others, or the reader."""
+        try:
+            await self._close(sid, reason=reason)
+        except Exception:  # noqa: BLE001
+            LOGGER.warning("[card_passes] closing failed sid=%s reason=%s", sid, reason, exc_info=True)
+            self.disconnected(sid)
+
     # ---------- the stream ----------
 
     def _listen(self, scope: Scope) -> None:
@@ -293,14 +365,14 @@ class CardPasses:
             return
         if batch.close_all:
             for sid in sockets:
-                await self._close(sid, reason="changes_may_be_missed")
+                await self._close_quietly(sid, reason="changes_may_be_missed")
             return
         ended = {change.card for change in batch.changes if change.ended and change.card}
         changed = {change.card for change in batch.changes if change.card and not change.ended}
         everyone = any(not change.card for change in batch.changes)  # a Control, or any Card of the scope
         for sid, access_id in sockets.items():
             if access_id in ended:
-                await self._close(sid, reason="card_ended")
+                await self._close_quietly(sid, reason="card_ended")
         concerned = [sid for sid, access_id in sockets.items()
                      if access_id not in ended and (everyone or access_id in changed)]
         if not concerned:
@@ -308,7 +380,12 @@ class CardPasses:
         keys = await self._keys()
         for sid in concerned:
             # The old pass goes at once: until the new one is there, this socket's commands are checked on the Card.
-            await self._forget_pass(sid)
+            try:
+                await self._forget_pass(sid)
+            except Exception:  # noqa: BLE001 - one socket never stops the change for the others, or the scope's reader
+                LOGGER.warning("[card_passes] taking the pass away failed sid=%s; closing it", sid, exc_info=True)
+                await self._close_quietly(sid, reason="pass_not_taken_away")
+                continue
             if keys is None:
                 continue
             try:
@@ -321,4 +398,5 @@ class CardPasses:
                 self._renew_later(sid, keys=keys, data_bus_scope=data_bus_scope, delay=spread)
 
 
-__all__ = ["CardPasses", "RENEW_SPREAD_SECONDS", "SESSION_PASS", "SESSION_PASS_NUMBER"]
+__all__ = ["CardPasses", "PASS_FRAME", "PASS_WITHDRAWN_FRAME", "RENEW_SPREAD_SECONDS", "SESSION_PASS",
+           "SESSION_PASS_NUMBER"]
