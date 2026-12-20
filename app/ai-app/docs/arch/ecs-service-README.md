@@ -2,7 +2,7 @@
 id: repo:kdcube-ai-app/app/ai-app/docs/arch/ecs-service-README.md
 title: "ECS Service Architecture And Timeouts"
 summary: "Generic ECS deployment topology, service responsibilities, storage surfaces, execution modes, graceful shutdown budgets, and task protection semantics."
-updated_at: 2026-09-11
+updated_at: 2026-12-20
 tags: ["arch", "ecs", "fargate", "ec2", "timeouts", "proc", "ingress", "shutdown", "task-protection"]
 keywords: ["ECS topology", "ECS stopTimeout", "proc drain", "task scale-in protection", "Fargate execution", "EC2 capacity provider", "Cloud Map", "web-proxy"]
 see_also:
@@ -33,7 +33,8 @@ browser
      (ECS services, databases, cache, and EFS stay in private subnets)
 ```
 
-`web-proxy` is the only external application target behind the ALB. Internal
+`web-proxy` is the only external application target behind the ALB. The optional
+address service is reached over UDP and not through the ALB. Internal
 services do not get direct ALB listener rules because that would bypass proxy
 auth, rate limiting, real IP handling, and security headers.
 
@@ -48,6 +49,7 @@ auth, rate limiting, real IP handling, and security headers.
 | `clamav` | sidecar in `chat-ingress` | `3310` | Optional upload scanning sidecar used by ingress when AV scanning is enabled. |
 | `chat-proc` | Fargate or EC2 capacity provider | `8020` | Queue worker, Data Bus worker, and agent runtime. Runs bundles, model calls, web search/fetch, tools, integrations, `@data_bus_handler(...)`, and code execution orchestration. |
 | `metrics` | optional Fargate service | `8002` | Reads Redis/runtime stats and exports CloudWatch metrics for autoscaling and monitoring. |
+| `address-service` | optional Fargate service | UDP, `3478` by default | Tells a machine behind a router its own outside address, for [direct links](../service/comm/address-service-README.md). Not behind `web-proxy`: it has a network load balancer of its own, and no way to the other services. |
 | setup tasks | one-shot Fargate tasks | n/a | Initialize database state, write bundle/config descriptors, and write proxy config into runtime storage. |
 
 Cloud Map provides the private DNS namespace for service-to-service calls, for

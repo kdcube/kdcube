@@ -5,7 +5,7 @@ summary: "Opt-in, descriptor-overridable CSRF protection for cookie-authenticate
 status: current
 tags: ["sdk", "bundle", "api", "security", "csrf"]
 keywords: ["bundle operation csrf", "csrf api surface", "single use csrf token", "cookie authenticated post", "distributed csrf", "shared request proof"]
-updated_at: 2026-08-01
+updated_at: 2026-12-20
 see_also:
   - repo:kdcube-ai-app/app/ai-app/docs/sdk/bundle/bundle-platform-integration-README.md
   - repo:kdcube-ai-app/app/ai-app/docs/configuration/bundles-descriptor-README.md
@@ -21,6 +21,23 @@ This is an API-surface policy, not a rule inferred from the `POST` verb. Each
 application decides which operations need the mechanism. OAuth callbacks,
 webhooks, public protocol routes, bearer-authenticated APIs, and other
 surfaces may use their own request-proof contract.
+
+## Which Operations Need It
+
+An operation that changes something for a person signed in with a cookie. A
+browser adds the cookie to every request, also to one that another site caused.
+
+**A read needs no token.** Another site can cause the read but not see its
+answer. The exchange costs one more request each time, so a page that reads
+often pays for it without a gain. Three conditions:
+
+- **The operation only reads,** whatever is sent to it. One that also saves
+  something, for example the time of the last visit, keeps its token.
+- **The server decides what a read is.** When one operation carries many
+  commands, give the reads an operation of their own with a fixed list, and
+  refuse everything else there. Never trust a flag from the page.
+- **Other sites can't read the answer.** `cors.allow_origins` names exact
+  origins. A list with `*` gives that up.
 
 ## Declare The Policy
 

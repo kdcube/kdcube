@@ -34,6 +34,10 @@ This README is the entry point for **communication integrations**:
   non-conversation domain state changes, such as collaborative board patches or
   issue updates, routed through separate Redis Streams instead of the chat turn
   queue
+- **Direct links**: the server introduces two members, checks both and can stop
+  them, while their content goes directly between them; see
+  [Links](data-bus-README.md#links-the-server-introduces-two-members). Members
+  in different networks need an [address service](address-service-README.md)
 - **Comm recording and event sinks**: optional recording of selected comm
   envelopes and bounded batch dispatch to telemetry or other configured sinks
 - **Envelope identity metadata**: standard comm envelopes can carry
