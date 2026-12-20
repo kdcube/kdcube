@@ -155,7 +155,7 @@ async def test_without_a_key_nothing_is_issued_and_the_card_is_read(monkeypatch,
     import kdcube_ai_app.apps.chat.sdk.config as config
 
     monkeypatch.setattr(config, "get_secret", secret)
-    assert await card_pass.pass_keys() is None, "no key is generated or assumed"
+    assert await card_pass.pass_keys() is None, "a running process never makes a key: the bootstrap does"
 
 
 def test_a_strict_card_gets_no_pass(keys):
@@ -200,3 +200,21 @@ def test_a_rotated_key_still_reads_the_passes_of_the_previous_one():
 def test_a_pass_that_would_be_too_long_is_not_issued(keys):
     many = _Card(resource_operations={RESOURCE: tuple(f"made.up.operation.{n:04d}" for n in range(400))})
     assert issue_pass(keys, many, connection_id=SOCKET, resource=RESOURCE, number=1) is None
+
+
+@pytest.mark.asyncio
+async def test_the_pass_key_is_read_where_the_bootstrap_makes_it(monkeypatch):
+    from kdcube_ai_app.infra.secrets import deployment_bootstrap as bootstrap
+    import kdcube_ai_app.apps.chat.sdk.config as config
+
+    asked = []
+    made = bootstrap._new_card_pass_key()
+
+    async def secret(key, default=None):
+        asked.append(key)
+        return made if key == bootstrap.CARD_PASS_SIGNING_KEY else ""
+
+    monkeypatch.setattr(config, "get_secret", secret)
+    keys = await card_pass.pass_keys()
+    assert asked == [bootstrap.CARD_PASS_SIGNING_KEY, bootstrap.CARD_PASS_PREVIOUS_KEY]
+    assert keys is not None and list(keys.verifying) == [keys.key_id]

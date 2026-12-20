@@ -490,3 +490,64 @@ async def test_an_aws_create_over_a_secret_record_reports_it_present(backend):
     assert await manager.create_bundle_secret(key, "new") is False
     assert await manager.get_secret_strict(key) == "kept"
     assert io.writes == []
+
+
+@pytest.mark.asyncio
+async def test_the_card_pass_key_is_made_when_missing_and_left_alone_when_present(backend, monkeypatch, capsys):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    _, manager, _ = backend
+    assert await bootstrap.ensure_card_pass_key(manager, bundles={"bundles": {"items": []}}) == ()
+    assert await manager.get_secret_strict(bootstrap.CARD_PASS_SIGNING_KEY) is None
+    created = await bootstrap.ensure_card_pass_key(manager, bundles=descriptor())
+    assert created == (bootstrap.CARD_PASS_SIGNING_KEY,)
+    stored = await manager.get_secret_strict(bootstrap.CARD_PASS_SIGNING_KEY)
+    key = serialization.load_pem_private_key(stored.encode("ascii"), password=None)
+    assert isinstance(key, ec.EllipticCurvePrivateKey) and key.curve.name == "secp256r1"
+    with monkeypatch.context() as patch:
+        patch.setattr(bootstrap, "_new_card_pass_key", lambda: pytest.fail("a present key was replaced"))
+        assert await bootstrap.ensure_card_pass_key(manager, bundles=descriptor()) == ()
+    assert await manager.get_secret_strict(bootstrap.CARD_PASS_SIGNING_KEY) == stored
+    output = capsys.readouterr()
+    assert not output.out and not output.err and "PRIVATE KEY" not in output.out + output.err
+
+
+@pytest.mark.asyncio
+async def test_two_processes_making_the_card_pass_key_keep_one(backend):
+    _, manager, _ = backend
+    other = copy.copy(manager)
+    if backend[0] == "aws":
+        other._write_lock = asyncio.Lock()
+    first, second = await asyncio.gather(
+        bootstrap.ensure_card_pass_key(manager, bundles=descriptor()),
+        bootstrap.ensure_card_pass_key(other, bundles=descriptor()),
+    )
+    assert len(first) + len(second) == 1
+    assert await manager.get_secret_strict(bootstrap.CARD_PASS_SIGNING_KEY) is not None
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_provider_is_not_a_missing_card_pass_key(backend):
+    _, manager, _ = backend
+
+    async def broken(_key):
+        raise RuntimeError("provider down")
+
+    manager.get_secret_strict = broken
+    with pytest.raises(bootstrap.DeploymentBootstrapError) as raised:
+        await bootstrap.ensure_card_pass_key(manager, bundles=descriptor())
+    assert raised.value.code == "provider_read_unavailable"
+
+
+def test_main_reports_the_card_pass_key_by_name_only(monkeypatch, capsys):
+    async def run():
+        return (bootstrap.CARD_PASS_SIGNING_KEY,)
+
+    monkeypatch.setattr(bootstrap, "_run", run)
+    assert bootstrap.main() == 0
+    out = capsys.readouterr().out
+    assert out.strip() == f"Created missing signing secret: {bootstrap.CARD_PASS_SIGNING_KEY}"
+    from kdcube_cli.hub_signers import public_bootstrap_created_lines
+
+    assert public_bootstrap_created_lines(out) == (out.strip(),)
