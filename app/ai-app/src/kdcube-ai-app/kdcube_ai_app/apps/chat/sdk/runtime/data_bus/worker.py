@@ -2037,6 +2037,7 @@ class DataBusRuntimeManager:
         """Every interval, one replica of this tenant and project holds every Data Bus stream to its age rule."""
         from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.retention_sweep import (
             DATA_BUS_SWEEP_INTERVAL_SECONDS,
+            next_previous,
             sweep_data_bus_streams,
         )
 
@@ -2046,7 +2047,7 @@ class DataBusRuntimeManager:
             try:
                 await sweep_data_bus_streams(self._redis, tenant=self._tenant, project=self._project,
                                              deployed_bundle_ids=deployed, previous_deployed_bundle_ids=previous)
-                previous = deployed
+                previous = next_previous(previous, deployed)
             except asyncio.CancelledError:
                 raise
             except Exception:

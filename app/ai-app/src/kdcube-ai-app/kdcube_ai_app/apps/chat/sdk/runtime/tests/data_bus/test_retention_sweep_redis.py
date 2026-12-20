@@ -11,7 +11,12 @@ import os
 import pytest
 
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus import stream as stream_module
-from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.retention_sweep import sweep_data_bus_streams, sweep_marker_key
+from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.retention_sweep import (
+    deletes_allowed,
+    next_previous,
+    sweep_data_bus_streams,
+    sweep_marker_key,
+)
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.stream import RedisDataBusStream
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.types import DataBusMessage, DataBusResult
 
@@ -188,3 +193,12 @@ async def test_a_removal_is_deleted_once_the_smaller_set_has_held_for_a_sweep(re
 
     held = await _sweep(redis, deployed=("b@1",), previous_deployed_bundle_ids=("b@1",))
     assert held.deleted == 1 and not await redis.exists(gone.messages_key)
+
+
+def test_an_empty_read_then_a_partial_one_still_counts_as_a_shrink():
+    full = {"a@1", "b@1"}
+    previous = next_previous(None, full)
+    previous = next_previous(previous, set())          # a transient empty read: delete nothing, keep the full set
+    assert previous == full
+    assert not deletes_allowed({"a@1"}, previous), "the partial read after it is a shrink"
+    assert deletes_allowed(full, previous)

@@ -88,6 +88,12 @@ def deletes_allowed(deployed: set[str], previous: Iterable[str] | None) -> bool:
     return previous is None or {str(bundle_id) for bundle_id in previous} <= deployed
 
 
+def next_previous(previous: set[str] | None, deployed: set[str]) -> set[str] | None:
+    """The set the next sweep compares against: the last non-empty one, so an empty read followed by a partial
+    one still counts as a shrink."""
+    return set(deployed) if deployed else previous
+
+
 def _text(value: Any) -> str:
     return value.decode("utf-8") if isinstance(value, bytes) else str(value or "")
 
