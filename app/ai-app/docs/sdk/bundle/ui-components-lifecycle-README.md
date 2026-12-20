@@ -434,6 +434,26 @@ sequenceDiagram
 If the app is ready but the declared artifact is missing, the route reports a
 missing built UI. It does not invoke lifecycle hooks or start a repair build.
 
+### When the app's properties changed after it was prepared
+
+A deployed widget is served only while the properties it was deployed with are
+still the live ones. The served page's visibility comes from them (whether the
+app and the widget are enabled, the app's roles, the widget's sign-in policy),
+so a page prepared with other properties is never served as current. The route
+answers a retryable `503 application_not_ready`, state `widget_artifact_stale`,
+reason `application_properties_mismatch`, with `Retry-After`.
+
+A properties write through `set_bundle_prop`, Bundle Admin or the bundle store
+publishes `bundles.props.update`, and the app is prepared again with the new
+properties at once. A write that tells nobody, such as a descriptor file edited
+in place without `kdcube bundle config apply` or a reload, is caught by the page
+itself: on `application_properties_mismatch` the route publishes the same
+update. One request per app and set of live properties publishes it, across
+every proc process and machine that shares the deployment's Redis (a claim
+there, held for a minute). The others keep answering the retryable `503`. The
+page is refused for the length of one preparation, then served with the new
+properties, without a reload.
+
 ## Source And Configuration Changes
 
 UI signatures still include source trees, build commands, app identity, and
@@ -796,6 +816,7 @@ Useful filters:
 | Telegram Mini App says widget is unavailable | BotFather URL uses `/widgets/...` or widget visibility excludes the public/anonymous static-route session | Use `/public/widgets/<alias>/`; check `visibility.widget.<alias>` roles/user types |
 | Widget route returns method-rendered payload instead of static app | `ui.widgets.<alias>` missing/disabled | Effective `ui.widgets` |
 | Static widget iframe is blank | Built `index.html` references root-relative assets | Vite `base: './'`, browser asset URLs |
+| Widget route answers `503`, reason `application_properties_mismatch` | The app's properties changed after its last preparation; the page asked for a new one | `Widget properties heal` in the proc log; the next preparation's `[bundle.deploy] done`. Lasting longer than a preparation means that preparation fails: read its logs |
 | Build repeats across workers | Signature was not published, source/runtime generations differ, or a stale owner lock expired | `[bundle.ui] done`, `.ui.widgets/<alias>.signature`, app generation, lock owner logs |
 | Opening Bundle Admin props starts or restarts npm | Runtime is older than the non-lifecycle props-read contract, or a custom admin path invokes `on_bundle_load()` | Confirm props reads use non-evicting, non-lifecycle defaults inspection |
 | `build done` is followed by prolonged lock waits | Runtime is cleaning a shared `node_modules` tree before signature/lock completion | Confirm build source is under `BUNDLE_UI_BUILD_WORK_ROOT` and `[bundle.ui] done: op=...` follows artifact publication promptly |
