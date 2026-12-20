@@ -38,7 +38,7 @@ from kdcube_ai_app.apps.chat.ingress.socketio.tests.test_card_passes import (  #
 from kdcube_ai_app.apps.chat.ingress.socketio.tests.test_data_bus_publish import _patch_registered_bundle
 from kdcube_ai_app.apps.chat.sdk.runtime.tests.data_bus.test_card_pass import _Card
 
-KEYS = {"n", "aid", "rev", "exp", "res", "grants", "selected"}
+KEYS = {"n", "aid", "rev", "exp", "res", "grants", "ops", "selected"}
 
 
 def _told(sio, sid=None):
@@ -71,8 +71,22 @@ async def test_the_frame_holds_what_a_read_is_decided_on_and_no_bearer(keys, car
     assert token not in flat and token.split(".")[-1] not in flat, "neither the pass nor its signature"
     assert (data["n"], data["aid"], data["rev"], data["res"]) == (1, CARD, 7, RESOURCE)
     assert data["grants"] == ["use"]
+    # As the worker selects them for this resource: what a command is decided on, with the grants.
+    assert data["ops"] == ["made.up.read", "made.up.write"]
     # The stand-in Card declares an application policy: its selection is the "*" row, which it lacks, so none.
     assert data["selected"] == []
+
+
+async def test_ops_are_the_cards_operations_for_this_resource_only(monkeypatch, keys):
+    async def read(*args, **kwargs):
+        return _Card(access_id=kwargs.get("access_id") or CARD, resource_operations={
+            RESOURCE: ("made.up.read",), "https://other.example.test/mcp": ("other.write",)})
+
+    monkeypatch.setattr(passes_module, "resolve_live_grant_card", read)
+    monkeypatch.setattr(passes_module, "delegated_card_store", lambda **scope: None)
+    sio = _Sio()
+    await _connect(_passes(sio, keys), sio, "socket-1")
+    assert _told(sio)[0][1]["ops"] == ["made.up.read"], "as the worker selects them: never another resource's"
 
 
 async def test_a_card_without_an_application_policy_says_selected_null(monkeypatch, keys):
