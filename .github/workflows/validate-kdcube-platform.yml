@@ -34,26 +34,6 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r  app/ai-app/src/kdcube-ai-app/requirements-chat.txt
 
-      # Until the next App Ecosystem release: the platform's main imports names that only
-      # App Ecosystem's main has (resolve_live_grant_for in connection_hub), while the requirements
-      # install the newest published Connection Hub. Remove this checkout and the step below once a
-      # published Connection Hub has them and the requirements name it as their lowest version.
-      - uses: actions/checkout@v4
-        with:
-          repository: elenaviter/app-ecosystem
-          ref: main
-          path: .app-ecosystem
-
-      - name: Install Connection Hub and its foundations from App Ecosystem's main
-        run: |
-          python -m pip install --no-deps --force-reinstall \
-            ./.app-ecosystem/packages/service-foundation \
-            ./.app-ecosystem/packages/app-foundation \
-            ./.app-ecosystem/products/connection-hub/packages/connection-hub
-          python -m pip check
-          python -c "from connection_hub.delegated_credentials.live_grant import resolve_live_grant_for"
-          git -C .app-ecosystem log -1 --format='App Ecosystem main at %H'
-
       - name: Run backend checks
         run: bash .github/ci/check.sh backend
 
