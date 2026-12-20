@@ -199,7 +199,11 @@ async def test_with_real_cards_a_control_in_a_change_gives_the_pass_after_it_wit
     await _until(lambda: SESSION_PASS not in live.sio.sessions[SID])
     await asyncio.sleep(0.5)  # the renewal and a retry run while the Control is in its change
     assert SESSION_PASS not in live.sio.sessions[SID]
-    assert (await _command(live))["status"] == "accepted", "checked on the Card meanwhile"
+    ack = await _command(live)
+    print(f"\nMEASURED during_control_change={ack['status']} {ack.get('rejected')}")
+    # Checked on the Card meanwhile, which refuses while its Control is in a change (503: try again).
+    assert ack["status"] == "rejected", ack
+    assert (ack["rejected"][0]["status"], ack["rejected"][0]["error_type"]) == (503, "delegated_card_unavailable")
     started = time.monotonic()
     assert await live.world.cache.commit_projection(
         dataclasses.replace(control, card_revision=control.card_revision + 1), mutation_id=mutation, ttl_seconds=600)
