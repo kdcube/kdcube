@@ -1437,9 +1437,9 @@ class Settings(PLATFORM_CONFIG):
                 DATA_BUS_EXACT_DELIVERY_ENABLED=self._resolve_bool(
                     "KDCUBE_DATA_BUS_EXACT_DELIVERY_ENABLED",
                     f"{svc_p}.data_bus_exact_delivery_enabled", False),
-                DATA_BUS_MESSAGE_RETENTION_SECONDS=max(60, self._resolve_int(
+                DATA_BUS_MESSAGE_RETENTION_SECONDS=max(0, self._resolve_int(
                     "DATA_BUS_MESSAGE_RETENTION_SECONDS",
-                    f"{svc_p}.data_bus_message_retention_seconds", 21600)),
+                    f"{svc_p}.data_bus_message_retention_seconds", 0)),
                 DATA_BUS_ROOMS_ENABLED=_load_assembly_plain(f"{svc_p}.data_bus_rooms_enabled") is True,
                 DATA_BUS_LINKS_ENABLED=_load_assembly_plain(f"{svc_p}.data_bus_links_enabled") is True,
                 DATA_BUS_ACCESS_CHANGED_ENABLED=_load_assembly_plain(

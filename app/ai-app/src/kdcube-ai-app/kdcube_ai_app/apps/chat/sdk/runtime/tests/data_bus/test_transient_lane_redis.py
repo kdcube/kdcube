@@ -161,13 +161,15 @@ async def test_p7_three_replicas_run_each_transient_message_once_and_store_nothi
 
         ack = await ingress.handle_publish(sid="socket-1", socket_session=_socket_session(tenant), data={
             "bundle_id": BUNDLE, "messages": [{"message_id": f"save-{tag}", "subject": "signals.save",
-                                               "payload": {"doc": 1}}]})
+                                               "payload": {"doc": 1}, "trace": {"result_wait_ms": 86_000_000}}]})
         assert ack["status"] == "accepted" and ack["accepted"][0].get("stream_id"), ack
 
         async def saved():
-            return app.saves == [f"save-{tag}"] and await redis.exists(results_key) and await redis.xlen(results_key) == 1
+            return app.saves == [f"save-{tag}"] and await redis.xlen(messages_key) == 0
 
-        assert await _until(saved, 10), "a durable subject still writes its stream entry and result record"
+        assert await _until(saved, 10), "a durable subject goes through the stream and leaves it when finished"
+        assert (await redis.xinfo_stream(messages_key))["entries-added"] == 1
+        assert not await redis.exists(results_key), "a client cannot have its result stored"
     finally:
         for replica in replicas:
             replica.stop()

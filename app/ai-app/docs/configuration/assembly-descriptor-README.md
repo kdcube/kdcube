@@ -105,7 +105,7 @@ These env vars are the direct runtime surface for assembly-backed settings.
 | `KDCUBE_PGADMIN_HOST_PORT` | `ports.pgadmin` (host side only; 5050 when unset) | Compose host mapping | CLI local compose, all-in-one |
 | `REDIS_TOPOLOGY` | `infra.redis.topology` | `get_settings()` / Redis client factory | all modes |
 | `REDIS_SAVE` | `infra.redis.save` (Redis's default rule when unset) | Compose `redis-server --save` | CLI local compose, all-in-one |
-| `DATA_BUS_MESSAGE_RETENTION_SECONDS` (fallback only) | `platform.services.<ingress\|proc>.service.data_bus_message_retention_seconds` (21600 when unset) | `get_settings()` / Data Bus stream | all modes |
+| `DATA_BUS_MESSAGE_RETENTION_SECONDS` (fallback only) | `platform.services.<ingress\|proc>.service.data_bus_message_retention_seconds` (0 when unset) | `get_settings()` / Data Bus stream | all modes |
 | `REACT_WORKSPACE_IMPLEMENTATION` | `storage.workspace.type` | `get_settings()` | CLI local compose, direct local service run |
 | `REACT_WORKSPACE_GIT_REPO` | `storage.workspace.repo` | `get_settings()` | CLI local compose, direct local service run |
 | `AI_REACT_AGENT_VERSION` | `ai.react.react_agent_version` | `get_settings()` | all modes |
@@ -471,9 +471,11 @@ refused. It changes a running Redis only when its container is recreated.
 
 ### `platform.services.<ingress|proc>.service.data_bus_message_retention_seconds`
 
-How long an acknowledged Data Bus message stays on its stream, in seconds
-(at least 60, default 21600). Unacknowledged and pending messages always stay.
-Dev runtimes use 3600. See the [Data Bus](../service/comm/data-bus-README.md)
+How long an acknowledged Data Bus message stays on its stream, in seconds.
+The default is 0: a message leaves the stream with its acknowledgement, so
+Redis holds only what is in flight. Unacknowledged and pending messages always
+stay. A larger value keeps finished messages for reading old traffic and costs
+Redis memory for each of them. See the [Data Bus](../service/comm/data-bus-README.md)
 retention section.
 
 ### `auth.turnstile_development_token`

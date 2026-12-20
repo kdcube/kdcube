@@ -570,6 +570,8 @@ class DataBusSocketIOIngress:
 
         client = item.get("client")
         trace = ensure_json_object(item.get("trace"), field_name="trace")
+        # Only an in-process publisher waits for a stored result; a session gets its reply over the session.
+        trace.pop("result_wait_ms", None)
         trace.update({
             # A client id only when well formed; else this event's bound id.
             "request_id": normalize_request_id(trace.get("request_id")) or request_id_or_new(),

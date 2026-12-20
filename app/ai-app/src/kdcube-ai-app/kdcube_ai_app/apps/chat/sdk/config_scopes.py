@@ -468,10 +468,11 @@ class ServiceConfig(BaseModel):
     DATA_BUS_PRESENCE: DataBusPresenceConfig = Field(default_factory=DataBusPresenceConfig)
     SOCKETIO: SocketIOConfig = Field(default_factory=SocketIOConfig)
     DATA_BUS_EXACT_DELIVERY_ENABLED: bool = False
-    # How long an acknowledged message stays on its Data Bus stream, in seconds (at least 60).
+    # How long an acknowledged message stays on its Data Bus stream, in seconds; 0 removes it with its
+    # acknowledgement.
     # Descriptor `platform.services.<svc>.service.data_bus_message_retention_seconds`; the environment variable
     # DATA_BUS_MESSAGE_RETENTION_SECONDS is the fallback when the descriptor has no value.
-    DATA_BUS_MESSAGE_RETENTION_SECONDS: int = 21600
+    DATA_BUS_MESSAGE_RETENTION_SECONDS: int = 0
     # Data Bus rooms: descriptor-only (no environment fallback), off by default.
     DATA_BUS_ROOMS_ENABLED: bool = False
     # Data Bus links (two members the server introduces): descriptor-only, off by default.

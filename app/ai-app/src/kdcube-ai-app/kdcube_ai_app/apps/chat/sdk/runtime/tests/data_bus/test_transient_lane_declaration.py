@@ -90,7 +90,7 @@ async def test_p7_a_transient_mismatch_keeps_the_durable_handler_running(redis_d
     _patch_invocation(monkeypatch, app)
     manager, registry = _manager_world(monkeypatch, redis=redis, tenant=tenant,
                                        specs=[cursor, _spec("signals.save", "on_save")])
-    results_key = data_bus_stream_key(tenant=tenant, project=PROJECT, bundle_id=BUNDLE, kind="results")
+    messages_key = data_bus_stream_key(tenant=tenant, project=PROJECT, bundle_id=BUNDLE, kind="messages")
     dlq_key = data_bus_stream_key(tenant=tenant, project=PROJECT, bundle_id=BUNDLE, kind="dlq")
     try:
         await manager.reconcile(registry)
@@ -105,14 +105,11 @@ async def test_p7_a_transient_mismatch_keeps_the_durable_handler_running(redis_d
             assert ack["rejected"][0]["error_type"] == "transient_no_subscriber", ack
 
         async def saved():
-            return app.saves == [f"save-{tag}"] and await redis.exists(results_key) and \
-                await redis.xlen(results_key) == 1
+            return app.saves == [f"save-{tag}"] and await redis.xlen(messages_key) == 0
 
-        assert await _until(saved, 10), "the durable message is handled and recorded"
+        assert await _until(saved, 10), "the durable message is handled and leaves the stream"
         await asyncio.sleep(0.5)
         assert app.cursor == [], "the mismatched transient subject is not run"
-        recorded = await redis.xrange(results_key)
-        assert not any(f"cursor-{tag}".encode() in repr(fields).encode() for _, fields in recorded)
         assert not await redis.exists(dlq_key) or await redis.xlen(dlq_key) == 0, "nothing goes to the DLQ"
     finally:
         await manager.shutdown()
