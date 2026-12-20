@@ -30,7 +30,11 @@ import time
 from typing import Any, Callable, Mapping
 
 from connection_hub.delegated_credentials.change_signal import AuthorityChangeReader
-from connection_hub.delegated_credentials.live_grant import LiveGrantCardError, resolve_live_grant_card
+from connection_hub.delegated_credentials.live_grant import (
+    LiveGrantCardError,
+    live_grants_for_resource,
+    resolve_live_grant_card,
+)
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.card_pass import (
     PassCard,
     PassKeys,
@@ -166,6 +170,11 @@ class CardPasses:
             return False
         if card is None:
             await self._close(sid, reason="card_ended")
+            return False
+        if live_grants_for_resource(card, _text(data_bus_scope.get("resource"))) is None:
+            # Its Controls no longer allow the resource: no pass, so each command is refused on the Card as it is.
+            LOGGER.info("[card_passes] Card no longer covers the resource sid=%s; no pass", sid)
+            await self._forget_pass(sid)
             return False
         session = dict(await self._sio.get_session(sid) or {})
         number = int(session.get(SESSION_PASS_NUMBER) or 0) + 1

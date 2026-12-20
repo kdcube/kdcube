@@ -178,14 +178,20 @@ async def _live_delegated_card(
             "error_type": "delegated_card_not_active",
             "status": 403,
         }
+    rejection = _not_covering(card, resource)
+    return (None, rejection) if rejection is not None else (card, None)
+
+
+def _not_covering(card: Any, resource: str) -> dict[str, Any] | None:
+    """The rejection when ``card`` (read, or a socket's pass) no longer covers ``resource``; None when it does."""
     if live_grants_for_resource(card, resource) is None:
-        return None, {
+        return {
             "index": None,
             "error": "delegated Card no longer covers this resource",
             "error_type": "delegated_resource_not_granted",
             "status": 403,
         }
-    return card, None
+    return None
 
 
 def _apply_live_delegated_card(
@@ -342,6 +348,9 @@ class DataBusSocketIOIngress:
                 # The socket's pass says what its Card allows, so nothing is read for the command.
                 card, token, rejection = await self.card_passes.pass_for_command(
                     sid, socket_session=socket_session or {}, data_bus_scope=data_bus_scope)
+                if rejection is None and card is not None:
+                    # The same check as on a Card read: the pass holds what the Card and its Controls allow now.
+                    rejection = _not_covering(card, str(data_bus_scope.get("resource") or "").strip())
                 if rejection is not None:
                     return self._ack(status="rejected", rejected=[rejection])
             if card is None:
