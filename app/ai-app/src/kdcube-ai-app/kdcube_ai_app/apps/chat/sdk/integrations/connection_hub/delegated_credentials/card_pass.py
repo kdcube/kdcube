@@ -14,6 +14,11 @@ A changed Card or Control gives the socket a new pass, and an ended Card closes 
 it gets no pass, so every command of it is checked on the real Card, as before. Setting it is a change of the Control,
 so the stream takes the passes it concerns away within seconds.
 
+A pass carries the Card's operations deflated (``oz``), so a Card with many of them still fits Connection Hub's
+``PASS_MAX_LENGTH``: an admin Card's 160 operation names take about 1.4 KB that way instead of 5 KB. The worker
+inflates them only after the signature and the binding hold, and never past ``MAX_INFLATED_OPERATIONS_BYTES``. A pass
+signed before this (plain ``o``) is still read until it ends.
+
 The signing key is made by the platform itself: KDCube's deployment bootstrap (``infra.secrets.deployment_bootstrap``)
 creates it in the selected secrets provider at install and refresh when it is missing, so no person sets it. Without a
 key (a deployment whose start doesn't run the bootstrap) no pass is issued and every command is checked on the Card,
@@ -22,8 +27,12 @@ as before.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
+import json
 import time
+import zlib
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any, Iterable, Mapping
@@ -49,6 +58,39 @@ PASS_FRESH_SECONDS = 10
 CARD_CHECKS_PROPERTY = "kdcube.card_checks"
 STRICT = "strict"
 _EVERY_OPERATION = "*"
+# The most bytes a pass's operations may inflate to. The board's whole operation list is about 8 KB; a pass that
+# inflates past this is refused, so a signed pass can never make the worker allocate more.
+MAX_INFLATED_OPERATIONS_BYTES = 64 * 1024
+# The claim that holds the operations deflated, and the claim of a pass signed before (plain).
+_OPERATIONS_DEFLATED, _OPERATIONS_PLAIN = "oz", "o"
+
+
+def _deflate_operations(operations: Mapping[str, Iterable[str]]) -> str:
+    plain = json.dumps({str(key): list(values) for key, values in operations.items()}, separators=(",", ":"),
+                       sort_keys=True, ensure_ascii=True).encode("ascii")
+    return base64.urlsafe_b64encode(zlib.compress(plain, 9)).rstrip(b"=").decode("ascii")
+
+
+def _inflate_operations(text: Any) -> dict[str, tuple[str, ...]]:
+    """The operations a pass carries deflated. Raises ``PassNotUsable`` for anything but what ``_deflate`` made."""
+    if not isinstance(text, str) or not text:
+        raise PassNotUsable("pass_claims_incomplete")
+    try:
+        raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+        inflater = zlib.decompressobj()
+        plain = inflater.decompress(raw, MAX_INFLATED_OPERATIONS_BYTES)
+    except (binascii.Error, ValueError, zlib.error):
+        raise PassNotUsable("pass_claims_incomplete") from None
+    if inflater.unconsumed_tail or not inflater.eof:
+        # More than the cap (the tail is what was not inflated), or not one whole deflate stream.
+        raise PassNotUsable("pass_operations_too_large" if inflater.unconsumed_tail else "pass_claims_incomplete")
+    try:
+        operations = json.loads(plain)
+    except ValueError:
+        raise PassNotUsable("pass_claims_incomplete") from None
+    if not isinstance(operations, dict) or not all(isinstance(values, list) for values in operations.values()):
+        raise PassNotUsable("pass_claims_incomplete")
+    return {str(key): tuple(str(v) for v in values) for key, values in operations.items()}
 
 
 @dataclass(frozen=True)
@@ -151,7 +193,7 @@ def issue_pass(keys: PassKeys, card: Any, *, connection_id: str, resource: str, 
         "aid": card.access_id, "cid": card.client_id, "gs": card.grantor_subject, "ds": card.delegate_subject,
         "rev": int(card.card_revision), "cexp": int(card.expires_at),
         "g": {key: list(values) for key, values in card.resource_grants.items()},
-        "o": {key: list(values) for key, values in card.resource_operations.items()},
+        _OPERATIONS_DEFLATED: _deflate_operations(card.resource_operations),
     }
     if APPLICATION_OPERATION_POLICY_PROPERTY in properties:
         claims["p"] = properties[APPLICATION_OPERATION_POLICY_PROPERTY]
@@ -188,7 +230,10 @@ def read_pass(keys: PassKeys, token: str, *, connection_id: str, access_id: str,
             access_id=str(claims["aid"]), client_id=str(claims["cid"]), grantor_subject=str(claims["gs"]),
             delegate_subject=str(claims["ds"]), card_revision=int(claims["rev"]), expires_at=int(claims["cexp"]),
             resource_grants={str(key): tuple(str(v) for v in values) for key, values in dict(claims["g"]).items()},
-            resource_operations={str(key): tuple(str(v) for v in values) for key, values in dict(claims["o"]).items()},
+            # Inflated only here, after the signature and the binding held.
+            resource_operations=(_inflate_operations(claims[_OPERATIONS_DEFLATED]) if _OPERATIONS_DEFLATED in claims
+                                 else {str(key): tuple(str(v) for v in values)
+                                       for key, values in dict(claims[_OPERATIONS_PLAIN]).items()}),
             number=int(claims["n"]),
             # The full-Card path reads the policy from ``properties``, the named path through application_policy_for.
             properties={APPLICATION_OPERATION_POLICY_PROPERTY: claims["p"]} if "p" in claims else {},
@@ -208,7 +253,7 @@ def command_is_fresh(sent_at: Any, *, now: float | None = None) -> bool:
 
 
 __all__ = [
-    "CARD_CHECKS_PROPERTY", "STRICT", "PASS_FIELD", "PASS_FRESH_SECONDS", "PASS_LIFETIME_SECONDS", "PREVIOUS_KEY_SECRET", "PassCard", "PassKeys",
+    "CARD_CHECKS_PROPERTY", "MAX_INFLATED_OPERATIONS_BYTES", "STRICT", "PASS_FIELD", "PASS_FRESH_SECONDS", "PASS_LIFETIME_SECONDS", "PREVIOUS_KEY_SECRET", "PassCard", "PassKeys",
     "PassNotUsable", "SENT_AT_FIELD", "SIGNING_KEY_SECRET", "command_is_fresh", "issue_pass", "pass_keys",
     "read_pass",
 ]

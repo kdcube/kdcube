@@ -8,8 +8,12 @@ The Card reads are counted, so "no read" is measured, not assumed.
 
 from __future__ import annotations
 
+import base64
 import dataclasses
+import hashlib
+import json
 import time
+import zlib
 from typing import Any
 
 import pytest
@@ -25,6 +29,7 @@ from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentia
     issue_pass,
     read_pass,
 )
+from connection_hub.delegated_credentials.access_pass import PASS_MAX_LENGTH, sign_pass
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus import worker as worker_module
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.worker import _resolve_live_delegated_actor
 
@@ -198,8 +203,90 @@ def test_a_rotated_key_still_reads_the_passes_of_the_previous_one():
 
 
 def test_a_pass_that_would_be_too_long_is_not_issued(keys):
-    many = _Card(resource_operations={RESOURCE: tuple(f"made.up.operation.{n:04d}" for n in range(400))})
+    # Names that don't compress: deflating can't bring them under Connection Hub's limit.
+    many = _Card(resource_operations={RESOURCE: tuple(
+        hashlib.sha256(str(n).encode()).hexdigest()[:24] for n in range(600))})
     assert issue_pass(keys, many, connection_id=SOCKET, resource=RESOURCE, number=1) is None
+
+
+# Operation names shaped like an application's: dotted words, a verb, and a short distinguishing part, so they
+# compress no better than the board's own (the live admin Cards' names deflate about 3.5 to 1; these less well).
+_NOUNS = ("work", "plan", "item", "note", "mail", "project", "agent", "machine", "review", "journal", "worker",
+          "card", "report", "assignment", "person", "terminal", "knowledge", "release", "source", "relay")
+_VERBS = ("read", "list", "create", "update", "append", "delete", "search", "index", "set", "get", "open", "close",
+          "renew", "attach", "send", "settle", "receive")
+
+
+def _operations(count: int) -> tuple[str, ...]:
+    names = []
+    for n in range(count):
+        digest = hashlib.sha256(f"operation {n}".encode()).digest()
+        names.append(f"{_NOUNS[digest[0] % len(_NOUNS)]}.{_NOUNS[digest[1] % len(_NOUNS)]}."
+                     f"{_VERBS[digest[2] % len(_VERBS)]}_{digest[3:5].hex()}")
+    return tuple(names)
+
+
+def _claims(token: str) -> dict:
+    payload = token.split(".")[1]
+    return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+
+
+@pytest.mark.parametrize("count", [159, 221])
+def test_the_largest_live_card_shape_gets_a_pass_and_reads_its_operations_back(keys, count):
+    # 159 is the largest admin Card on the live board, 221 every distinct operation on any live Card. Before the
+    # operations were deflated, neither got a pass. Names of this shape fit up to about 230 on one Card.
+    operations = _operations(count)
+    assert len(json.dumps(list(operations))) > PASS_MAX_LENGTH, "plain, these names alone pass the limit"
+    card = _Card(resource_operations={RESOURCE: operations})
+    token = issue_pass(keys, card, connection_id=SOCKET, resource=RESOURCE, number=1)
+    assert token is not None and len(token) <= PASS_MAX_LENGTH
+    assert "o" not in _claims(token) and _claims(token)["oz"], "the operations ride deflated"
+    held = read_pass(keys, token, connection_id=SOCKET, access_id=CARD, resource=RESOURCE)
+    assert held.resource_operations == {RESOURCE: operations}
+    assert held.resource_operations_among(operations[:3]) == {RESOURCE: operations[:3]}
+
+
+def _signed(keys, **changes) -> str:
+    now = int(time.time())
+    claims = {"conn": SOCKET, "iat": now, "exp": now + 600, "n": 1, "res": RESOURCE, "aid": CARD, "cid": "client",
+              "gs": "owner", "ds": "agent", "rev": 7, "cexp": now + 7200, "g": {RESOURCE: ["use"]}, **changes}
+    return sign_pass(keys.signing, claims, key_id=keys.key_id)
+
+
+def test_a_pass_signed_before_with_plain_operations_is_still_read(keys):
+    token = _signed(keys, o={RESOURCE: ["made.up.read", "made.up.write"]})
+    held = read_pass(keys, token, connection_id=SOCKET, access_id=CARD, resource=RESOURCE)
+    assert held.resource_operations == {RESOURCE: ("made.up.read", "made.up.write")}
+
+
+def test_a_pass_that_inflates_past_the_cap_is_refused_and_inflated_only_after_its_signature(keys):
+    # Under a kilobyte that would inflate to 256 KB, four times the cap: refused at the cap, nothing more allocated.
+    bomb = base64.urlsafe_b64encode(zlib.compress(
+        json.dumps({RESOURCE: ["x" * 1024] * 256}).encode(), 9)).rstrip(b"=").decode()
+    token = _signed(keys, oz=bomb)
+    assert len(token) <= PASS_MAX_LENGTH
+    with pytest.raises(PassNotUsable) as refused:
+        read_pass(keys, token, connection_id=SOCKET, access_id=CARD, resource=RESOURCE)
+    assert refused.value.code == "pass_operations_too_large"
+    # The same bomb under a signature that doesn't hold is never inflated: the signature is refused first.
+    other = card_pass._parse_keys(_pem(ec.generate_private_key(ec.SECP256R1())), "")
+    with pytest.raises(PassNotUsable) as unsigned:
+        read_pass(keys, _signed(other, oz=bomb), connection_id=SOCKET, access_id=CARD, resource=RESOURCE)
+    assert unsigned.value.code == "pass_key_unknown"
+    # And for another socket, the binding is refused before the operations are read.
+    with pytest.raises(PassNotUsable) as elsewhere:
+        read_pass(keys, token, connection_id=SOCKET, access_id="aut_other0000000000", resource=RESOURCE)
+    assert elsewhere.value.code == "pass_other_card"
+
+
+@pytest.mark.parametrize("oz", ["", "not base64 !", base64.urlsafe_b64encode(b"not deflate").decode(),
+                                base64.urlsafe_b64encode(zlib.compress(b"[1, 2]")).decode(),
+                                base64.urlsafe_b64encode(zlib.compress(b'{"r": "x"}')).decode(),
+                                base64.urlsafe_b64encode(zlib.compress(b'{"r": []}')[:-3]).decode()])
+def test_operations_that_are_not_what_a_pass_writes_are_refused(keys, oz):
+    with pytest.raises(PassNotUsable) as refused:
+        read_pass(keys, _signed(keys, oz=oz), connection_id=SOCKET, access_id=CARD, resource=RESOURCE)
+    assert refused.value.code == "pass_claims_incomplete"
 
 
 @pytest.mark.asyncio
