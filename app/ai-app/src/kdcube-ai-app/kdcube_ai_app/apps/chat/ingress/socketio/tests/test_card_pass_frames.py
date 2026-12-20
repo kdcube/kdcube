@@ -176,7 +176,50 @@ async def test_a_frame_that_cant_be_sent_changes_nothing_here(keys, card_reads):
     assert sio.closed == []
     # A withdrawal that can't be told closes the socket: its client must never keep a pass this process dropped.
     await passes.apply(SCOPE, ChangeBatch((AuthorityChange(card=CARD),)))
-    assert SESSION_PASS not in sio.sessions["socket-1"]
-    assert sio.closed == ["socket-1"]
+    assert sio.closed == ["socket-1"] and not passes._held("socket-1"), "closed, and nothing is decided on it here"
     if passes._renewals:
         await _renewals_done(passes)
+
+
+# claude-i-dev-kdcube's regression test (review of #656 at 144e5dce35): as python-socketio 5.13 / engineio 4.15, a
+# closed socket's session can't be read or saved, and one socket that can't be told never stops a change for the others.
+class EngineIoLike(_Sio):
+    """As python-socketio 5.13 / engineio 4.15: a closed socket's session can't be read or saved; socket-1 is deaf."""
+
+    async def emit(self, event, data=None, *, to=None, room=None, **kwargs):
+        if to == "socket-1" and (data or {}).get("type") == PASS_WITHDRAWN_FRAME:
+            raise ConnectionError("gone")
+        await super().emit(event, data, to=to, room=room, **kwargs)
+
+    async def get_session(self, sid):
+        if sid in self.closed:
+            raise KeyError("Session is disconnected")
+        return await super().get_session(sid)
+
+    async def save_session(self, sid, session):
+        if sid in self.closed:
+            raise KeyError("Session is disconnected")
+        await super().save_session(sid, session)
+
+
+async def test_one_deaf_socket_does_not_stop_the_change_for_the_others(monkeypatch, keys, card_reads):
+    monkeypatch.setattr(passes_module.random, "uniform", lambda low, high: 0.0)
+    sio = EngineIoLike()
+    passes = _passes(sio, keys)
+    assert await _connect(passes, sio, "socket-1")
+    assert await _connect(passes, sio, "socket-2")
+    await passes.apply(SCOPE, ChangeBatch((AuthorityChange(card=CARD),)))  # must not raise
+    assert sio.closed == ["socket-1"]
+    told_2 = [data["type"] for event, data, to, room, held in sio.frames if to == "socket-2"]
+    assert PASS_WITHDRAWN_FRAME in told_2, "socket-2 must still hear its withdrawal"
+    if passes._renewals:
+        await _renewals_done(passes)
+    assert sio.sessions["socket-2"].get(SESSION_PASS), "socket-2 gets its new pass"
+
+
+async def test_a_close_of_a_deaf_socket_still_forgets_it(keys, card_reads):
+    sio = EngineIoLike()
+    passes = _passes(sio, keys)
+    assert await _connect(passes, sio, "socket-1")
+    await passes._close("socket-1", reason="test")  # must not raise
+    assert not passes._held("socket-1")

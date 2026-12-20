@@ -238,8 +238,8 @@ class CardPasses:
         token = issue_pass(keys, card, connection_id=sid, resource=resource, number=number, now=moment)
         if token is None:
             LOGGER.info("[card_passes] no pass fits sid=%s; its commands are checked on the Card", sid)
-            if session.get(SESSION_PASS) is not None:
-                await self._withdrawn(sid, session)  # the old pass goes: the socket hears it first
+            if session.get(SESSION_PASS) is not None and not await self._withdrawn(sid, session):
+                return False  # it couldn't be told, so it is closed: a closed socket's session can't be saved
             session.pop(SESSION_PASS, None)
         else:
             session[SESSION_PASS], session[SESSION_PASS_NUMBER] = token, number
@@ -255,19 +255,28 @@ class CardPasses:
             session = dict(await self._sio.get_session(sid) or {})
         except Exception:  # noqa: BLE001 - the socket may be gone
             return
-        if session.get(SESSION_PASS) is not None:
-            # The socket hears it before the pass goes here, so it never holds a pass this process dropped.
-            await self._withdrawn(sid, session)
-            session.pop(SESSION_PASS, None)
+        if session.get(SESSION_PASS) is None:
+            return
+        # The socket hears it before the pass goes here, so it never holds a pass this process dropped.
+        if not await self._withdrawn(sid, session):
+            return  # closed: its session, pass and all, went with it, and engineio refuses to save it
+        session.pop(SESSION_PASS, None)
+        try:
             await self._sio.save_session(sid, session)
+        except Exception:  # noqa: BLE001 - the socket went meanwhile, and its session with it
+            LOGGER.debug("[card_passes] save_session failed sid=%s", sid, exc_info=True)
 
-    async def _withdrawn(self, sid: str, session: Mapping[str, Any]) -> None:
-        """Tell the socket its pass is taken away. One that can't be told is closed: it reconnects with no pass."""
-        if not await self._tell(sid, PASS_WITHDRAWN_FRAME, {"n": int(session.get(SESSION_PASS_NUMBER) or 0)}):
-            try:
-                await self._sio.disconnect(sid)
-            except Exception:  # noqa: BLE001 - it may be gone already
-                LOGGER.debug("[card_passes] disconnect failed sid=%s", sid, exc_info=True)
+    async def _withdrawn(self, sid: str, session: Mapping[str, Any]) -> bool:
+        """Tell the socket its pass is taken away; False when it couldn't be told and is closed (it reconnects with
+        no pass), so its session is no longer there to save."""
+        if await self._tell(sid, PASS_WITHDRAWN_FRAME, {"n": int(session.get(SESSION_PASS_NUMBER) or 0)}):
+            return True
+        self.disconnected(sid)
+        try:
+            await self._sio.disconnect(sid)
+        except Exception:  # noqa: BLE001 - it may be gone already
+            LOGGER.debug("[card_passes] disconnect failed sid=%s", sid, exc_info=True)
+        return False
 
     async def _tell(self, sid: str, kind: str, data: Mapping[str, Any]) -> bool:
         """Send one frame about the socket's own pass to that socket only, from this process, which holds it."""
@@ -316,6 +325,14 @@ class CardPasses:
         except Exception:  # noqa: BLE001 - it may be gone already
             LOGGER.debug("[card_passes] disconnect failed sid=%s", sid, exc_info=True)
 
+    async def _close_quietly(self, sid: str, *, reason: str) -> None:
+        """Close one socket of a change; a failure there never stops the change for the others, or the reader."""
+        try:
+            await self._close(sid, reason=reason)
+        except Exception:  # noqa: BLE001
+            LOGGER.warning("[card_passes] closing failed sid=%s reason=%s", sid, reason, exc_info=True)
+            self.disconnected(sid)
+
     # ---------- the stream ----------
 
     def _listen(self, scope: Scope) -> None:
@@ -348,14 +365,14 @@ class CardPasses:
             return
         if batch.close_all:
             for sid in sockets:
-                await self._close(sid, reason="changes_may_be_missed")
+                await self._close_quietly(sid, reason="changes_may_be_missed")
             return
         ended = {change.card for change in batch.changes if change.ended and change.card}
         changed = {change.card for change in batch.changes if change.card and not change.ended}
         everyone = any(not change.card for change in batch.changes)  # a Control, or any Card of the scope
         for sid, access_id in sockets.items():
             if access_id in ended:
-                await self._close(sid, reason="card_ended")
+                await self._close_quietly(sid, reason="card_ended")
         concerned = [sid for sid, access_id in sockets.items()
                      if access_id not in ended and (everyone or access_id in changed)]
         if not concerned:
@@ -363,7 +380,12 @@ class CardPasses:
         keys = await self._keys()
         for sid in concerned:
             # The old pass goes at once: until the new one is there, this socket's commands are checked on the Card.
-            await self._forget_pass(sid)
+            try:
+                await self._forget_pass(sid)
+            except Exception:  # noqa: BLE001 - one socket never stops the change for the others, or the scope's reader
+                LOGGER.warning("[card_passes] taking the pass away failed sid=%s; closing it", sid, exc_info=True)
+                await self._close_quietly(sid, reason="pass_not_taken_away")
+                continue
             if keys is None:
                 continue
             try:
