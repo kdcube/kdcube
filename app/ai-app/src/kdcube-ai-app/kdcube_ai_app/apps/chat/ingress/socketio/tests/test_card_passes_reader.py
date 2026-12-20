@@ -96,3 +96,26 @@ async def test_a_pass_kept_in_a_session_this_process_no_longer_holds_is_not_used
     card, token, rejection = await passes.pass_for_command(
         "socket-1", socket_session=kept, data_bus_scope=_scope(CARD))
     assert (card, token, rejection) == (None, None, None), "checked on the Card"
+
+
+async def test_one_reader_task_per_scope_when_a_socket_connects_while_the_last_one_closes(monkeypatch, keys,
+                                                                                          card_reads):
+    monkeypatch.setattr(passes_module, "AuthorityChangeReader", _stream(ChangeBatch((), close_all=True)))
+    passes = None
+
+    class _ReconnectingSio(_SlowSio):
+        async def disconnect(self, sid):
+            await super().disconnect(sid)
+            if sid == "socket-1":
+                monkeypatch.setattr(passes_module, "AuthorityChangeReader", _stream(ChangeBatch(())))
+                await _connect(passes, self, "socket-2", OTHER)
+
+    sio = _ReconnectingSio()
+    passes = _passes(sio, keys)
+    await _connect(passes, sio, "socket-1", CARD)
+    await _settle()
+    followers = [t for t in asyncio.all_tasks() if "_follow" in repr(t.get_coro())]
+    passes.stop()
+    await _settle()
+    left = [t for t in asyncio.all_tasks() if "_follow" in repr(t.get_coro()) and not t.done()]
+    assert len(followers) == 1 and not left, f"followers={len(followers)} left after stop={len(left)}"

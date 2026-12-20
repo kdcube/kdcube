@@ -221,7 +221,8 @@ class CardPasses:
         self._tasks[scope] = asyncio.create_task(self._follow(scope))
 
     async def _follow(self, scope: Scope) -> None:
-        while scope in self._sockets:
+        # Only the scope's current task reads: after the scope emptied and filled again, a new task took over.
+        while scope in self._sockets and self._tasks.get(scope) is asyncio.current_task():
             reader = self._readers.get(scope)
             if reader is None:
                 return
