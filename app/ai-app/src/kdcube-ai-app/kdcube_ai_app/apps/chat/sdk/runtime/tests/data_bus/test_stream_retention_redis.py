@@ -168,14 +168,16 @@ async def test_publish_never_trims_by_count(redis):
 
 
 @pytest.mark.asyncio
-async def test_results_and_dlq_keep_their_existing_count_caps(redis):
-    """Results and DLQ have no consumer group; their documented count caps are unchanged by the message-stream retention."""
+async def test_results_are_kept_by_key_and_the_streams_keep_their_count_caps(redis):
+    """The DLQ has no consumer group; its count cap is unchanged. Results are kept per caller, by key; their stream
+    copy, kept for one release for callers of the earlier version, keeps its count cap."""
     from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.types import DataBusResult
 
     stream = _stream(redis, result_stream_maxlen=128, dlq_stream_maxlen=128)
-    for _ in range(400):
-        await stream.write_result(DataBusResult(message_id="m", status="ok", subject="s"), wait_ms=1_000)
+    for n in range(400):
+        await stream.write_result(DataBusResult(message_id=f"m{n}", status="ok", subject="s"), wait_ms=1_000)
         await stream.write_dlq(MESSAGE, reason="r")
+    assert len(await redis.keys("*:result:m*")) == 400
     assert 128 <= await redis.xlen(stream.results_key) < 400
     assert 128 <= await redis.xlen(stream.dlq_key) < 400
 
@@ -271,7 +273,7 @@ async def test_a_result_is_stored_only_for_a_publisher_that_waits(redis):
     assert await stream.write_result(large) == ""
     assert await redis.keys("*result*") == []
     assert await stream.write_result(large, wait_ms=0)      # a wait of zero is still declared
-    assert len(await redis.keys("*result*")) == 2           # the entry and its stored body
+    assert len(await redis.keys("*result*")) == 3           # the result's key, its body and (one release) the stream
 
 
 @pytest.mark.asyncio

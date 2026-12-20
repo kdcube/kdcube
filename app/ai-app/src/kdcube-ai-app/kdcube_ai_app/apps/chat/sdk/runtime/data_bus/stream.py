@@ -23,7 +23,9 @@ logger = logging.getLogger("kdcube.data_bus.stream")
 
 DATA_BUS_AUTOCLAIM_IDLE_MS = max(1000, int(os.getenv("DATA_BUS_AUTOCLAIM_IDLE_MS", "60000") or "60000"))
 
-# Results and DLQ have no consumer group: their count caps stay (a changed window is a policy decision).
+# The DLQ has no consumer group: its count cap stays (a changed window is a policy decision). Results are kept by key
+# (result_key below); for one release they are also appended to the results stream under this count cap, which the
+# retention sweep also holds to a day.
 DATA_BUS_RESULT_STREAM_MAXLEN = max(128, int(os.getenv("DATA_BUS_RESULT_STREAM_MAXLEN", "10000") or "10000"))
 DATA_BUS_DLQ_STREAM_MAXLEN = max(128, int(os.getenv("DATA_BUS_DLQ_STREAM_MAXLEN", "10000") or "10000"))
 
@@ -83,6 +85,30 @@ def result_body_key(results_key: str, key_suffix: str) -> str:
     """The body key sits next to its own results stream: same tenant, project and bundle scope."""
     prefix = results_key[: -len(":results")] if results_key.endswith(":results") else results_key
     return f"{prefix}:result-body:{key_suffix}"
+
+
+# A result is kept for exactly the caller that waits for it, and only while it can still read it: under its own key,
+# for the caller's declared wait plus the margin, never less than RESULT_MIN_TTL_SECONDS, capped at a day. Nothing
+# else reads a stored result (the chat UI and every other client get theirs over the session), so a result whose
+# caller has stopped waiting has no reader left and Redis drops it by itself. Before, results went to a stream capped
+# only by count (10,000 entries): a busy app filled it within hours and the stream then held its last 10,000
+# results for good, read by nobody, and a caller scanning its newest entries could miss its own under load.
+RESULT_MIN_TTL_SECONDS = 60
+
+
+def result_key(results_key: str, message_id: str) -> str:
+    """The one key a waiting caller reads its result from, in its results stream's tenant, project and app scope."""
+    prefix = results_key[: -len(":results")] if results_key.endswith(":results") else results_key
+    return f"{prefix}:result:{message_id}"
+
+
+def result_ttl_seconds(wait_ms: Any = None) -> int:
+    """How long a result stays readable: the caller's declared wait plus the margin, at least a minute, capped."""
+    try:
+        wait_seconds = max(0, int(wait_ms) // 1000) if wait_ms is not None else 0
+    except (TypeError, ValueError):
+        wait_seconds = 0
+    return min(max(RESULT_MIN_TTL_SECONDS, wait_seconds + RESULT_BODY_WAIT_MARGIN_SECONDS), RESULT_BODY_TTL_CAP_SECONDS)
 
 # The message stream is bounded by age, never by count on insert. A count cap (XADD MAXLEN) removed the
 # oldest entries whether or not every consumer group had read and acknowledged them, so a pending message lost its
@@ -530,10 +556,12 @@ class RedisDataBusStream:
         return True
 
     async def write_result(self, result: DataBusResult, *, stream_id: str | None = None, wait_ms: Any = None) -> str:
-        """Store a result for a publisher that waits for it, and return its entry ID.
+        """Store a result for a publisher that waits for it, and return the key it is stored under.
 
         ``publish_and_wait`` declares its wait in the message's trace. Without one the reply goes over the session and
-        nothing reads a stored result, so none is stored and the ID is empty.
+        nothing reads a stored result, so none is stored and the key is empty. With one, the result is kept under
+        ``result_key`` for ``result_ttl_seconds(wait_ms)`` and then expires. For one release it is also appended to
+        the results stream (count cap, and the sweep's one-day age), for callers of the earlier version.
         """
         if wait_ms is None:
             return ""
@@ -562,7 +590,14 @@ class RedisDataBusStream:
                     payload["data_ref"] = {"schema": RESULT_BODY_SCHEMA, "key_suffix": key_suffix,
                                            "sha256": digest, "bytes": len(body),
                                            "body_expires_at": int(time.time()) + ttl}
-        return await self._xadd(self.results_key, {"json": _json_dump(payload)}, maxlen=self.result_stream_maxlen)
+        key = result_key(self.results_key, result.message_id)
+        entry = _json_dump(payload)
+        await self.redis.set(key, entry, ex=result_ttl_seconds(wait_ms))
+        # For one release, also append it to the results stream with its count cap: during a rolling deploy a caller
+        # of the earlier version still polls that stream, and would time out on work a worker of this version handled.
+        # Removed in the release after this one, with the stream fallback in DataBusPublisher._find_result.
+        await self._xadd(self.results_key, {"json": entry}, maxlen=self.result_stream_maxlen)
+        return key
 
     async def _keep_result_body(self, key: str, body: bytes, digest: str, ttl: int) -> None:
         """Store the body once; a replay verifies the stored bytes and never shortens their remaining lifetime."""

@@ -140,8 +140,8 @@ provider bundle is `kdcube-services@1-0` in tenant `demo-tenant`, project
                      actor     the restored request identity: user_id, user_type, roles,
                                permissions, identity_authority, session_id, source bundle/agent
                      message_id / idempotency_key   one generated id (nsrelay_...)
-                   and appends it (XADD). Then it polls the bundle's results stream for an
-                   entry with its message_id, up to NAMED_SERVICE_RELAY_TIMEOUT_MS (default 90s).
+                   and appends it (XADD). Then it polls for its result, the key named by its
+                   message_id, up to NAMED_SERVICE_RELAY_TIMEOUT_MS (default 90s).
  6. proc           the Data Bus worker for kdcube-services@1-0 (one per proc instance, already
                    running because the bundle declares handlers) claims the message from the
                    consumer group.
@@ -176,8 +176,8 @@ provider bundle is `kdcube-services@1-0` in tenant `demo-tenant`, project
                         i.e., the relayed user.
                      f. reset the invocation scope and record the response in Redis under the replay key
                         (NAMED_SERVICE_RELAY_RESULT_TTL_SECONDS, default 15 min)
- 9. proc           the worker writes the handler's return value to the results stream and
-                   acknowledges the message.
+ 9. proc           the worker stores the handler's return value under that result key (for the
+                   caller's wait plus a margin) and acknowledges the message.
 10. supervisor     the poll in step 5 finds the result, unwraps the named-service response, and
                    returns it to the tool call — which returns it over the unix socket to the
                    executor, into the generated code's `resp` variable.
@@ -336,7 +336,7 @@ user-visible. The relay therefore makes the *effect* exactly-once:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `NAMED_SERVICE_RELAY_TIMEOUT_MS` | 90000 | how long the client polls the results stream |
+| `NAMED_SERVICE_RELAY_TIMEOUT_MS` | 90000 | how long the client polls for its result |
 | `NAMED_SERVICE_RELAY_RESULT_TTL_SECONDS` | 900 | how long a recorded response answers redeliveries |
 | `DATA_BUS_HANDLER_TIMEOUT_SECONDS` | 120 | worker-side cap on one handler invocation |
 | `DATA_BUS_MAX_RETRIES` | 5 | worker retry budget before the DLQ |

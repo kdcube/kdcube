@@ -1709,7 +1709,7 @@ Suggested result record shape:
 Retention is operational policy:
 
 - message stream: a message leaves with its acknowledgement;
-- result stream: results of publishers that wait for them, bounded by count;
+- results: one key per publisher that waits, for its wait plus a margin;
 - DLQ stream: longer retention and alertable.
 
 The message stream is bounded by age, never by a count cap on insert. A
@@ -1733,12 +1733,24 @@ could lose its body while still listed as pending.
   last-delivered ID, then runs `XTRIM key MINID ~ <boundary> LIMIT n`. So one
   message that stays pending keeps every later one too. It does not use XTRIM's
   own `ACKED` option: with `~ ... LIMIT`, that removed nothing on Redis 8.4.0.
-- **Result stream: only for a publisher that waits.** `publish_and_wait` says so
-  in the message (`trace.result_wait_ms`) and polls for the result. For every
-  other message the reply goes over the session and no result is stored. The
-  stream has no consumer group and keeps `DATA_BUS_RESULT_STREAM_MAXLEN` (10,000);
-  a result older than the longest allowed wait (one day) is removed as well;
-  a result body above `DATA_BUS_RESULT_INLINE_BYTES` is stored by reference.
+- **Results: one key per publisher that waits, for as long as it waits.**
+  `publish_and_wait` says so in the message (`trace.result_wait_ms`) and polls
+  for the result. For every other message the reply goes over the session and
+  no result is stored. The result is kept under its own key,
+  `kdcube:data-bus:{t}:{p}:{bundle}:result:{message_id}`, for the declared wait
+  plus 300 seconds, at least a minute, at most a day; then Redis drops it.
+  Nothing else reads a stored result (the chat UI and every other client get
+  theirs over the session), so a result whose caller has stopped waiting has no
+  reader. A result body above `DATA_BUS_RESULT_INLINE_BYTES` is stored by
+  reference, as before. Earlier versions kept results only in a stream
+  (`...:results`) capped only by count (`DATA_BUS_RESULT_STREAM_MAXLEN`, 10,000):
+  a busy app filled it within hours and the stream then kept its last 10,000
+  results, read by nobody. For one release a result is still appended there
+  too, with that cap, so that a caller of the earlier version finds it during a
+  rolling deploy, and a caller of this version still finds one an earlier worker
+  appended. The sweep below removes that stream's entries once no caller can
+  wait for them (a day). The next release drops the stream copy and the
+  fallback.
 - **DLQ stream: bounded entries, seven days, and the count cap.** A
   dead-letter entry keeps its whole envelope (message id, subject, object, idempotency key, actor,
   reason) and at most 16,384 UTF-8 bytes of the failed body and of the
@@ -1756,8 +1768,25 @@ could lose its body while still listed as pending.
   761 KB), so the count cap alone allowed several GB. On deploy, the first
   DLQ write removes the existing entries older than seven days.
 - **When trimming runs.** The message trim removes what an acknowledgement could
-  not: entries another group still needed, and entries kept for a time. Both trims are driven by writes; nothing runs on a
-  timer, so an idle stream is not trimmed until its next write.
+  not: entries another group still needed, and entries kept for a time. It runs
+  after writes and acknowledgements, and also on a timer: every 600 seconds
+  one proc of each tenant and project (a `SET NX EX` marker,
+  `kdcube:data-bus:{t}:{p}:retention-sweep`) walks that scope's Data Bus streams
+  with `SCAN` and applies each stream's own age rule (message retention over
+  acknowledged entries, the results stream's one day, the DLQ's seven days), so
+  a stream nothing touches is held to it too
+  (`apps/chat/sdk/runtime/data_bus/retention_sweep.py`).
+- **A stream nothing writes for seven days is deleted** by that sweep, consumer
+  groups included, when its app is not deployed on the service, or when no
+  consumer group reads it. A deployed app's consumed stream is never deleted,
+  only trimmed: its group and its unread work stay. The deployed set is the
+  service's last registry reconcile; when it is empty, or lost an app since the
+  previous sweep, the sweep deletes nothing and only trims, so a reconcile that
+  read an empty or partial registry cannot remove a deployed app's streams. A
+  real removal is deleted one sweep later, once the smaller set has held. Both
+  values are fixed policy, like the DLQ's window. Found on one local runtime, where the streams
+  of three apps no longer used held 80 MB of its 146 MB, some entries 90 days
+  old.
   - *Message stream:* after a terminal acknowledgement, at most once per
     stream every five seconds per process. One call removes at most 1,000
     entries (`DATA_BUS_TRIM_LIMIT`), approximately (`~`).
