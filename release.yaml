@@ -46,8 +46,10 @@ platform:
 
     The platform image requirement files consume connection-hub and
     app-foundation[mcp] from 2026.12.11.1837, below 2027, unchanged; the
-    images install 2026.12.20.1340, the App Ecosystem source the platform was
-    tested with. Installed package versions and immutable image identities
+    images install app-foundation and service-foundation 2026.12.20.1340
+    and connection-hub 2026.12.20.1420, all with the code of the App
+    Ecosystem source the platform was tested with (488adae6). Installed
+    package versions and immutable image identities
     are recorded at publication.
 
 config:
