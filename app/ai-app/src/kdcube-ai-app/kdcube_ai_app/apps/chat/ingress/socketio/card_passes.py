@@ -20,7 +20,7 @@ of the scope:
 What is remembered here is only which sockets this process holds; the pass itself is in the socket's session, and the
 Card stays in Redis. Without a signing key nothing is issued, and the commands are checked on the Card as before.
 
-**The socket is told about its own pass** (W2302), so a client may answer a read from its own copy only when the
+**The socket is told about its own pass**, so a client may answer a read from its own copy only when the
 server would answer it too. Each is a ``chat_service`` frame to that socket alone, one per change of its pass and never
 per command:
 
@@ -66,7 +66,7 @@ LOGGER = logging.getLogger("kdcube.data_bus.card_passes")
 # Where the pass lives in the socket's session, and its number (one more with each new pass of the socket).
 SESSION_PASS = "card_pass"
 SESSION_PASS_NUMBER = "card_pass_number"
-# The frames that tell a socket about its own pass (W2302), as the type of a ``chat_service`` event.
+# The frames that tell a socket about its own pass, as the type of a ``chat_service`` event.
 PASS_FRAME = "kdcube.card_pass"
 PASS_WITHDRAWN_FRAME = "kdcube.card_pass_withdrawn"
 # The new passes a change gives are spread over this long, so that the Cards are not all read at once.

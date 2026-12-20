@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 
-"""W2302: a Card socket is told about its own pass, so a client answers a read from its copy only when the server would.
+"""A Card socket is told about its own pass, so a client answers a read from its copy only when the server would.
 
-KDCube's coordinator's conditions (20 Dec 2026, 21:33Z), one test each: only to that socket; no bearer, the keys exact;
+One test per condition the frames must meet: only to that socket; no bearer, the keys exact;
 a withdrawal on every end of a pass, before it goes; ``exp`` in the frame; one frame per change, none per command; a
 frame that can't be sent changes nothing here.
 """
@@ -181,7 +181,7 @@ async def test_a_frame_that_cant_be_sent_changes_nothing_here(keys, card_reads):
         await _renewals_done(passes)
 
 
-# claude-i-dev-kdcube's regression test (review of #656 at 144e5dce35): as python-socketio 5.13 / engineio 4.15, a
+# As python-socketio 5.13 / engineio 4.15: a
 # closed socket's session can't be read or saved, and one socket that can't be told never stops a change for the others.
 class EngineIoLike(_Sio):
     """As python-socketio 5.13 / engineio 4.15: a closed socket's session can't be read or saved; socket-1 is deaf."""
