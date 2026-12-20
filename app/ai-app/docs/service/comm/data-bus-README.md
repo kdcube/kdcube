@@ -293,8 +293,14 @@ hour (`PASS_LIFETIME_SECONDS`) beside a new one. **Without a signing key
 nothing changes** (a deployment whose start doesn't run the bootstrap): no pass
 is issued, and every command is checked on the Card.
 
-A pass longer than 4,096 characters (a Card with very many operations) is not
-issued, and that socket's commands are checked on the Card.
+**Size.** A pass carries the Card's operations deflated, so an admin Card's
+160 operation names take about 1.4 KB of it instead of 5 KB. The processor
+inflates them only after the pass's signature and binding hold, and never past
+64 KB; a pass that would inflate further is refused (`pass_operations_too_large`)
+and the command is checked on the Card. A pass still longer than 4,096
+characters (a Card with more than about 230 operations) is not issued, and that
+socket's commands are checked on the Card. A pass signed before the operations
+were deflated is still read until it ends.
 
 Stream admission and operation authorization are distinct. Ingress records the
 live Card selection and acknowledges accepted transport work. The processor
