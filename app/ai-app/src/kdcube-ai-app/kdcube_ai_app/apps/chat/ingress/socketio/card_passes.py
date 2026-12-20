@@ -25,7 +25,8 @@ server would answer it too. Each is a ``chat_service`` frame to that socket alon
 per command:
 
 - ``kdcube.card_pass`` when it gets a pass: its number, the Card (``aid``, ``rev``), when it ends (``exp``), the
-  resource, the Card's grants for it (``grants``, the ``g`` the pass signs) and, when the Card declares an application
+  resource, the Card's grants for it (``grants``, the ``g`` the pass signs), the operations it allows there (``ops``,
+  as the worker selects them from the pass's operations) and, when the Card declares an application
   policy, the application operations it selects (``selected``; null without one). Never the pass, its signature or a
   key: the socket's own authenticated connection is what the client trusts.
 - ``kdcube.card_pass_withdrawn`` with its number, before the pass is deleted here, whichever way it ends (a change,
@@ -43,6 +44,7 @@ import time
 from typing import Any, Callable, Mapping
 
 from connection_hub.delegated_credentials.change_signal import AuthorityChangeReader
+from connection_hub.delegated_credentials.resource_operations import operations_for_resource
 from connection_hub.delegated_credentials.live_grant import (
     LiveGrantCardError,
     live_grants_for_resource,
@@ -89,10 +91,16 @@ Scope = tuple[str, str]  # (tenant, project)
 def _pass_facts(card: Any, grants: Any, *, resource: str, number: int, end: int) -> dict[str, Any]:
     """What a socket is told of its new pass: what a read is decided on, never the pass itself."""
     properties = dict(getattr(card, "properties", None) or {})
-    selected = (list((getattr(card, "resource_operations", None) or {}).get("*") or ())
+    resource_operations = getattr(card, "resource_operations", None) or {}
+    selected = (list(resource_operations.get("*") or ())
                 if APPLICATION_OPERATION_POLICY_PROPERTY in properties else None)
+    # ``ops`` is what the Data Bus worker decides a command on (``operations_for_resource`` for this resource, the
+    # same call as ``_delegated_card_actor``): an application allows an operation only when it is in that list and
+    # its grants are in ``grants``. Without it a client can't decide as the server does.
     return {"n": int(number), "aid": _text(card.access_id), "rev": int(card.card_revision), "exp": int(end),
-            "res": resource, "grants": [str(grant) for grant in grants], "selected": selected}
+            "res": resource, "grants": [str(grant) for grant in grants],
+            "ops": [str(operation) for operation in operations_for_resource(resource_operations, resource)],
+            "selected": selected}
 
 
 def _text(value: Any) -> str:
