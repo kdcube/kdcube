@@ -10,6 +10,7 @@ entries; the default node size only makes it trim less, never more.
 """
 from __future__ import annotations
 
+import asyncio
 import os
 
 import pytest
@@ -251,6 +252,7 @@ async def test_messages_kept_by_an_earlier_window_are_removed(redis):
         await kept.ack(await kept.claim_next(consumer_name="c1", block_ms=1))
     assert len(await _ids(redis, kept.messages_key)) == 4
     stream = _in_flight(redis)
+    await asyncio.sleep(0.01)   # the trim keeps entries of the current millisecond; the next trim removes them
 
     await stream.publish(MESSAGE)
     await stream.ack(await stream.claim_next(consumer_name="c1", block_ms=1))
