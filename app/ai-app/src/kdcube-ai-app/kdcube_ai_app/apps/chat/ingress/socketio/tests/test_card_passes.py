@@ -304,6 +304,79 @@ async def test_a_socket_that_connects_while_its_card_is_in_a_change_gets_its_pas
     assert sio.sessions["socket-1"][SESSION_PASS_NUMBER] == 1
 
 
+async def test_a_busy_socket_with_an_ended_pass_is_renewed_once(monkeypatch, keys, card_reads):
+    """Each command of a socket whose pass ended asks for its renewal: only the first plans one, so a later command
+    never cancels it while it reads the Card."""
+    sio = _Sio()
+    passes = _passes(sio, keys)
+    await _connect(passes, sio, "socket-1")
+    del card_reads[:]
+    read = passes_module.resolve_live_grant_card
+
+    started = []
+
+    async def slow(*args, **kwargs):
+        started.append(kwargs.get("access_id"))
+        await asyncio.sleep(0.02)
+        return await read(*args, **kwargs)
+
+    old, real = sio.sessions["socket-1"][SESSION_PASS], passes_module.read_pass
+
+    def ended(keys_, token, **kwargs):
+        if token == old:
+            raise passes_module.PassNotUsable("pass_expired")
+        return real(keys_, token, **kwargs)
+
+    monkeypatch.setattr(passes_module, "resolve_live_grant_card", slow)
+    monkeypatch.setattr(passes_module, "read_pass", ended)
+    for _ in range(20):
+        card, token, rejection = await passes.pass_for_command(
+            "socket-1", socket_session=sio.sessions["socket-1"], data_bus_scope=_scope())
+        assert rejection is None
+        if token is not None:
+            break  # the renewed pass
+        await asyncio.sleep(0.005)
+    assert token is not None, "renewed while its commands keep coming"
+    assert started == [CARD] and card_reads == [CARD]
+    assert sio.sessions["socket-1"][SESSION_PASS_NUMBER] == 2
+
+
+async def test_a_connect_in_a_change_does_not_push_back_a_sooner_renewal_nor_plan_one_for_a_gone_socket(
+        monkeypatch, keys, card_reads):
+    sio = _Sio()
+    passes = _passes(sio, keys)
+    _in_a_change(monkeypatch, None)
+    monkeypatch.setattr(passes_module, "UPDATING_RETRY_SECONDS", 30.0)
+    issue = passes._issue
+
+    heard = []
+
+    async def while_a_change_is_heard(sid, **kwargs):
+        got = await issue(sid, **kwargs)
+        if not heard:  # an entry of the change came meanwhile, once
+            heard.append(sid)
+            passes._renew_later(sid, delay=5.0, retries=0, **kwargs)
+        return got
+
+    monkeypatch.setattr(passes, "_issue", while_a_change_is_heard)
+    await _connect(passes, sio, "socket-1")
+    assert heard == ["socket-1"]
+    assert len(passes._renewals) == 1, "the connect planned nothing besides the sooner renewal"
+    passes.stop()
+    passes = _passes(sio, keys)
+    issue = passes._issue
+
+    async def and_gone(sid, **kwargs):
+        got = await issue(sid, **kwargs)
+        passes.disconnected(sid)
+        return got
+
+    monkeypatch.setattr(passes, "_issue", and_gone)
+    await _connect(passes, sio, "socket-2", OTHER)
+    assert "socket-2" not in passes._renewals
+    passes.stop()
+
+
 async def test_a_disconnected_socket_s_planned_renewal_is_cancelled(monkeypatch, keys, card_reads):
     monkeypatch.setattr(passes_module.random, "uniform", lambda low, high: 5.0)
     sio = _Sio()

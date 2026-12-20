@@ -58,7 +58,11 @@ RENEW_SPREAD_SECONDS = 3.0
 # times, in case the change stopped before its last step.
 UPDATING_RETRY_SECONDS = 15.0
 UPDATING_RETRIES = 3
-_UPDATING = frozenset({"card_updating", "card_projection_reconciling"})
+# The answers of a Card read while the Card, or its Control, is in a change. A bound Card's Control read under its
+# marker answers ``control_card_lookup_unavailable`` (Connection Hub wraps what the Control's read raised), so a real
+# outage of that read also gets these few tries.
+_UPDATING = frozenset({"card_updating", "card_projection_reconciling", "control_card_updating",
+                       "control_card_lookup_unavailable"})
 _READ_BLOCK_MS = 5000
 _RETRY_SECONDS = 1.0
 Scope = tuple[str, str]  # (tenant, project)
@@ -98,10 +102,14 @@ class CardPasses:
         self._sockets.setdefault(scope, {})[sid] = access_id
         self._listen(scope)
         issued = await self._issue(sid, keys=keys, data_bus_scope=data_bus_scope)
-        if issued is None:
+        if issued is None and self._held(sid) and sid not in self._renewals:
+            # A change's entry may have planned a sooner renewal meanwhile, or the socket may be gone.
             self._renew_later(sid, keys=keys, data_bus_scope=data_bus_scope, delay=UPDATING_RETRY_SECONDS,
                               retries=UPDATING_RETRIES - 1)
         return bool(issued)
+
+    def _held(self, sid: str) -> bool:
+        return any(sid in sockets for sockets in self._sockets.values())
 
     def disconnected(self, sid: str) -> None:
         renewal = self._renewals.pop(sid, None)
@@ -162,7 +170,9 @@ class CardPasses:
         except PassNotUsable as exc:
             # An ended pass (its hour, or a rotated key) is renewed here; this command is checked on the Card.
             LOGGER.info("[card_passes] pass not usable sid=%s code=%s; renewing", sid, exc.code)
-            self._renew_later(sid, keys=keys, data_bus_scope=data_bus_scope, delay=0.0)
+            if sid not in self._renewals:
+                # Only one: each command of a busy socket would otherwise cancel the renewal the one before planned.
+                self._renew_later(sid, keys=keys, data_bus_scope=data_bus_scope, delay=0.0)
             return None, None, None
         return card, token, None
 

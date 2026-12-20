@@ -184,3 +184,26 @@ async def test_with_real_cards_a_control_that_withdraws_the_grant_decides_the_ne
     assert ack["status"] == "rejected", ack
     print(f"MEASURED then rejected_as={ack['rejected'][0]['error_type']}")
 
+
+@pytest.mark.asyncio
+async def test_with_real_cards_a_control_in_a_change_gives_the_pass_after_it_with_no_warning(live, monkeypatch, caplog):
+    """A bound Card read while its Control is under the change marker answers that the Control is unavailable: the
+    socket stays on the Card without a warning, and gets its pass from the change's last entry."""
+    monkeypatch.setattr(passes_module, "UPDATING_RETRY_SECONDS", 0.3)
+    caplog.set_level("INFO", logger="kdcube.data_bus.card_passes")
+    await _connect(live)
+    control, mutation = live.world.control, uuid.uuid4().hex
+    assert await live.world.cache.claim_transition(
+        control.access_id, mutation_id=mutation, expected_revision=control.card_revision, ttl_seconds=30,
+        card_kind=control.card_kind)
+    await _until(lambda: SESSION_PASS not in live.sio.sessions[SID])
+    await asyncio.sleep(0.5)  # the renewal and a retry run while the Control is in its change
+    assert SESSION_PASS not in live.sio.sessions[SID]
+    assert (await _command(live))["status"] == "accepted", "checked on the Card meanwhile"
+    started = time.monotonic()
+    assert await live.world.cache.commit_projection(
+        dataclasses.replace(control, card_revision=control.card_revision + 1), mutation_id=mutation, ttl_seconds=600)
+    await _until(lambda: live.sio.sessions[SID].get(SESSION_PASS_NUMBER) == 2)
+    print(f"\nMEASURED control_change_end_new_pass_ms={round((time.monotonic() - started) * 1000)}")
+    assert not [r for r in caplog.records if r.levelname == "WARNING"], [r.getMessage() for r in caplog.records]
+    assert live.sio.closed == []
