@@ -71,7 +71,7 @@ def test_the_body_key_sits_in_its_own_results_streams_scope():
 @pytest.mark.asyncio
 async def test_a_small_result_stays_inline(redis):
     stream = _stream(redis)
-    await stream.write_result(DataBusResult(message_id="m1", subject="s", data={"ok": True}))
+    await stream.write_result(DataBusResult(message_id="m1", subject="s", data={"ok": True}), wait_ms=1_000)
     entry = await _entry(redis, stream)
     assert entry["data"] == {"ok": True} and "data_ref" not in entry
 
@@ -97,7 +97,7 @@ async def test_a_large_result_is_stored_by_reference_and_read_back_whole(redis):
 @pytest.mark.asyncio
 async def test_a_retried_write_reuses_the_body_and_never_shortens_its_lifetime(redis):
     stream = _stream(redis)
-    await stream.write_result(DataBusResult(message_id="m3", subject="s", data=LARGE))
+    await stream.write_result(DataBusResult(message_id="m3", subject="s", data=LARGE), wait_ms=1_000)
     [key] = await redis.keys("*result-body:m3:*")
     await redis.expire(key, 10)
 
@@ -111,11 +111,11 @@ async def test_a_retried_write_reuses_the_body_and_never_shortens_its_lifetime(r
 @pytest.mark.asyncio
 async def test_a_replay_over_different_stored_bytes_never_points_at_them(redis):
     stream = _stream(redis)
-    await stream.write_result(DataBusResult(message_id="m7", subject="s", data=LARGE))
+    await stream.write_result(DataBusResult(message_id="m7", subject="s", data=LARGE), wait_ms=1_000)
     [key] = await redis.keys("*result-body:m7:*")
     await redis.set(key, b"tampered")
 
-    await stream.write_result(DataBusResult(message_id="m7", subject="s", data=LARGE))
+    await stream.write_result(DataBusResult(message_id="m7", subject="s", data=LARGE), wait_ms=1_000)
 
     assert "data_ref" not in await _entry(redis, stream)
 
@@ -133,7 +133,7 @@ async def test_a_wait_longer_than_any_body_lives_is_refused_before_publishing(re
 @pytest.mark.parametrize("damage", ["expired", "altered"])
 async def test_a_missing_or_altered_body_is_outcome_unknown_never_empty(redis, damage):
     stream = _stream(redis)
-    await stream.write_result(DataBusResult(message_id="m4", subject="s", data=LARGE))
+    await stream.write_result(DataBusResult(message_id="m4", subject="s", data=LARGE), wait_ms=1_000)
     key = result_body_key(stream.results_key, (await _entry(redis, stream))["data_ref"]["key_suffix"])
     if damage == "expired":
         await redis.delete(key)
@@ -149,7 +149,7 @@ async def test_a_missing_or_altered_body_is_outcome_unknown_never_empty(redis, d
 @pytest.mark.asyncio
 async def test_a_reference_naming_another_message_is_refused(redis):
     stream = _stream(redis)
-    await stream.write_result(DataBusResult(message_id="victim", subject="s", data=LARGE))
+    await stream.write_result(DataBusResult(message_id="victim", subject="s", data=LARGE), wait_ms=1_000)
     victim = await _entry(redis, stream)
     forged = {**victim, "message_id": "attacker"}
     await redis.xadd(stream.results_key, {"json": json.dumps(forged)})
@@ -203,7 +203,7 @@ async def test_a_failed_body_write_is_outcome_unknown_not_an_inline_bypass(caplo
     redis = _SetRefused()
     with caplog.at_level("WARNING"):
         await RedisDataBusStream(redis, tenant="t", project="p", bundle_id="b@1").write_result(
-            DataBusResult(message_id="m6", subject="s", data=LARGE))
+            DataBusResult(message_id="m6", subject="s", data=LARGE), wait_ms=1_000)
     entry = redis.added[0]
     assert entry["data"] == {} and entry["data_unavailable"]["reason"] == "result_body_write_failed"
     assert "data_ref" not in entry and len(json.dumps(entry)) < 1024

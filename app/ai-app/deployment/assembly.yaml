@@ -443,7 +443,7 @@ platform:
         heartbeat_interval: 5                      # HEARTBEAT_INTERVAL
         trusted_proxy_hops: 0                      # proxies in front of nginx that append to X-Forwarded-For (0..10); see gateway-README "Client address"
         data_bus_exact_delivery_enabled: false     # Enable after all ingress/proc replicas support exact delivery
-        data_bus_message_retention_seconds: 21600  # Acknowledged messages kept on the stream (s, min 60); dev runtimes: 3600
+        data_bus_message_retention_seconds: 0  # How long finished messages stay on the stream (s); 0: removed when finished
         data_bus_rooms_enabled: false              # Descriptor only; enable after all ingress/proc replicas support rooms
         data_bus_links_enabled: false              # Descriptor only; enable after all ingress/proc replicas support links
         data_bus_access_changed_enabled: false     # Descriptor only; tell a Card's sockets when its access changed (delegated_card.changed)
@@ -481,7 +481,7 @@ platform:
         heartbeat_interval: 5                      # HEARTBEAT_INTERVAL
         trusted_proxy_hops: 0                      # proxies in front of nginx that append to X-Forwarded-For (0..10); see gateway-README "Client address"
         data_bus_exact_delivery_enabled: false     # Enable after all ingress/proc replicas support exact delivery
-        data_bus_message_retention_seconds: 21600  # Acknowledged messages kept on the stream (s, min 60); dev runtimes: 3600
+        data_bus_message_retention_seconds: 0  # How long finished messages stay on the stream (s); 0: removed when finished
         data_bus_rooms_enabled: false              # Descriptor only; enable after all ingress/proc replicas support rooms
         data_bus_links_enabled: false              # Descriptor only; enable after all ingress/proc replicas support links
         cb_relay_identity: "kdcube.relay.chatbot"  # CB_RELAY_IDENTITY

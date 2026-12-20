@@ -1615,8 +1615,8 @@ replica, takes it at once.
   released.
 - The handler runs again from the start, as with any redelivery.
 
-A terminal result is completed in this order: result record, optional DLQ
-record, correlated reply, stream acknowledgement. If result persistence or
+A terminal result is completed in this order: result record (for a publisher
+that waits), optional DLQ record, correlated reply, stream acknowledgement. If result persistence or
 reply delivery fails, the runtime does not acknowledge the claim. Handler
 retry policy applies to handler invocation failures; a reply-delivery failure
 is not reclassified as a handler failure and does not trigger an immediate
@@ -1640,8 +1640,8 @@ Suggested result record shape:
 
 Retention is operational policy:
 
-- message stream: trim after acknowledgement plus a bounded operational window;
-- result stream: short retention for debugging and near-term reconnects;
+- message stream: a message leaves with its acknowledgement;
+- result stream: results of publishers that wait for them, bounded by count;
 - DLQ stream: longer retention and alertable.
 
 The message stream is bounded by age, never by a count cap on insert. A
@@ -1649,21 +1649,28 @@ count cap (`XADD ... MAXLEN`) removed the oldest entries whether or not every
 consumer group had read and acknowledged them, so an unread or pending message
 could lose its body while still listed as pending.
 
-- **Message stream: six hours by default, acknowledged entries only.** The
-  window is the service descriptor key
-  `platform.services.<ingress|proc>.service.data_bus_message_retention_seconds`
-  (at least 60; dev runtimes use 3600). An entry older
-  than the window is removed only after every consumer group has read and
-  acknowledged it. Unread entries, pending entries, and any entry of a stream
-  whose groups are unknown stay. `publish` creates the handler group before
-  the first entry. One Lua script, a single atomic call, computes the boundary
-  from the server clock and from every group's earliest pending ID and
-  last-delivered ID, then runs `XTRIM key MINID ~ <boundary> LIMIT n`. It does
-  not use XTRIM's own `ACKED` option: with `~ ... LIMIT`, that removed nothing
-  on Redis 8.4.0.
-- **Result stream: unchanged count cap.** It has no consumer group and keeps
-  `DATA_BUS_RESULT_STREAM_MAXLEN` (10,000); a result body above
-  `DATA_BUS_RESULT_INLINE_BYTES` is stored by reference.
+- **Message stream: only what is in flight.** By default one atomic script
+  acknowledges a message and removes it. Recovery needs nothing more: a message
+  whose worker died is unacknowledged, stays, and is taken by another worker.
+  Unread entries, pending entries, and any entry of a stream whose groups are
+  unknown stay. With a second consumer group on the stream an entry stays until
+  every group has acknowledged it. Finished work is explained by the logs, the
+  DLQ and the application's own receipts.
+- **Keeping finished messages for a time is a choice.** The service descriptor
+  key `platform.services.<ingress|proc>.service.data_bus_message_retention_seconds`
+  (default 0) keeps them that long, for reading old traffic. It costs memory for
+  every message: at 250 messages a second of 10 KB, 60 seconds took 152 MB and
+  the default 0.2 MB. Removal is then by age, in one Lua script that computes the
+  boundary from the server clock and from every group's earliest pending ID and
+  last-delivered ID, then runs `XTRIM key MINID ~ <boundary> LIMIT n`. So one
+  message that stays pending keeps every later one too. It does not use XTRIM's
+  own `ACKED` option: with `~ ... LIMIT`, that removed nothing on Redis 8.4.0.
+- **Result stream: only for a publisher that waits.** `publish_and_wait` says so
+  in the message (`trace.result_wait_ms`) and polls for the result. For every
+  other message the reply goes over the session and no result is stored. The
+  stream has no consumer group and keeps `DATA_BUS_RESULT_STREAM_MAXLEN` (10,000);
+  a result older than the longest allowed wait (one day) is removed as well;
+  a result body above `DATA_BUS_RESULT_INLINE_BYTES` is stored by reference.
 - **DLQ stream: bounded entries, seven days, and the count cap.** A
   dead-letter entry keeps its whole envelope (message id, subject, object, idempotency key, actor,
   reason) and at most 16,384 UTF-8 bytes of the failed body and of the
@@ -1680,7 +1687,8 @@ could lose its body while still listed as pending.
   second bound. Measured before this: 178 entries held 18 MB (p90 568 KB, max
   761 KB), so the count cap alone allowed several GB. On deploy, the first
   DLQ write removes the existing entries older than seven days.
-- **When trimming runs.** Both trims are driven by writes; nothing runs on a
+- **When trimming runs.** The message trim removes what an acknowledgement could
+  not: entries another group still needed, and entries kept for a time. Both trims are driven by writes; nothing runs on a
   timer, so an idle stream is not trimmed until its next write.
   - *Message stream:* after a terminal acknowledgement, at most once per
     stream every five seconds per process. One call removes at most 1,000
@@ -1690,9 +1698,7 @@ could lose its body while still listed as pending.
     takes no `DATA_BUS_TRIM_LIMIT`; the DLQ count cap bounds it. The count
     cap is not a seven-day minimum: past 10,000 entries the oldest go sooner.
 
-The six-hour window was accepted at the measured incident rate of 8,353
-entries per hour: the stream supports recovery and diagnosis, while
-application storage, receipts, and journals own durable audit history. Redis
+Application storage, receipts, and journals own durable audit history. Redis
 memory is backstopped by the server's `maxmemory` with `noeviction`, never by
 dropping work. At that limit Redis refuses new writes. This is not yet a byte
 budget: byte admission with completion reserves, and references for large
@@ -1709,7 +1715,7 @@ heartbeat traffic the `60 10000` rule rewrote a 422 MB snapshot about 48 times
 an hour on a development runtime (about 20 GB of writes an hour, a fork running 19% of the
 time). Without that rule a Redis crash can lose up to five minutes of writes.
 
-Built-in defaults: a 21,600-second message window,
+Built-in defaults: finished messages kept 0 seconds,
 `DATA_BUS_TRIM_LIMIT=1000` and `DATA_BUS_TRIM_INTERVAL_SECONDS=5`. The window
 is set in the service descriptor (above); the environment variable
 `DATA_BUS_MESSAGE_RETENTION_SECONDS` is read only when the descriptor has no

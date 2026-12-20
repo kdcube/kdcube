@@ -42,6 +42,7 @@ async def redis():
 
 
 def _stream(redis, **kwargs):
+    kwargs.setdefault("message_retention_seconds", 21600)   # the trim by age; the default has its own tests below
     return RedisDataBusStream(redis, tenant="t", project="p", bundle_id="b@1", trim_interval_seconds=0, **kwargs)
 
 
@@ -172,7 +173,7 @@ async def test_results_and_dlq_keep_their_existing_count_caps(redis):
 
     stream = _stream(redis, result_stream_maxlen=128, dlq_stream_maxlen=128)
     for _ in range(400):
-        await stream.write_result(DataBusResult(message_id="m", status="ok", subject="s"))
+        await stream.write_result(DataBusResult(message_id="m", status="ok", subject="s"), wait_ms=1_000)
         await stream.write_dlq(MESSAGE, reason="r")
     assert 128 <= await redis.xlen(stream.results_key) < 400
     assert 128 <= await redis.xlen(stream.dlq_key) < 400
@@ -190,3 +191,93 @@ async def test_one_trim_removes_at_most_its_limit(redis):
 
     assert 0 < removed <= 10
     assert await redis.xlen(stream.messages_key) == 50 - removed
+
+
+def _in_flight(redis, **kwargs):
+    return _stream(redis, message_retention_seconds=0, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_finished_message_leaves_the_stream_at_once_and_one_in_flight_stays(redis):
+    stream = _in_flight(redis)
+    for _ in range(3):
+        await stream.publish(MESSAGE)
+    hanging = await stream.claim_next(consumer_name="c1", block_ms=1)
+    finished = await stream.claim_next(consumer_name="c1", block_ms=1)
+
+    await stream.ack(finished)
+
+    left = await _ids(redis, stream.messages_key)
+    assert len(left) == 2 and hanging.stream_id in left and finished.stream_id not in left
+    assert (await redis.xpending(stream.messages_key, stream.group_name))["pending"] == 1
+    await stream.ack(await stream.claim_next(consumer_name="c1", block_ms=1))   # the hanging one holds nobody back
+    assert await _ids(redis, stream.messages_key) == [hanging.stream_id]
+
+
+@pytest.mark.asyncio
+async def test_a_message_whose_worker_died_is_taken_by_another_worker(redis):
+    stream = _in_flight(redis)
+    await stream.publish(MESSAGE)
+    lost = await stream.claim_next(consumer_name="dead", block_ms=1)
+
+    taken = await stream.claim_next(consumer_name="alive", block_ms=1, autoclaim_idle_ms=0)
+
+    assert taken.stream_id == lost.stream_id and taken.message.message_id == MESSAGE.message_id
+
+
+@pytest.mark.asyncio
+async def test_a_finished_message_stays_while_a_second_group_needs_it(redis):
+    stream = _in_flight(redis)
+    await stream.publish(MESSAGE)
+    await redis.xgroup_create(stream.messages_key, "second", id="0-0")
+    claim = await stream.claim_next(consumer_name="c1", block_ms=1)
+
+    await stream.ack(claim)
+    assert await _ids(redis, stream.messages_key) == [claim.stream_id]
+
+    await _read(redis, stream, "second", 1)
+    await redis.xack(stream.messages_key, "second", claim.stream_id)
+    await stream.publish(MESSAGE)
+    await _read(redis, stream, "second", 1)
+    await stream.ack(await stream.claim_next(consumer_name="c1", block_ms=1))
+    assert claim.stream_id not in await _ids(redis, stream.messages_key)
+
+
+@pytest.mark.asyncio
+async def test_messages_kept_by_an_earlier_window_are_removed(redis):
+    kept = _stream(redis)
+    for _ in range(4):
+        await kept.publish(MESSAGE)
+        await kept.ack(await kept.claim_next(consumer_name="c1", block_ms=1))
+    assert len(await _ids(redis, kept.messages_key)) == 4
+    stream = _in_flight(redis)
+
+    await stream.publish(MESSAGE)
+    await stream.ack(await stream.claim_next(consumer_name="c1", block_ms=1))
+
+    assert await _ids(redis, stream.messages_key) == []
+
+
+@pytest.mark.asyncio
+async def test_a_result_is_stored_only_for_a_publisher_that_waits(redis):
+    from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.types import DataBusResult
+
+    stream = _in_flight(redis)
+    large = DataBusResult(message_id="m", status="ok", subject="s", data={"rows": "x" * 50_000})
+
+    assert await stream.write_result(large) == ""
+    assert await redis.keys("*result*") == []
+    assert await stream.write_result(large, wait_ms=0)      # a wait of zero is still declared
+    assert len(await redis.keys("*result*")) == 2           # the entry and its stored body
+
+
+@pytest.mark.asyncio
+async def test_results_no_publisher_can_still_wait_for_are_removed(redis):
+    stream = _in_flight(redis)
+    await _old(redis, stream.results_key, 3)
+    young = await redis.xadd(stream.results_key, {"json": "{}"})
+
+    await stream.publish(MESSAGE)
+    await stream.ack(await stream.claim_next(consumer_name="c1", block_ms=1))
+
+    assert await _ids(redis, stream.results_key) == [young.decode()]

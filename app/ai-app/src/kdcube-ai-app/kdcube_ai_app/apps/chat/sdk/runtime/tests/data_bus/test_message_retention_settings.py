@@ -23,14 +23,15 @@ def _settings(monkeypatch, component, descriptor, environment):
 
 @pytest.mark.parametrize("component", ["ingress", "proc"])
 @pytest.mark.parametrize("descriptor,environment,expected", [
-    (None, None, 21600),
+    (None, None, 0),
     (3600, None, 3600),
     ("3600", None, 3600),
     (None, "7200", 7200),
     (3600, "7200", 3600),
-    (5, None, 60),
+    (0, "7200", 0),
+    (-5, None, 0),
 ])
-def test_retention_resolves_descriptor_then_environment_then_six_hours(
+def test_retention_resolves_descriptor_then_environment_then_none(
         monkeypatch, component, descriptor, environment, expected):
     settings = _settings(monkeypatch, component, descriptor, environment)
     assert settings.PLATFORM.SERVICE.DATA_BUS_MESSAGE_RETENTION_SECONDS == expected

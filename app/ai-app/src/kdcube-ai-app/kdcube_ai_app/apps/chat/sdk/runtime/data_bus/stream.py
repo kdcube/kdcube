@@ -87,9 +87,10 @@ def result_body_key(results_key: str, key_suffix: str) -> str:
 # The message stream is bounded by age, never by count on insert. A count cap (XADD MAXLEN) removed the
 # oldest entries whether or not every consumer group had read and acknowledged them, so a pending message lost its
 # body while still listed as pending; when the client lacked the argument the cap silently disappeared instead.
-# Messages keep the transport window of the data-bus README (six hours unless the service descriptor sets
-# data_bus_message_retention_seconds); an entry older than it is removed only once every group has acknowledged it.
-DATA_BUS_MESSAGE_RETENTION_SECONDS = max(60, int(os.getenv("DATA_BUS_MESSAGE_RETENTION_SECONDS", "21600") or "21600"))
+# An acknowledged message is finished and nothing reads it again, so by default it leaves the stream with its
+# acknowledgement and Redis holds only what is in flight. A service descriptor may keep finished messages for a time
+# (data_bus_message_retention_seconds); they are then removed by age, once every group has acknowledged them.
+DATA_BUS_MESSAGE_RETENTION_SECONDS = max(0, int(os.getenv("DATA_BUS_MESSAGE_RETENTION_SECONDS", "0") or "0"))
 # One trim removes at most this many entries (XTRIM ... LIMIT), so no single call blocks Redis for long.
 DATA_BUS_TRIM_LIMIT = max(1, int(os.getenv("DATA_BUS_TRIM_LIMIT", "1000") or "1000"))
 # A process trims one stream at most this often; the trim follows acknowledgements and appends, not a timer.
@@ -97,11 +98,12 @@ DATA_BUS_TRIM_INTERVAL_SECONDS = max(0.0, float(os.getenv("DATA_BUS_TRIM_INTERVA
 
 def configured_message_retention_seconds() -> int:
     """The service's retention for acknowledged messages: the descriptor key
-    ``platform.services.<svc>.service.data_bus_message_retention_seconds``, else the environment variable, else six hours."""
+    ``platform.services.<svc>.service.data_bus_message_retention_seconds``, else the environment variable, else 0:
+    a message leaves the stream when it is acknowledged."""
     try:
         from kdcube_ai_app.apps.chat.sdk.config import get_settings
 
-        return max(60, int(get_settings().PLATFORM.SERVICE.DATA_BUS_MESSAGE_RETENTION_SECONDS))
+        return max(0, int(get_settings().PLATFORM.SERVICE.DATA_BUS_MESSAGE_RETENTION_SECONDS))
     except Exception:
         logger.debug("[data_bus.retention] service settings unavailable; using the environment or default", exc_info=True)
         return DATA_BUS_MESSAGE_RETENTION_SECONDS
@@ -253,6 +255,16 @@ end
 return redis.call('XCLAIM', KEYS[1], ARGV[1], ARGV[2], 0, ARGV[3])
 """
 
+# Acknowledge a message and remove it in one atomic call, so a finished message never stays behind and one whose
+# acknowledgement failed is never lost. With a second group on the stream the entry stays for that group; trim()
+# removes it once every group has acknowledged it.
+#   KEYS[1] stream; ARGV[1] group; ARGV[2] entry ID. Returns the number of entries removed.
+_ACK_AND_REMOVE_SCRIPT = """
+redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
+if #redis.call('XINFO', 'GROUPS', KEYS[1]) ~= 1 then return 0 end
+return redis.call('XDEL', KEYS[1], ARGV[2])
+"""
+
 # Hand a message this consumer holds but will not finish back to its group, at once (a graceful process shutdown).
 # One atomic call: only while the entry is still pending for this exact consumer, set its idle time to ARGV[4]
 # (the autoclaim idle threshold), so the next XAUTOCLAIM by any consumer of the group takes it at once instead of
@@ -316,7 +328,7 @@ class RedisDataBusStream:
         )
         if message_retention_seconds is None:
             message_retention_seconds = configured_message_retention_seconds()
-        self.message_retention_ms = max(1, int(message_retention_seconds)) * 1000
+        self.message_retention_ms = max(0, int(message_retention_seconds)) * 1000
         self.result_stream_maxlen = max(0, int(result_stream_maxlen or 0))
         self.result_inline_bytes = max(1, int(result_inline_bytes))
         self.dlq_stream_maxlen = max(0, int(dlq_stream_maxlen or 0))
@@ -518,6 +530,13 @@ class RedisDataBusStream:
         return True
 
     async def write_result(self, result: DataBusResult, *, stream_id: str | None = None, wait_ms: Any = None) -> str:
+        """Store a result for a publisher that waits for it, and return its entry ID.
+
+        ``publish_and_wait`` declares its wait in the message's trace. Without one the reply goes over the session and
+        nothing reads a stored result, so none is stored and the ID is empty.
+        """
+        if wait_ms is None:
+            return ""
         payload = result.to_dict()
         if stream_id:
             payload["source_stream_id"] = stream_id
@@ -644,7 +663,11 @@ class RedisDataBusStream:
         if not stream_id:
             return
         try:
-            await self.redis.xack(self.messages_key, self.group_name, stream_id)
+            evaluate = getattr(self.redis, "eval", None)
+            if self.message_retention_ms == 0 and callable(evaluate):
+                await evaluate(_ACK_AND_REMOVE_SCRIPT, 1, self.messages_key, self.group_name, stream_id)
+            else:
+                await self.redis.xack(self.messages_key, self.group_name, stream_id)
         except Exception:
             logger.debug(
                 "[data_bus.ack] Failed to ack stream=%s id=%s",
@@ -672,6 +695,10 @@ class RedisDataBusStream:
             return None
         try:
             removed = await evaluate(_TRIM_SCRIPT, 1, stream_key, self.message_retention_ms, self.trim_limit)
+            # No publisher may wait longer than this (RESULT_WAIT_MAX_MS), so an older result has no reader left.
+            now_ms = int((await self.redis.time())[0]) * 1000
+            await self.redis.xtrim(self.results_key, minid=f"{now_ms - RESULT_BODY_TTL_CAP_SECONDS * 1000}-0",
+                                   approximate=True, limit=self.trim_limit)
         except Exception:
             logger.warning("[data_bus.retention] trim refused stream=%s", stream_key, exc_info=True)
             return None
