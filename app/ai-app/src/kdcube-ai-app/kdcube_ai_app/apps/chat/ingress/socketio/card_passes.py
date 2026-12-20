@@ -94,7 +94,9 @@ class CardPasses:
             if sockets.pop(sid, None) is not None and not sockets:
                 self._sockets.pop(scope, None)
                 task = self._tasks.pop(scope, None)
-                if task is not None:
+                # The reader's own task closing the scope's last socket ends by itself (``_follow`` sees no socket);
+                # cancelling it here would cancel the close it is in the middle of.
+                if task is not None and task is not asyncio.current_task():
                     task.cancel()
                 self._readers.pop(scope, None)
 
@@ -117,6 +119,10 @@ class CardPasses:
         if not token:
             return None, None, None
         scope = (_text(data_bus_scope.get("tenant")), _text(data_bus_scope.get("project")))
+        access_id = _text(data_bus_scope.get("access_id"))
+        if not access_id or (self._sockets.get(scope) or {}).get(sid) != access_id:
+            # A pass counts only for a socket this process still holds for that Card; a closed one is never trusted.
+            return None, None, None
         reader = self._readers.get(scope)
         if reader is None or not reader.takes_commands():
             return None, None, {
@@ -131,8 +137,11 @@ class CardPasses:
         if keys is None:
             return None, None, None
         try:
-            card = read_pass(keys, token, connection_id=sid, access_id=_text(data_bus_scope.get("access_id")),
-                             resource=_text(data_bus_scope.get("resource")))
+            card = read_pass(keys, token, connection_id=sid, access_id=access_id,
+                             resource=_text(data_bus_scope.get("resource")),
+                             client_id=_text(data_bus_scope.get("client_id")),
+                             grantor_subject=_text(data_bus_scope.get("grantor_user_id")),
+                             delegate_subject=_text(data_bus_scope.get("delegate_identity")))
         except PassNotUsable as exc:
             # An ended pass (its hour, or a rotated key) is renewed here; this command is checked on the Card.
             LOGGER.info("[card_passes] pass not usable sid=%s code=%s; renewing", sid, exc.code)
@@ -194,6 +203,8 @@ class CardPasses:
 
     async def _close(self, sid: str, *, reason: str) -> None:
         LOGGER.info("[card_passes] closing sid=%s reason=%s", sid, reason)
+        # The pass goes first and the socket stops counting as held, so nothing can be decided on it while it closes.
+        await self._forget_pass(sid)
         self.disconnected(sid)
         try:
             await self._sio.disconnect(sid)

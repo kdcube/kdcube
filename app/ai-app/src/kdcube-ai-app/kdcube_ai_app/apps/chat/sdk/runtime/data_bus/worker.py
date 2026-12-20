@@ -343,7 +343,8 @@ def _delegated_card_context(
     return authority, binding, resource
 
 
-async def _card_from_pass(token: str, *, sent_at: Any, connection_id: str, access_id: str, resource: str) -> Any:
+async def _card_from_pass(token: str, *, sent_at: Any, connection_id: str, access_id: str, resource: str,
+                          binding: Mapping[str, Any]) -> Any:
     """The Card a command's pass holds, or None when the Card must be read: no pass, no key, a command that waited
     longer than ``PASS_FRESH_SECONDS``, or a pass that does not hold (logged with its code, never with the pass)."""
     if not token or not connection_id or not command_is_fresh(sent_at):
@@ -352,7 +353,10 @@ async def _card_from_pass(token: str, *, sent_at: Any, connection_id: str, acces
     if keys is None:
         return None
     try:
-        return read_pass(keys, token, connection_id=connection_id, access_id=access_id, resource=resource)
+        return read_pass(keys, token, connection_id=connection_id, access_id=access_id, resource=resource,
+                         client_id=str(binding.get("client_id") or "").strip(),
+                         grantor_subject=str(binding.get("grantor_user_id") or "").strip(),
+                         delegate_subject=str(binding.get("delegate_identity") or "").strip())
     except PassNotUsable as exc:
         _log.warning("[data_bus] Card pass not usable code=%s access_id=%s; reading the Card", exc.code, access_id)
         return None
@@ -390,7 +394,7 @@ async def _resolve_live_delegated_actor(
     token = str(authority.pop(PASS_FIELD, None) or "")
     sent_at = authority.pop(SENT_AT_FIELD, None)
     card = await _card_from_pass(token, sent_at=sent_at, connection_id=connection_id, access_id=access_id,
-                                 resource=resource)
+                                 resource=resource, binding=binding)
     try:
         read_card = resolve_live_grant_card if operations is None else partial(
             resolve_live_grant_for, operations=operations)

@@ -162,8 +162,13 @@ def issue_pass(keys: PassKeys, card: Any, *, connection_id: str, resource: str, 
 
 
 def read_pass(keys: PassKeys, token: str, *, connection_id: str, access_id: str, resource: str,
+              client_id: str = "", grantor_subject: str = "", delegate_subject: str = "",
               now: float | None = None) -> PassCard:
-    """The Card a pass holds, when it was signed for this socket, this Card and this resource and holds now."""
+    """The Card a pass holds, when it was signed for this socket, this Card and this resource and holds now.
+
+    The client, grantor and delegate are compared like the Card read compares them (``expected_*``): each one the
+    binding names must be the pass's.
+    """
     try:
         claims = verify_pass(token, keys=keys.verifying, connection_id=connection_id, now=now)
     except PassRefused as exc:
@@ -172,6 +177,9 @@ def read_pass(keys: PassKeys, token: str, *, connection_id: str, access_id: str,
         raise PassNotUsable("pass_other_card")
     if claims.get("res") != resource or not resource:
         raise PassNotUsable("pass_other_resource")
+    for expected, claim in ((client_id, "cid"), (grantor_subject, "gs"), (delegate_subject, "ds")):
+        if expected and claims.get(claim) != expected:
+            raise PassNotUsable("pass_other_binding")
     try:
         return PassCard(
             access_id=str(claims["aid"]), client_id=str(claims["cid"]), grantor_subject=str(claims["gs"]),

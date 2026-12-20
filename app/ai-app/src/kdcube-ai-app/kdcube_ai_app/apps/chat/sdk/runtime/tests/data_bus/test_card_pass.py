@@ -120,7 +120,8 @@ async def test_a_handler_that_names_its_operations_is_decided_by_the_pass_alike(
     assert by_pass["operations"] == ["made.up.read"]
 
 
-@pytest.mark.parametrize("case", ["other socket", "expired", "waited", "other card", "no connection", "tampered"])
+@pytest.mark.parametrize("case", ["other socket", "expired", "waited", "other card", "no connection", "tampered",
+                                  "other delegate"])
 async def test_every_other_command_reads_the_card(keys, reads, case):
     now = time.time()
     card = _Card(access_id="aut_other0000000000") if case == "other card" else _Card()
@@ -130,6 +131,8 @@ async def test_every_other_command_reads_the_card(keys, reads, case):
         head, claims, signature = token.split(".")
         token = ".".join((head, claims[:-2] + ("A" if claims[-2] != "A" else "B") + claims[-1], signature))
     actor = _actor(token, sent_at=now - 11 if case == "waited" else None)
+    if case == "other delegate":
+        actor["identity_authority"]["delegated_card_binding"]["delegate_identity"] = "another-agent"
     connection = {"other socket": "socket-2", "no connection": ""}.get(case, SOCKET)
     authority = await _decide(actor, connection_id=connection)
     assert reads == ["whole"], f"{case}: the Card is read, as without a pass"
@@ -166,12 +169,17 @@ def test_a_pass_ends_with_its_card_and_is_bound_to_its_socket_card_and_resource(
     token = issue_pass(keys, _Card(expires_at=soon), connection_id=SOCKET, resource=RESOURCE, number=3)
     held = read_pass(keys, token, connection_id=SOCKET, access_id=CARD, resource=RESOURCE)
     assert held.number == 3 and held.card_revision == 7
+    assert read_pass(keys, token, connection_id=SOCKET, access_id=CARD, resource=RESOURCE, client_id="client",
+                     grantor_subject="owner", delegate_subject="agent").number == 3, "the binding the Card path checks"
     with pytest.raises(PassNotUsable) as ended:
         read_pass(keys, token, connection_id=SOCKET, access_id=CARD, resource=RESOURCE, now=soon + 10)
     assert ended.value.code == "pass_expired"
     for wrong, code in (({"connection_id": "socket-2"}, "pass_other_connection"),
                         ({"access_id": "aut_other0000000000"}, "pass_other_card"),
-                        ({"resource": "https://other.example.test/mcp"}, "pass_other_resource")):
+                        ({"resource": "https://other.example.test/mcp"}, "pass_other_resource"),
+                        ({"client_id": "other-client"}, "pass_other_binding"),
+                        ({"grantor_subject": "someone-else"}, "pass_other_binding"),
+                        ({"delegate_subject": "another-agent"}, "pass_other_binding")):
         with pytest.raises(PassNotUsable) as refused:
             read_pass(keys, token, **{"connection_id": SOCKET, "access_id": CARD, "resource": RESOURCE, **wrong})
         assert refused.value.code == code
