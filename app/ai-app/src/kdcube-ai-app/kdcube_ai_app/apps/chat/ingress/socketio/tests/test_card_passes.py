@@ -192,7 +192,7 @@ async def test_a_changed_card_takes_its_pass_away_at_once_and_gives_a_new_one(ke
     unchanged = sio.sessions["socket-2"][SESSION_PASS]
     await passes.apply(SCOPE, ChangeBatch((AuthorityChange(card=CARD),)))
     assert SESSION_PASS not in sio.sessions["socket-1"], "until the new pass, its commands read the Card"
-    await asyncio.gather(*passes._renewing)
+    await asyncio.gather(*passes._renewals.values())
     renewed = read_pass(keys, sio.sessions["socket-1"][SESSION_PASS], connection_id="socket-1", access_id=CARD,
                         resource=RESOURCE)
     assert renewed.number == 2
@@ -208,7 +208,7 @@ async def test_a_changed_control_renews_every_card_socket_of_the_scope(monkeypat
     await _connect(passes, sio, "socket-2", OTHER)
     await passes.apply(SCOPE, ChangeBatch((AuthorityChange(control="ctl_0123456789abcdef"),)))
     assert all(SESSION_PASS not in sio.sessions[sid] for sid in ("socket-1", "socket-2"))
-    await asyncio.gather(*passes._renewing)
+    await asyncio.gather(*passes._renewals.values())
     assert [sio.sessions[sid][SESSION_PASS_NUMBER] for sid in ("socket-1", "socket-2")] == [2, 2]
 
 
@@ -222,8 +222,100 @@ async def test_a_card_that_is_gone_at_renewal_closes_its_socket(monkeypatch, key
 
     monkeypatch.setattr(passes_module, "resolve_live_grant_card", gone)
     await passes.apply(SCOPE, ChangeBatch((AuthorityChange(card=CARD),)))
-    await asyncio.gather(*passes._renewing)
+    await asyncio.gather(*passes._renewals.values())
     assert sio.closed == ["socket-1"]
+
+
+async def test_a_change_that_gives_two_entries_reads_each_card_once(monkeypatch, keys, card_reads):
+    """A change gives an entry when it begins and one at its last step: each socket's one planned renewal is planned
+    again in its place, so the Card is read once, not twice."""
+    monkeypatch.setattr(passes_module.random, "uniform", lambda low, high: 0.05)
+    sio = _Sio()
+    passes = _passes(sio, keys)
+    await _connect(passes, sio, "socket-1")
+    await _connect(passes, sio, "socket-2", OTHER)
+    del card_reads[:]
+    control = AuthorityChange(control="ctl_0123456789abcdef")
+    await passes.apply(SCOPE, ChangeBatch((control,)))
+    await passes.apply(SCOPE, ChangeBatch((control,)))
+    assert len(passes._renewals) == 2
+    await asyncio.gather(*passes._renewals.values())
+    assert sorted(card_reads) == sorted([CARD, OTHER])
+    assert [sio.sessions[sid][SESSION_PASS_NUMBER] for sid in ("socket-1", "socket-2")] == [2, 2]
+    assert passes._renewals == {}
+
+
+def _in_a_change(monkeypatch, times: int | None) -> list[int]:
+    """The Card answers "updating" ``times`` times (always when None), then as it is."""
+    monkeypatch.setattr(passes_module, "UPDATING_RETRY_SECONDS", 0.01)
+    read = passes_module.resolve_live_grant_card
+    asked = [0]
+
+    async def updating(*args, **kwargs):
+        asked[0] += 1
+        if times is None or asked[0] <= times:
+            raise passes_module.LiveGrantCardError("card_updating")
+        return await read(*args, **kwargs)
+
+    monkeypatch.setattr(passes_module, "resolve_live_grant_card", updating)
+    return asked
+
+
+async def _renewals_done(passes) -> None:
+    while passes._renewals:
+        await asyncio.gather(*list(passes._renewals.values()))
+
+
+async def test_a_card_in_a_change_gives_no_pass_yet_and_is_asked_again(monkeypatch, keys, card_reads):
+    sio = _Sio()
+    passes = _passes(sio, keys)
+    await _connect(passes, sio, "socket-1")
+    asked = _in_a_change(monkeypatch, 2)
+    await passes.apply(SCOPE, ChangeBatch((AuthorityChange(card=CARD),)))
+    await _renewals_done(passes)
+    assert asked == [3]
+    assert sio.sessions["socket-1"][SESSION_PASS_NUMBER] == 2
+    assert sio.closed == []
+
+
+async def test_a_card_that_stays_in_a_change_leaves_the_socket_on_the_card_after_a_few_tries(
+        monkeypatch, keys, card_reads):
+    """A change that stopped before its last step writes no last entry: the socket is asked a few times, then stays
+    on the Card (every command checked on it) until the next change."""
+    sio = _Sio()
+    passes = _passes(sio, keys)
+    await _connect(passes, sio, "socket-1")
+    asked = _in_a_change(monkeypatch, None)
+    await passes.apply(SCOPE, ChangeBatch((AuthorityChange(card=CARD),)))
+    await _renewals_done(passes)
+    assert asked == [1 + passes_module.UPDATING_RETRIES]
+    assert SESSION_PASS not in sio.sessions["socket-1"]
+    assert sio.closed == []
+
+
+async def test_a_socket_that_connects_while_its_card_is_in_a_change_gets_its_pass_after_it(
+        monkeypatch, keys, card_reads):
+    sio = _Sio()
+    passes = _passes(sio, keys)
+    asked = _in_a_change(monkeypatch, 1)
+    assert await _connect(passes, sio, "socket-1") is False
+    await _renewals_done(passes)
+    assert asked == [2]
+    assert sio.sessions["socket-1"][SESSION_PASS_NUMBER] == 1
+
+
+async def test_a_disconnected_socket_s_planned_renewal_is_cancelled(monkeypatch, keys, card_reads):
+    monkeypatch.setattr(passes_module.random, "uniform", lambda low, high: 5.0)
+    sio = _Sio()
+    passes = _passes(sio, keys)
+    await _connect(passes, sio, "socket-1")
+    await _connect(passes, sio, "socket-2", OTHER)
+    await passes.apply(SCOPE, ChangeBatch((AuthorityChange(control="ctl_0123456789abcdef"),)))
+    planned = passes._renewals["socket-1"]
+    passes.disconnected("socket-1")
+    await asyncio.sleep(0)
+    assert planned.cancelled() and "socket-1" not in passes._renewals
+    passes.stop()
 
 
 async def test_a_disconnected_socket_is_forgotten_and_the_last_one_stops_the_reader(keys, card_reads):

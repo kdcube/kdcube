@@ -53,6 +53,12 @@ SESSION_PASS = "card_pass"
 SESSION_PASS_NUMBER = "card_pass_number"
 # The new passes a change gives are spread over this long, so that the Cards are not all read at once.
 RENEW_SPREAD_SECONDS = 3.0
+# A Card in the middle of a change ("updating") gives no pass yet: the socket stays on the Card, and its pass is asked
+# again when the change's last entry comes, or after a Card change marker's lifetime (Connection Hub's 15 s), a few
+# times, in case the change stopped before its last step.
+UPDATING_RETRY_SECONDS = 15.0
+UPDATING_RETRIES = 3
+_UPDATING = frozenset({"card_updating", "card_projection_reconciling"})
 _READ_BLOCK_MS = 5000
 _RETRY_SECONDS = 1.0
 Scope = tuple[str, str]  # (tenant, project)
@@ -74,7 +80,7 @@ class CardPasses:
         self._sockets: dict[Scope, dict[str, str]] = {}  # scope -> sid -> access id
         self._readers: dict[Scope, AuthorityChangeReader] = {}
         self._tasks: dict[Scope, asyncio.Task] = {}
-        self._renewing: set[asyncio.Task] = set()
+        self._renewals: dict[str, asyncio.Task] = {}  # sid -> its one planned renewal
 
     # ---------- the socket's lifecycle ----------
 
@@ -91,9 +97,16 @@ class CardPasses:
             return False
         self._sockets.setdefault(scope, {})[sid] = access_id
         self._listen(scope)
-        return await self._issue(sid, keys=keys, data_bus_scope=data_bus_scope)
+        issued = await self._issue(sid, keys=keys, data_bus_scope=data_bus_scope)
+        if issued is None:
+            self._renew_later(sid, keys=keys, data_bus_scope=data_bus_scope, delay=UPDATING_RETRY_SECONDS,
+                              retries=UPDATING_RETRIES - 1)
+        return bool(issued)
 
     def disconnected(self, sid: str) -> None:
+        renewal = self._renewals.pop(sid, None)
+        if renewal is not None and renewal is not asyncio.current_task():
+            renewal.cancel()
         for scope, sockets in list(self._sockets.items()):
             if sockets.pop(sid, None) is not None and not sockets:
                 self._sockets.pop(scope, None)
@@ -105,11 +118,11 @@ class CardPasses:
                 self._readers.pop(scope, None)
 
     def stop(self) -> None:
-        for task in [*self._tasks.values(), *self._renewing]:
+        for task in [*self._tasks.values(), *self._renewals.values()]:
             task.cancel()
         self._tasks.clear()
         self._readers.clear()
-        self._renewing.clear()
+        self._renewals.clear()
         self._sockets.clear()
 
     # ---------- a command ----------
@@ -155,7 +168,8 @@ class CardPasses:
 
     # ---------- passes ----------
 
-    async def _issue(self, sid: str, *, keys: PassKeys, data_bus_scope: Mapping[str, Any]) -> bool:
+    async def _issue(self, sid: str, *, keys: PassKeys, data_bus_scope: Mapping[str, Any]) -> bool | None:
+        """Give the socket a new pass: True; False when none is given; None while its Card is in a change."""
         tenant, project = _text(data_bus_scope.get("tenant")), _text(data_bus_scope.get("project"))
         try:
             card = await resolve_live_grant_card(
@@ -165,8 +179,11 @@ class CardPasses:
                 expected_delegate_subject=_text(data_bus_scope.get("delegate_identity")),
                 card_store=delegated_card_store(tenant=tenant, project=project))
         except LiveGrantCardError as exc:
-            LOGGER.warning("[card_passes] Card unavailable for a pass sid=%s reason=%s", sid, exc.reason)
             await self._forget_pass(sid)
+            if exc.reason in _UPDATING:
+                LOGGER.debug("[card_passes] Card in a change sid=%s reason=%s; no pass yet", sid, exc.reason)
+                return None
+            LOGGER.warning("[card_passes] Card unavailable for a pass sid=%s reason=%s", sid, exc.reason)
             return False
         if card is None:
             await self._close(sid, reason="card_ended")
@@ -196,19 +213,33 @@ class CardPasses:
         if session.pop(SESSION_PASS, None) is not None:
             await self._sio.save_session(sid, session)
 
-    def _renew_later(self, sid: str, *, keys: PassKeys, data_bus_scope: Mapping[str, Any], delay: float) -> None:
+    def _renew_later(self, sid: str, *, keys: PassKeys, data_bus_scope: Mapping[str, Any], delay: float,
+                     retries: int = UPDATING_RETRIES) -> None:
+        """Plan the socket's one renewal. A newer change plans it again in its place, so a change that gives two
+        entries (its start and its end) reads the Card once."""
+
         async def renew() -> None:
             if delay:
                 await asyncio.sleep(delay)
             try:
-                await self._issue(sid, keys=keys, data_bus_scope=data_bus_scope)
+                issued = await self._issue(sid, keys=keys, data_bus_scope=data_bus_scope)
+            except asyncio.CancelledError:
+                raise
             except Exception:  # noqa: BLE001 - the socket keeps no pass; its commands are checked on the Card
                 LOGGER.warning("[card_passes] pass renewal failed sid=%s", sid, exc_info=True)
                 await self._forget_pass(sid)
+                issued = False
+            if self._renewals.get(sid) is task:
+                del self._renewals[sid]
+                if issued is None and retries > 0:
+                    self._renew_later(sid, keys=keys, data_bus_scope=data_bus_scope,
+                                      delay=UPDATING_RETRY_SECONDS, retries=retries - 1)
 
+        planned = self._renewals.pop(sid, None)
+        if planned is not None and planned is not asyncio.current_task():
+            planned.cancel()
         task = asyncio.create_task(renew())
-        self._renewing.add(task)
-        task.add_done_callback(self._renewing.discard)
+        self._renewals[sid] = task
 
     async def _close(self, sid: str, *, reason: str) -> None:
         LOGGER.info("[card_passes] closing sid=%s reason=%s", sid, reason)
