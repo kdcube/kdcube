@@ -4,7 +4,7 @@ title: "Address Service"
 summary: "An optional small process that tells an end behind a router its own outside address (STUN), so that two members of a Data Bus link in different networks can connect directly: what it answers, how to run it, what it can't do."
 status: active
 tags: ["service", "comm", "data-bus", "stun", "webrtc", "direct-connection"]
-updated_at: 2026-12-19
+updated_at: 2026-12-20
 keywords:
   [
     "address service",
@@ -14,6 +14,9 @@ keywords:
     "ice server",
     "nat",
     "data bus link",
+    "self-hosted",
+    "web tunnel",
+    "ngrok",
   ]
 see_also:
   - repo:kdcube-ai-app/app/ai-app/docs/service/comm/data-bus-README.md
@@ -33,6 +36,29 @@ themselves once its name is in their list.
 
 **It never sees content,** and it keeps no address: no store, no log line with
 one. It needs no sign-in, no Redis and no database.
+
+## Its Place In The Stack
+
+```text
+ internet ── HTTPS ──► web-proxy ──► web-ui, chat-ingress, chat-proc ──► Redis, PostgreSQL
+ internet ── UDP ────► address service                      no way to any of the others
+```
+
+It is a process of its own, because everything else is reached through the web
+proxy, and a web proxy carries no UDP. Nothing in KDCube calls it and it calls
+nothing. Only the ends of a link ask it. A KDCube without one works as before:
+members in one network still connect directly, the others stay on the way over
+the server.
+
+**One is enough for several deployments.** It knows no tenant, project or
+application, so two KDCubes may name the same one.
+
+| Your KDCube | The address service |
+|---|---|
+| In the cloud | a process of its own behind a load balancer that carries UDP and keeps the sender's address |
+| On a Linux machine with a public address | on the same machine, with the UDP ports open |
+| At home or in an office, reached through a web tunnel such as ngrok | **not here:** name one that runs elsewhere |
+| On Docker Desktop | **not here,** for the reason under "Run It" |
 
 ## Run It
 
