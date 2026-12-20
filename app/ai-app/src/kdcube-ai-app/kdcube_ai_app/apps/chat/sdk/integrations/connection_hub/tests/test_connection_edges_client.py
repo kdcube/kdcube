@@ -98,8 +98,14 @@ async def test_connection_edges_client_unwraps_operation_alias_result():
     assert calls[0].http_method == "GET"
 
 
-def test_request_origin_prefers_forwarded_headers():
+def test_request_origin_takes_the_host_header_never_a_forwarded_host():
+    # Connection Hub mints links from the request's own Host; X-Forwarded-Host is the client's
+    # choice and is never read. The scheme still follows X-Forwarded-Proto.
     class _Request:
-        headers = {"x-forwarded-host": "public.example", "x-forwarded-proto": "https"}
+        headers = {
+            "host": "public.example",
+            "x-forwarded-host": "evil.example",
+            "x-forwarded-proto": "https",
+        }
 
     assert request_origin(_Request()) == "https://public.example"
