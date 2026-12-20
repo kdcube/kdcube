@@ -134,8 +134,10 @@ async def test_one_replica_sweeps_per_interval_and_other_scopes_are_untouched(re
     await _old(redis, other.messages_key, 2)
     await _old(redis, _stream(redis, "gone@1").messages_key, 2)
 
-    first = await sweep_data_bus_streams(redis, tenant="t", project="p", deployed_bundle_ids=(), interval_seconds=60)
-    second = await sweep_data_bus_streams(redis, tenant="t", project="p", deployed_bundle_ids=(), interval_seconds=60)
+    first = await sweep_data_bus_streams(redis, tenant="t", project="p", deployed_bundle_ids=("b@1",),
+                                         interval_seconds=60)
+    second = await sweep_data_bus_streams(redis, tenant="t", project="p", deployed_bundle_ids=("b@1",),
+                                          interval_seconds=60)
 
     assert first.ran and first.deleted == 1
     assert not second.ran, "the marker holds the next replica off for the interval"
@@ -153,4 +155,36 @@ async def test_result_keys_and_other_data_bus_keys_are_left_alone(redis):
 
     assert await redis.exists(f"{stream.results_key[:-len(':results')]}:result:r1")
     assert await redis.exists("kdcube:data-bus:t:p:b@1:live-run:x")
-    assert report.streams == 0
+    assert report.streams == 1, "only the results stream (its one-release copy) is a stream"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deployed, previous", [((), None), ((), ("b@1",)), (("b@1",), ("b@1", "other@1"))])
+async def test_an_empty_or_shrunk_deployed_set_deletes_nothing_and_still_trims(redis, deployed, previous):
+    """A reconcile that read an empty or partial registry would make every app look undeployed."""
+    stream = _stream(redis)
+    gone = _stream(redis, "gone@1")
+    await _old(redis, stream.messages_key, 2)
+    await redis.xgroup_create(stream.messages_key, stream.group_name, id="0")
+    await _old(redis, gone.messages_key, 2)
+    await _old(redis, stream.dlq_key, 2)
+    young = await redis.xadd(stream.dlq_key, {"json": "{}"})
+
+    report = await _sweep(redis, deployed=deployed, previous_deployed_bundle_ids=previous)
+
+    assert not report.deletes_allowed and report.deleted == 0
+    assert await redis.xlen(stream.messages_key) == 2 and await redis.xlen(gone.messages_key) == 2
+    assert [entry_id for entry_id, _ in await redis.xrange(stream.dlq_key)] == [young], "it still trims"
+
+
+@pytest.mark.asyncio
+async def test_a_removal_is_deleted_once_the_smaller_set_has_held_for_a_sweep(redis):
+    gone = _stream(redis, "gone@1")
+    await _old(redis, gone.messages_key, 2)
+    await redis.xgroup_create(gone.messages_key, "g", id="0")
+
+    shrunk = await _sweep(redis, deployed=("b@1",), previous_deployed_bundle_ids=("b@1", "gone@1"))
+    assert shrunk.deleted == 0 and await redis.exists(gone.messages_key)
+
+    held = await _sweep(redis, deployed=("b@1",), previous_deployed_bundle_ids=("b@1",))
+    assert held.deleted == 1 and not await redis.exists(gone.messages_key)

@@ -1742,12 +1742,15 @@ could lose its body while still listed as pending.
   Nothing else reads a stored result (the chat UI and every other client get
   theirs over the session), so a result whose caller has stopped waiting has no
   reader. A result body above `DATA_BUS_RESULT_INLINE_BYTES` is stored by
-  reference, as before. Earlier versions appended each result to a stream
+  reference, as before. Earlier versions kept results only in a stream
   (`...:results`) capped only by count (`DATA_BUS_RESULT_STREAM_MAXLEN`, 10,000):
   a busy app filled it within hours and the stream then kept its last 10,000
-  results, read by nobody. A caller still finds a result that a worker of the
-  earlier version appended there during a rollout, and the sweep below removes
-  that stream's entries once no caller can wait for them (a day).
+  results, read by nobody. For one release a result is still appended there
+  too, with that cap, so that a caller of the earlier version finds it during a
+  rolling deploy, and a caller of this version still finds one an earlier worker
+  appended. The sweep below removes that stream's entries once no caller can
+  wait for them (a day). The next release drops the stream copy and the
+  fallback.
 - **DLQ stream: bounded entries, seven days, and the count cap.** A
   dead-letter entry keeps its whole envelope (message id, subject, object, idempotency key, actor,
   reason) and at most 16,384 UTF-8 bytes of the failed body and of the
@@ -1776,8 +1779,12 @@ could lose its body while still listed as pending.
 - **A stream nothing writes for seven days is deleted** by that sweep, consumer
   groups included, when its app is not deployed on the service, or when no
   consumer group reads it. A deployed app's consumed stream is never deleted,
-  only trimmed: its group and its unread work stay. Both values are fixed
-  policy, like the DLQ's window. Found on one local runtime, where the streams
+  only trimmed: its group and its unread work stay. The deployed set is the
+  service's last registry reconcile; when it is empty, or lost an app since the
+  previous sweep, the sweep deletes nothing and only trims, so a reconcile that
+  read an empty or partial registry cannot remove a deployed app's streams. A
+  real removal is deleted one sweep later, once the smaller set has held. Both
+  values are fixed policy, like the DLQ's window. Found on one local runtime, where the streams
   of three apps no longer used held 80 MB of its 146 MB, some entries 90 days
   old.
   - *Message stream:* after a terminal acknowledgement, at most once per

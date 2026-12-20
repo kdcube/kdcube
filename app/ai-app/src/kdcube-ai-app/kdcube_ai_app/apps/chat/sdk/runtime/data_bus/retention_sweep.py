@@ -20,6 +20,10 @@ turns and nothing is coordinated beyond it) walks that tenant's and project's Da
   its app is not deployed on this service, or when nothing consumes it (no consumer group). A deployed app's
   consumed stream is never deleted, only trimmed: its group and its unread work stay.
 
+The deployed set comes from the service's last registry reconcile. A reconcile that read an empty or partial registry
+would make every app look undeployed, so a sweep deletes nothing (it only trims) when that set is empty or lost an app
+since the previous sweep; a real removal is then deleted one interval later, once the smaller set has held.
+
 Both values are this fixed policy, not configuration, like the DLQ's window; tests pass arguments. Nothing is
 copied or kept: the sweep only removes.
 """
@@ -71,9 +75,17 @@ class SweepReport:
     """What one sweep did, by count only (never a stream's content)."""
 
     ran: bool = False
+    deletes_allowed: bool = False
     streams: int = 0
     deleted: int = 0
     trimmed_entries: dict[str, int] = field(default_factory=lambda: {kind: 0 for kind in _KINDS})
+
+
+def deletes_allowed(deployed: set[str], previous: Iterable[str] | None) -> bool:
+    """Deleting needs a deployed set that is not empty and kept every app the previous sweep saw."""
+    if not deployed:
+        return False
+    return previous is None or {str(bundle_id) for bundle_id in previous} <= deployed
 
 
 def _text(value: Any) -> str:
@@ -97,6 +109,7 @@ async def sweep_data_bus_streams(
     tenant: str,
     project: str,
     deployed_bundle_ids: Iterable[str],
+    previous_deployed_bundle_ids: Iterable[str] | None = None,
     interval_seconds: int = DATA_BUS_SWEEP_INTERVAL_SECONDS,
     idle_seconds: int = DATA_BUS_IDLE_STREAM_SECONDS,
     message_retention_seconds: int | None = None,
@@ -104,8 +117,9 @@ async def sweep_data_bus_streams(
 ) -> SweepReport:
     """Hold every Data Bus stream of this tenant and project to its age rule; at most once per interval overall.
 
-    ``force`` skips the shared marker (tests, an operator's one-off). A failure on one stream is logged and the
-    sweep goes on with the next; a failed sweep never fails its caller.
+    ``previous_deployed_bundle_ids`` is the set the previous sweep of this process used (None for its first): when
+    the current set is empty or misses one of those, nothing is deleted. ``force`` skips the shared marker (tests,
+    an operator's one-off). A failure on one stream is logged and the sweep goes on with the next.
     """
     report = SweepReport()
     if not force:
@@ -115,6 +129,7 @@ async def sweep_data_bus_streams(
             return report
     report.ran = True
     deployed = {str(bundle_id) for bundle_id in deployed_bundle_ids}
+    report.deletes_allowed = deletes_allowed(deployed, previous_deployed_bundle_ids)
     retention = (stream_module.configured_message_retention_seconds() if message_retention_seconds is None
                  else max(0, int(message_retention_seconds)))
     idle_ms = max(0, int(idle_seconds)) * 1000
@@ -128,14 +143,15 @@ async def sweep_data_bus_streams(
         bundle_id, kind = parsed
         report.streams += 1
         try:
-            if int(await redis.eval(_IDLE_SCRIPT, 1, key, idle_ms, "1" if bundle_id in deployed else "0") or 0):
+            if report.deletes_allowed and int(
+                    await redis.eval(_IDLE_SCRIPT, 1, key, idle_ms, "1" if bundle_id in deployed else "0") or 0):
                 report.deleted += 1
                 continue
             report.trimmed_entries[kind] += await _trim(redis, key, kind, now_ms=now_ms, retention=retention)
         except Exception:
             logger.warning("[data_bus.sweep] stream refused key_kind=%s bundle=%s", kind, bundle_id, exc_info=True)
-    logger.info("[data_bus.sweep] tenant=%s project=%s streams=%s deleted=%s trimmed=%s",
-                tenant, project, report.streams, report.deleted, report.trimmed_entries)
+    logger.info("[data_bus.sweep] tenant=%s project=%s streams=%s deleted=%s trimmed=%s deletes_allowed=%s",
+                tenant, project, report.streams, report.deleted, report.trimmed_entries, report.deletes_allowed)
     return report
 
 

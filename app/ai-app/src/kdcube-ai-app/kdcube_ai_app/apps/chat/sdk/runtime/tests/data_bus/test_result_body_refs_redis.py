@@ -94,15 +94,21 @@ async def test_a_small_result_stays_inline(redis):
 
 @needs_redis
 @pytest.mark.asyncio
-async def test_a_result_is_kept_under_its_own_key_for_its_callers_wait_and_in_no_stream(redis):
+async def test_a_waited_result_is_readable_from_its_key_and_for_one_release_from_the_stream(redis):
+    """The key lives for the caller's wait; the stream entry is for a caller of the earlier version in a rollout."""
     stream = _stream(redis)
     key = await stream.write_result(DataBusResult(message_id="m9", subject="s", data={"ok": True}), wait_ms=20_000)
 
     assert key == result_key(stream.results_key, "m9")
     assert 20 < await redis.ttl(key) <= 20 + stream_module.RESULT_BODY_WAIT_MARGIN_SECONDS
-    assert not await redis.exists(stream.results_key), "no results stream: nothing is kept past its caller's wait"
+    assert json.loads(await redis.get(key))["data"] == {"ok": True}
+    (_, fields), = await redis.xrevrange(stream.results_key, count=1)
+    assert json.loads(fields[b"json"]) == json.loads(await redis.get(key)), "the stream entry is the same result"
     found = await _publisher(redis)._find_result(stream.results_key, "m9", count=1)
     assert found["data"] == {"ok": True}
+    await redis.delete(stream.results_key)
+    assert (await _publisher(redis)._find_result(stream.results_key, "m9", count=1))["data"] == {"ok": True}, \
+        "a caller of this version reads the key"
 
 
 @needs_redis
@@ -246,6 +252,9 @@ class _SetRefused:
             raise ConnectionError("refused")
         self.added.append(json.loads(value))
         return True
+
+    async def xadd(self, key, fields, **kwargs):
+        return "1-1"
 
 
 @pytest.mark.asyncio

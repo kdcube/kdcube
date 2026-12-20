@@ -2040,10 +2040,13 @@ class DataBusRuntimeManager:
             sweep_data_bus_streams,
         )
 
+        previous: Optional[set[str]] = None
         while True:
+            deployed = set(self._deployed_bundle_ids)
             try:
                 await sweep_data_bus_streams(self._redis, tenant=self._tenant, project=self._project,
-                                             deployed_bundle_ids=self._deployed_bundle_ids)
+                                             deployed_bundle_ids=deployed, previous_deployed_bundle_ids=previous)
+                previous = deployed
             except asyncio.CancelledError:
                 raise
             except Exception:

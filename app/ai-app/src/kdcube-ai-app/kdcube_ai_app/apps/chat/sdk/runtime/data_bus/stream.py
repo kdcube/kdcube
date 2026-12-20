@@ -23,8 +23,9 @@ logger = logging.getLogger("kdcube.data_bus.stream")
 
 DATA_BUS_AUTOCLAIM_IDLE_MS = max(1000, int(os.getenv("DATA_BUS_AUTOCLAIM_IDLE_MS", "60000") or "60000"))
 
-# The DLQ has no consumer group: its count cap stays (a changed window is a policy decision). Results are no longer
-# appended to a stream (result_key below); the results count cap applies only to a stream an earlier version wrote.
+# The DLQ has no consumer group: its count cap stays (a changed window is a policy decision). Results are kept by key
+# (result_key below); for one release they are also appended to the results stream under this count cap, which the
+# retention sweep also holds to a day.
 DATA_BUS_RESULT_STREAM_MAXLEN = max(128, int(os.getenv("DATA_BUS_RESULT_STREAM_MAXLEN", "10000") or "10000"))
 DATA_BUS_DLQ_STREAM_MAXLEN = max(128, int(os.getenv("DATA_BUS_DLQ_STREAM_MAXLEN", "10000") or "10000"))
 
@@ -559,7 +560,8 @@ class RedisDataBusStream:
 
         ``publish_and_wait`` declares its wait in the message's trace. Without one the reply goes over the session and
         nothing reads a stored result, so none is stored and the key is empty. With one, the result is kept under
-        ``result_key`` for ``result_ttl_seconds(wait_ms)`` and then expires: no stream holds it.
+        ``result_key`` for ``result_ttl_seconds(wait_ms)`` and then expires. For one release it is also appended to
+        the results stream (count cap, and the sweep's one-day age), for callers of the earlier version.
         """
         if wait_ms is None:
             return ""
@@ -589,7 +591,12 @@ class RedisDataBusStream:
                                            "sha256": digest, "bytes": len(body),
                                            "body_expires_at": int(time.time()) + ttl}
         key = result_key(self.results_key, result.message_id)
-        await self.redis.set(key, _json_dump(payload), ex=result_ttl_seconds(wait_ms))
+        entry = _json_dump(payload)
+        await self.redis.set(key, entry, ex=result_ttl_seconds(wait_ms))
+        # For one release, also append it to the results stream with its count cap: during a rolling deploy a caller
+        # of the earlier version still polls that stream, and would time out on work a worker of this version handled.
+        # Removed in the release after this one, with the stream fallback in DataBusPublisher._find_result.
+        await self._xadd(self.results_key, {"json": entry}, maxlen=self.result_stream_maxlen)
         return key
 
     async def _keep_result_body(self, key: str, body: bytes, digest: str, ttl: int) -> None:
