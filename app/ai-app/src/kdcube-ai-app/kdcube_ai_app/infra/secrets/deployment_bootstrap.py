@@ -3,6 +3,10 @@
 
 Run in the selected deployment's service image, before application processes
 start. Values remain in-process and in the selected secret provider.
+
+It also makes the Card pass signing key (``CARD_PASS_SIGNING_KEY``, a P-256
+private key in PEM) when it is missing: the platform makes its own key, so no
+person or agent ever writes, sees or types it.
 """
 from __future__ import annotations
 
@@ -22,6 +26,11 @@ HUB_ID = "connection-hub@1-0"
 REFRESH_SIGNER = "oauth_original.refresh_signing_secret"
 MANAGEMENT_SIGNER = "connections.delegated_credentials.admission.services.kdcube-management.signing_secret"
 GRANTOR_SIGNER = "connections.delegated_credentials.grantor_authority_secret"
+# The Card pass signing key and the key it replaced, as Connection Hub secrets: create-only storage exists for
+# application secrets, and a pass is Connection Hub's ``access_pass``. Read by
+# ``chat.sdk.integrations.connection_hub.delegated_credentials.card_pass``.
+CARD_PASS_SIGNING_KEY = f"bundles.{HUB_ID}.secrets.card_pass.signing_key"
+CARD_PASS_PREVIOUS_KEY = f"bundles.{HUB_ID}.secrets.card_pass.previous_signing_key"
 _PUBLIC_REASONS = frozenset({
     "duplicate_hub_descriptor", "invalid_management_service_id", "invalid_or_missing_signing_reference",
     "signing_references_must_be_distinct", "management_references_must_match", "provider_read_unavailable",
@@ -138,6 +147,50 @@ async def ensure_hub_signers(
     return tuple(created)
 
 
+def _new_card_pass_key() -> str:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    return key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
+    ).decode("ascii")
+
+
+async def ensure_card_pass_key(manager: ISecretsManager, *, bundles: object) -> tuple[str, ...]:
+    """Create the Card pass signing key when it is missing; never replace one, never take it from a seed.
+
+    Only where Connection Hub is deployed: a pass is its ``access_pass``. A present value is left as it is, whatever
+    it holds (a key an operator rotated in included).
+    """
+    if _hub(bundles) is None:
+        return ()
+    key = CARD_PASS_SIGNING_KEY
+    try:
+        if await manager.get_secret_strict(key) is not None:
+            return ()
+    except Exception:
+        raise DeploymentBootstrapError("provider_read_unavailable") from None
+    value = _new_card_pass_key()
+    try:
+        wrote = await manager.create_bundle_secret(key, value)
+        stored = await manager.get_secret_strict(key)
+    except SecretsManagerLeaseLost:
+        raise DeploymentBootstrapError("provider_write_lease_lost", key) from None
+    except Exception:
+        raise DeploymentBootstrapError("provider_create_unavailable", key) from None
+    try:
+        # Another process may have won the race: its key is the one kept, and it must be there.
+        verified = stored is not None and (
+            not wrote or secrets.compare_digest(stored.encode("utf-8"), value.encode("utf-8"))
+        )
+    except (AttributeError, UnicodeError):
+        verified = False
+    if not verified:
+        raise DeploymentBootstrapError("signing_secret_not_verified", key)
+    return (key,) if wrote else ()
+
+
 def _load(path: Path) -> object:
     try:
         return yaml.safe_load(path.read_text()) if path.exists() else {}
@@ -160,10 +213,13 @@ async def _run() -> tuple[str, ...]:
     management = DelegatedManagementConfig.from_settings(settings)
     if management.connection_hub_app_id != HUB_ID:
         raise DeploymentBootstrapError("management_hub_application_mismatch")
-    return await ensure_hub_signers(
-        get_secrets_manager(settings), bundles=_load(bundles), seed_bundles=_load(seed),
+    manager = get_secrets_manager(settings)
+    descriptor = _load(bundles)
+    created = await ensure_hub_signers(
+        manager, bundles=descriptor, seed_bundles=_load(seed),
         service_id=management.service_id, management_secret_ref=management.service_secret_ref,
     )
+    return created + await ensure_card_pass_key(manager, bundles=descriptor)
 
 
 def main() -> int:

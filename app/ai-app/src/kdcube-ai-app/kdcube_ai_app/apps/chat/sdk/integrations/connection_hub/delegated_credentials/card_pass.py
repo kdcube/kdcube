@@ -14,8 +14,10 @@ A changed Card or Control gives the socket a new pass, and an ended Card closes 
 it gets no pass, so every command of it is checked on the real Card, as before. Setting it is a change of the Control,
 so the stream takes the passes it concerns away within seconds.
 
-Nothing changes without a key: with no ``platform.services.data_bus.card_pass.signing_key`` in the secrets provider,
-no pass is issued and every command is checked on the Card, as before. No key is generated or assumed.
+The signing key is made by the platform itself: KDCube's deployment bootstrap (``infra.secrets.deployment_bootstrap``)
+creates it in the selected secrets provider at install and refresh when it is missing, so no person sets it. Without a
+key (a deployment whose start doesn't run the bootstrap) no pass is issued and every command is checked on the Card,
+as before.
 """
 
 from __future__ import annotations
@@ -28,13 +30,14 @@ from typing import Any, Iterable, Mapping
 
 from connection_hub.delegated_credentials.access_pass import PASS_MAX_LENGTH, PassRefused, sign_pass, verify_pass
 from kdcube_ai_app.apps.chat.sdk.application_operations import APPLICATION_OPERATION_POLICY_PROPERTY
+from kdcube_ai_app.infra.secrets.deployment_bootstrap import CARD_PASS_PREVIOUS_KEY, CARD_PASS_SIGNING_KEY
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
 # The secret holding the signing key (a P-256 private key, PEM), and the one it replaced, accepted while it may still
-# be on a pass (``PASS_LIFETIME_SECONDS``).
-SIGNING_KEY_SECRET = "platform.services.data_bus.card_pass.signing_key"
-PREVIOUS_KEY_SECRET = "platform.services.data_bus.card_pass.previous_signing_key"
+# be on a pass (``PASS_LIFETIME_SECONDS``). The bootstrap that makes the key owns the names.
+SIGNING_KEY_SECRET = CARD_PASS_SIGNING_KEY
+PREVIOUS_KEY_SECRET = CARD_PASS_PREVIOUS_KEY
 # Where ingress puts the pass in a command's actor (``identity_authority``), and the time ingress sent the command.
 PASS_FIELD = "delegated_card_pass"
 SENT_AT_FIELD = "delegated_card_pass_sent_at"
@@ -96,7 +99,7 @@ class PassNotUsable(Exception):
 
 
 async def pass_keys() -> PassKeys | None:
-    """The keys from the secrets provider, or None when no signing key is set (then no pass is used)."""
+    """The keys from the secrets provider, or None when no signing key is there (then no pass is used)."""
     from kdcube_ai_app.apps.chat.sdk.config import get_secret
 
     current = await get_secret(SIGNING_KEY_SECRET, default="") or ""

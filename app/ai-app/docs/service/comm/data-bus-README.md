@@ -278,16 +278,20 @@ project:
 strict` (a project's Control can set it) gets no pass, so each of its commands
 is checked on the real Card.
 
-**Configuration.** The signing key is a P-256 private key in PEM, stored in the
-selected secrets provider as `platform.services.data_bus.card_pass.signing_key`.
-Ingress and the processor read the same secret. To rotate it, move the current
-key to `platform.services.data_bus.card_pass.previous_signing_key` for one
-hour. **Without a signing key nothing changes:** no pass is issued, and every
-command is checked on the Card. No key is generated or assumed. To make one:
+**Configuration: none.** The signing key is a P-256 private key in PEM. The
+platform makes it itself: the deployment bootstrap that creates Connection
+Hub's signing secrets at install and refresh
+(`kdcube_ai_app.infra.secrets.deployment_bootstrap`) also creates
+`bundles.connection-hub@1-0.secrets.card_pass.signing_key` in the selected
+secrets provider when it is missing. It never replaces a present key, never
+takes one from a seed, and prints only the key's name. Ingress and the
+processor read the same secret; no person or agent writes or sees it.
 
-```bash
-openssl ecparam -name prime256v1 -genkey -noout | openssl pkcs8 -topk8 -nocrypt
-```
+To rotate it, put the current key at
+`bundles.connection-hub@1-0.secrets.card_pass.previous_signing_key` for one
+hour (`PASS_LIFETIME_SECONDS`) beside a new one. **Without a signing key
+nothing changes** (a deployment whose start doesn't run the bootstrap): no pass
+is issued, and every command is checked on the Card.
 
 A pass longer than 4,096 characters (a Card with very many operations) is not
 issued, and that socket's commands are checked on the Card.
