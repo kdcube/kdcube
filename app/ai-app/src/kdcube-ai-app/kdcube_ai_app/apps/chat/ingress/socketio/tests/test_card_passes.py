@@ -1,0 +1,241 @@
+# SPDX-License-Identifier: MIT
+
+"""Ingress's Card passes: a command through the door reads no Card, and the stream keeps the passes true.
+
+The Card reads are counted at both ends (ingress and the worker), so "no read" is measured. The stream reader is a
+stand-in that says what part 1's ``AuthorityChangeReader`` says: current or not, and what one read gave.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from types import SimpleNamespace
+
+import pytest
+from connection_hub.delegated_credentials.change_signal import AuthorityChange, ChangeBatch
+
+from kdcube_ai_app.apps.chat.ingress.socketio import card_passes as passes_module
+from kdcube_ai_app.apps.chat.ingress.socketio.card_passes import SESSION_PASS, SESSION_PASS_NUMBER, CardPasses
+from kdcube_ai_app.apps.chat.ingress.socketio.data_bus import publish as pub
+from kdcube_ai_app.apps.chat.ingress.socketio.tests.test_data_bus_publish import (
+    FakeRedis, _app, _patch_registered_bundle, _socket_session,
+)
+from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.card_pass import (
+    PASS_FIELD,
+    SENT_AT_FIELD,
+    issue_pass,
+    read_pass,
+)
+from kdcube_ai_app.apps.chat.sdk.runtime.data_bus import worker as worker_module
+from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.worker import _resolve_live_delegated_actor
+from kdcube_ai_app.apps.chat.sdk.runtime.tests.data_bus.test_card_pass import _Card, _pem
+
+RESOURCE = "https://service.example.test/mcp"
+CARD, OTHER = "aut_0123456789abcdef", "aut_fedcba9876543210"
+SCOPE = ("tenant-a", "project-a")
+
+
+class _Sio:
+    """The sockets of one process: their sessions, and which were closed."""
+
+    def __init__(self) -> None:
+        self.sessions: dict[str, dict] = {}
+        self.closed: list[str] = []
+
+    async def get_session(self, sid):
+        return dict(self.sessions[sid])
+
+    async def save_session(self, sid, session):
+        self.sessions[sid] = dict(session)
+
+    async def disconnect(self, sid):
+        self.closed.append(sid)
+
+
+class _Reader:
+    def __init__(self, current: bool = True) -> None:
+        self.current = current
+
+    def takes_commands(self) -> bool:
+        return self.current
+
+
+def _scope(access_id: str = CARD) -> dict:
+    return {"credential_kind": "delegated_card", "tenant": SCOPE[0], "project": SCOPE[1],
+            "bundle_id": "task-tracker@1-0", "resource": RESOURCE, "access_id": access_id, "client_id": "client",
+            "grantor_user_id": "owner", "delegate_identity": "agent", "expires_at": int(time.time()) + 3600}
+
+
+@pytest.fixture
+def keys():
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials import card_pass
+
+    return card_pass._parse_keys(_pem(ec.generate_private_key(ec.SECP256R1())), "")
+
+
+@pytest.fixture
+def card_reads(monkeypatch):
+    counted: list[str] = []
+
+    async def read(*args, **kwargs):
+        counted.append(f"{kwargs.get('access_id')}")
+        return _Card(access_id=kwargs.get("access_id") or CARD)
+
+    monkeypatch.setattr(passes_module, "resolve_live_grant_card", read)
+    monkeypatch.setattr(passes_module, "delegated_card_store", lambda **scope: None)
+    monkeypatch.setattr(worker_module, "resolve_live_grant_card", read)
+    monkeypatch.setattr(worker_module, "resolve_live_grant_for", read)
+    monkeypatch.setattr(worker_module, "delegated_card_store", lambda **scope: None)
+    monkeypatch.setattr(pub, "resolve_live_grant_for", read)
+    return counted
+
+
+def _passes(sio, keys, *, current: bool = True) -> CardPasses:
+    async def the_keys():
+        return keys
+
+    passes = CardPasses(sio, lambda: None, keys=the_keys)
+    passes._listen = lambda scope: passes._readers.setdefault(scope, _Reader(current))  # no task in a unit test
+    return passes
+
+
+async def _connect(passes, sio, sid, access_id=CARD):
+    sio.sessions[sid] = {**_socket_session(), "data_bus_scope": _scope(access_id)}
+    return await passes.connected(sid, data_bus_scope=_scope(access_id))
+
+
+async def _publish(passes, sio, redis, sid="socket-1"):
+    session = sio.sessions[sid]
+    return await pub.DataBusSocketIOIngress(app=_app(redis), card_passes=passes).handle_publish(
+        sid=sid, socket_session=session, data={"bundle_id": "task-tracker@1-0", "messages": [
+            {"message_id": "m-1", "subject": "made.up", "object_ref": "thing:1", "idempotency_key": "op-1",
+             "payload": {}}]})
+
+
+async def test_a_command_with_its_sockets_pass_is_decided_without_a_card_read(monkeypatch, keys, card_reads):
+    _patch_registered_bundle(monkeypatch)
+    monkeypatch.setattr(worker_module, "pass_keys", lambda: asyncio.sleep(0, keys))
+    sio, redis = _Sio(), FakeRedis()
+    passes = _passes(sio, keys)
+    assert await _connect(passes, sio, "socket-1")
+    assert card_reads == [CARD], "the Card is read once, when the socket connects"
+    assert sio.sessions["socket-1"][SESSION_PASS_NUMBER] == 1
+
+    ack = await _publish(passes, sio, redis)
+    assert ack["status"] == "accepted"
+    assert card_reads == [CARD], "ingress read no Card for the command"
+    record = json.loads(redis.streams["kdcube:data-bus:tenant-a:project-a:task-tracker@1-0:messages"][0][1]["json"])
+    assert record["actor"]["identity_authority"][PASS_FIELD] == sio.sessions["socket-1"][SESSION_PASS]
+    decided = await _resolve_live_delegated_actor(
+        None, tenant=SCOPE[0], project=SCOPE[1], actor=record["actor"],
+        connection_id=record["reply"]["socket_id"])
+    assert card_reads == [CARD], "the worker read no Card either"
+    assert PASS_FIELD not in decided["identity_authority"]
+    assert SENT_AT_FIELD not in decided["identity_authority"]
+    assert decided["identity_authority"]["operations"] == ["made.up.read", "made.up.write"]
+
+
+async def test_while_the_changes_are_not_current_a_command_is_answered_to_retry(monkeypatch, keys, card_reads):
+    _patch_registered_bundle(monkeypatch)
+    sio, redis = _Sio(), FakeRedis()
+    passes = _passes(sio, keys, current=False)
+    await _connect(passes, sio, "socket-1")
+    ack = await _publish(passes, sio, redis)
+    assert ack["status"] == "rejected"
+    rejection = ack["rejected"][0]
+    assert (rejection["error_type"], rejection["status"], rejection["retryable"]) == (
+        "delegated_card_unavailable", 503, True)
+    assert not redis.streams, "never stored, never dropped silently: the client is told to send again"
+
+
+async def test_without_a_key_the_socket_gets_no_pass_and_its_commands_read_the_card(monkeypatch, card_reads):
+    _patch_registered_bundle(monkeypatch)
+    sio, redis = _Sio(), FakeRedis()
+
+    async def no_keys():
+        return None
+
+    passes = CardPasses(sio, lambda: None, keys=no_keys)
+    assert not await _connect(passes, sio, "socket-1")
+    assert SESSION_PASS not in sio.sessions["socket-1"] and card_reads == []
+    assert (await _publish(passes, sio, redis))["status"] == "accepted"
+    assert card_reads == [CARD], "today's check on the Card"
+
+
+async def test_an_ended_card_closes_its_sockets_only(keys, card_reads):
+    sio = _Sio()
+    passes = _passes(sio, keys)
+    await _connect(passes, sio, "socket-1")
+    await _connect(passes, sio, "socket-2", OTHER)
+    await passes.apply(SCOPE, ChangeBatch((AuthorityChange(card=CARD, ended=True),)))
+    assert sio.closed == ["socket-1"]
+
+
+async def test_a_possibly_missed_change_closes_every_card_socket_of_the_scope(keys, card_reads):
+    sio = _Sio()
+    passes = _passes(sio, keys)
+    await _connect(passes, sio, "socket-1")
+    await _connect(passes, sio, "socket-2", OTHER)
+    await passes.apply(SCOPE, ChangeBatch((), close_all=True))
+    assert sorted(sio.closed) == ["socket-1", "socket-2"]
+
+
+async def test_a_changed_card_takes_its_pass_away_at_once_and_gives_a_new_one(keys, card_reads):
+    sio = _Sio()
+    passes = _passes(sio, keys)
+    await _connect(passes, sio, "socket-1")
+    await _connect(passes, sio, "socket-2", OTHER)
+    unchanged = sio.sessions["socket-2"][SESSION_PASS]
+    await passes.apply(SCOPE, ChangeBatch((AuthorityChange(card=CARD),)))
+    assert SESSION_PASS not in sio.sessions["socket-1"], "until the new pass, its commands read the Card"
+    await asyncio.gather(*passes._renewing)
+    renewed = read_pass(keys, sio.sessions["socket-1"][SESSION_PASS], connection_id="socket-1", access_id=CARD,
+                        resource=RESOURCE)
+    assert renewed.number == 2
+    assert sio.sessions["socket-2"][SESSION_PASS] == unchanged, "another Card's socket keeps its pass"
+    assert sio.closed == []
+
+
+async def test_a_changed_control_renews_every_card_socket_of_the_scope(monkeypatch, keys, card_reads):
+    monkeypatch.setattr(passes_module.random, "uniform", lambda low, high: 0.0)
+    sio = _Sio()
+    passes = _passes(sio, keys)
+    await _connect(passes, sio, "socket-1")
+    await _connect(passes, sio, "socket-2", OTHER)
+    await passes.apply(SCOPE, ChangeBatch((AuthorityChange(control="ctl_0123456789abcdef"),)))
+    assert all(SESSION_PASS not in sio.sessions[sid] for sid in ("socket-1", "socket-2"))
+    await asyncio.gather(*passes._renewing)
+    assert [sio.sessions[sid][SESSION_PASS_NUMBER] for sid in ("socket-1", "socket-2")] == [2, 2]
+
+
+async def test_a_card_that_is_gone_at_renewal_closes_its_socket(monkeypatch, keys, card_reads):
+    sio = _Sio()
+    passes = _passes(sio, keys)
+    await _connect(passes, sio, "socket-1")
+
+    async def gone(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(passes_module, "resolve_live_grant_card", gone)
+    await passes.apply(SCOPE, ChangeBatch((AuthorityChange(card=CARD),)))
+    await asyncio.gather(*passes._renewing)
+    assert sio.closed == ["socket-1"]
+
+
+async def test_a_disconnected_socket_is_forgotten_and_the_last_one_stops_the_reader(keys, card_reads):
+    sio = _Sio()
+    passes = _passes(sio, keys)
+    await _connect(passes, sio, "socket-1")
+    assert SCOPE in passes._readers
+    passes.disconnected("socket-1")
+    assert SCOPE not in passes._readers and SCOPE not in passes._sockets
+
+
+def test_the_pass_is_issued_for_the_socket_it_is_kept_with(keys):
+    token = issue_pass(keys, _Card(), connection_id="socket-1", resource=RESOURCE, number=1)
+    assert read_pass(keys, token, connection_id="socket-1", access_id=CARD, resource=RESOURCE).number == 1
+    _ = SimpleNamespace  # the stand-ins above are all a unit test needs

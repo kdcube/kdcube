@@ -285,6 +285,14 @@ class SocketIOChatHandler:
             changes = self._changes = AuthorityChanges(lambda: getattr(self.app.state, "redis_async", None))
         return changes
 
+    def _card_pass_sockets(self):
+        passes = getattr(self, "_card_passes", None)
+        if passes is None:
+            from kdcube_ai_app.apps.chat.ingress.socketio.card_passes import CardPasses
+
+            passes = self._card_passes = CardPasses(self.sio, lambda: getattr(self.app.state, "redis_async", None))
+        return passes
+
     def _access_changed_sockets(self):
         sockets = getattr(self, "_access_changed", None)
         if sockets is None:
@@ -394,6 +402,8 @@ class SocketIOChatHandler:
                 self._links.stop()
             if getattr(self, "_access_changed", None) is not None:
                 self._access_changed.stop()
+            if getattr(self, "_card_passes", None) is not None:
+                self._card_passes.stop()
             if getattr(self, "_changes", None) is not None:
                 self._changes.stop()
             heard, self._presence_heard_task = getattr(self, "_presence_heard_task", None), None
@@ -672,6 +682,11 @@ class SocketIOChatHandler:
                 )
                 socket_meta["data_bus_registration_id"] = live_session.registration_id
                 await self.sio.save_session(sid, socket_meta)
+                if data_bus_scope.get("credential_kind") == "delegated_card":
+                    try:
+                        await self._card_pass_sockets().connected(sid, data_bus_scope=data_bus_scope)
+                    except Exception:  # noqa: BLE001 - without a pass its commands are checked on the Card
+                        logger.warning("WS Card pass not issued sid=%s", sid, exc_info=True)
 
             await self.sio.emit("session_info", {
                 "session_id": session.session_id,
@@ -699,6 +714,8 @@ class SocketIOChatHandler:
 
         except Exception as e:
             logger.error("WS connect finalization failed: %s", e)
+            if getattr(self, "_card_passes", None) is not None:
+                self._card_passes.disconnected(sid)
             if getattr(self, "_live_leases", None) is not None:
                 await self._live_leases.stop(sid)
             if isinstance(data_bus_scope, Mapping) and live_session is not None:
@@ -739,6 +756,8 @@ class SocketIOChatHandler:
             await self._links.disconnected(sid)
         if getattr(self, "_access_changed", None) is not None:
             self._access_changed.disconnected(sid)
+        if getattr(self, "_card_passes", None) is not None:
+            self._card_passes.disconnected(sid)
         registration_id = None
         if getattr(self, "_live_leases", None) is not None:
             registration_id = self._live_leases.registration_id(sid)

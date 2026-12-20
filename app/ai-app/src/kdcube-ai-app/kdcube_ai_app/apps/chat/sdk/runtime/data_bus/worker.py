@@ -18,6 +18,14 @@ from connection_hub.delegated_credentials.live_grant import (
     resolve_live_grant_card,
     resolve_live_grant_for,
 )
+from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.card_pass import (
+    PASS_FIELD,
+    SENT_AT_FIELD,
+    PassNotUsable,
+    command_is_fresh,
+    pass_keys,
+    read_pass,
+)
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.serving import (
     delegated_card_store,
 )
@@ -335,6 +343,21 @@ def _delegated_card_context(
     return authority, binding, resource
 
 
+async def _card_from_pass(token: str, *, sent_at: Any, connection_id: str, access_id: str, resource: str) -> Any:
+    """The Card a command's pass holds, or None when the Card must be read: no pass, no key, a command that waited
+    longer than ``PASS_FRESH_SECONDS``, or a pass that does not hold (logged with its code, never with the pass)."""
+    if not token or not connection_id or not command_is_fresh(sent_at):
+        return None
+    keys = await pass_keys()
+    if keys is None:
+        return None
+    try:
+        return read_pass(keys, token, connection_id=connection_id, access_id=access_id, resource=resource)
+    except PassNotUsable as exc:
+        _log.warning("[data_bus] Card pass not usable code=%s access_id=%s; reading the Card", exc.code, access_id)
+        return None
+
+
 def _own_operation(message: DataBusMessage, handler_spec: DataBusHandlerSpec) -> str:
     return data_bus_application_operation_ref(
         application_id=message.bundle_id, subject=handler_spec.subject, operation_id=handler_spec.operation_id)
@@ -347,10 +370,15 @@ async def _resolve_live_delegated_actor(
     project: str,
     actor: Mapping[str, Any] | None,
     operations: tuple[str, ...] | None = None,
+    connection_id: str = "",
 ) -> dict[str, Any]:
     """Project the current effective Card onto a queued Data Bus actor.
 
     ``operations`` names the only ones the caller decides on; the actor then says so (``operations_asked``).
+
+    A command of a Card socket carries the pass ingress issued that socket (``card_pass``). While the command is
+    fresh, and the pass holds for ``connection_id``, this Card and this resource, the pass is the Card and nothing
+    is read. Otherwise the Card is read, as for a command without a pass. The pass never reaches a handler.
     """
 
     current_actor = dict(actor or {})
@@ -359,10 +387,14 @@ async def _resolve_live_delegated_actor(
         return current_actor
     authority, binding, resource = context
     access_id = str(binding.get("access_id") or "").strip()
+    token = str(authority.pop(PASS_FIELD, None) or "")
+    sent_at = authority.pop(SENT_AT_FIELD, None)
+    card = await _card_from_pass(token, sent_at=sent_at, connection_id=connection_id, access_id=access_id,
+                                 resource=resource)
     try:
         read_card = resolve_live_grant_card if operations is None else partial(
             resolve_live_grant_for, operations=operations)
-        card = await read_card(
+        card = card if card is not None else await read_card(
             redis,
             tenant=tenant,
             project=project,
@@ -1369,6 +1401,7 @@ class DataBusBundleWorker:
                 project=message.project,
                 actor=message.actor,
                 operations=operations,
+                connection_id=str((message.reply or {}).get("socket_id") or ""),
             )
         except _DelegatedCardDenial as exc:
             observe(Phase.AUTHORITY_END, Outcome.REJECTED)

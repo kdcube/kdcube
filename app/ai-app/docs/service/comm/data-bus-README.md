@@ -234,6 +234,64 @@ Revoking the Card or removing the resource therefore stops both directions;
 an authority-store outage fails closed for the current delivery without
 discarding the route needed for a later retry.
 
+With a pass signing key configured (below), a Card socket's commands are
+decided on its **pass** instead of a fresh read, and the Card is still read
+for everything the pass doesn't cover.
+
+#### The Card pass: a command decided without reading the Card
+
+When a Card socket connects, ingress reads the Card once and signs what the
+processor needs of it as a pass (ES256, Connection Hub's `access_pass`), bound
+to that socket, that Card and that resource. The pass lives in that socket's
+own session, the only thing a process remembers about its own connections.
+Ingress attaches it to each command the socket sends, and the processor checks
+it by calculation. Neither side reads the Card for that command.
+
+The processor uses the pass only when all of these hold; otherwise it reads the
+Card as before:
+
+| Condition | Why |
+| --- | --- |
+| the pass is signed by a configured key and holds now | it ends after one hour, or with the Card |
+| it names the command's own socket, Card and resource | a pass is never valid for another socket |
+| ingress sent the command less than 10 s ago, by ingress's clock | a command that waited may have missed a change |
+
+The pass is removed from the actor before any handler sees it.
+
+**Changes reach the passes through Connection Hub's stream of authority
+changes.** Each ingress process reads the stream (`AuthorityChangeReader`, a
+blocking read every 5 s) while it holds a Card socket of the tenant and
+project:
+
+- **A Card whose access ended** closes its sockets.
+- **A changed Card, or a changed Control** (which may concern any Card under
+  it), takes the pass of the sockets it concerns away at once. Their commands
+  are read on the Card until each gets a new pass, spread over 3 s.
+- **A change that may have been missed** (Redis restarted, or more time passed
+  than the stream keeps) closes every Card socket of the scope; they connect
+  again.
+- **While the reader is not current** (no read for 10 s, or a Redis error), a
+  command with a pass is refused with `delegated_card_unavailable` (503),
+  `retryable: true`, and is never stored or dropped silently.
+
+**Strict.** A Card whose effective properties hold `kdcube.card_checks:
+strict` (a project's Control can set it) gets no pass, so each of its commands
+is checked on the real Card.
+
+**Configuration.** The signing key is a P-256 private key in PEM, stored in the
+selected secrets provider as `platform.services.data_bus.card_pass.signing_key`.
+Ingress and the processor read the same secret. To rotate it, move the current
+key to `platform.services.data_bus.card_pass.previous_signing_key` for one
+hour. **Without a signing key nothing changes:** no pass is issued, and every
+command is checked on the Card. No key is generated or assumed. To make one:
+
+```bash
+openssl ecparam -name prime256v1 -genkey -noout | openssl pkcs8 -topk8 -nocrypt
+```
+
+A pass longer than 4,096 characters (a Card with very many operations) is not
+issued, and that socket's commands are checked on the Card.
+
 Stream admission and operation authorization are distinct. Ingress records the
 live Card selection and acknowledges accepted transport work. The processor
 then resolves the message subject against its loaded handler manifest and

@@ -14,6 +14,10 @@ from connection_hub.delegated_credentials.live_grant import (
     resolve_live_grant_for,
 )
 from kdcube_ai_app.apps.utils.request_trace import normalize_request_id, request_id_or_new
+from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.card_pass import (
+    PASS_FIELD,
+    SENT_AT_FIELD,
+)
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.serving import (
     delegated_card_store,
 )
@@ -230,9 +234,11 @@ def _apply_live_delegated_card(
 
 
 class DataBusSocketIOIngress:
-    def __init__(self, *, app: Any, redis: Any | None = None) -> None:
+    def __init__(self, *, app: Any, redis: Any | None = None, card_passes: Any | None = None) -> None:
         self.app = app
         self.redis = redis
+        # The Card passes of this process's sockets (``ingress.socketio.card_passes``); None checks on the Card.
+        self.card_passes = card_passes
 
     def _redis(self) -> Any:
         redis = self.redis or getattr(getattr(self.app, "state", None), "redis_async", None)
@@ -331,19 +337,34 @@ class DataBusSocketIOIngress:
                         "status": 403,
                     }],
                 )
-            card, rejection = await _live_delegated_card(
-                redis=self._redis(),
-                tenant=tenant,
-                project=project,
-                scope=data_bus_scope,
-            )
-            if rejection is not None:
-                return self._ack(status="rejected", rejected=[rejection])
+            card, token, rejection = None, None, None
+            if self.card_passes is not None:
+                # The socket's pass says what its Card allows, so nothing is read for the command.
+                card, token, rejection = await self.card_passes.pass_for_command(
+                    sid, socket_session=socket_session or {}, data_bus_scope=data_bus_scope)
+                if rejection is not None:
+                    return self._ack(status="rejected", rejected=[rejection])
+            if card is None:
+                card, rejection = await _live_delegated_card(
+                    redis=self._redis(),
+                    tenant=tenant,
+                    project=project,
+                    scope=data_bus_scope,
+                )
+                if rejection is not None:
+                    return self._ack(status="rejected", rejected=[rejection])
             _apply_live_delegated_card(
                 session,
                 card=card,
                 resource=str(data_bus_scope.get("resource") or "").strip(),
             )
+            authority = dict(session.identity_authority or {})
+            authority.pop(PASS_FIELD, None)
+            authority.pop(SENT_AT_FIELD, None)
+            if token:
+                # The worker checks the pass instead of the Card while the command is fresh, on ingress's own clock.
+                authority[PASS_FIELD], authority[SENT_AT_FIELD] = token, time.time()
+            session.identity_authority = authority
         gateway_adapter = getattr(getattr(self.app, "state", None), "gateway_adapter", None)
         gateway_config = getattr(getattr(gateway_adapter, "gateway", None), "gateway_config", None)
         if gateway_config is None:
@@ -642,7 +663,8 @@ def attach_data_bus_socketio_handlers(chat_handler: Any) -> None:
     sio = getattr(chat_handler, "sio", None)
     if sio is None:
         return
-    ingress = DataBusSocketIOIngress(app=chat_handler.app)
+    passes = getattr(chat_handler, "_card_pass_sockets", None)
+    ingress = DataBusSocketIOIngress(app=chat_handler.app, card_passes=passes() if callable(passes) else None)
     chat_handler._data_bus_ingress = ingress
 
     @sio.on("data_bus.publish")
