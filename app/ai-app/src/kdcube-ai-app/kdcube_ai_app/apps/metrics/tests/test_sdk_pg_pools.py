@@ -41,8 +41,9 @@ def clean_registry(monkeypatch):
     sdk_pools._reset_for_tests()
 
 
-def gateway(min_size=None, max_size=None):
-    return lambda: SimpleNamespace(pools=SimpleNamespace(pg_pool_min_size=min_size, pg_pool_max_size=max_size))
+def gateway(sdk_max=None, gateway_max=8):
+    return lambda: SimpleNamespace(pools=SimpleNamespace(pg_pool_min_size=0, pg_pool_max_size=gateway_max,
+                                                         pg_sdk_pool_max_size=sdk_max))
 
 
 def test_an_sdk_pool_is_lazy_and_small_by_default(clean_registry, monkeypatch):
@@ -51,12 +52,13 @@ def test_an_sdk_pool_is_lazy_and_small_by_default(clean_registry, monkeypatch):
     assert clean_registry == [{"host": "h", "database": "d", "min_size": 0, "max_size": 2}]
 
 
-def test_the_gateway_pools_bound_every_sdk_pool_and_a_caller_may_still_choose(clean_registry, monkeypatch):
-    monkeypatch.setattr("kdcube_ai_app.infra.gateway.config.get_gateway_config", gateway(1, 4))
+def test_pg_sdk_pool_max_size_bounds_every_sdk_pool_and_a_caller_may_still_choose(clean_registry, monkeypatch):
+    # the gateway's own pool size (8 here) never sizes an SDK pool: a process opens several of them
+    monkeypatch.setattr("kdcube_ai_app.infra.gateway.config.get_gateway_config", gateway(sdk_max=3))
     asyncio.run(sdk_pools.create_sdk_pool("a"))
     asyncio.run(sdk_pools.create_sdk_pool("b", max_size=8))
     asyncio.run(sdk_pools.create_sdk_pool("c", min_size=6, max_size=3))   # a min above the max is lowered
-    assert [(c["min_size"], c["max_size"]) for c in clean_registry] == [(1, 4), (1, 8), (3, 3)]
+    assert [(c["min_size"], c["max_size"]) for c in clean_registry] == [(0, 3), (0, 8), (3, 3)]
 
 
 def test_open_pools_are_reported_by_name_and_closed_ones_drop_out(monkeypatch):

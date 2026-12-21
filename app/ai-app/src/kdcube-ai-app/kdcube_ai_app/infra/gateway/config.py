@@ -211,6 +211,9 @@ class PoolsSettings:
     """Connection pool sizing (per process, component-aware)."""
     pg_pool_min_size: Optional[int] = None
     pg_pool_max_size: Optional[int] = None
+    # Each Postgres pool an SDK store opens in the process (memory, vector indexes, budgets, instructions); lazy
+    # (min 0). Unset: 2.
+    pg_sdk_pool_max_size: Optional[int] = None
     redis_max_connections: Optional[int] = None
     # Optional DB capacity reference (used for monitoring warnings)
     pg_max_connections: Optional[int] = None
@@ -1052,6 +1055,7 @@ def _config_from_dict(data: Dict[str, Any], *, component_override: Optional[str]
     pools_kwargs = _pick(pools_payload, [
         "pg_pool_min_size",
         "pg_pool_max_size",
+        "pg_sdk_pool_max_size",
         "redis_max_connections",
         "pg_max_connections",
     ])

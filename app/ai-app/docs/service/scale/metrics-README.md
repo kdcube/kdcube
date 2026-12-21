@@ -50,8 +50,9 @@ Postgres pools note:
 - **The SDK's pools are bounded and counted.** Besides the gateway pool, each process may open Postgres pools for the
   SDK's stores: memory, the vector indexes, user budgets and agentic instructions. Every one is created through
   `infra/relational/psql/sdk_pools.create_sdk_pool`:
-  - its bounds are min 0 and max `pools.pg_pool_max_size`, or 2 when that is unset, so an idle process holds none of
-    those connections (asyncpg's default opened 10 per pool at once);
+  - its bounds are min 0 and max `pools.pg_sdk_pool_max_size` (2 when unset), so an idle process holds none of those
+    connections (asyncpg's default opened 10 per pool at once). The gateway pool's own `pg_pool_max_size` doesn't size
+    them, because a process may open several;
   - the process heartbeat reports it by name under `pools.postgres_sdk`.
 - **What the aggregate shows.** `components.*.pools_aggregate` keeps `postgres` for the gateway pools alone, and adds:
   - `postgres_sdk`: the SDK pools' count, their bounds, open and in-use totals, and `by_name`;

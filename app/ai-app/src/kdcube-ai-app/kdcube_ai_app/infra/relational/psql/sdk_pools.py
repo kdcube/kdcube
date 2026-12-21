@@ -7,8 +7,9 @@ asyncpg's defaults open 10 connections per pool at creation and keep them. A pro
 stores (memory, vector indexes, budgets, instructions) then holds tens of idle connections, and nothing reported
 them. Every SDK pool is created here instead:
 
-- **Bounded and lazy:** ``min_size`` 0 and ``max_size`` from the gateway's ``pools`` (``pg_pool_min_size`` /
-  ``pg_pool_max_size``; 0 and 2 when unset), unless the caller passes its own.
+- **Bounded and lazy:** ``min_size`` 0 and ``max_size`` from the gateway's ``pools.pg_sdk_pool_max_size`` (2 when
+  unset), unless the caller passes its own. The gateway's own pool size (``pg_pool_max_size``) is not used: a
+  process may open several SDK pools, so each must stay small.
 - **Counted:** each pool is registered under its name, and :func:`sdk_pool_stats` reports every open one, for the
   process heartbeat (``pools.postgres_sdk``) and the DB connection estimate.
 
@@ -29,20 +30,18 @@ _pools: List[Tuple[str, Any]] = []
 
 
 def sdk_pool_bounds() -> Tuple[int, int]:
-    """(min_size, max_size) for an SDK pool, from the gateway's ``pools`` when it sets them."""
-    pool_min, pool_max = DEFAULT_MIN_SIZE, DEFAULT_MAX_SIZE
+    """(min_size, max_size) for an SDK pool: lazy (0), and at most ``pools.pg_sdk_pool_max_size`` (2 when unset)."""
+    pool_max = DEFAULT_MAX_SIZE
     try:
         from kdcube_ai_app.infra.gateway.config import get_gateway_config
 
         pools_cfg = getattr(get_gateway_config(), "pools", None)
-        if pools_cfg is not None and pools_cfg.pg_pool_min_size is not None:
-            pool_min = int(pools_cfg.pg_pool_min_size)
-        if pools_cfg is not None and pools_cfg.pg_pool_max_size is not None:
-            pool_max = int(pools_cfg.pg_pool_max_size)
+        configured = getattr(pools_cfg, "pg_sdk_pool_max_size", None) if pools_cfg is not None else None
+        if configured is not None:
+            pool_max = int(configured)
     except Exception:
         pass
-    pool_max = max(1, pool_max)
-    return min(max(0, pool_min), pool_max), pool_max
+    return DEFAULT_MIN_SIZE, max(1, pool_max)
 
 
 def register_sdk_pool(name: str, pool: Any) -> Any:
