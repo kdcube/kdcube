@@ -3175,8 +3175,14 @@ class ContextRAGClient:
              deletes nothing when the cold tier cannot be resolved
              (code conversation_delete_cold_unavailable) or the retention
              lock stays held for `lock_wait_s` (ConversationDeleteBusy).
-          2) Best-effort delete blobs in ConversationStore under
-             conversation/attachments/executions for this conversation.
+          2) Only when step 1 took the whole conversation (no app filter, or
+             one that leaves no message of the conversation outside it):
+             best-effort delete of what is left in ConversationStore under
+             conversation/attachments/executions for this conversation. A
+             deletion that leaves other apps' messages stops after step 1:
+             the conversation's storage also holds their bodies and
+             attachments, and step 1 already deleted, with a ledger row each,
+             every object the filter selects.
 
         Returns a dict with counts:
           {
@@ -3213,22 +3219,25 @@ class ContextRAGClient:
         )
         deleted_rows = int(deleted.get("hot_rows") or 0) + int(deleted.get("cold_rows") or 0)
 
-        # 2) Delete blobs from storage
-
+        # 2) Delete what is left of the whole conversation's storage, unless the scope is filtered
         storage_counts = {"messages": 0, "attachments": 0, "executions": 0}
-        try:
-            storage_counts = await self.store.delete_conversation(
-                tenant=tenant,
-                project=project,
-                user_type=user_type,
-                user_or_fp=user_or_fp,
-                conversation_id=conversation_id,
-            )
-        except Exception as e:
-            logger.error(
-                f"Failed to delete blobs for conversation={conversation_id}: {e}",
-                exc_info=True
-            )
+        # Retention says whether the filter left anything of the conversation
+        # (an app filter covering every app with messages there is the whole).
+        filtered = bool(bundle_id) or bundle_ids is not None
+        if deleted.get("whole_conversation", not filtered):
+            try:
+                storage_counts = await self.store.delete_conversation(
+                    tenant=tenant,
+                    project=project,
+                    user_type=user_type,
+                    user_or_fp=user_or_fp,
+                    conversation_id=conversation_id,
+                )
+            except Exception as e:
+                logger.error(
+                    f"Failed to delete blobs for conversation={conversation_id}: {e}",
+                    exc_info=True
+                )
 
         return {
             "deletion_id": str(deleted.get("deletion_id") or ""),

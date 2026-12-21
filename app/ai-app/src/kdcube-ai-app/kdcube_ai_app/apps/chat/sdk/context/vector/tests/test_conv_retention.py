@@ -1257,8 +1257,10 @@ async def test_a_retired_batch_whose_files_cannot_be_removed_is_logged_for_the_o
     assert "storage unavailable" in message
 
 
+@pytest.mark.parametrize("whole, swept", [(True, 4), (False, 0)])
 @pytest.mark.asyncio
-async def test_the_app_hard_delete_goes_through_retention_with_the_user_as_actor():
+async def test_the_app_hard_delete_goes_through_retention_with_the_user_as_actor(whole, swept):
+    """The conversation's storage is swept only when retention took the whole conversation."""
     from types import SimpleNamespace
 
     from kdcube_ai_app.apps.chat.sdk.solutions.conversation.ctx_rag import ContextRAGClient
@@ -1268,7 +1270,7 @@ async def test_the_app_hard_delete_goes_through_retention_with_the_user_as_actor
     class _Retention:
         async def delete_messages(self, **scope):
             calls.append(scope)
-            return {"hot_rows": 1, "cold_rows": 2, "body_objects": 3}
+            return {"hot_rows": 1, "cold_rows": 2, "body_objects": 3, "whole_conversation": whole}
 
     class _Idx:
         def retention(self, *, store):
@@ -1291,7 +1293,7 @@ async def test_the_app_hard_delete_goes_through_retention_with_the_user_as_actor
         user_type="registered", bundle_ids=["b1"],
     )
 
-    assert result["deleted_messages"] == 3 and result["deleted_storage_messages"] == 4
+    assert result["deleted_messages"] == 3 and result["deleted_storage_messages"] == swept
     assert calls == [("store", store), {"actor": "u1", "user_id": "u1", "conversation_id": "c1", "bundle_id": None,
                                         "bundle_ids": ["b1"], "reason": "user delete", "lock_wait_s": 30.0,
                                         "storage_owner": "u1"}]

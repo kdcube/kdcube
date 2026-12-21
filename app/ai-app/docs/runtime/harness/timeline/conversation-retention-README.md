@@ -151,11 +151,13 @@ its sha256 when known, its state and when it was last marked.
 
 **Which attachments a deletion takes.** Attachments live in the
 conversation's folder,
-`cb/tenants/{tenant}/projects/{project}/attachments/{user_or_fp}/{conversation_id}/{turn_id}/`.
+`cb/tenants/{tenant}/projects/{project}/attachments/{user_or_fp}/{conversation_id}/{turn_id}/`,
+or, for files written by earlier store versions, in
+`attachments/{registered,anonymous,privileged,paid}/{user_or_fp}/{conversation_id}/`.
 `delete_messages(..., storage_owner=...)` names the folder's owner (the
 fingerprint for an anonymous user; the user id when not given), and the
 tenant and project come from the retention's own storage root. Nothing outside
-that folder is ever planned.
+those folders is ever planned.
 
 - **A filtered deletion** (tags, one app or a list of apps) takes the
   attachments its matching messages name. No index row holds an attachment's
@@ -165,19 +167,27 @@ that folder is ever planned.
   key it names inside the folder is planned. A turn log carries no project
   tags, so a tag-filtered deletion matches no turn log and takes no
   attachment.
-- **An unfiltered whole-conversation deletion** also lists the folder (one
-  listing), which takes the files no message names. For example, the upload
-  ingress stored before ReAct copied it, or the files of a turn that failed
-  before its turn log.
-- `ConversationStore.delete_conversation`, which the app's hard delete calls
-  afterwards, still sweeps the whole folder (and the older
-  `attachments/{user_type}/...` layout, which nothing writes now) without a
-  ledger.
+- **A whole-conversation deletion** also lists the folders (five listings),
+  which takes the files no message names. For example, the upload ingress
+  stored before ReAct copied it, or the files of a turn that failed before its
+  turn log. A deletion is whole when it has no filter, or when its app filter
+  leaves no message of the conversation outside it: no hot row and no archived
+  record with another app id or none, read from the two indexes. The user's
+  delete route passes every app of the project, so it is whole for a
+  conversation of those apps. The result says which (`whole_conversation`).
+- **`ConversationStore.delete_conversation`** sweeps the conversation's
+  `conversation/`, `attachments/` and `executions/` folders without a ledger.
+  `ContextRAGClient.delete_conversation` runs it only after a whole deletion,
+  so it finds no attachment the ledger did not take (executions are not
+  ledger objects). After a deletion that leaves other apps' messages, it does
+  not run: those apps' bodies and attachments stay.
 
 **Staged uploads are not in the ledger.** A file staged between upload and use
-(`sdk/integrations/file_staging.py`) is not a conversation object. It expires
-by its TTL: on a URI `STORAGE_PATH`, as on aipb.io, staging is the container's
-own temp folder, so no deletion of a conversation can reach it.
+(`sdk/integrations/file_staging.py`) is not a conversation object: it lives
+under `kdcube-integration-staging/`, outside every conversation folder, and
+expires by its TTL
+([hosting](../../../sdk/solutions/hosting/hosting-README.md), "Storage and
+lifecycle").
 
 **Server cost.**
 - Nothing per agent per minute.

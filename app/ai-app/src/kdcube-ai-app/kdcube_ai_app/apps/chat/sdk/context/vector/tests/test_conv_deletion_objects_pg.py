@@ -189,7 +189,7 @@ async def test_a_planned_object_that_is_already_gone_ends_absent(env):
 
     async def list_then_lose_one(path):
         listed = await real_list(path)
-        (root / keys[0]).unlink()  # gone between the listing and its deletion
+        (root / keys[0]).unlink(missing_ok=True)  # gone between the listing and its deletion
         return listed
 
     store.backend.list_files_a = list_then_lose_one  # type: ignore[method-assign]
@@ -219,6 +219,7 @@ async def _turn_log(pool, schema, store, *, bundle, turn, names, project="p", us
             f" ARRAY['kind:turn.log', 'artifact:turn.log'])",
             user, bundle, conversation, uri, turn,
         )
+    return uri
 
 
 async def _file(store, name, *, conversation="c1", turn="turn_9", project="p"):
@@ -264,3 +265,83 @@ async def test_an_unfiltered_deletion_also_takes_what_no_message_names(env):
     keys = sorted(r["key"] for r in await _objects(pool, schema, done["deletion_id"]) if r["kind"] == "attachment")
     assert keys == sorted([named[1], unnamed[1]])
     assert not (root / named[1]).exists() and not (root / unnamed[1]).exists()
+
+
+async def _legacy_file(store, name, *, who="registered", owner="u1", conversation="c1"):
+    """A file in the folder layout earlier store versions wrote: attachments/<user type>/<owner>/<conversation>."""
+    key = f"cb/tenants/t/projects/p/attachments/{who}/{owner}/{conversation}/turn_0/{name}"
+    await store.backend.write_bytes_a(key, b"legacy")
+    return key
+
+
+def _client(retention, store):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(idx=SimpleNamespace(retention=lambda *, store: retention), store=store)
+
+
+@pytest.mark.asyncio
+async def test_deleting_one_app_through_the_platform_keeps_the_other_apps_storage(env):
+    """The HOLD on #666: ContextRAGClient.delete_conversation swept the whole conversation after a filtered deletion."""
+    from kdcube_ai_app.apps.chat.sdk.solutions.conversation.ctx_rag import ContextRAGClient
+
+    pool, schema, store, retention_for, root = env
+    mine = await _file(store, "mine.png")
+    theirs = await _file(store, "theirs.png")
+    unnamed = await _file(store, "nobody-names-me.bin")
+    mine_log = await _turn_log(pool, schema, store, bundle="app@1-0", turn="turn_9", names=[mine[:2]])
+    theirs_log = await _turn_log(pool, schema, store, bundle="other@1-0", turn="turn_10", names=[theirs[:2]])
+
+    result = await ContextRAGClient.delete_conversation(
+        _client(retention_for("p"), store), tenant="t", project="p", user_id="u1", conversation_id="c1",
+        user_type="registered", bundle_id="app@1-0",
+    )
+
+    assert result["deleted_storage_attachments"] == 0  # no sweep of the whole conversation
+    assert not (root / mine[1]).exists()
+    for kept in (theirs[1], unnamed[1]):
+        assert (root / kept).exists()
+    assert await store.get_blob_bytes(theirs_log)  # the other app's body is still stored
+    with pytest.raises(FileNotFoundError):
+        await store.get_blob_bytes(mine_log)
+    attachments = [r["key"] for r in await _objects(pool, schema, result["deletion_id"]) if r["kind"] == "attachment"]
+    assert attachments == [mine[1]]
+
+
+@pytest.mark.asyncio
+async def test_an_app_filter_that_covers_every_app_deletes_the_whole_conversation_with_a_row_each(env):
+    """The ingress route passes every app of the project: that is the whole conversation, listed and recorded."""
+    from kdcube_ai_app.apps.chat.sdk.solutions.conversation.ctx_rag import ContextRAGClient
+
+    pool, schema, store, retention_for, root = env
+    named = await _file(store, "a.png")
+    unnamed = await _file(store, "nobody-names-me.bin")
+    legacy = await _legacy_file(store, "old.bin")
+    await _turn_log(pool, schema, store, bundle="app@1-0", turn="turn_9", names=[named[:2]])
+    await _turn_log(pool, schema, store, bundle="other@1-0", turn="turn_10", names=[])
+
+    result = await ContextRAGClient.delete_conversation(
+        _client(retention_for("p"), store), tenant="t", project="p", user_id="u1", conversation_id="c1",
+        user_type="registered", bundle_ids=["app@1-0", "other@1-0", "not-used@1-0"],
+    )
+
+    rows = await _objects(pool, schema, result["deletion_id"])
+    attachments = sorted(r["key"] for r in rows if r["kind"] == "attachment")
+    assert attachments == sorted([named[1], unnamed[1], legacy])
+    assert all(r["state"] == "deleted" for r in rows)
+    assert result["deleted_storage_attachments"] == 0  # the sweep found nothing the ledger had not taken
+    for key in attachments:
+        assert not (root / key).exists()
+
+
+@pytest.mark.asyncio
+async def test_an_unfiltered_deletion_takes_the_legacy_user_type_folders_too(env):
+    pool, schema, store, retention_for, root = env
+    legacy = [await _legacy_file(store, "old.bin", who=who) for who in ("registered", "anonymous", "privileged", "paid")]
+    other_user = await _legacy_file(store, "keep.bin", owner="u2")
+
+    done = await retention_for("p").delete_messages(actor="operator", user_id="u1", conversation_id="c1")
+
+    keys = sorted(r["key"] for r in await _objects(pool, schema, done["deletion_id"]) if r["kind"] == "attachment")
+    assert keys == sorted(legacy)
+    assert (root / other_user).exists()

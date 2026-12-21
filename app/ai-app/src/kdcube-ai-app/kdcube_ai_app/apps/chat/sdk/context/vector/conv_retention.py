@@ -168,6 +168,10 @@ def _strings(value: Any, depth: int = 0):
             yield from _strings(item, depth + 1)
 
 
+# The user-type folders earlier store versions wrote under `attachments/`.
+_LEGACY_USER_TYPES = ("registered", "anonymous", "privileged", "paid")
+
+
 def _attachment_objects(named: Sequence[str], listed: Sequence[Tuple[str, int]]) -> List[Tuple[str, str, Optional[int]]]:
     """Ledger rows for the attachments: the listed ones with their sizes, then the named ones not listed."""
     sizes: Dict[str, Optional[int]] = {str(key): int(size) for key, size in listed}
@@ -729,7 +733,7 @@ class ConversationRetention:
             scope["bundle_ids"] = bundles
         if storage_owner and storage_owner != user_id:
             scope["storage_owner"] = storage_owner
-        folder = self._attachment_folder(storage_owner or user_id, conversation_id)
+        folders = self._attachment_folders(storage_owner or user_id, conversation_id)
         unfiltered = not tags and not bundle_id and bundles is None
         async with self._pool.acquire() as con:
             await con.execute(
@@ -760,6 +764,14 @@ class ConversationRetention:
                 args.append(tags)
                 where.append(f"tags @> ${len(args)}::text[]")
             scope_sql = " AND ".join(where)
+            # An app filter that leaves nothing of the conversation outside it
+            # deletes the whole conversation: its folders are listed too, so
+            # the caller's sweep of what is left finds no attachment unrecorded.
+            if not unfiltered and not tags:
+                unfiltered = not await self._messages_outside_apps(
+                    user_id=user_id, conversation_id=conversation_id,
+                    apps=[bundle_id] if bundle_id else list(bundles or []),
+                )
             # Bodies first: while their records exist, a failed deletion can
             # be run again and still find every body it has not removed.
             async with self._pool.acquire() as con:
@@ -770,8 +782,11 @@ class ConversationRetention:
                 user_id=user_id, conversation_id=conversation_id, bundle_id=bundle_id, tags=tags, bundles=bundles
             )
             uris = {r["hosted_uri"] for r in hot if r["hosted_uri"]} | cold_uris
-            named = await self._named_attachments(uris, folder)
-            listed = await self.archive.backend.list_files_a(folder) if unfiltered else []
+            named = await self._named_attachments(uris, folders)
+            listed = []
+            if unfiltered:
+                for folder in folders:
+                    listed.extend(await self.archive.backend.list_files_a(folder))
             await self._plan_objects(deletion_id, self._body_objects(uris) + _attachment_objects(named, listed))
             done = await self._delete_planned(deletion_id)
             counts["body_objects"], attachments = done["body"], done["attachment"]
@@ -793,7 +808,7 @@ class ConversationRetention:
                         bundles=bundles,
                     )
                     more_uris -= uris
-                    more_named = await self._named_attachments(more_uris, folder)
+                    more_named = await self._named_attachments(more_uris, folders)
                     await self._plan_objects(deletion_id,
                                              self._body_objects(more_uris) + _attachment_objects(more_named, []))
                     done = await self._delete_planned(deletion_id)
@@ -813,7 +828,7 @@ class ConversationRetention:
             await self._close_covered_deletions(deletion_id, user_id=user_id, conversation_id=conversation_id,
                                                 bundle_id=bundle_id, bundles=bundles)
         return {"deletion_id": deletion_id, **counts, "attachment_objects": attachments,
-                "unfinished_batches": settled}
+                "whole_conversation": unfiltered, "unfinished_batches": settled}
 
     async def _close_covered_deletions(self, deletion_id: str, *, user_id: str, conversation_id: str,
                                        bundle_id: Optional[str], bundles: Optional[List[str]]) -> int:
@@ -941,12 +956,21 @@ class ConversationRetention:
         return settled
 
     # ---------- the per-object ledger ----------
-    def _attachment_folder(self, owner: str, conversation_id: str) -> str:
-        """The conversation's attachment folder, inside this project's storage root."""
+    def _attachment_folders(self, owner: str, conversation_id: str) -> List[str]:
+        """The conversation's attachment folders, inside this project's storage root.
+
+        The store writes `attachments/<owner>/<conversation>`; earlier versions
+        wrote `attachments/<user type>/<owner>/<conversation>`, which the store
+        still reads and `ConversationStore.delete_conversation` still sweeps.
+        Every one is planned, so nothing is deleted without a ledger row.
+        """
         for part in (owner, conversation_id):
             if not part or "/" in part or part in (".", ".."):
                 raise ValueError(f"not a storage folder name: {part!r}")
-        return f"{self.archive.project_root}/attachments/{owner}/{conversation_id}"
+        base = f"{self.archive.project_root}/attachments"
+        return [f"{base}/{owner}/{conversation_id}"] + [
+            f"{base}/{who}/{owner}/{conversation_id}" for who in _LEGACY_USER_TYPES
+        ]
 
     def _body_objects(self, uris: Any) -> List[Tuple[str, str, Optional[int]]]:
         # Without the store no body can be deleted, so none is planned.
@@ -954,8 +978,8 @@ class ConversationRetention:
             return []
         return [("body", str(uri), None) for uri in sorted(uris) if uri and uri != "index_only"]
 
-    async def _named_attachments(self, uris: Any, folder: str) -> List[str]:
-        """The attachment keys the message bodies at `uris` name, inside `folder`.
+    async def _named_attachments(self, uris: Any, folders: Sequence[str]) -> List[str]:
+        """The attachment keys the message bodies at `uris` name, inside one of `folders`.
 
         No index row holds an attachment key: the turn log's body (and the
         timeline's) names each hosted file in its blocks, as `meta.key` /
@@ -968,7 +992,7 @@ class ConversationRetention:
         read = getattr(self.store, "get_blob_bytes", None)
         if not callable(read):
             return []
-        prefix = folder.rstrip("/") + "/"
+        prefixes = tuple(folder.rstrip("/") + "/" for folder in folders)
         found: set = set()
         for uri in sorted(u for u in uris if u and u != "index_only"):
             try:
@@ -981,7 +1005,7 @@ class ConversationRetention:
                 continue
             for value in _strings(body):
                 key = self._storage_key(value)
-                if key and key.startswith(prefix):
+                if key and key.startswith(prefixes):
                     found.add(key)
         return sorted(found)
 
@@ -1079,6 +1103,36 @@ class ConversationRetention:
                 """,
                 deletion_id, state, counts["hot_rows"], counts["body_objects"], counts["cold_rows"], error[:500] or None,
             )
+
+    async def _messages_outside_apps(self, *, user_id: str, conversation_id: str, apps: Sequence[str]) -> bool:
+        """Whether any hot row or archived record of the conversation belongs to none of `apps`.
+
+        Read from the indexes only (the cold tier's conversation index carries
+        the app id): no part is read. A row with no app id is outside.
+        """
+        async with self._pool.acquire() as con:
+            hot = await con.fetchval(
+                f"""
+                SELECT 1 FROM {self.schema}.conv_messages
+                 WHERE user_id = $1 AND conversation_id = $2
+                   AND NOT (COALESCE(bundle_id, '') = ANY($3::text[]))
+                 LIMIT 1
+                """,
+                user_id, conversation_id, list(apps),
+            )
+            if hot:
+                return True
+            cold = await con.fetchval(
+                f"""
+                SELECT 1 FROM {self.schema}.conv_archive_conversations c
+                  JOIN {self.schema}.conv_archive_batches b ON b.batch_id = c.batch_id
+                 WHERE b.state = 'pruned' AND c.user_id = $1 AND c.conversation_id = $2
+                   AND NOT (COALESCE(c.bundle_id, '') = ANY($3::text[]))
+                 LIMIT 1
+                """,
+                user_id, conversation_id, list(apps),
+            )
+        return bool(cold)
 
     async def _cold_matches(
         self,
