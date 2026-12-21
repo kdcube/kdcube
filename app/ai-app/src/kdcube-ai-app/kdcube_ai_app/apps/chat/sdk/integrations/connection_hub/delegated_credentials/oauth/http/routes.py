@@ -15,6 +15,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import hashlib
 import secrets
 from functools import wraps
 from typing import Any, Iterable, Mapping, Optional, Tuple
@@ -1355,6 +1356,27 @@ async def device_authorization(request: Request) -> Response:
     )
 
 
+def _device_draft(found, user_code: str) -> dict[str, Any]:
+    device_request = found.request
+    context = device_request["context"]
+    return {
+        "schema": _CONSENT_DRAFT_SCHEMA,
+        "authorize_params": dict(context["authorize_params"]),
+        "client_id": str(device_request.get("client_id") or ""),
+        "client_metadata_digest": str(context.get("client_metadata_digest") or ""),
+        "catalog_version": str(context.get("catalog_version") or ""),
+        "device_authorization": {
+            "schema": DEVICE_CONSENT_SCHEMA,
+            "device_digest": found.device_digest,
+            "user_digest": found.user_digest,
+            "user_code": user_code,
+            "requested_access_id": str(device_request.get("requested_access_id") or ""),
+            "expected_card_revision": device_request.get("expected_card_revision"),
+            "continuity_proven_access_id": str(context.get("continuity_proven_access_id") or ""),
+        },
+    }
+
+
 @router.get("/oauth/device", include_in_schema=False)
 @_normalize_grant_store_unavailable
 async def verify_device(request: Request) -> Response:
@@ -1417,33 +1439,7 @@ async def verify_device(request: Request) -> Response:
             error="The authorization editor is unavailable.",
             status=503,
         )
-    draft = await get_grant_store(request).create_consent_draft(
-        subject,
-        context={
-            "schema": _CONSENT_DRAFT_SCHEMA,
-            "authorize_params": dict(authorize_params),
-            "client_id": str(device_request.get("client_id") or ""),
-            "client_metadata_digest": str(
-                context.get("client_metadata_digest") or ""
-            ),
-            "catalog_version": str(context.get("catalog_version") or ""),
-            "device_authorization": {
-                "schema": DEVICE_CONSENT_SCHEMA,
-                "device_digest": found.device_digest,
-                "user_digest": found.user_digest,
-                "user_code": user_code,
-                "requested_access_id": str(
-                    device_request.get("requested_access_id") or ""
-                ),
-                "expected_card_revision": device_request.get(
-                    "expected_card_revision"
-                ),
-                "continuity_proven_access_id": str(
-                    context.get("continuity_proven_access_id") or ""
-                ),
-            },
-        },
-    )
+    draft = await get_grant_store(request).create_consent_draft(subject, context=_device_draft(found, user_code))
     separator = "&" if "?" in widget_base else "?"
     query = {"tab": "delegatedAccess", "oauth_consent": draft}
     # A page that shows this one inside its own frame (a board's "Add a machine" dialog) asks for the consent card
@@ -2280,12 +2276,21 @@ async def _json_data(request: Request) -> dict[str, Any]:
 @router.post("/oauth/authorize/consent/decision", include_in_schema=False)
 @_normalize_grant_store_unavailable
 async def authorize_consent_decision(request: Request) -> Response:
-    issuer = resolve_issuer(request)
     user, denied = await _require_user(request)
     if denied is not None:
         return denied
-    subject = _user_subject(user or {})
-    payload = await _json_data(request)
+    return await _apply_consent_decision(request, user or {}, await _json_data(request))
+
+
+async def _apply_consent_decision(
+    request: Request,
+    user: Mapping[str, Any],
+    payload: Mapping[str, Any],
+    *,
+    device_receipt: tuple[str, Mapping[str, str]] | None = None,
+) -> Response:
+    issuer = resolve_issuer(request)
+    subject = _user_subject(user)
     draft_id = str(payload.get("draft_id") or "").strip()
     store = get_grant_store(request)
     ok, reason, context = await store.read_consent_draft_context(draft_id, subject)
@@ -2561,6 +2566,7 @@ async def authorize_consent_decision(request: Request) -> Response:
             user_digest=str(device_binding["user_digest"]),
             approving_subject=subject,
             authorization=authorization,
+            **({"receipt": device_receipt[0], "receipt_data": device_receipt[1]} if device_receipt else {}),
         )
         if decision_state != "approved":
             return JSONResponse(
@@ -2589,6 +2595,137 @@ async def authorize_consent_decision(request: Request) -> Response:
             {"code": code, "state": req.state, "iss": issuer},
         ),
     })
+
+
+async def prepare_board_launch_profile(
+    request: Request, *, owner: Mapping[str, Any], resource: str,
+) -> dict[str, Any]:
+    """Capture the exact standard worker profile the signed-in person may delegate."""
+    version = await _active_catalog_version_for_consent(request)
+    cfg = await _consent_config(request, owner_subject=_user_subject(owner))
+    if not version or cfg is None:
+        return {"ok": False, "error": "delegated_catalog_unavailable", "status": 503}
+    marker = "work:profile:worker"
+    entry, _ = resolve_declared_resource(cfg, resource)
+    definition = cfg.resource_config(entry)
+    if not entry or not any(profile.scope == marker for profile in getattr(definition, "authorization_profiles", ())):
+        return {"ok": False, "error": "board_launch_worker_profile_unavailable", "status": 409}
+    proposal = requested_card_selection([marker], config=cfg, resource=entry, full_catalog=False)
+    operations = dict(proposal["resource_operations"])
+    if set(operations) != {entry} or not operations[entry]:
+        return {"ok": False, "error": "board_launch_worker_profile_unavailable", "status": 409}
+    grants = sorted(set(proposal["resource_grants"].get(entry, [])))
+    inventory = await _platform_grant_inventory(owner, grants, cfg=cfg, resource=entry)
+    if not grants or set(grants) - set(inventory.grant_names()):
+        return {"ok": False, "error": "delegated_access_grants_not_delegable", "status": 403}
+    return {"ok": True, "catalog_version": version, "permissions": grants}
+
+
+async def approve_board_launch_device(
+    request: Request,
+    *,
+    owner: Mapping[str, Any],
+    board_bundle: str,
+    resource: str,
+    project_ref: str,
+    run_request_id: str,
+    machine: str,
+    runtime: str,
+    runtime_session_id: str,
+    account_fingerprint: str,
+    user_code: str,
+    catalog_version: str,
+    actor_principal: str,
+    grant_version: str,
+) -> Response:
+    """Apply the standard worker profile to an exact machine-verified Board device request.
+
+    Called by Connection Hub after verifying the Board peer and the grantor's
+    bounded approval. All fields are from the persisted Run and device prompt.
+    """
+    subject = _user_subject(owner)
+    if not subject or not catalog_version:
+        return JSONResponse(status_code=403, content={"error": "board_launch_approval_required"})
+    store = get_device_grant_store(request)
+    basis = json.dumps([
+        board_bundle, subject, project_ref, run_request_id, machine, runtime, runtime_session_id,
+        account_fingerprint, user_code,
+    ], separators=(",", ":"))
+    receipt = hashlib.sha256(basis.encode("utf-8")).hexdigest()
+    decision = {"actor_principal": actor_principal, "grant_version": grant_version}
+
+    def approved(original: Mapping[str, str], *, replayed: bool) -> Response:
+        return JSONResponse({"ok": True, "state": "approved", "replayed": replayed, "approval": dict(original)})
+
+    original = await store.approval_receipt(receipt)
+    if original is not None:
+        return approved(original, replayed=True)
+    if catalog_version != await _active_catalog_version_for_consent(request):
+        return JSONResponse(status_code=409, content={"error": "consent_catalog_changed"})
+    found = await store.read_user_code(user_code, attempt_key=f"board-launch:{subject}")
+    if found.status == "rate_limited":
+        return JSONResponse(status_code=429, content={"error": "oauth_device_approval_rate_limited"})
+    if found.status != "found" or found.request is None:
+        # A concurrent approval can consume the user-code index after our first receipt read.
+        original = await store.approval_receipt(receipt)
+        if original is not None:
+            return approved(original, replayed=True)
+        return JSONResponse(status_code=409, content={"error": "oauth_device_decision_unavailable"})
+
+    context = found.request.get("context")
+    if not isinstance(context, Mapping) or not isinstance(context.get("authorize_params"), Mapping):
+        return _consent_draft_error("invalid")
+    draft = _device_draft(found, user_code)
+    binding = draft["device_authorization"]
+    if any(binding.get(key) for key in ("requested_access_id", "expected_card_revision", "continuity_proven_access_id")):
+        return JSONResponse(status_code=409, content={"error": "board_launch_new_card_required"})
+    req, cfg, failure = await _request_from_consent_draft(request, subject=subject, context=draft)
+    if failure is not None:
+        return failure
+    if req is None or cfg is None or req.client is None:
+        return _consent_draft_error("invalid")
+
+    expected_resource, _ = resolve_declared_resource(cfg, resource)
+    requested_resource, _ = resolve_declared_resource(cfg, req.resource) if req.resource else (expected_resource, False)
+    marker = "work:profile:worker"
+    metadata = normalize_public_client_metadata(req.client.client_metadata)
+    account = metadata.get("kdcube_agent_account")
+    email = str(account.get("email") or "").strip().lower() if isinstance(account, Mapping) else ""
+    if (not expected_resource or expected_resource != requested_resource or set(req.scopes) != {marker}
+            or metadata.get("kdcube_app_id") != board_bundle
+            or metadata.get("kdcube_machine_id") != machine
+            or metadata.get("kdcube_agent_provider") != runtime
+            or metadata.get("kdcube_agent_session_id") != runtime_session_id
+            or metadata.get("kdcube_authorization_profile") != "worker"
+            or not email or hashlib.sha256(email.encode("utf-8")).hexdigest() != account_fingerprint):
+        return JSONResponse(status_code=403, content={"error": "board_launch_device_mismatch"})
+
+    # Use just the configured Board resource, even for a whole-Card device request.
+    proposal = requested_card_selection(req.scopes, config=cfg, resource=expected_resource, full_catalog=False)
+    operations = dict(proposal["resource_operations"])
+    if set(operations) != {expected_resource} or not operations[expected_resource]:
+        return JSONResponse(status_code=409, content={"error": "board_launch_worker_profile_unavailable"})
+    grant_store = get_grant_store(request)
+    draft_id = await grant_store.create_consent_draft(subject, context=draft)
+    response = await _apply_consent_decision(
+        request, owner,
+        {
+            "draft_id": draft_id, "decision": "approve", "expected_card_revision": 0,
+            "expected_catalog_version": catalog_version,
+            "resource_grants": proposal["resource_grants"],
+            "resource_operations": operations,
+            "named_service_operations": proposal["named_service_operations"],
+            "account_scope": {},
+            "invocation_policies": {expected_resource: dict.fromkeys(operations[expected_resource], "always")},
+        },
+        device_receipt=(receipt, decision),
+    )
+    if response.status_code == 200:
+        return approved(decision, replayed=False)
+    original = await store.approval_receipt(receipt)
+    if original is not None:
+        return approved(original, replayed=True)
+    return response
 
 
 @router.post("/oauth/authorize/consent", include_in_schema=False)

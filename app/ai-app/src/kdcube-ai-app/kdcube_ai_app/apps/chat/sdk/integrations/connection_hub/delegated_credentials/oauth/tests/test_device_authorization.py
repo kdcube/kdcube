@@ -1092,3 +1092,91 @@ def test_device_token_for_a_malformed_stored_selection_is_not_a_server_error(dev
     body = response.json()
     assert body["error"] == "device_authorization_restart_required"
     assert "resource_operations is malformed" in body["error_description"]
+
+
+def test_board_device_decision_binds_the_run_metadata_and_uses_shared_consent(monkeypatch):
+    import asyncio
+    import hashlib
+    from types import SimpleNamespace
+
+    from connection_hub.delegated_credentials.oauth.clients import PublicClient
+
+    async def scenario():
+        client = PublicClient(
+            client_id="board-client",
+            redirect_uris=("http://127.0.0.1/callback",),
+            client_metadata={
+                "kdcube_app_id": "problem-board@1-0", "kdcube_machine_id": "studio",
+                "kdcube_agent_provider": "codex", "kdcube_agent_session_id": "native-one",
+                "kdcube_authorization_profile": "worker",
+                "kdcube_agent_account": {"email": "worker@example.test"},
+            },
+        )
+        req = SimpleNamespace(client=client, scopes=["work:profile:worker"], resource=RESOURCE)
+        prompt = {"client_id": "board-client", "context": {"authorize_params": {}}}
+        decisions = []
+        receipts = {}
+
+        async def catalog(_request):
+            return "catalog-7"
+
+        async def parse(_request, **_):
+            return req, object(), None
+
+        async def looked_up(code, *, attempt_key):
+            assert code == "BCDF-GHJK" and attempt_key == "board-launch:owner"
+            return DeviceUserCodeResult(status="found", device_digest="d" * 64, user_digest="u" * 64, request=prompt)
+
+        async def receipt(key):
+            return receipts.get(key)
+
+        async def draft(subject, *, context):
+            assert subject == "owner" and context["device_authorization"]["device_digest"] == "d" * 64
+            return "owner-draft"
+
+        async def decide(_request, owner, payload, *, device_receipt):
+            decisions.append(payload)
+            assert owner == {"user_id": "owner"}
+            key, recorded = device_receipt
+            receipts[key] = recorded
+            return JSONResponse({"ok": True})
+
+        monkeypatch.setattr(oauth_routes, "get_device_grant_store", lambda _: SimpleNamespace(
+            approval_receipt=receipt, read_user_code=looked_up,
+        ))
+        monkeypatch.setattr(oauth_routes, "get_grant_store", lambda _: SimpleNamespace(create_consent_draft=draft))
+        monkeypatch.setattr(oauth_routes, "_active_catalog_version_for_consent", catalog)
+        monkeypatch.setattr(oauth_routes, "_request_from_consent_draft", parse)
+        monkeypatch.setattr(oauth_routes, "resolve_declared_resource", lambda _, resource: (resource, True))
+        monkeypatch.setattr(oauth_routes, "requested_card_selection", lambda scopes, *, config, resource, full_catalog: {
+            "resource_grants": {resource: ["records:read"]}, "resource_operations": {resource: ["records.list"]},
+            "named_service_operations": {},
+        })
+        monkeypatch.setattr(oauth_routes, "_apply_consent_decision", decide)
+        request = {
+            "owner": {"user_id": "owner"}, "board_bundle": "problem-board@1-0", "resource": RESOURCE,
+            "project_ref": "work:project:p", "run_request_id": "ar_exact_run", "machine": "studio",
+            "runtime": "codex", "runtime_session_id": "native-one", "user_code": "BCDF-GHJK",
+            "catalog_version": "catalog-7",
+            "actor_principal": "card:coordinator", "grant_version": "grant-1",
+            "account_fingerprint": hashlib.sha256(b"worker@example.test").hexdigest(),
+        }
+        for changes in ({"machine": "laptop"}, {"runtime_session_id": "native-two"}, {"account_fingerprint": "x"}):
+            answer = await oauth_routes.approve_board_launch_device(object(), **{**request, **changes})
+            assert answer.status_code == 403
+        stale = await oauth_routes.approve_board_launch_device(object(), **{**request, "catalog_version": "old"})
+        assert stale.status_code == 409
+        assert decisions == []
+
+        first = await oauth_routes.approve_board_launch_device(object(), **request)
+        retry = await oauth_routes.approve_board_launch_device(
+            object(), **{**request, "actor_principal": "user:owner", "grant_version": ""},
+        )
+        approval = {"actor_principal": "card:coordinator", "grant_version": "grant-1"}
+        assert json.loads(first.body) == {"ok": True, "state": "approved", "replayed": False, "approval": approval}
+        assert json.loads(retry.body) == {"ok": True, "state": "approved", "replayed": True, "approval": approval}
+        assert len(decisions) == 1
+        assert decisions[0]["expected_card_revision"] == 0
+        assert decisions[0]["invocation_policies"] == {RESOURCE: {"records.list": "always"}}
+
+    asyncio.run(scenario())
