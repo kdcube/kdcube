@@ -72,7 +72,7 @@ async def live(monkeypatch):
 
     monkeypatch.setattr(worker_module, "pass_keys", the_keys)
     reads: list[str] = []
-    for module, name in ((passes_module, "resolve_live_grant_card"), (pub, "resolve_live_grant_for"),
+    for module, name in ((passes_module, "resolve_live_grant_composition"), (pub, "resolve_live_grant_for"),
                          (worker_module, "resolve_live_grant_card"), (worker_module, "resolve_live_grant_for")):
         if hasattr(module, name):
             monkeypatch.setattr(module, name, _counted(module, name, reads))
@@ -128,14 +128,14 @@ async def _decided_by_the_worker(live):
 @pytest.mark.asyncio
 async def test_with_real_cards_the_card_is_read_at_connect_and_for_no_command(live):
     await _connect(live)
-    assert live.reads == ["card_passes.resolve_live_grant_card"], live.reads
+    assert live.reads == ["card_passes.resolve_live_grant_composition"], live.reads
     token = live.sio.sessions[SID][SESSION_PASS]
     print(f"\nMEASURED pass_length_bytes={len(token.encode())}")
     for _ in range(20):
         assert (await _command(live))["status"] == "accepted"
     decided = await _decided_by_the_worker(live)
     assert decided["identity_authority"]["operations"], decided["identity_authority"]
-    assert live.reads == ["card_passes.resolve_live_grant_card"], "no Card read for 20 commands, nor by the worker"
+    assert live.reads == ["card_passes.resolve_live_grant_composition"], "no Card read for 20 commands, nor by the worker"
     print(f"MEASURED key_asked_for={len(live.asked)} for 1 connect, 20 commands and 1 worker decision")
 
 

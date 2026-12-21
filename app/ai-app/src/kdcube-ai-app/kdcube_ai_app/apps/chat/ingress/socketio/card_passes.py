@@ -27,8 +27,10 @@ per command:
 - ``kdcube.card_pass`` when it gets a pass: its number, the Card (``aid``, ``rev``), when it ends (``exp``), the
   resource, the Card's grants for it (``grants``, the ``g`` the pass signs), the operations it allows there (``ops``,
   as the worker selects them from the pass's operations) and, when the Card declares an application
-  policy, the application operations it selects (``selected``; null without one). Never the pass, its signature or a
-  key: the socket's own authenticated connection is what the client trusts.
+  policy, the application operations it selects (``selected``; null without one), and, when the Card is bound to an
+  application's Control and the binding checks out, that Control's issuer reference (``project``; left out
+  otherwise). Never the pass, its signature or a key: the socket's own authenticated connection is what the client
+  trusts.
 - ``kdcube.card_pass_withdrawn`` with its number, before the pass is deleted here, whichever way it ends (a change,
   an ended Card, ``close_all``, a failed renewal, a pass that no longer fits, a close). A withdrawal that can't be sent
   closes the socket, so a client never holds a pass this process dropped; a ``card_pass`` that can't be sent changes
@@ -48,7 +50,7 @@ from connection_hub.delegated_credentials.resource_operations import operations_
 from connection_hub.delegated_credentials.live_grant import (
     LiveGrantCardError,
     live_grants_for_resource,
-    resolve_live_grant_card,
+    resolve_live_grant_composition,
 )
 from kdcube_ai_app.apps.chat.sdk.application_operations import APPLICATION_OPERATION_POLICY_PROPERTY
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.card_pass import (
@@ -88,7 +90,31 @@ _RETRY_SECONDS = 1.0
 Scope = tuple[str, str]  # (tenant, project)
 
 
-def _pass_facts(card: Any, grants: Any, *, resource: str, number: int, end: int) -> dict[str, Any]:
+# The issuer kind of a Control an application issues for one of its own scopes (Connection Hub's
+# ``ControlCardBinding.issuer_kind``); only such a Control's issuer reference is told as ``project``.
+APPLICATION_ISSUER_KIND = "application"
+
+
+def _bound_project(composition: Any) -> str:
+    """The issuer reference of the application Control the Card is bound to, when the binding checks out; else "".
+
+    Read from the same composition as the Effective Card, as an application checks it: the Card's binding names
+    this Control (its id), both name the same issuer reference, and both are of the application kind.
+    """
+    caller, control = getattr(composition, "caller_card", None), getattr(composition, "control_card", None)
+    binding = getattr(caller, "control_card", None)
+    if control is None or binding is None:
+        return ""
+    reference = _text(getattr(binding, "issuer_ref", ""))
+    if (not reference or _text(getattr(binding, "control_id", "")) != _text(getattr(control, "access_id", ""))
+            or _text(getattr(control, "issuer_ref", "")) != reference
+            or _text(getattr(binding, "issuer_kind", "")) != APPLICATION_ISSUER_KIND
+            or _text(getattr(control, "issuer_kind", "")) != APPLICATION_ISSUER_KIND):
+        return ""
+    return reference
+
+
+def _pass_facts(card: Any, grants: Any, *, resource: str, number: int, end: int, project: str = "") -> dict[str, Any]:
     """What a socket is told of its new pass: what a read is decided on, never the pass itself."""
     properties = dict(getattr(card, "properties", None) or {})
     resource_operations = getattr(card, "resource_operations", None) or {}
@@ -97,10 +123,13 @@ def _pass_facts(card: Any, grants: Any, *, resource: str, number: int, end: int)
     # ``ops`` is what the Data Bus worker decides a command on (``operations_for_resource`` for this resource, the
     # same call as ``_delegated_card_actor``): an application allows an operation only when it is in that list and
     # its grants are in ``grants``. Without it a client can't decide as the server does.
-    return {"n": int(number), "aid": _text(card.access_id), "rev": int(card.card_revision), "exp": int(end),
-            "res": resource, "grants": [str(grant) for grant in grants],
-            "ops": [str(operation) for operation in operations_for_resource(resource_operations, resource)],
-            "selected": selected}
+    facts = {"n": int(number), "aid": _text(card.access_id), "rev": int(card.card_revision), "exp": int(end),
+             "res": resource, "grants": [str(grant) for grant in grants],
+             "ops": [str(operation) for operation in operations_for_resource(resource_operations, resource)],
+             "selected": selected}
+    if project:
+        facts["project"] = project
+    return facts
 
 
 def _text(value: Any) -> str:
@@ -217,7 +246,7 @@ class CardPasses:
         """Give the socket a new pass: True; False when none is given; None while its Card is in a change."""
         tenant, project = _text(data_bus_scope.get("tenant")), _text(data_bus_scope.get("project"))
         try:
-            card = await resolve_live_grant_card(
+            composition = await resolve_live_grant_composition(
                 self._redis(), tenant=tenant, project=project, access_id=_text(data_bus_scope.get("access_id")),
                 expected_client_id=_text(data_bus_scope.get("client_id")),
                 expected_grantor_subject=_text(data_bus_scope.get("grantor_user_id")),
@@ -230,6 +259,7 @@ class CardPasses:
                 return None
             LOGGER.warning("[card_passes] Card unavailable for a pass sid=%s reason=%s", sid, exc.reason)
             return False
+        card = getattr(composition, "effective_card", None) if composition is not None else None
         if card is None:
             await self._close(sid, reason="card_ended")
             return False
@@ -255,7 +285,8 @@ class CardPasses:
         if token is not None:
             # After it is kept here, so the socket never hears of a pass this process doesn't hold.
             await self._tell(sid, PASS_FRAME, _pass_facts(card, grants, resource=resource, number=number,
-                                                          end=pass_end(card, moment)))
+                                                          end=pass_end(card, moment),
+                                                          project=_bound_project(composition)))
         return token is not None
 
     async def _forget_pass(self, sid: str) -> None:
