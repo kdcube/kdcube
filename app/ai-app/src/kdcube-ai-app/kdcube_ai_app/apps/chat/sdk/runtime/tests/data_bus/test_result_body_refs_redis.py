@@ -56,13 +56,14 @@ async def _entry(redis, stream):
     return json.loads(await redis.get(key))
 
 
-def test_the_body_ttl_covers_the_callers_declared_wait_and_is_capped():
-    base = stream_module.DATA_BUS_RESULT_BODY_TTL_SECONDS
-    assert result_body_ttl_seconds(None) == base
-    assert result_body_ttl_seconds(90_000) == base
-    assert result_body_ttl_seconds(7_200_000) == 7_200 + stream_module.RESULT_BODY_WAIT_MARGIN_SECONDS
-    assert result_body_ttl_seconds(10**12) == stream_module.RESULT_BODY_TTL_CAP_SECONDS
-    assert result_body_ttl_seconds("junk") == base
+def test_the_body_lives_as_long_as_its_result_and_a_little_longer_never_an_hour_by_default():
+    extra = stream_module.RESULT_BODY_KEY_MARGIN_SECONDS
+    for wait_ms in (None, 0, 20_000, 90_000, 7_200_000, 10**12, "junk", -5):
+        assert result_body_ttl_seconds(wait_ms) == result_ttl_seconds(wait_ms) + extra
+    # A caller waiting 20 s: its body is gone after 6 minutes, not after the hour the old floor kept it.
+    assert result_body_ttl_seconds(20_000) == 20 + stream_module.RESULT_BODY_WAIT_MARGIN_SECONDS + extra
+    assert result_body_ttl_seconds(20_000) < 3_600
+    assert not hasattr(stream_module, "DATA_BUS_RESULT_BODY_TTL_SECONDS")
 
 
 def test_a_result_lives_for_its_callers_wait_plus_the_margin_at_least_a_minute_and_capped():
@@ -142,7 +143,8 @@ async def test_a_large_result_is_stored_by_reference_and_read_back_whole(redis):
     assert entry["data"] == {} and entry["data_ref"]["bytes"] > stream.result_inline_bytes
     assert len(json.dumps(entry)) < 1024
     key = result_body_key(stream.results_key, entry["data_ref"]["key_suffix"])
-    assert 7_200 < await redis.ttl(key) <= 7_200 + stream_module.RESULT_BODY_WAIT_MARGIN_SECONDS
+    assert 7_200 < await redis.ttl(key) <= (
+        7_200 + stream_module.RESULT_BODY_WAIT_MARGIN_SECONDS + stream_module.RESULT_BODY_KEY_MARGIN_SECONDS)
 
     found = await _publisher(redis)._find_result(stream.results_key, "m2", count=10)
 
@@ -290,4 +292,5 @@ async def test_the_reference_states_when_its_body_expires(redis):
     stream = _stream(redis)
     await stream.write_result(DataBusResult(message_id="m9", subject="s", data=LARGE), wait_ms=7_200_000)
     expires = (await _entry(redis, stream))["data_ref"]["body_expires_at"]
-    assert 7_200 < expires - int(time.time()) <= 7_200 + stream_module.RESULT_BODY_WAIT_MARGIN_SECONDS
+    assert 7_200 < expires - int(time.time()) <= (
+        7_200 + stream_module.RESULT_BODY_WAIT_MARGIN_SECONDS + stream_module.RESULT_BODY_KEY_MARGIN_SECONDS)
