@@ -302,7 +302,10 @@ def save_staged(root: pathlib.Path, staged_ref: str, data: bytes, *, owner) -> p
         except StorageUnavailableError:
             raise
         except OSError as exc:
-            raise FileNotFoundError(_NOT_FOUND) from exc
+            # The slot's owner was just read, so a failed write is the store's failure, never a missing slot (W472:
+            # an S3 writer bug read as "missing" and hid every staged save on S3).
+            cause = exc.__cause__ or exc
+            raise StorageUnavailableError(target, retryable=False, code=type(cause).__name__) from exc
         return target
     target = _staged_path(root, staged_id, filename)
     try:

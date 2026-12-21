@@ -469,7 +469,8 @@ class S3StorageBackend(IStorageBackend):
             _raise_s3_failure(path, e)
 
     def write_bytes(self, path: str, data: bytes, meta: Optional[dict] = None) -> None:
-
+        # No meta is an empty one: write_text, file_staging and AIBundleStorage pass none (W472).
+        meta = meta if isinstance(meta, dict) else {}
         try:
             key = self._get_s3_key(path)
             put_kwargs: Dict[str, Any] = {
@@ -538,7 +539,10 @@ class S3StorageBackend(IStorageBackend):
 
             self.s3_client.put_object(**put_kwargs)
         except Exception as e:
-            raise IOError(f"Cannot write {path} to S3: {e}")
+            failure = _s3_failure(path, e)
+            if isinstance(failure, StorageUnavailableError):
+                raise failure from e  # the store did not answer: retryable or not, never "missing"
+            raise IOError(f"Cannot write {path} to S3: {e}") from e
 
     def read_text(self, path: str, encoding: str = 'utf-8') -> str:
         return self.read_bytes(path).decode(encoding)
@@ -773,7 +777,10 @@ class S3StorageBackend(IStorageBackend):
             except Exception as e:
                 if _create_only and _s3_precondition_failed(e):
                     raise FileExistsError(f"{path} already exists in S3") from e
-                raise IOError(f"Cannot write {path} to S3: {e}")
+                failure = _s3_failure(path, e)
+                if isinstance(failure, StorageUnavailableError):
+                    raise failure from e
+                raise IOError(f"Cannot write {path} to S3: {e}") from e
 
     async def read_text_a(self, path: str, encoding: str = "utf-8") -> str:
         data = await self.read_bytes_a(path)
