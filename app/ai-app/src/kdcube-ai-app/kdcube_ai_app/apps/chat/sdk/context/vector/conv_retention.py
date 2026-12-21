@@ -147,6 +147,35 @@ class ConversationDeleteIncomplete(RuntimeError):
 DELETE_LOCK_WAIT_S = 30.0
 
 
+def _strings(value: Any, depth: int = 0):
+    """Every string in a JSON value, recursing into strings that hold JSON (a tool result's text)."""
+    if depth > 32:
+        return
+    if isinstance(value, str):
+        yield value
+        text = value.strip()
+        if text[:1] in ("{", "[") and len(text) < 2_000_000:
+            try:
+                inner = json.loads(text)
+            except ValueError:
+                return
+            yield from _strings(inner, depth + 1)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _strings(item, depth + 1)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _strings(item, depth + 1)
+
+
+def _attachment_objects(named: Sequence[str], listed: Sequence[Tuple[str, int]]) -> List[Tuple[str, str, Optional[int]]]:
+    """Ledger rows for the attachments: the listed ones with their sizes, then the named ones not listed."""
+    sizes: Dict[str, Optional[int]] = {str(key): int(size) for key, size in listed}
+    for key in named:
+        sizes.setdefault(str(key), None)
+    return [("attachment", key, sizes[key]) for key in sorted(sizes)]
+
+
 class ConversationRetention:
     """Archive, read and delete across the hot index and the cold tier."""
 
@@ -641,8 +670,9 @@ class ConversationRetention:
         tags_all: Optional[Sequence[str]] = None,
         reason: str = "",
         lock_wait_s: float = DELETE_LOCK_WAIT_S,
+        storage_owner: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Delete a scope of messages from the hot index, the cold tier and both tiers' bodies.
+        """Delete a scope of messages from the hot index, the cold tier, their bodies and attachments.
 
         The deletion is recorded in `conv_archive_deletions` before anything
         is deleted (who, when, the scope), then marked `completed` with its
@@ -657,6 +687,18 @@ class ConversationRetention:
         that an earlier run left unfinished are finished first, or retired
         when their readback fails (all their rows are still hot), so the next
         run cannot bring the deleted rows back.
+
+        Every stored object it removes (a message body, an attachment) is a row
+        of `conv_archive_deletion_objects`, all planned before the first is
+        deleted and then marked `deleted` or `absent` one by one; the deletion
+        is `completed` only when none is still `planned`. A run first finishes
+        the planned objects an earlier unfinished deletion of the conversation
+        left. The attachments are the keys the matching message records name,
+        inside the conversation's attachment folder; an unfiltered deletion (no
+        tags, no app) also lists that folder,
+        `<project root>/attachments/<storage_owner>/<conversation_id>/`, and
+        never anything wider. `storage_owner` is the folder's owner id
+        (`ConversationStore._who_and_id`), the user id when not given.
         """
 
         if not actor or not user_id or not conversation_id:
@@ -664,7 +706,7 @@ class ConversationRetention:
         async with self._exclusive(wait_s=lock_wait_s):
             return await self._delete_messages_locked(
                 actor=actor, user_id=user_id, conversation_id=conversation_id, bundle_id=bundle_id,
-                bundle_ids=bundle_ids, tags_all=tags_all, reason=reason,
+                bundle_ids=bundle_ids, tags_all=tags_all, reason=reason, storage_owner=storage_owner,
             )
 
     async def _delete_messages_locked(
@@ -677,6 +719,7 @@ class ConversationRetention:
         bundle_ids: Optional[Sequence[str]] = None,
         tags_all: Optional[Sequence[str]] = None,
         reason: str = "",
+        storage_owner: Optional[str] = None,
     ) -> Dict[str, Any]:
         tags = [str(t) for t in (tags_all or ()) if str(t)]
         bundles = None if bundle_id or bundle_ids is None else sorted({str(b).strip() for b in bundle_ids if str(b).strip()})
@@ -684,6 +727,10 @@ class ConversationRetention:
         scope = {"user_id": user_id, "conversation_id": conversation_id, "bundle_id": bundle_id, "tags_all": tags}
         if bundles is not None:
             scope["bundle_ids"] = bundles
+        if storage_owner and storage_owner != user_id:
+            scope["storage_owner"] = storage_owner
+        folder = self._attachment_folder(storage_owner or user_id, conversation_id)
+        unfiltered = not tags and not bundle_id and bundles is None
         async with self._pool.acquire() as con:
             await con.execute(
                 f"""
@@ -695,9 +742,12 @@ class ConversationRetention:
                 deletion_id, actor, reason or None, json.dumps(scope),
             )
         counts = {"hot_rows": 0, "body_objects": 0, "cold_rows": 0}
+        attachments = 0
         settled = {"finished": 0, "retired": 0}
         try:
             settled = await self._settle_unfinished(deletion_id, user_id=user_id, conversation_id=conversation_id)
+            # What an earlier run planned and did not finish, under that run's id.
+            await self._finish_earlier_objects(deletion_id, user_id=user_id, conversation_id=conversation_id)
             args: List[Any] = [user_id, conversation_id]
             where = ["user_id = $1", "conversation_id = $2"]
             if bundle_id:
@@ -720,7 +770,11 @@ class ConversationRetention:
                 user_id=user_id, conversation_id=conversation_id, bundle_id=bundle_id, tags=tags, bundles=bundles
             )
             uris = {r["hosted_uri"] for r in hot if r["hosted_uri"]} | cold_uris
-            counts["body_objects"] = await self._delete_bodies(uris)
+            named = await self._named_attachments(uris, folder)
+            listed = await self.archive.backend.list_files_a(folder) if unfiltered else []
+            await self._plan_objects(deletion_id, self._body_objects(uris) + _attachment_objects(named, listed))
+            done = await self._delete_planned(deletion_id)
+            counts["body_objects"], attachments = done["body"], done["attachment"]
             async with self._pool.acquire() as con:
                 deleted = await con.fetch(
                     f"DELETE FROM {self.schema}.conv_messages WHERE {scope_sql} RETURNING id", *args
@@ -738,10 +792,19 @@ class ConversationRetention:
                         user_id=user_id, conversation_id=conversation_id, bundle_id=bundle_id, tags=tags,
                         bundles=bundles,
                     )
-                    counts["body_objects"] += await self._delete_bodies(more_uris - uris)
+                    more_uris -= uris
+                    more_named = await self._named_attachments(more_uris, folder)
+                    await self._plan_objects(deletion_id,
+                                             self._body_objects(more_uris) + _attachment_objects(more_named, []))
+                    done = await self._delete_planned(deletion_id)
+                    counts["body_objects"] += done["body"]
+                    attachments += done["attachment"]
                     uris |= more_uris
             else:
                 raise RuntimeError("the cold tier kept changing during the deletion; run it again")
+            left = await self._planned_left(deletion_id)
+            if left:
+                raise RuntimeError(f"{left} planned object(s) are not deleted yet; run the deletion again")
         except Exception as exc:
             await self._finish_deletion(deletion_id, "failed", counts, error=f"{type(exc).__name__}: {exc}")
             raise ConversationDeleteIncomplete(deletion_id, f"{type(exc).__name__}: {exc}") from exc
@@ -749,7 +812,8 @@ class ConversationRetention:
         if not tags:
             await self._close_covered_deletions(deletion_id, user_id=user_id, conversation_id=conversation_id,
                                                 bundle_id=bundle_id, bundles=bundles)
-        return {"deletion_id": deletion_id, **counts, "unfinished_batches": settled}
+        return {"deletion_id": deletion_id, **counts, "attachment_objects": attachments,
+                "unfinished_batches": settled}
 
     async def _close_covered_deletions(self, deletion_id: str, *, user_id: str, conversation_id: str,
                                        bundle_id: Optional[str], bundles: Optional[List[str]]) -> int:
@@ -758,10 +822,12 @@ class ConversationRetention:
         async with self._pool.acquire() as con:
             rows = await con.fetch(
                 f"""
-                SELECT deletion_id, scope FROM {self.schema}.conv_archive_deletions
+                SELECT deletion_id, scope FROM {self.schema}.conv_archive_deletions d
                  WHERE state IN ('started', 'failed') AND deletion_id <> $3
                    AND (scope->>'user_id') = $1 AND (scope->>'conversation_id') = $2
                    AND COALESCE(jsonb_array_length(scope->'tags_all'), 0) = 0
+                   AND NOT EXISTS (SELECT 1 FROM {self.schema}.conv_archive_deletion_objects o
+                                    WHERE o.deletion_id = d.deletion_id AND o.state = 'planned')
                 """,
                 user_id, conversation_id, deletion_id,
             )
@@ -811,6 +877,7 @@ class ConversationRetention:
             scope = row["scope"] if isinstance(row["scope"], dict) else json.loads(row["scope"])
             out.append({"user_id": scope.get("user_id"), "conversation_id": scope.get("conversation_id"),
                         "bundle_id": scope.get("bundle_id"), "bundle_ids": scope.get("bundle_ids"),
+                        "storage_owner": scope.get("storage_owner"),
                         "attempts": int(row["attempts"]),
                         "first_at": row["first_at"], "last_at": row["created_at"]})
         out.sort(key=lambda item: (item["last_at"], item["first_at"]))
@@ -873,14 +940,133 @@ class ConversationRetention:
                     )
         return settled
 
-    async def _delete_bodies(self, uris: Any) -> int:
+    # ---------- the per-object ledger ----------
+    def _attachment_folder(self, owner: str, conversation_id: str) -> str:
+        """The conversation's attachment folder, inside this project's storage root."""
+        for part in (owner, conversation_id):
+            if not part or "/" in part or part in (".", ".."):
+                raise ValueError(f"not a storage folder name: {part!r}")
+        return f"{self.archive.project_root}/attachments/{owner}/{conversation_id}"
+
+    def _body_objects(self, uris: Any) -> List[Tuple[str, str, Optional[int]]]:
+        # Without the store no body can be deleted, so none is planned.
         if self.store is None:
-            return 0
-        deleted = 0
-        for uri in sorted(uris):
-            if await self.store.delete_message(uri):
-                deleted += 1
-        return deleted
+            return []
+        return [("body", str(uri), None) for uri in sorted(uris) if uri and uri != "index_only"]
+
+    async def _named_attachments(self, uris: Any, folder: str) -> List[str]:
+        """The attachment keys the message bodies at `uris` name, inside `folder`.
+
+        No index row holds an attachment key: the turn log's body (and the
+        timeline's) names each hosted file in its blocks, as `meta.key` /
+        `meta.hosted_uri`, or inside a tool result's JSON text. So each body
+        is read once, before anything is deleted, and every string in it that
+        resolves to a key inside the conversation's folder is taken. A body
+        already gone names nothing (an earlier run deleted it, and planned
+        what it named); any other read failure stops the deletion unplanned.
+        """
+        read = getattr(self.store, "get_blob_bytes", None)
+        if not callable(read):
+            return []
+        prefix = folder.rstrip("/") + "/"
+        found: set = set()
+        for uri in sorted(u for u in uris if u and u != "index_only"):
+            try:
+                raw = await read(uri)
+            except FileNotFoundError:
+                continue
+            try:
+                body = json.loads(raw)
+            except (ValueError, UnicodeDecodeError):
+                continue
+            for value in _strings(body):
+                key = self._storage_key(value)
+                if key and key.startswith(prefix):
+                    found.add(key)
+        return sorted(found)
+
+    def _storage_key(self, value: str) -> Optional[str]:
+        """The storage key a string names (a key, a file:// or s3:// URI), or None."""
+        text = value.strip()
+        if not text or len(text) > 4096 or "/attachments/" not in text:
+            return None
+        to_rel = getattr(self.store, "_rel_from_uri_or_path", None)
+        try:
+            key = to_rel(text) if callable(to_rel) else text
+        except Exception:
+            return None
+        key = str(key).lstrip("/")
+        return None if "/../" in f"/{key}/" else key
+
+    async def _plan_objects(self, deletion_id: str, objects: Sequence[Tuple[str, str, Optional[int]]]) -> None:
+        if not objects:
+            return
+        async with self._pool.acquire() as con:
+            await con.execute(
+                f"""
+                INSERT INTO {self.schema}.conv_archive_deletion_objects (deletion_id, kind, key, size)
+                SELECT $1, o.kind, o.key, o.size
+                  FROM unnest($2::text[], $3::text[], $4::bigint[]) AS o(kind, key, size)
+                ON CONFLICT (deletion_id, key) DO NOTHING
+                """,
+                deletion_id, [o[0] for o in objects], [o[1] for o in objects], [o[2] for o in objects],
+            )
+
+    async def _delete_planned(self, deletion_id: str) -> Dict[str, int]:
+        """Delete each object still planned for `deletion_id`, marking it as it goes; counts what was deleted."""
+        async with self._pool.acquire() as con:
+            planned = await con.fetch(
+                f"SELECT kind, key FROM {self.schema}.conv_archive_deletion_objects"
+                f" WHERE deletion_id = $1 AND state = 'planned' ORDER BY key",
+                deletion_id,
+            )
+        done = {"body": 0, "attachment": 0}
+        for row in planned:
+            kind, key = row["kind"], row["key"]
+            if kind == "body":
+                existed = bool(await self.store.delete_message(key)) if self.store is not None else None
+            else:
+                existed = await self.archive.backend.exists_a(key)
+                if existed:
+                    await self.archive.backend.delete_a(key)
+            if existed is None:
+                continue  # no store to delete it with: it stays planned and the deletion stays open
+            async with self._pool.acquire() as con:
+                await con.execute(
+                    f"UPDATE {self.schema}.conv_archive_deletion_objects SET state = $3, at = now()"
+                    f" WHERE deletion_id = $1 AND key = $2 AND state = 'planned'",
+                    deletion_id, key, "deleted" if existed else "absent",
+                )
+            if existed:
+                done[kind] += 1
+        return done
+
+    async def _planned_left(self, deletion_id: str) -> int:
+        async with self._pool.acquire() as con:
+            return int(await con.fetchval(
+                f"SELECT count(*) FROM {self.schema}.conv_archive_deletion_objects"
+                f" WHERE deletion_id = $1 AND state = 'planned'",
+                deletion_id,
+            ) or 0)
+
+    async def _finish_earlier_objects(self, deletion_id: str, *, user_id: str, conversation_id: str) -> int:
+        """Finish the objects earlier unfinished deletions of this conversation planned, under their own ids."""
+        async with self._pool.acquire() as con:
+            earlier = await con.fetch(
+                f"""
+                SELECT DISTINCT o.deletion_id FROM {self.schema}.conv_archive_deletion_objects o
+                  JOIN {self.schema}.conv_archive_deletions d ON d.deletion_id = o.deletion_id
+                 WHERE o.state = 'planned' AND d.state IN ('started', 'failed') AND d.deletion_id <> $3
+                   AND (d.scope->>'user_id') = $1 AND (d.scope->>'conversation_id') = $2
+                 ORDER BY o.deletion_id
+                """,
+                user_id, conversation_id, deletion_id,
+            )
+        finished = 0
+        for row in earlier:
+            done = await self._delete_planned(row["deletion_id"])
+            finished += done["body"] + done["attachment"]
+        return finished
 
     async def _finish_deletion(self, deletion_id: str, state: str, counts: Dict[str, int], *, error: str = "") -> None:
         async with self._pool.acquire() as con:

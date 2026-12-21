@@ -4,7 +4,7 @@ title: "Conversation Retention: Hot Index and Cold Tier"
 summary: "Conversation index rows older than the hot window move to a verified cold tier in bundle storage, embeddings included; date-filtered reads reach them by time, and explicit deletions remove a scope from both tiers with an audit row."
 tags: ["runtime", "conversation", "retention", "storage", "postgres"]
 updated_at: 2026-11-26
-keywords: ["conv_messages", "cold tier", "hot_days", "conv_archive_batches", "conv_archive_deletions", "ConversationRetention", "ConversationColdArchive", "conversation-archive", "conversation delete", "conversation-deletion-resume", "conversation_turn_running", "deletion epoch"]
+keywords: ["conv_messages", "cold tier", "hot_days", "conv_archive_batches", "conv_archive_deletions", "conv_archive_deletion_objects", "attachments", "ConversationRetention", "ConversationColdArchive", "conversation-archive", "conversation delete", "conversation-deletion-resume", "conversation_turn_running", "deletion epoch"]
 see_also:
   - repo:kdcube-ai-app/app/ai-app/docs/runtime/harness/timeline/conversation-artifacts-README.md
   - repo:kdcube-ai-app/app/ai-app/docs/hosting/files-storage-system-README.md
@@ -130,6 +130,62 @@ in `conv_archive_deletions`, written before anything is deleted with the
 actor, the time and the scope, and finished `completed` with its counts or
 `failed` with the error. Bodies are deleted before the records that point at
 them, so running a failed deletion again finds every body it left behind.
+
+### Every stored object, with proof
+
+Each stored object a deletion removes, a message body or an attachment, is a
+row of `conv_archive_deletion_objects`: the deletion id, the key (a storage
+path, or a body's hosted URI), its kind, its size when the listing gave it,
+its sha256 when known, its state and when it was last marked.
+
+- **Planned first.** All of a deletion's objects are written `planned` before
+  the first is deleted.
+- **Marked one by one.** Each ends `deleted`, or `absent` when it was already
+  gone.
+- **Completed only when nothing is planned.** A deletion with a planned object
+  left stays `failed`, and the conversation stays hidden and frozen.
+- **A rerun finishes the rest.** It first deletes the objects an earlier
+  unfinished deletion of the conversation planned, under that deletion's id.
+  Only then does it plan its own, so the earlier row closes as `finished by
+  <deletion_id>` with every object accounted for.
+
+**Which attachments a deletion takes.** Attachments live in the
+conversation's folder,
+`cb/tenants/{tenant}/projects/{project}/attachments/{user_or_fp}/{conversation_id}/{turn_id}/`.
+`delete_messages(..., storage_owner=...)` names the folder's owner (the
+fingerprint for an anonymous user; the user id when not given), and the
+tenant and project come from the retention's own storage root. Nothing outside
+that folder is ever planned.
+
+- **A filtered deletion** (tags, one app or a list of apps) takes the
+  attachments its matching messages name. No index row holds an attachment's
+  key: the turn log's body, and the timeline's, name each hosted file in
+  their blocks (`meta.key`, `meta.hosted_uri`, or a tool result's JSON text).
+  So each matching body is read once, before anything is deleted, and every
+  key it names inside the folder is planned. A turn log carries no project
+  tags, so a tag-filtered deletion matches no turn log and takes no
+  attachment.
+- **An unfiltered whole-conversation deletion** also lists the folder (one
+  listing), which takes the files no message names. For example, the upload
+  ingress stored before ReAct copied it, or the files of a turn that failed
+  before its turn log.
+- `ConversationStore.delete_conversation`, which the app's hard delete calls
+  afterwards, still sweeps the whole folder (and the older
+  `attachments/{user_type}/...` layout, which nothing writes now) without a
+  ledger.
+
+**Staged uploads are not in the ledger.** A file staged between upload and use
+(`sdk/integrations/file_staging.py`) is not a conversation object. It expires
+by its TTL: on a URI `STORAGE_PATH`, as on aipb.io, staging is the container's
+own temp folder, so no deletion of a conversation can reach it.
+
+**Server cost.**
+- Nothing per agent per minute.
+- Nothing per user in steady state.
+- Nothing per change.
+- Per piece of work: one ledger row per stored object, one listing of the
+  conversation's folder per unfiltered deletion, and one read per matching
+  message body.
 
 ## Deleting a conversation
 

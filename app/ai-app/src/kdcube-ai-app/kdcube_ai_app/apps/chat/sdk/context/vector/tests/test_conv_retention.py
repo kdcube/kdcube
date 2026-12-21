@@ -144,6 +144,17 @@ class _Con:
                         and not scope.get("tags_all")):
                     out.append({"deletion_id": row["deletion_id"], "scope": row["scope"]})
             return out
+        if q.startswith("SELECT kind, key FROM kdcube_test_conv_retention.conv_archive_deletion_objects"):
+            return [{"kind": o["kind"], "key": o["key"]} for o in sorted(self.db.objects, key=lambda o: o["key"])
+                    if o["deletion_id"] == args[0] and o["state"] == "planned"]
+        if q.startswith("SELECT DISTINCT o.deletion_id FROM kdcube_test_conv_retention.conv_archive_deletion_objects"):
+            user, conv, current = args
+            open_ids = {d["deletion_id"] for d in self.db.deletions
+                        if d["state"] in ("started", "failed") and d["deletion_id"] != current
+                        and json.loads(d["scope"])["user_id"] == user
+                        and json.loads(d["scope"])["conversation_id"] == conv}
+            return [{"deletion_id": i} for i in sorted({o["deletion_id"] for o in self.db.objects
+                                                        if o["state"] == "planned"} & open_ids)]
         raise AssertionError(f"unexpected fetch: {q}")
 
     def _scope(self, q: str, args) -> list[dict]:
@@ -181,6 +192,8 @@ class _Con:
         if q.startswith("SELECT max(max_ts) FROM"):
             stamps = [b["max_ts"] for b in self.db.batches.values() if b["state"] == "pruned" and b["max_ts"]]
             return max(stamps) if stamps else None
+        if q.startswith("SELECT count(*) FROM kdcube_test_conv_retention.conv_archive_deletion_objects"):
+            return sum(1 for o in self.db.objects if o["deletion_id"] == args[0] and o["state"] == "planned")
         raise AssertionError(f"unexpected fetchval: {q}")
 
     async def fetchrow(self, query: str, *args):
@@ -239,6 +252,20 @@ class _Con:
         if q.startswith("UPDATE kdcube_test_conv_retention.conv_archive_batches SET state = 'retired'"):
             self.db.batches[args[0]]["state"] = "retired"
             return "UPDATE 1"
+        if q.startswith("INSERT INTO kdcube_test_conv_retention.conv_archive_deletion_objects"):
+            deletion_id, kinds, keys, sizes = args
+            have = {(o["deletion_id"], o["key"]) for o in self.db.objects}
+            for kind, key, size in zip(kinds, keys, sizes):
+                if (deletion_id, key) not in have:
+                    self.db.objects.append({"deletion_id": deletion_id, "kind": kind, "key": key, "size": size,
+                                            "state": "planned"})
+            return "INSERT"
+        if q.startswith("UPDATE kdcube_test_conv_retention.conv_archive_deletion_objects SET state"):
+            deletion_id, key, state = args
+            for o in self.db.objects:
+                if o["deletion_id"] == deletion_id and o["key"] == key and o["state"] == "planned":
+                    o["state"] = state
+            return "UPDATE 1"
         if q.startswith("INSERT INTO kdcube_test_conv_retention.conv_archive_deletions"):
             deletion_id, actor, reason, scope = args
             self.db.deletions.append(
@@ -267,6 +294,7 @@ class _Db:
         self.edges: list[dict] = []
         self.batches: dict[str, dict] = {}
         self.deletions: list[tuple] = []
+        self.objects: list[dict] = []  # conv_archive_deletion_objects
         self.conversations: list[dict] = []  # conv_archive_conversations
         self.fail_prune_after_verify = False
         self.locks: list[tuple] = []
@@ -1265,7 +1293,8 @@ async def test_the_app_hard_delete_goes_through_retention_with_the_user_as_actor
 
     assert result["deleted_messages"] == 3 and result["deleted_storage_messages"] == 4
     assert calls == [("store", store), {"actor": "u1", "user_id": "u1", "conversation_id": "c1", "bundle_id": None,
-                                        "bundle_ids": ["b1"], "reason": "user delete", "lock_wait_s": 30.0}]
+                                        "bundle_ids": ["b1"], "reason": "user delete", "lock_wait_s": 30.0,
+                                        "storage_owner": "u1"}]
 
 
 @pytest.mark.asyncio

@@ -3195,6 +3195,12 @@ class ContextRAGClient:
                 "the conversation's cold tier is unavailable; nothing was deleted, try again later",
                 code="conversation_delete_cold_unavailable",
             )
+        # user_or_fp is the stable id used in RNs and storage folders; same logic as put_message/attachments
+        try:
+            who, user_or_fp = self.store._who_and_id(user_id, fingerprint)  # type: ignore[attr-defined]
+        except Exception:
+            # Fallback: use raw user_id
+            user_or_fp = user_id
         deleted = await retention.delete_messages(
             actor=actor or user_id,
             user_id=user_id,
@@ -3203,16 +3209,11 @@ class ContextRAGClient:
             bundle_ids=bundle_ids,
             reason=reason,
             lock_wait_s=lock_wait_s,
+            storage_owner=user_or_fp,
         )
         deleted_rows = int(deleted.get("hot_rows") or 0) + int(deleted.get("cold_rows") or 0)
 
         # 2) Delete blobs from storage
-        # user_or_fp is the stable id used in RNs; same logic as put_message/attachments
-        try:
-            who, user_or_fp = self.store._who_and_id(user_id, fingerprint)  # type: ignore[attr-defined]
-        except Exception:
-            # Fallback: use raw user_id
-            user_or_fp = user_id
 
         storage_counts = {"messages": 0, "attachments": 0, "executions": 0}
         try:

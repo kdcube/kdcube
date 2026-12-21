@@ -64,6 +64,8 @@ async def finish_unfinished_conversation_deletions(
                     # The stored files are found under every user type.
                     user_type="registered",
                     bundle_id=item.get("bundle_id"), bundle_ids=item.get("bundle_ids"),
+                    # An anonymous owner's folder is named by its fingerprint, kept in the ledger scope.
+                    fingerprint=item.get("storage_owner"),
                     actor=RESUME_ACTOR, reason="finish an unfinished deletion", lock_wait_s=0,
                 )
             summary["finished"] += 1

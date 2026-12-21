@@ -14,7 +14,7 @@ from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from datetime import datetime, UTC
 from pathlib import Path
-from typing import AsyncIterator, Optional, List, Dict, Any
+from typing import AsyncIterator, Optional, List, Dict, Any, Tuple
 from urllib.parse import urlparse
 
 from kdcube_ai_app.storage.uri import local_file_uri_path
@@ -211,6 +211,18 @@ class IStorageBackend(ABC):
         """Async version of list_with_prefix"""
         return await asyncio.to_thread(self.list_with_prefix, path, prefix)
 
+    def list_files(self, path: str) -> List[Tuple[str, int]]:
+        """Every file under `path`, recursively, as (path, size in bytes), sorted by path.
+
+        Paths are in the form the other methods take. Nothing under `path` is an
+        empty list; a listing that fails raises (it never returns a partial or
+        empty answer), because a caller deletes by this list.
+        """
+        raise NotImplementedError(f"{type(self).__name__} cannot list files recursively")
+
+    async def list_files_a(self, path: str) -> List[Tuple[str, int]]:
+        return await asyncio.to_thread(self.list_files, path)
+
     async def delete_tree_a(self, path: str) -> int:
         """
         Async version of delete_tree. Backends can override with a native async
@@ -311,6 +323,19 @@ class LocalFileSystemBackend(IStorageBackend):
                 matching_files.append(item.name)
 
         return matching_files
+
+    def list_files(self, path: str) -> List[Tuple[str, int]]:
+        resolved = self._resolve_path(path)
+        if resolved.is_file():
+            return [(str(path).strip("/"), resolved.stat().st_size)]
+        if not resolved.is_dir():
+            return []
+        out = []
+        for root, _dirs, files in os.walk(resolved):
+            for name in files:
+                full = Path(root) / name
+                out.append((str(full.relative_to(self.base_path)), full.stat().st_size))
+        return sorted(out)
 
     def delete_tree(self, path: str) -> int:
         """
@@ -887,6 +912,16 @@ class S3StorageBackend(IStorageBackend):
                 logger.error(f"Cannot list files with prefix {prefix} in {path}: {e}")
                 return []
 
+    def list_files(self, path: str) -> List[Tuple[str, int]]:
+        # Raises on a failed page: an empty answer would read as "nothing to delete".
+        prefix = self._get_s3_key(path).rstrip("/") + "/"
+        out: List[Tuple[str, int]] = []
+        paginator = self.s3_client.get_paginator("list_objects_v2")
+        for page in paginator.paginate(Bucket=self.bucket_name, Prefix=prefix):
+            for obj in page.get("Contents", []):
+                out.append((obj["Key"][len(self.prefix):], int(obj.get("Size") or 0)))
+        return sorted(out)
+
     def delete_tree(self, path: str) -> int:
         """
         Recursively delete all S3 objects whose key starts with the given path
@@ -1123,6 +1158,12 @@ class InMemoryStorageBackend(IStorageBackend):
                     if '/' not in filename and filename.startswith(prefix):
                         matching_files.append(filename)
             return matching_files
+
+    def list_files(self, path: str) -> List[Tuple[str, int]]:
+        prefix = path if path.endswith("/") else path + "/"
+        with self.__with_lock():
+            return sorted((k, o.data_size) for k, o in self.__fs_objects.items()
+                          if k.startswith(prefix) or k == path)
 
     def delete_tree(self, path: str) -> int:
         """

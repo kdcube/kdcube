@@ -132,7 +132,10 @@ class ConversationColdArchive:
 
     def __init__(self, backend: Any, *, tenant: str, project: str, root_prefix: str = "cb"):
         self.backend = backend
-        self.root = f"{root_prefix}/tenants/{tenant}/projects/{project}/conversation-cold"
+        # The tenant's project folder in storage; nothing this archive or a deletion
+        # through it touches lies outside it.
+        self.project_root = f"{root_prefix}/tenants/{tenant}/projects/{project}"
+        self.root = f"{self.project_root}/conversation-cold"
 
     # ---------- keys ----------
     def day_prefix(self, day: date) -> str:

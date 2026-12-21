@@ -113,3 +113,56 @@ async def test_an_upload_never_replaces_an_existing_attachment(tmp_path, monkeyp
     assert second_key != first_key
     assert await store.get_blob_bytes(first_uri) == b"first"
     assert await store.get_blob_bytes(second_uri) == b"second"
+
+
+async def _named(store, name, data, *, origin="user"):
+    return await store.put_attachment(
+        tenant="tenant", project="project", user="user", fingerprint=None,
+        conversation_id="conversation", turn_id="turn_1", filename="image.png", data=data,
+        mime="image/png", origin=origin, name=name,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("origin", ["user", "chat"])
+async def test_a_caller_chosen_name_is_the_stored_key_known_before_the_write(tmp_path, origin):
+    store = ConversationStore(storage_uri=tmp_path.as_uri())
+    name = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+
+    uri, key, rn = await _named(store, name, b"content", origin=origin)
+
+    assert key == f"cb/tenants/tenant/projects/project/attachments/user/conversation/turn_1/{name}"
+    assert rn.endswith(name)
+    assert await store.get_blob_bytes(uri) == b"content"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("origin", ["user", "chat"])
+async def test_a_caller_chosen_name_that_is_taken_raises_and_keeps_the_first(tmp_path, origin):
+    """Create-only: a collision is an error, never a fresh name and never a replacement."""
+    store = ConversationStore(storage_uri=tmp_path.as_uri())
+    uri, key, _ = await _named(store, "board-id-1", b"first", origin=origin)
+
+    with pytest.raises(FileExistsError):
+        await _named(store, "board-id-1", b"second", origin=origin)
+
+    assert await store.get_blob_bytes(uri) == b"first"
+    folder = tmp_path / key.rsplit("/", 1)[0]
+    assert sorted(p.name for p in folder.iterdir()) == ["board-id-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["", " x", "a/b", "../x", "..", ".", "a\\b", "x" * 256])
+async def test_a_caller_chosen_name_is_one_path_segment(tmp_path, name):
+    store = ConversationStore(storage_uri=tmp_path.as_uri())
+    with pytest.raises(ValueError):
+        await _named(store, name, b"x")
+    assert not (tmp_path / "cb").exists()
+
+
+@pytest.mark.asyncio
+async def test_without_a_name_an_upload_still_draws_a_stamped_name(tmp_path):
+    store = ConversationStore(storage_uri=tmp_path.as_uri())
+    _uri, key, _rn = await _upload(store, "image.png", b"x")
+    stored = key.rsplit("/", 1)[1]
+    assert stored.endswith("-image.png") and stored[: -len("-image.png")].isdigit()
