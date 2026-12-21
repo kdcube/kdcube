@@ -36,7 +36,11 @@ from kdcube_ai_app.infra.metrics.rolling_stats import (
     read_metric_percentiles,
 )
 from kdcube_ai_app.infra.namespaces import REDIS, ns_key, tp_prefix
-from kdcube_ai_app.infra.metrics.pressure import read_board_pressure, read_data_bus_pressure
+from kdcube_ai_app.infra.metrics.pressure import (
+    ingress_socket_pressure,
+    read_board_pressure,
+    read_data_bus_pressure,
+)
 
 logger = logging.getLogger("Monitoring.Core")
 
@@ -919,6 +923,9 @@ async def compute_system_monitoring(
                 },
             }
 
+        if comp == "ingress":
+            # socket.io sockets per process and event-loop lateness, from each ingress heartbeat
+            component_entry["socketio"] = ingress_socket_pressure(flat)
         if comp == "proc":
             # Pressure before a command is refused: the Data Bus backlog and the board's admission counters. The
             # stream names come from each process's runtime metadata; the board's snapshots are read by each process's

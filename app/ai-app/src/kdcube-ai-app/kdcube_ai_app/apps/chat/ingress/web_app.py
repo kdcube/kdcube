@@ -433,8 +433,15 @@ async def lifespan(app: FastAPI):
         redis_async = app.state.redis_async
         from kdcube_ai_app.infra.metrics.pool_stats import build_pool_metadata
 
+        from kdcube_ai_app.infra.metrics.loop_lag import EventLoopLag
+
+        # The ingress runs socket.io and the answer fan-out on this one loop: how many sockets it holds and how late it
+        # runs ride the heartbeat it already sends, for the metrics exporter.
+        app.state.event_loop_lag = EventLoopLag()
+        app.state.event_loop_lag.start()
+
         def _heartbeat_metadata():
-            return build_pool_metadata(
+            metadata = build_pool_metadata(
                 pg_pool=app.state.pg_pool,
                 redis_clients={
                     "async": app.state.redis_async,
@@ -443,6 +450,15 @@ async def lifespan(app: FastAPI):
                     "health": app.state.redis_health,
                 },
             )
+            handler = getattr(app.state, "socketio_handler", None)
+            sio = getattr(handler, "sio", None)
+            engine = getattr(sio, "eio", None)
+            if engine is not None:
+                metadata["socketio"] = {"sockets": len(getattr(engine, "sockets", {}) or {})}
+            lag = app.state.event_loop_lag.snapshot()
+            if lag:
+                metadata["event_loop_lag"] = lag
+            return metadata
 
         middleware, heartbeat_manager = get_heartbeats_mgr_and_middleware(
             service_type="chat",
@@ -511,6 +527,8 @@ async def lifespan(app: FastAPI):
             await app.state.platform_settings_task
         except asyncio.CancelledError:
             pass
+    if getattr(app.state, "event_loop_lag", None) is not None:
+        await _safe_shutdown_step("event_loop_lag.stop", app.state.event_loop_lag.stop(), timeout=2.0)
     if hasattr(app.state, "socketio_handler") and getattr(app.state.socketio_handler, "stop", None):
         await _safe_shutdown_step("socketio_handler.stop", app.state.socketio_handler.stop(), timeout=5.0)
     if hasattr(app.state, "sse_hub"):

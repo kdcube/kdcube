@@ -125,6 +125,19 @@ def extract_metrics(ingress: Optional[Dict[str, Any]], proc: Optional[Dict[str, 
                     value = _num(data_bus.get(key))
                     if value is not None:
                         metrics[name] = value
+    sockets = _nested_dict(ingress, "components", "ingress", "socketio")
+    if sockets is not None:
+        expected, reporting = _num(sockets.get("expected_processes")), _num(sockets.get("reporting_processes"))
+        if expected is not None and reporting is not None:
+            metrics["ingress.socketio.expected_processes"] = expected
+            metrics["ingress.socketio.reporting_processes"] = reporting
+            if expected > 0 and reporting == expected:
+                for key, name in (("sockets_total", "ingress.socketio.sockets.total"),
+                                  ("sockets_max_per_process", "ingress.socketio.sockets.max_per_process"),
+                                  ("event_loop_lag_max_ms", "ingress.event_loop.lag.max_ms")):
+                    value = _num(sockets.get(key))
+                    if value is not None:
+                        metrics[name] = value
     board = _nested_dict(proc, "components", "proc", "board_pressure")
     if board is not None:
         expected, reporting = _num(board.get("expected_processes")), _num(board.get("reporting_processes"))
