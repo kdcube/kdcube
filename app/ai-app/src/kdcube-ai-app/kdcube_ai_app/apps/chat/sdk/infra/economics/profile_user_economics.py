@@ -25,6 +25,7 @@ if __package__ in (None, ""):
 
 import asyncpg
 
+from kdcube_ai_app.infra.relational.psql.sdk_pools import pool_application_name
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
 from kdcube_ai_app.apps.chat.sdk.infra.control_plane.manager import ControlPlaneManager
 from kdcube_ai_app.apps.chat.sdk.infra.economics.limiter import (
@@ -730,6 +731,7 @@ async def _main(args) -> int:
         password=settings.PGPASSWORD,
         database=settings.PGDATABASE,
         ssl=settings.PGSSL,
+        server_settings={"application_name": pool_application_name("profile-user-economics")},
     )
     redis = get_async_redis_client(settings.REDIS_URL)
 

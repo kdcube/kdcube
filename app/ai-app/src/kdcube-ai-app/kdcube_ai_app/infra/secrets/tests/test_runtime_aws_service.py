@@ -22,6 +22,7 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 
+from kdcube_ai_app.infra.relational.psql.sdk_pools import pool_application_name
 from kdcube_ai_app.infra.secrets.runtime_aws import RuntimeCloudError
 from kdcube_ai_app.infra.secrets.runtime_aws_service import (
     RuntimeAwsService, RuntimeAwsServiceConfig, RuntimeBootstrapSecretRef, _database_dsn,
@@ -190,7 +191,8 @@ async def test_owned_pool_restart_recovers_same_key_original_pin_and_deadline_wi
     service, config, admin, cloud, session, pools, arguments = system
     await asyncio.gather(service.start(), service.start(), service.start())
     assert len(pools) == 1 and len(cloud.calls) == 2
-    assert arguments[0] == dict(min_size=1, max_size=4, ssl=True, timeout=10, command_timeout=5)
+    assert arguments[0] == dict(min_size=1, max_size=4, ssl=True, timeout=10, command_timeout=5,
+                                server_settings={"application_name": pool_application_name("runtime-aws-service")})
     for (_, args), ref in zip(cloud.calls, (config.database_dsn_ref, config.commitment_key_ref)):
         assert args == dict(SecretId=ref.arn, VersionId=ref.version_id)
     store = service.store(NS)

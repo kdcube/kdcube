@@ -48,8 +48,10 @@ def gateway(sdk_max=None, gateway_max=8):
 
 def test_an_sdk_pool_is_lazy_and_small_by_default(clean_registry, monkeypatch):
     monkeypatch.setattr("kdcube_ai_app.infra.gateway.config.get_gateway_config", gateway())
+    monkeypatch.setenv("GATEWAY_COMPONENT", "proc")
     asyncio.run(sdk_pools.create_sdk_pool("context.memory", host="h", database="d"))
-    assert clean_registry == [{"host": "h", "database": "d", "min_size": 0, "max_size": 2}]
+    assert clean_registry == [{"host": "h", "database": "d", "min_size": 0, "max_size": 2,
+                               "server_settings": {"application_name": "kdcube-proc-sdk-context.memory"}}]
 
 
 def test_pg_sdk_pool_max_size_bounds_every_sdk_pool_and_a_caller_may_still_choose(clean_registry, monkeypatch):

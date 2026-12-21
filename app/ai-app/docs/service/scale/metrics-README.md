@@ -54,6 +54,21 @@ Postgres pools note:
     connections (asyncpg's default opened 10 per pool at once). The gateway pool's own `pg_pool_max_size` doesn't size
     them, because a process may open several;
   - the process heartbeat reports it by name under `pools.postgres_sdk`.
+- **Every platform pool names itself on the server.** Its connections carry `application_name`
+  `kdcube-<component>-<site>`:
+  - `<component>` is `ingress` or `proc`;
+  - `<site>` is `gateway` for the gateway pool, `sdk-<name>` for an SDK pool, and `session-authority`,
+    `direct-harness`, `kb-client`, `runtime-aws-service` or `authority-cutover` for the others.
+
+  It is cut to PostgreSQL's 63 bytes. A caller that sets its own `application_name` keeps it. So the engine's view is
+  one query:
+
+  ```sql
+  SELECT application_name, count(*) FROM pg_stat_activity GROUP BY 1 ORDER BY 2 DESC;
+  ```
+
+  Hold that against `SHOW max_connections`, which is the engine's limit. The gateway's `pools.pg_max_connections` is
+  only a configured reference for the warning.
 - **What the aggregate shows.** `components.*.pools_aggregate` keeps `postgres` for the gateway pools alone, and adds:
   - `postgres_sdk`: the SDK pools' count, their bounds, open and in-use totals, and `by_name`;
   - `postgres_connections`: `max_total`, every connection the live processes may open, and `open_total`, what they
