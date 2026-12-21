@@ -166,3 +166,20 @@ async def test_without_a_name_an_upload_still_draws_a_stamped_name(tmp_path):
     _uri, key, _rn = await _upload(store, "image.png", b"x")
     stored = key.rsplit("/", 1)[1]
     assert stored.endswith("-image.png") and stored[: -len("-image.png")].isdigit()
+
+@pytest.mark.asyncio
+async def test_delete_attachments_deletes_exactly_the_keys_and_nothing_else(tmp_path):
+    """W466: undoing one request's files never touches the turn's other files."""
+    store = ConversationStore(storage_uri=tmp_path.as_uri())
+    _u1, mine, _r1 = await store.put_attachment(
+        tenant="t", project="p", user="u1", fingerprint=None, conversation_id="c1", turn_id="turn_1",
+        filename="mine.txt", data=b"mine", origin="user",
+    )
+    _u2, theirs, _r2 = await store.put_attachment(
+        tenant="t", project="p", user="u1", fingerprint=None, conversation_id="c1", turn_id="turn_1",
+        filename="theirs.txt", data=b"theirs", origin="user",
+    )
+
+    assert await store.delete_attachments([mine, "cb/tenants/t/projects/p/conversation/u1/c1/x.json", "../x"]) == 1
+    assert not (tmp_path / mine).exists()
+    assert (tmp_path / theirs).exists()

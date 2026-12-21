@@ -61,6 +61,13 @@ Both flows:
    drawn.
 5) Emit attachment metadata into the message payload.
 
+If any file of the message is refused or fails to store, the message is
+rejected and only the files this request already stored are deleted
+(`ConversationStore.delete_attachments(keys)`), never the turn's folder. A
+follow-up sent while a turn runs hosts its files under that running turn, so
+deleting the turn's folder would remove the running turn's messages, files and
+executions.
+
 ### 2.1.1 What the preflight accepts
 
 `preflight_async` dispatches on the resolved mime and denies anything it does

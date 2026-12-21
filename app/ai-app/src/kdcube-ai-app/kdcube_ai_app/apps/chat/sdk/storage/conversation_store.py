@@ -3,9 +3,9 @@
 
 # chatbot/storage/storage.py
 
-import json, time, os, pathlib, tempfile, zipfile
+import json, logging, time, os, pathlib, tempfile, zipfile
 from datetime import datetime, timezone
-from typing import Optional, Tuple, List, Dict, Any
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse, unquote
 
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
@@ -13,6 +13,8 @@ from kdcube_ai_app.infra.service_hub.inventory import _mid
 from kdcube_ai_app.apps.chat.sdk.storage.rn import (
     rn_message, rn_attachment, rn_execution_file, rn_file
 )
+
+logger = logging.getLogger(__name__)
 
 MAX_CONCURRENT_ARTIFACT_FETCHES = 16
 
@@ -399,6 +401,27 @@ class ConversationStore:
         }
 
     # ---------- attachments (role-aware, turn in path) ----------
+
+    async def delete_attachments(self, keys: Sequence[str]) -> int:
+        """Delete exactly these attachment keys (as ``put_attachment`` returned them); returns how many.
+
+        For undoing what one request stored: never a turn's or a conversation's
+        folder, which other requests may share (a follow-up's files are hosted
+        under the turn that is still running). A key outside ``attachments/``
+        is refused. Best effort, like the other deletions here.
+        """
+        deleted = 0
+        for key in keys:
+            rel = str(key or "").lstrip("/")
+            if not rel or "/attachments/" not in f"/{rel}" or "/../" in f"/{rel}/":
+                logger.warning("not an attachment key, not deleted: %r", key)
+                continue
+            try:
+                await self.backend.delete_a(rel)
+                deleted += 1
+            except Exception:
+                logger.warning("attachment %s not deleted", rel, exc_info=True)
+        return deleted
 
     async def put_attachment(
         self,
