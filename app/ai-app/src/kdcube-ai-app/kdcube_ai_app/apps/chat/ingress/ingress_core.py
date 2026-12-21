@@ -1170,17 +1170,13 @@ async def process_chat_message(
                 })
 
         if attachment_errors:
-            if store:
+            # Undo only what this request stored. In a continuation the files
+            # are hosted under the turn that is still running, so deleting the
+            # turn's folder would take that turn's bodies, files and executions.
+            stored_keys = [a["key"] for a in attachments if a.get("key")]
+            if store and stored_keys:
                 try:
-                    _, user_or_fp = store._who_and_id(session.user_id, session.fingerprint)
-                    await store.delete_turn(
-                        tenant=tenant_id or "",
-                        project=project_id or "",
-                        user_type=session.user_type.value,
-                        user_or_fp=user_or_fp,
-                        conversation_id=conversation_id,
-                        turn_id=storage_turn_id,
-                    )
+                    await store.delete_attachments(stored_keys)
                 except Exception:
                     logger.exception("failed to cleanup attachments after failure")
             if rollback_conversation_state:

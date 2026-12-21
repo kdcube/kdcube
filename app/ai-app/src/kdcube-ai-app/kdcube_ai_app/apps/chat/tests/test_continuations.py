@@ -1180,3 +1180,83 @@ async def test_a_message_to_a_conversation_being_deleted_is_refused_and_writes_n
     )
     assert result.ok is False and result.error_type == "conversation_deleting" and result.http_status == 409
     assert browser.state_writes == 0 and queue.payloads == []
+
+
+class _FailingSecondAttachmentStore(_DummyConversationStore):
+    """Stores the first file of a request, fails the second; records every deletion."""
+
+    def __init__(self, *, fail_at: int = 2):
+        self.fail_at = fail_at
+        self.puts = 0
+        self.deleted_turns = []
+        self.deleted_keys = []
+
+    async def put_attachment(self, **kwargs):
+        self.puts += 1
+        if self.puts == self.fail_at:
+            raise OSError("storage refused the file")
+        return await super().put_attachment(**kwargs)
+
+    async def delete_turn(self, **kwargs):
+        self.deleted_turns.append(kwargs["turn_id"])
+
+    async def delete_attachments(self, keys):
+        self.deleted_keys.extend(keys)
+        return len(keys)
+
+
+async def _busy_followup_with_two_files(store):
+    redis = _MiniRedis()
+    app = SimpleNamespace(state=SimpleNamespace(
+        redis_async=redis,
+        conversation_browser=_BusyConversationBrowser(),
+        conversation_store=store,
+    ))
+    session = SimpleNamespace(
+        session_id="sess-1", user_type=UserType.REGISTERED, user_id="user-1", username="user",
+        email="user@example.com", fingerprint="fp-1", roles=[], permissions=[], timezone="UTC",
+    )
+    return await process_chat_message(
+        app=app,
+        chat_queue_manager=_QueueManagerCaptures(redis),
+        chat_comm=_DummyRelay(),
+        session=session,
+        request_context=SimpleNamespace(user_utc_offset_min=None),
+        message_data={
+            "conversation_id": "conv-1",
+            "external_events": [
+                _text_event("event.user.followup", "followup text"),
+                _attachment_event(filename="a.txt", mime="text/plain", reactive=False),
+                _attachment_event(filename="b.txt", mime="text/plain", reactive=False),
+            ],
+        },
+        message_text="followup text",
+        raw_attachments=[
+            ingress_core.RawAttachment(content=b"a", name="a.txt", mime="text/plain", meta={}),
+            ingress_core.RawAttachment(content=b"b", name="b.txt", mime="text/plain", meta={}),
+        ],
+        ingress=IngressConfig(
+            transport="sse", entrypoint="/sse/chat", component="chat.sse", instance_id="ingress-1",
+            stream_id="stream-1",
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_failed_followup_attachment_removes_only_what_the_request_stored(_patch_ingress_dependencies):
+    """W466: the follow-up's files are hosted under the running turn; a failure must not delete that turn."""
+    store = _FailingSecondAttachmentStore(fail_at=2)
+    result = await _busy_followup_with_two_files(store)
+
+    assert result.ok is False
+    assert store.deleted_turns == []  # the active turn's bodies, files and executions stay
+    assert store.deleted_keys == ["k/turn-active/a.txt"]  # only the file this request stored
+
+
+@pytest.mark.asyncio
+async def test_a_followup_whose_first_attachment_fails_deletes_nothing(_patch_ingress_dependencies):
+    store = _FailingSecondAttachmentStore(fail_at=1)
+    result = await _busy_followup_with_two_files(store)
+
+    assert result.ok is False
+    assert store.deleted_turns == [] and store.deleted_keys == []
