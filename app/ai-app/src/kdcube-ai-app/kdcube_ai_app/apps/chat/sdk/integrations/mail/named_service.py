@@ -12,6 +12,7 @@ provider packages such as ``integrations.google.gmail_tools``.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from typing import Any, AsyncIterator, Mapping
@@ -39,6 +40,7 @@ from kdcube_ai_app.apps.chat.sdk.integrations.mail.realm import (
 )
 from kdcube_ai_app.apps.chat.sdk.integrations.file_staging import (
     delete_staged,
+    delete_staged_a,
     staging_root,
 )
 from kdcube_ai_app.apps.chat.sdk.integrations.file_delivery import (
@@ -52,6 +54,7 @@ from kdcube_ai_app.apps.chat.sdk.integrations.inline_files import (
     inline_files_workspace,
     materialize_inline_files,
     resolve_payload_file_entries,
+    resolve_payload_file_entries_a,
 )
 from kdcube_ai_app.apps.chat.sdk.integrations.named_service_consent import (
     ACCOUNT_SELECTION_CONTRACT,
@@ -1189,7 +1192,7 @@ class MailNamedServiceProvider(NamedServiceProvider):
         inline_only = self._inline_attachments_json(payload, "", [])
         if entries:
             try:
-                resolved, consumed = resolve_payload_file_entries(entries, staging_root=self._staging_root(), owner=ctx)
+                resolved, consumed = await resolve_payload_file_entries_a(entries, staging_root=self._staging_root(), owner=ctx)
                 with inline_files_workspace() as artifact_root:
                     staged = materialize_inline_files(artifact_root, resolved)
                     result = await _draft(self._merged_attachment_paths(payload, staged), inline_only)
@@ -1198,7 +1201,7 @@ class MailNamedServiceProvider(NamedServiceProvider):
             if isinstance(result, Mapping) and result.get("ok"):
                 root = self._staging_root()
                 for ref in consumed if root is not None else []:
-                    delete_staged(root, ref, owner=ctx)
+                    await delete_staged_a(root, ref, owner=ctx)
         else:
             result = await _draft(payload.get("attachment_paths") or "", inline_only)
         if not isinstance(result, Mapping) or not result.get("ok"):
@@ -1250,7 +1253,7 @@ class MailNamedServiceProvider(NamedServiceProvider):
 
         if entries:
             try:
-                resolved, consumed = resolve_payload_file_entries(entries, staging_root=self._staging_root(), owner=ctx)
+                resolved, consumed = await resolve_payload_file_entries_a(entries, staging_root=self._staging_root(), owner=ctx)
                 with inline_files_workspace() as artifact_root:
                     staged = materialize_inline_files(artifact_root, resolved)
                     result = await _run(self._inline_attachments_json(payload, artifact_root, staged))
@@ -1259,7 +1262,7 @@ class MailNamedServiceProvider(NamedServiceProvider):
             if isinstance(result, Mapping) and result.get("ok"):
                 root = self._staging_root()
                 for ref in consumed if root is not None else []:
-                    delete_staged(root, ref, owner=ctx)
+                    await delete_staged_a(root, ref, owner=ctx)
         else:
             result = await _run(self._inline_attachments_json(payload, "", []))
         if not isinstance(result, Mapping) or not result.get("ok"):
@@ -1980,7 +1983,7 @@ class MailNamedServiceProvider(NamedServiceProvider):
             return await self._request_upload(ctx, request)
 
         if action == ACTION_DISCARD_UPLOAD:
-            return self._discard_upload(ctx, request)
+            return await asyncio.to_thread(self._discard_upload, ctx, request)
 
         if action in (ACTION_SEND, ACTION_DRAFT):
             provider_key, target_account_id, target_error = await self._outbound_target(
@@ -2024,7 +2027,7 @@ class MailNamedServiceProvider(NamedServiceProvider):
 
             if entries:
                 try:
-                    resolved, consumed = resolve_payload_file_entries(entries, staging_root=self._staging_root(), owner=ctx)
+                    resolved, consumed = await resolve_payload_file_entries_a(entries, staging_root=self._staging_root(), owner=ctx)
                     with inline_files_workspace() as artifact_root:
                         staged = materialize_inline_files(artifact_root, resolved)
                         result = await _send(self._merged_attachment_paths(payload, staged))
@@ -2033,7 +2036,7 @@ class MailNamedServiceProvider(NamedServiceProvider):
                 if isinstance(result, Mapping) and result.get("ok"):
                     root = self._staging_root()
                     for ref in consumed if root is not None else []:
-                        delete_staged(root, ref, owner=ctx)
+                        await delete_staged_a(root, ref, owner=ctx)
             else:
                 result = await _send(payload.get("attachment_paths") or "")
             if not isinstance(result, Mapping) or not result.get("ok"):
@@ -2076,7 +2079,7 @@ class MailNamedServiceProvider(NamedServiceProvider):
 
             if entries:
                 try:
-                    resolved, consumed = resolve_payload_file_entries(entries, staging_root=self._staging_root(), owner=ctx)
+                    resolved, consumed = await resolve_payload_file_entries_a(entries, staging_root=self._staging_root(), owner=ctx)
                     with inline_files_workspace() as artifact_root:
                         staged = materialize_inline_files(artifact_root, resolved)
                         result = await _forward(self._merged_attachment_paths(payload, staged))
@@ -2085,7 +2088,7 @@ class MailNamedServiceProvider(NamedServiceProvider):
                 if isinstance(result, Mapping) and result.get("ok"):
                     root = self._staging_root()
                     for ref in consumed if root is not None else []:
-                        delete_staged(root, ref, owner=ctx)
+                        await delete_staged_a(root, ref, owner=ctx)
             else:
                 result = await _forward(payload.get("attachment_paths") or "")
             if not isinstance(result, Mapping) or not result.get("ok"):

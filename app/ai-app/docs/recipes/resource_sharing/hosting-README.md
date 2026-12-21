@@ -68,9 +68,11 @@ may skip the slot and ride inline as
 `{"filename": ..., "content_base64": ...}` — meant for clients that hold
 bytes but cannot issue HTTP requests.
 
-Where the bytes wait: a host-local staging directory
-(`$STORAGE_PATH/kdcube-integration-staging/<id>/`), 25MB per file — a
-hand-off buffer between two HTTP calls, deliberately not durable storage.
+Where the bytes wait: the staging area under `STORAGE_PATH`
+(`kdcube-integration-staging/<id>/`): a host folder for a local path, the
+shared object store for an `s3://` path, so any replica can finish the
+upload. 25MB per file, a hand-off buffer between two HTTP calls, deliberately
+not durable storage.
 Storage and lifecycle details:
 [hosting solution doc](../../sdk/solutions/hosting/hosting-README.md).
 

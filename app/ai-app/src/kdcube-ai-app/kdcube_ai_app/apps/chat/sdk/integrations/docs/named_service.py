@@ -2472,7 +2472,7 @@ class DocsNamedServiceProvider(NamedServiceProvider):
         ctx: NamedServiceContext,
         request: NamedServiceRequest,
         payload: MutableMapping[str, Any],
-    ) -> tuple[Callable[[], None] | None, NamedServiceResponse | None]:
+    ) -> tuple[Callable[[], Awaitable[None]] | None, NamedServiceResponse | None]:
         """Turn a file_ref into an image_uri Google can fetch once.
 
         Returns a cleanup to run after the write, and a refusal when the file
@@ -2482,10 +2482,10 @@ class DocsNamedServiceProvider(NamedServiceProvider):
 
         from kdcube_ai_app.apps.chat.sdk.integrations.file_staging import (
             STAGED_REF_PREFIX,
-            delete_staged,
-            load_staged,
+            delete_staged_a,
+            load_staged_a,
             new_staged_ref,
-            save_staged,
+            save_staged_a,
         )
         from kdcube_ai_app.infra.service_hub.multimodality import validate_image_bytes
 
@@ -2528,7 +2528,7 @@ class DocsNamedServiceProvider(NamedServiceProvider):
         if file_ref.startswith(STAGED_REF_PREFIX):
             source_staged_ref = file_ref
             try:
-                filename, data = load_staged(root, file_ref, owner=ctx)
+                filename, data = await load_staged_a(root, file_ref, owner=ctx)
             except (FileNotFoundError, ValueError) as exc:
                 return None, _image_refusal(
                     request,
@@ -2582,7 +2582,7 @@ class DocsNamedServiceProvider(NamedServiceProvider):
         # for that media type.
         staged_ref = new_staged_ref("image" + DOCS_IMAGE_EXTENSIONS[media_type])
         try:
-            save_staged(root, staged_ref, data, owner=ctx)
+            await save_staged_a(root, staged_ref, data, owner=ctx)
         except ValueError as exc:
             return None, _image_refusal(
                 request,
@@ -2591,12 +2591,12 @@ class DocsNamedServiceProvider(NamedServiceProvider):
                 details={"file_ref": file_ref},
             )
 
-        def _cleanup() -> None:
+        async def _cleanup() -> None:
             for ref in (staged_ref, source_staged_ref):
                 if not ref:
                     continue
                 try:
-                    delete_staged(root, ref, owner=ctx)
+                    await delete_staged_a(root, ref, owner=ctx)
                 except Exception:
                     LOGGER.warning("docs staged image not removed: %s", ref)
 
@@ -2612,7 +2612,7 @@ class DocsNamedServiceProvider(NamedServiceProvider):
             minted = None
         url = _text((minted or {}).get("url")) if isinstance(minted, Mapping) else ""
         if not url.startswith("https://"):
-            _cleanup()
+            await _cleanup()
             return None, _image_refusal(
                 request,
                 code="docs_image_hosting_unavailable",
@@ -2625,7 +2625,7 @@ class DocsNamedServiceProvider(NamedServiceProvider):
             )
         reachable = await self._origin_serves_the_file(url)
         if reachable is not None:
-            _cleanup()
+            await _cleanup()
             return None, reachable(request)
         payload["image_uri"] = url
         return _cleanup, None
@@ -3836,7 +3836,7 @@ class DocsNamedServiceProvider(NamedServiceProvider):
             if selector_error is not None:
                 return selector_error
         assert payload is not None
-        staged_cleanup: Callable[[], None] | None = None
+        staged_cleanup: Callable[[], Awaitable[None]] | None = None
         if action == ACTION_EMBED_IMAGE:
             staged_cleanup, staging_error = await self._image_uri_for_file_ref(
                 ctx, request, payload
@@ -3856,7 +3856,7 @@ class DocsNamedServiceProvider(NamedServiceProvider):
             # staged copy has no reason to outlive the call - on success or on
             # failure.
             if staged_cleanup is not None:
-                staged_cleanup()
+                await staged_cleanup()
         if error is not None:
             return error
         return self._mutation_response(

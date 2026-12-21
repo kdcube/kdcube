@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 import pytest
 
 from kdcube_ai_app.apps.chat.sdk.integrations import file_staging as staging
+from kdcube_ai_app.storage.storage import StorageUnavailableError
 from kdcube_ai_app.apps.chat.sdk.solutions.conversation.download_links import mint_file_download_token, verify_file_download_token
 
 
@@ -36,6 +37,10 @@ def upload_methods(tmp_path):
         "create_slot": getattr(staging, "create_slot", None),
         "delete_staged": staging.delete_staged,
         "save_staged": staging.save_staged,
+        "create_slot_a": getattr(staging, "create_slot_a", None),
+        "delete_staged_a": getattr(staging, "delete_staged_a", None),
+        "save_staged_a": getattr(staging, "save_staged_a", None),
+        "StorageUnavailableError": StorageUnavailableError,
         "staging_root": staging.staging_root,
         "MAX_STAGED_FILE_BYTES": staging.MAX_STAGED_FILE_BYTES,
         "mint_file_download_token": mint_file_download_token,
@@ -110,9 +115,9 @@ def test_bundle_staging_calls_make_their_owner_boundary_explicit():
     for relative in ("entrypoint.py", "services/provider_fetch.py", "services/telegram/notify.py"):
         tree = ast.parse((BUNDLE / relative).read_text())
         for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name) or node.func.id not in {"load_staged", "save_staged", "delete_staged"}:
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name) or node.func.id.removesuffix("_a") not in {"load_staged", "save_staged", "delete_staged"}:
                 continue
             owner = next((kw.value for kw in node.keywords if kw.arg == "owner"), None)
             assert owner is not None, f"{relative}:{node.lineno} omits staging owner"
             if isinstance(owner, ast.Constant) and owner.value is None:
-                assert (relative, node.func.id) in {("entrypoint.py", "save_staged"), ("services/provider_fetch.py", "load_staged")}
+                assert (relative, node.func.id.removesuffix("_a")) in {("entrypoint.py", "save_staged"), ("services/provider_fetch.py", "load_staged")}

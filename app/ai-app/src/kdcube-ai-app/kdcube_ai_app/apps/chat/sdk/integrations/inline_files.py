@@ -241,6 +241,20 @@ async def materialized_conversation_file_ref(
         yield report
 
 
+
+async def resolve_payload_file_entries_a(
+    entries: list[Any],
+    *,
+    staging_root: pathlib.Path | None,
+    owner,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """``resolve_payload_file_entries`` in a worker thread: a staged entry is read from the store."""
+    import asyncio
+
+    return await asyncio.to_thread(
+        resolve_payload_file_entries, entries, staging_root=staging_root, owner=owner
+    )
+
 def _current_turn_id() -> str:
     ctx = get_current_request_context()
     return str(getattr(getattr(ctx, "routing", None), "turn_id", "") or "").strip()
@@ -301,4 +315,5 @@ __all__ = [
     "materialize_inline_files",
     "materialized_conversation_file_ref",
     "resolve_payload_file_entries",
+    "resolve_payload_file_entries_a",
 ]
