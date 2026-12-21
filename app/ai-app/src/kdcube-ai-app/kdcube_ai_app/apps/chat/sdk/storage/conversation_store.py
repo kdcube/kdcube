@@ -46,6 +46,14 @@ async def file_rn_and_rel_name(tenant, project, user_or_fp, conversation_id, tur
     rn = rn_file(tenant, project, user_or_fp, conversation_id, turn_id, role, rel_name)
     return rn, rel_name
 
+def _caller_chosen_name(name: str) -> str:
+    """A stored name a caller chose: one plain path segment, never a path."""
+    value = str(name or "")
+    if (not value or value != value.strip() or value in (".", "..")
+            or "/" in value or "\\" in value or "\x00" in value or len(value) > 255):
+        raise ValueError(f"an attachment name is one path segment: {name!r}")
+    return value
+
 class ConversationStore:
     """
     Root: ${KDCUBE_STORAGE_PATH}/cb
@@ -409,10 +417,18 @@ class ConversationStore:
         ttl_days: int = 365,
         request_id: Optional[str] = None,
         origin: str = "chat",
+        name: Optional[str] = None,
     ) -> Tuple[str, str, str]:
         """
         Save a binary/text file under /attachments/.../{conversation_id}/{turn_id}/.
         Returns (uri, key, rn). RN includes user_id and role.
+
+        `name`, when given, is the stored name the caller chose before the write
+        (for example the content's sha256, or an id it minted), so the caller
+        knows the key before any byte is stored. It is one path segment, written
+        create-only: when something is already stored under it, FileExistsError
+        is raised and nothing is written; a fresh name is never drawn. Without
+        `name`, the name is drawn as below.
         """
         if not turn_id:
             raise ValueError("turn_id is required for attachments")
@@ -427,7 +443,12 @@ class ConversationStore:
         # safe_name = os.path.basename(filename) or "file.bin"
         # rel_name = f"{ts}-{safe_name}"
         meta = {"ContentType": mime} if mime else None
-        if origin == "user":
+        if name is not None:
+            rel_name = _caller_chosen_name(name)
+            rn = rn_attachment(tenant, project, user_or_fp, conversation_id, turn_id, role, rel_name)
+            rel = self._join(base, rel_name)
+            await self.backend.create_bytes_a(rel, data, meta=meta)
+        elif origin == "user":
             # An upload never replaces another. The name is microsecond-stamped and the write is
             # create-only, so a collision is refused by the store and the upload draws a fresh name.
             for attempt in range(_UPLOAD_NAME_ATTEMPTS):

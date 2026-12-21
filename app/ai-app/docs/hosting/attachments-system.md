@@ -52,6 +52,13 @@ Both flows:
 2) Enforce total message cap and per-file caps (see 2.4).
 3) Run `safe_preflight.preflight_async(...)` when `APP_AV_SCAN=1`.
 4) If allowed, store via `ConversationStore.put_attachment(...)`.
+   Without `name=`, an upload's stored name is a microsecond stamp plus the
+   file name, written create-only; on a collision a fresh name is drawn.
+   With `name=`, the caller chose the stored name before the write (for
+   example the content's sha256, or an id it minted), so it knows the key in
+   advance. That name is one path segment, written create-only, and a
+   collision raises `FileExistsError` and writes nothing; no fresh name is
+   drawn.
 5) Emit attachment metadata into the message payload.
 
 ### 2.1.1 What the preflight accepts
@@ -215,6 +222,13 @@ sequenceDiagram
     WF->>WS: rehost_previous_attachments()
     WS->>Exec: workdir/<turn_id>/attachments/*
 ```
+
+### 2.6 Deletion
+
+A conversation deletion plans each attachment it removes as a ledger row
+before deleting it, and marks each one deleted or absent. Which attachments
+it takes, and the ledger itself:
+[Conversation retention, "Every stored object, with proof"](../runtime/harness/timeline/conversation-retention-README.md#every-stored-object-with-proof).
 
 ## 3) Security implications and defense level
 

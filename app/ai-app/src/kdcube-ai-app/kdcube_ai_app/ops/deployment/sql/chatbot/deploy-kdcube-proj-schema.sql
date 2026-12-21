@@ -286,6 +286,24 @@ CREATE INDEX IF NOT EXISTS idx_<SCHEMA>_conv_deletions_open
 CREATE INDEX IF NOT EXISTS idx_<SCHEMA>_conv_deletions_conversation
     ON <SCHEMA>.conv_archive_deletions ((scope->>'user_id'), (scope->>'conversation_id'), created_at);
 
+-- Every stored object a deletion removes: a message body or an attachment.
+-- All of a deletion's objects are planned here before the first is deleted,
+-- then marked one by one, 'deleted' or 'absent' (already gone). A deletion
+-- is 'completed' only when none of its objects is still 'planned'; a rerun
+-- finishes the planned objects of the earlier, unfinished one first.
+CREATE TABLE IF NOT EXISTS <SCHEMA>.conv_archive_deletion_objects (
+    deletion_id TEXT NOT NULL REFERENCES <SCHEMA>.conv_archive_deletions (deletion_id) ON DELETE CASCADE,
+    key         TEXT NOT NULL,              -- the storage path, or a body's hosted URI
+    kind        TEXT NOT NULL CHECK (kind IN ('attachment', 'body')),
+    size        BIGINT,                     -- bytes, when the listing gave it
+    sha256      TEXT,                       -- when known
+    state       TEXT NOT NULL DEFAULT 'planned' CHECK (state IN ('planned', 'deleted', 'absent')),
+    at          TIMESTAMPTZ NOT NULL DEFAULT now(),  -- planned, then when it was marked
+    PRIMARY KEY (deletion_id, key)
+    );
+CREATE INDEX IF NOT EXISTS idx_<SCHEMA>_conv_deletion_objects_planned
+    ON <SCHEMA>.conv_archive_deletion_objects (deletion_id) WHERE state = 'planned';
+
 -- ---------- User memory (stable, consented facts/preferences) ----------
 CREATE TABLE IF NOT EXISTS <SCHEMA>.user_memory (
                                                     id            BIGSERIAL PRIMARY KEY,

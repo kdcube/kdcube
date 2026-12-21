@@ -4,7 +4,7 @@ title: "Conversation Retention: Hot Index and Cold Tier"
 summary: "Conversation index rows older than the hot window move to a verified cold tier in bundle storage, embeddings included; date-filtered reads reach them by time, and explicit deletions remove a scope from both tiers with an audit row."
 tags: ["runtime", "conversation", "retention", "storage", "postgres"]
 updated_at: 2026-11-26
-keywords: ["conv_messages", "cold tier", "hot_days", "conv_archive_batches", "conv_archive_deletions", "ConversationRetention", "ConversationColdArchive", "conversation-archive", "conversation delete", "conversation-deletion-resume", "conversation_turn_running", "deletion epoch"]
+keywords: ["conv_messages", "cold tier", "hot_days", "conv_archive_batches", "conv_archive_deletions", "conv_archive_deletion_objects", "attachments", "ConversationRetention", "ConversationColdArchive", "conversation-archive", "conversation delete", "conversation-deletion-resume", "conversation_turn_running", "deletion epoch"]
 see_also:
   - repo:kdcube-ai-app/app/ai-app/docs/runtime/harness/timeline/conversation-artifacts-README.md
   - repo:kdcube-ai-app/app/ai-app/docs/hosting/files-storage-system-README.md
@@ -130,6 +130,72 @@ in `conv_archive_deletions`, written before anything is deleted with the
 actor, the time and the scope, and finished `completed` with its counts or
 `failed` with the error. Bodies are deleted before the records that point at
 them, so running a failed deletion again finds every body it left behind.
+
+### Every stored object, with proof
+
+Each stored object a deletion removes, a message body or an attachment, is a
+row of `conv_archive_deletion_objects`: the deletion id, the key (a storage
+path, or a body's hosted URI), its kind, its size when the listing gave it,
+its sha256 when known, its state and when it was last marked.
+
+- **Planned first.** All of a deletion's objects are written `planned` before
+  the first is deleted.
+- **Marked one by one.** Each ends `deleted`, or `absent` when it was already
+  gone.
+- **Completed only when nothing is planned.** A deletion with a planned object
+  left stays `failed`, and the conversation stays hidden and frozen.
+- **A rerun finishes the rest.** It first deletes the objects an earlier
+  unfinished deletion of the conversation planned, under that deletion's id.
+  Only then does it plan its own, so the earlier row closes as `finished by
+  <deletion_id>` with every object accounted for.
+
+**Which attachments a deletion takes.** Attachments live in the
+conversation's folder,
+`cb/tenants/{tenant}/projects/{project}/attachments/{user_or_fp}/{conversation_id}/{turn_id}/`,
+or, for files written by earlier store versions, in
+`attachments/{registered,anonymous,privileged,paid}/{user_or_fp}/{conversation_id}/`.
+`delete_messages(..., storage_owner=...)` names the folder's owner (the
+fingerprint for an anonymous user; the user id when not given), and the
+tenant and project come from the retention's own storage root. Nothing outside
+those folders is ever planned.
+
+- **A filtered deletion** (tags, one app or a list of apps) takes the
+  attachments its matching messages name. No index row holds an attachment's
+  key: the turn log's body, and the timeline's, name each hosted file in
+  their blocks (`meta.key`, `meta.hosted_uri`, or a tool result's JSON text).
+  So each matching body is read once, before anything is deleted, and every
+  key it names inside the folder is planned. A turn log carries no project
+  tags, so a tag-filtered deletion matches no turn log and takes no
+  attachment.
+- **A whole-conversation deletion** also lists the folders (five listings),
+  which takes the files no message names. For example, the upload ingress
+  stored before ReAct copied it, or the files of a turn that failed before its
+  turn log. A deletion is whole when it has no filter, or when its app filter
+  leaves no message of the conversation outside it: no hot row and no archived
+  record with another app id or none, read from the two indexes. The user's
+  delete route passes every app of the project, so it is whole for a
+  conversation of those apps. The result says which (`whole_conversation`).
+- **`ConversationStore.delete_conversation`** sweeps the conversation's
+  `conversation/`, `attachments/` and `executions/` folders without a ledger.
+  `ContextRAGClient.delete_conversation` runs it only after a whole deletion,
+  so it finds no attachment the ledger did not take (executions are not
+  ledger objects). After a deletion that leaves other apps' messages, it does
+  not run: those apps' bodies and attachments stay.
+
+**Staged uploads are not in the ledger.** A file staged between upload and use
+(`sdk/integrations/file_staging.py`) is not a conversation object: it lives
+under `kdcube-integration-staging/`, outside every conversation folder, and
+expires by its TTL
+([hosting](../../../sdk/solutions/hosting/hosting-README.md), "Storage and
+lifecycle").
+
+**Server cost.**
+- Nothing per agent per minute.
+- Nothing per user in steady state.
+- Nothing per change.
+- Per piece of work: one ledger row per stored object, one listing of the
+  conversation's folder per unfiltered deletion, and one read per matching
+  message body.
 
 ## Deleting a conversation
 
