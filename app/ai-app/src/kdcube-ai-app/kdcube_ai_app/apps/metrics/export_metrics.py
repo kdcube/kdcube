@@ -51,21 +51,32 @@ def extract_metrics(ingress: Optional[Dict[str, Any]], proc: Optional[Dict[str, 
             cur = cur.get(key)
         return cur if isinstance(cur, dict) else None
 
+    def _first_num(*values: Any) -> Optional[float]:
+        # The first number, 0 included: a quiet minute is a reading, not a missing one.
+        for value in values:
+            num = _num(value)
+            if num is not None:
+                return num
+        return None
+
     def _latency_window_p95(data: Optional[Dict[str, Any]], metric_key: str) -> Optional[float]:
         # Current system monitoring shape is windowed:
         # components.proc.latency.<metric>.1m.p95
         # Keep compatibility with the older flat shape:
         # components.proc.latency.<metric>.p95
-        return (
-            _nested_num(data, "components", "proc", "latency", metric_key, "1m", "p95")
-            or _nested_num(data, "components", "proc", "latency", metric_key, "p95")
+        return _first_num(
+            _nested_num(data, "components", "proc", "latency", metric_key, "1m", "p95"),
+            _nested_num(data, "components", "proc", "latency", metric_key, "p95"),
         )
 
-    if isinstance(ingress, dict) and "sse_connections" in ingress:
+    def _latency_window_count(data: Optional[Dict[str, Any]], metric_key: str) -> Optional[float]:
+        return _nested_num(data, "components", "proc", "latency", metric_key, "1m", "count")
+
+    if isinstance(ingress, dict) and isinstance(ingress.get("sse_connections"), dict):
         sse = ingress.get("sse_connections") or {}
-        total = _num(sse.get("global_total_connections") or sse.get("total_connections"))
-        max_conn = _num(sse.get("global_max_connections") or sse.get("max_connections"))
-        sessions = _num(sse.get("global_sessions") or sse.get("sessions"))
+        total = _first_num(sse.get("global_total_connections"), sse.get("total_connections"))
+        max_conn = _first_num(sse.get("global_max_connections"), sse.get("max_connections"))
+        sessions = _first_num(sse.get("global_sessions"), sse.get("sessions"))
         if total is not None:
             metrics["ingress.sse.total_connections"] = total
         if max_conn is not None:
@@ -82,6 +93,10 @@ def extract_metrics(ingress: Optional[Dict[str, Any]], proc: Optional[Dict[str, 
         pressure_ratio = _num((proc.get("capacity_info") or {}).get("pressure_ratio"))
         wait_times = (proc.get("queue_analytics") or {}).get("wait_times") or {}
         queue_wait_p95_ms = _latency_window_p95(proc, "queue_wait_ms")
+        if queue_wait_p95_ms is None and _latency_window_count(proc, "queue_wait_ms") == 0 and queue_total == 0:
+            # No task finished in the last minute and none is queued: nothing waited, so the wait is 0. With tasks
+            # queued and none finished, the reading stays missing; the queue utilization alarm covers that backlog.
+            queue_wait_p95_ms = 0.0
         exec_p95_ms = _latency_window_p95(proc, "exec_ms")
         queue_depth_1m = _nested_num(proc, "components", "proc", "queue", "windows", "depth", "1m")
         queue_pressure_1m = _nested_num(proc, "components", "proc", "queue", "windows", "pressure_ratio", "1m")
@@ -107,6 +122,26 @@ def extract_metrics(ingress: Optional[Dict[str, Any]], proc: Optional[Dict[str, 
             w = _num(wait_times.get(role))
             if w is not None:
                 metrics[f"proc.queue.avg_wait_seconds.{role}"] = w
+
+    # Connection pool utilization per component: the fullest of its pools (the gateway's Postgres pool, the SDK's
+    # Postgres pools, each Redis client), summed over the component's processes. Sent only when a process reported.
+    pools_by_component = _nested_dict(proc, "connection_pools", "components") or _nested_dict(
+        ingress, "connection_pools", "components")
+    for comp in ("ingress", "proc"):
+        agg = (pools_by_component or {}).get(comp)
+        if not isinstance(agg, dict):
+            continue
+        utils = []
+        for key in ("postgres", "postgres_sdk"):
+            entry = agg.get(key)
+            if isinstance(entry, dict):
+                utils.append(_num(entry.get("utilization_percent")))
+        for entry in (agg.get("redis") or {}).values():
+            if isinstance(entry, dict) and (_num(entry.get("reported_processes")) or 0) > 0:
+                utils.append(_num(entry.get("utilization_percent")))
+        utils = [u for u in utils if u is not None]
+        if utils:
+            metrics[f"{comp}.pools.utilization_percent"] = max(utils)
 
     # The Data Bus backlog and the board's admission counters. Each reading names how many
     # sources reported against how many were expected; a partial reading sends those two counts and nothing else, so

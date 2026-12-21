@@ -38,6 +38,7 @@ from kdcube_ai_app.infra.metrics.rolling_stats import (
 from kdcube_ai_app.infra.namespaces import REDIS, ns_key, tp_prefix
 from kdcube_ai_app.infra.metrics.pressure import (
     ingress_socket_pressure,
+    ingress_sse_pressure,
     read_board_pressure,
     read_data_bus_pressure,
 )
@@ -442,6 +443,23 @@ async def _aggregate_sse_stats_from_redis(
     }
 
 
+def _sse_stats_from_heartbeats(
+    all_heartbeats: Dict[str, Dict[str, List[Dict[str, Any]]]],
+) -> Optional[Dict[str, Any]]:
+    """The SSE totals of every live ingress process, from their heartbeats; None unless every one of them reported."""
+    _, ingress_flat = _collect_component_processes(all_heartbeats, "chat", "rest")
+    reading = ingress_sse_pressure(ingress_flat)
+    if not reading.get("expected_processes") or "connections_total" not in reading:
+        return None
+    return {
+        "total_connections": int(reading["connections_total"]),
+        "max_connections": int(reading["max_total"]),
+        "sessions": int(reading["sessions_total"]),
+        "processes": int(reading["reporting_processes"]),
+        "source": "heartbeat",
+    }
+
+
 def _derive_expected_services_from_heartbeats(all_heartbeats: Dict[str, Dict[str, List[Dict[str, Any]]]]) -> Dict[str, List[ServiceConfig]]:
     expected: Dict[str, List[ServiceConfig]] = {}
     for instance_id, services in all_heartbeats.items():
@@ -785,18 +803,26 @@ async def compute_system_monitoring(
                 sse_stats.setdefault("source", "process")
         except Exception:
             sse_stats = None
+    # The global reading comes from the ingress heartbeats when every live ingress process reported its streams;
+    # otherwise from the per-process stats keys, which are written only when a stream opens or closes and expire
+    # between those events, so a quiet minute used to read as no SSE at all.
     try:
-        max_age = 120
-        if gateway_config and getattr(gateway_config, "redis", None):
-            max_age = int(getattr(gateway_config.redis, "sse_stats_max_age_seconds", max_age))
-        global_sse = await _aggregate_sse_stats_from_redis(
-            redis,
-            settings.TENANT,
-            settings.PROJECT,
-            max_age_sec=max_age,
-        )
+        global_sse = _sse_stats_from_heartbeats(all_heartbeats)
     except Exception:
         global_sse = None
+    if global_sse is None:
+        try:
+            max_age = 120
+            if gateway_config and getattr(gateway_config, "redis", None):
+                max_age = int(getattr(gateway_config.redis, "sse_stats_max_age_seconds", max_age))
+            global_sse = await _aggregate_sse_stats_from_redis(
+                redis,
+                settings.TENANT,
+                settings.PROJECT,
+                max_age_sec=max_age,
+            )
+        except Exception:
+            global_sse = None
     if global_sse:
         if sse_stats:
             sse_stats["global_total_connections"] = global_sse["total_connections"]
@@ -962,6 +988,7 @@ async def compute_system_monitoring(
         if comp == "ingress":
             # socket.io sockets per process and event-loop lateness, from each ingress heartbeat
             component_entry["socketio"] = ingress_socket_pressure(flat)
+            component_entry["sse"] = ingress_sse_pressure(flat)
         if comp == "proc":
             # Pressure before a command is refused: the Data Bus backlog and the board's admission counters. The
             # stream names come from each process's runtime metadata; the board's snapshots are read by each process's

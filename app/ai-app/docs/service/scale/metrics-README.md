@@ -115,7 +115,9 @@ flowchart LR
 ```
 
 **What the Metrics server reads from Redis**
-- SSE counts per worker (keys under `kdcube:chat:sse:connections:*`)
+- SSE counts per worker: each ingress heartbeat (`metadata.sse`: open streams, sessions, limit), and the keys under
+  `kdcube:chat:sse:connections:*`, which are written only when a stream opens or closes and expire after
+  `sse_stats_ttl_seconds`. The global reading uses the heartbeats when every live ingress process reported, else the keys.
 - Process heartbeats (worker liveness)
 - Queue stats and capacity context
 - Throttling stats, circuit breaker stats
@@ -223,12 +225,18 @@ When exporting to CloudWatch/Prometheus, use consistent names:
 - `chat/ingress/throttle/rate_limit_429`
 - `chat/ingress/throttle/backpressure_503`
 
+- `chat/ingress/pools/utilization`
+
 **Processor**
 - `chat/proc/queue/total`
 - `chat/proc/queue/utilization`
 - `chat/proc/queue/wait/p95`
 - `chat/proc/exec/p95`
 - `chat/proc/throttle/backpressure_503`
+- `chat/proc/pools/utilization`
+
+A CloudWatch name never holds a dot: the exporter turns every `.` of a name, mapped or not, into `/`. An alarm on
+`chat.proc.pools.utilization` therefore never gets a sample; name it `chat/proc/pools/utilization`.
 
 These are recommended CloudWatch-style names.
 The current built-in Metrics service now exports the stronger proc autoscaling signals (`proc.queue.utilization_ratio`, `proc.queue.wait.p95_ms`, `proc.queue.pressure_ratio`) and can map them to stable CloudWatch names through `METRICS_MAPPING_JSON`.
@@ -237,6 +245,17 @@ Important export detail:
 - `chat/proc/queue/wait/p95` is the queue-wait p95 from the **1-minute rolling latency window**
 - `chat/proc/exec/p95` is the exec-time p95 from the **1-minute rolling latency window**
 - if these metrics are absent in CloudWatch but `proc/queue/avg_wait_seconds/*` exists, the exporter is still publishing the per-role average wait metrics while the latency percentile path is broken or outdated
+
+**When each alarm series gets a sample** (every export, normally once a minute):
+- **`ingress.sse.saturation_ratio`** (`chat/ingress/sse/saturation`): every export once every live ingress process
+  sends its SSE counts in its heartbeat, 0 included when no stream is open. Before, a minute with no stream opened or
+  closed sent nothing, because the per-event keys had expired.
+- **`proc.queue.wait.p95_ms`** (`chat/proc/queue/wait/p95`): the 1-minute p95 when a task finished in that minute. When
+  none finished and the queue is empty, 0, since nothing waited. When tasks are queued and none finished, nothing is
+  sent; the queue utilization series covers that backlog.
+- **`ingress.pools.utilization_percent`** and **`proc.pools.utilization_percent`** (`chat/<component>/pools/utilization`):
+  the fullest of the component's pools (the gateway's Postgres pool, the SDK's Postgres pools, each Redis client),
+  each summed over the component's processes; sent when at least one of those pools reported.
 
 ---
 

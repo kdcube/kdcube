@@ -161,6 +161,28 @@ async def read_board_pressure(redis: Any, processes: Sequence[Mapping[str, Any]]
     return result
 
 
+def ingress_sse_pressure(processes: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Open SSE streams, sessions and the stream limit per ingress process, from the heartbeats.
+
+    Expected is every live ingress process; one that sent no SSE counts makes the reading partial, and a partial
+    reading carries only the two process counts."""
+    live = _live(processes)
+    result: Dict[str, Any] = {"expected_processes": len(live), "reporting_processes": 0}
+    readings: List[Tuple[float, float, float]] = []
+    for proc in live:
+        sse = (proc.get("metadata") or {}).get("sse") or {}
+        values = (sse.get("connections"), sse.get("sessions"), sse.get("max"))
+        if all(isinstance(v, (int, float)) for v in values):
+            readings.append(tuple(float(v) for v in values))
+    result["reporting_processes"] = len(readings)
+    if not live or len(readings) != len(live):
+        return result
+    result["connections_total"] = sum(r[0] for r in readings)
+    result["sessions_total"] = sum(r[1] for r in readings)
+    result["max_total"] = sum(r[2] for r in readings)
+    return result
+
+
 def ingress_socket_pressure(processes: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     """socket.io sockets per ingress process and how late each process's event loop runs, from the heartbeats.
 
