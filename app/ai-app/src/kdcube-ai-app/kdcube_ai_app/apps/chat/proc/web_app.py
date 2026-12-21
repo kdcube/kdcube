@@ -610,6 +610,11 @@ async def lifespan(app: FastAPI):
             processor = getattr(app.state, "processor", None)
             if processor is not None:
                 metadata["processor"] = processor.get_runtime_metadata()
+            # The process's Redis identity, so the metrics exporter reads this process's own pressure snapshots
+            # by exact key (the board writes kdcube:metrics:problem_board:pressure:v1:<process_ref>), never by a scan
+            from kdcube_ai_app.infra.redis.factory import redis_client_name_prefix
+
+            metadata["process_ref"] = redis_client_name_prefix()
             return metadata
 
         middleware, heartbeat_manager = get_heartbeats_mgr_and_middleware(

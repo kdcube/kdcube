@@ -62,6 +62,32 @@ Current exported scalar keys:
 - `proc.queue.avg_wait_seconds.privileged`
 - `throttling.rate_limit_429`
 - `throttling.backpressure_503`
+- `data_bus.pending.total`, `data_bus.pending.oldest_age_ms`, `data_bus.unseen.total`, `data_bus.unseen.oldest_age_ms`,
+  with `data_bus.expected_streams` and `data_bus.reporting_streams`
+- `board.pressure.busy_refusals`, `board.pressure.work_slots_in_use`, `board.pressure.work_slots_peak`,
+  `board.pressure.work_slots_capacity`, with `board.pressure.expected_processes` and `board.pressure.reporting_processes`
+
+Processor pressure note (the Data Bus backlog and the board's admission counters):
+- **What they measure.**
+  - `data_bus.pending.*`: messages a processor took and has not acknowledged yet, and the age of the oldest.
+  - `data_bus.unseen.*`: messages no processor has taken yet, and the age of the oldest. The count is left out when
+    Redis can't compute the group's lag.
+  - `board.pressure.*`: the board app's admission counters, summed over the processor processes, from the snapshot
+    each process writes once a minute.
+- **Where they come from** (`infra/metrics/pressure.py`). Each processor process lists in its heartbeat the Data Bus
+  streams it consumes and its Redis identity (`process_ref`). Once per export, the Metrics server:
+  - reads each stream's consumer group once (`XINFO GROUPS`, `XPENDING`, one `XRANGE` entry);
+  - reads each live process's board snapshot by its exact key (`MGET`), never by a key scan.
+- **Partial minutes.** Each reading names how many sources reported against how many were expected. When they differ,
+  only those two counts are exported, so an alarm sees the other series as missing, not as zero. A missing series
+  vetoes scale-in; only a complete zero allows it.
+- **Server cost:**
+  - per agent per minute 0;
+  - per user 0;
+  - per change one deploy;
+  - per piece of work 0.
+
+  Per export: three Redis reads per Data Bus stream and one `MGET` over the processor processes.
 
 Raw proc watchdog note:
 - proc heartbeat/debug fields such as `processor.task_idle_timeout_sec`,

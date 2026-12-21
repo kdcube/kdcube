@@ -1777,6 +1777,15 @@ class DataBusRuntimeManager:
             instance_id,
         )
 
+    def stream_refs(self) -> list[dict[str, str]]:
+        """The message streams and groups this process consumes, names only, for the metrics exporter."""
+        refs = set()
+        for _task, _signature, worker in self._workers.values():
+            stream = getattr(worker, "stream", None)
+            if stream is not None:
+                refs.add((str(stream.messages_key), str(stream.group_name)))
+        return [{"stream": stream, "group": group} for stream, group in sorted(refs)]
+
     async def reconcile(self, registry: Any) -> None:
         from kdcube_ai_app.apps.chat.sdk.runtime.bundle_scheduler import _make_headless_config, is_bundle_enabled
         from kdcube_ai_app.infra.plugin.app_readiness import (
