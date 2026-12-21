@@ -458,6 +458,10 @@ async def lifespan(app: FastAPI):
             lag = app.state.event_loop_lag.snapshot()
             if lag:
                 metadata["event_loop_lag"] = lag
+            sse_hub = getattr(app.state, "sse_hub", None)
+            if sse_hub is not None:
+                # Rides the heartbeat each process already sends; the per-event stats key expires between events.
+                metadata["sse"] = sse_hub.stats_snapshot()
             return metadata
 
         middleware, heartbeat_manager = get_heartbeats_mgr_and_middleware(

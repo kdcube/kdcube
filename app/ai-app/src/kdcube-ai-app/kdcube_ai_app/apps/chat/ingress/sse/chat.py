@@ -291,6 +291,17 @@ class SSEHub:
             id(self), id(self.chat_comm)
         )
 
+    def stats_snapshot(self) -> Dict[str, int]:
+        """This process's open SSE streams, sessions and limit, for its heartbeat.
+
+        Read without the lock: the heartbeat runs on this process's event loop and the read does not await, so it never
+        interleaves with a register or an unregister."""
+        return {
+            "connections": self._total_connections_locked(),
+            "sessions": len(self._by_session),
+            "max": self._resolve_max_connections(),
+        }
+
     async def get_stats(self) -> Dict[str, int]:
         async with self._lock:
             total = self._total_connections_locked()
