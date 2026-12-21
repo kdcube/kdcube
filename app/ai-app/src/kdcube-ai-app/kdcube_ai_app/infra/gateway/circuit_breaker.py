@@ -11,7 +11,7 @@ import json
 import uuid
 from dataclasses import dataclass, asdict
 from enum import Enum
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 import logging
 
 from kdcube_ai_app.infra.gateway.config import GatewayConfiguration
@@ -54,6 +54,13 @@ class CircuitBreakerStats:
     consecutive_successes: int
     current_window_failures: int = 0
     half_open_calls: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Plain JSON values, the state as its value: what FastAPI's encoder gives, for a plain ``json.dumps``
+        (``JSONResponse``) too (W470: ``/metrics/combined`` answered 500 on these objects)."""
+        out = asdict(self)
+        out["state"] = self.state.value
+        return out
 
 class CircuitBreakerError(GatewayError):
     """Raised when circuit breaker is open"""

@@ -460,6 +460,10 @@ The same computation is reused from the chat monitoring endpoint:
 - `GET /metrics/combined` → `{ "timestamp", "mode": "redis", "system": ... }`
 - `GET /metrics` → exported scalar metrics only
 
+In every system payload `circuit_breakers` maps each breaker's name to plain
+values (`CircuitBreakerStats.to_dict()`, its `state` as `closed`, `open` or
+`half_open`), so the payload is plain JSON wherever it is answered.
+
 ### Proxy mode
 - `GET /metrics/ingress/system` → proxied ingress `/monitoring/system`
 - `GET /metrics/proc/system` → proxied proc `/monitoring/system`

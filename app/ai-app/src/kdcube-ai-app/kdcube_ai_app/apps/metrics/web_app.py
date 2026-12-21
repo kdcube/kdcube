@@ -86,6 +86,7 @@ from kdcube_ai_app.infra.metrics.system_monitoring import compute_system_monitor
 import httpx
 from prometheus_client import CollectorRegistry, Gauge, generate_latest, CONTENT_TYPE_LATEST
 from fastapi import FastAPI, HTTPException
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, Response
 
 
@@ -549,7 +550,8 @@ async def metrics_combined():
     proc_missing = None
     if METRICS_MODE == "redis":
         data = await _collect_system_redis(app)
-        return JSONResponse(content={"timestamp": time.time(), "mode": "redis", "system": data})
+        # Through FastAPI's encoder, as /metrics/ingress/system answers the same data (W470).
+        return JSONResponse(content=jsonable_encoder({"timestamp": time.time(), "mode": "redis", "system": data}))
     if INGRESS_BASE_URL:
         tasks.append(_fetch_json(app.state.http, f"{INGRESS_BASE_URL.rstrip('/')}/monitoring/system"))
     else:
