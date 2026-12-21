@@ -378,6 +378,7 @@ async def open_configured_session_authority(
     import asyncpg
 
     from kdcube_ai_app.apps.chat.sdk.config import resolve_asyncpg_ssl
+    from kdcube_ai_app.infra.relational.psql.sdk_pools import pool_application_name
 
     async def _init_connection(connection: Any) -> None:
         await connection.set_type_codec(
@@ -403,6 +404,7 @@ async def open_configured_session_authority(
         init=_init_connection,
         min_size=0,
         max_size=2,
+        server_settings={"application_name": pool_application_name("session-authority")},
     )
     try:
         snapshot = await prepare_configured_session_authority(

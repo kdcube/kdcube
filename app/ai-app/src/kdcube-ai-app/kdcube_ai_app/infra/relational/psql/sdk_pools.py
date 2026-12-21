@@ -12,6 +12,9 @@ them. Every SDK pool is created here instead:
   process may open several SDK pools, so each must stay small.
 - **Counted:** each pool is registered under its name, and :func:`sdk_pool_stats` reports every open one, for the
   process heartbeat (``pools.postgres_sdk``) and the DB connection estimate.
+- **Named on the server:** every platform pool, SDK or not, sets ``application_name`` to
+  ``kdcube-<component>-<site>`` (:func:`with_application_name`), so ``pg_stat_activity`` shows each pool's use
+  against the engine's ``max_connections``. A caller's own ``application_name`` is kept.
 
 Server cost: none outside the process; the counts ride the heartbeat each process already sends.
 """
@@ -24,6 +27,8 @@ import asyncpg
 
 DEFAULT_MIN_SIZE = 0
 DEFAULT_MAX_SIZE = 2
+# PostgreSQL keeps NAMEDATALEN - 1 bytes of application_name and silently cuts the rest.
+APPLICATION_NAME_MAX = 63
 
 _lock = threading.Lock()
 _pools: List[Tuple[str, Any]] = []
@@ -44,6 +49,26 @@ def sdk_pool_bounds() -> Tuple[int, int]:
     return DEFAULT_MIN_SIZE, max(1, pool_max)
 
 
+def pool_application_name(site: str) -> str:
+    """``kdcube-<component>-<site>``, at most 63 bytes: what ``pg_stat_activity`` shows for a pool's connections."""
+    try:
+        from kdcube_ai_app.infra.gateway.config import gateway_component
+
+        component = gateway_component()
+    except Exception:
+        component = "unknown"
+    name = f"kdcube-{component}-{site}"
+    return name.encode("utf-8")[:APPLICATION_NAME_MAX].decode("utf-8", "ignore")
+
+
+def with_application_name(kwargs: Dict[str, Any], site: str) -> Dict[str, Any]:
+    """Add ``application_name`` to ``create_pool`` keyword arguments, unless the caller already set one."""
+    server_settings = dict(kwargs.get("server_settings") or {})
+    server_settings.setdefault("application_name", pool_application_name(site))
+    kwargs["server_settings"] = server_settings
+    return kwargs
+
+
 def register_sdk_pool(name: str, pool: Any) -> Any:
     with _lock:
         _pools.append((name, pool))
@@ -57,6 +82,7 @@ async def create_sdk_pool(name: str, **kwargs: Any) -> asyncpg.Pool:
     kwargs.setdefault("max_size", max_size)
     if kwargs["min_size"] > kwargs["max_size"]:
         kwargs["min_size"] = kwargs["max_size"]
+    with_application_name(kwargs, f"sdk-{name}")
     pool = await asyncpg.create_pool(**kwargs)
     return register_sdk_pool(name, pool)
 

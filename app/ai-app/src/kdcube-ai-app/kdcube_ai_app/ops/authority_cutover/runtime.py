@@ -37,6 +37,7 @@ from connection_hub.delegated_credentials.oauth.authority_store import (
 from connection_hub.delegated_credentials.oauth.migration import (
     PostgresOAuthMigrationTarget,
 )
+from kdcube_ai_app.infra.relational.psql.sdk_pools import pool_application_name
 from kdcube_ai_app.apps.chat.sdk.config import resolve_asyncpg_ssl
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.cards.credential_handles import (
     postgres_card_credential_handle_store,
@@ -202,6 +203,7 @@ async def _open_postgres_pool(settings: Any) -> Any:
         init=_init_connection,
         min_size=0,
         max_size=2,
+        server_settings={"application_name": pool_application_name("authority-cutover")},
     )
 
 

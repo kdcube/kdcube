@@ -6,6 +6,7 @@ import traceback, os
 import asyncpg, json, re, unicodedata, logging
 from typing import List, Dict, Any, Optional, Union
 from datetime import datetime, timezone, timedelta
+from kdcube_ai_app.infra.relational.psql.sdk_pools import pool_application_name
 import kdcube_ai_app.apps.utils.sql_dt_utils as dt_utils
 
 from kdcube_ai_app.apps.knowledge_base.db.data_models import HybridSearchParams
@@ -83,7 +84,7 @@ class KBClient:
                 min_size=pool_min,   # 0 so idle workers release conns
                 max_size=pool_max,
                 init=_init_conn,
-                server_settings={"application_name": "kdcube-kb-client"},
+                server_settings={"application_name": pool_application_name("kb-client")},
             )
 
     async def close(self):

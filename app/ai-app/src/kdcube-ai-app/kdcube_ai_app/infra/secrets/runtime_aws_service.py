@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from urllib.parse import unquote, urlsplit
 
+from kdcube_ai_app.infra.relational.psql.sdk_pools import pool_application_name
 from kdcube_ai_app.infra.secrets.runtime_aws import RuntimeAwsClientFactory, RuntimeAwsStore, RuntimeCloudError
 from kdcube_ai_app.infra.secrets.runtime_contract import RuntimeScopePolicy, valid_namespace
 from kdcube_ai_app.infra.secrets.runtime_http import install_runtime_routes
@@ -164,7 +165,9 @@ class RuntimeAwsService:
                                                         service_role=config.service_role)
 
                 pool = await self._pool_factory(dsn=dsn, min_size=1, max_size=config.max_pool_size,
-                                               ssl=True, timeout=10, command_timeout=5, setup=setup)
+                                               ssl=True, timeout=10, command_timeout=5, setup=setup,
+                                               server_settings={"application_name":
+                                                                pool_application_name("runtime-aws-service")})
                 # asyncpg setup is run at acquire, not at pool creation. Refuse
                 # startup before publishing any service/store capability.
                 async with pool.acquire():

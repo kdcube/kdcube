@@ -929,6 +929,11 @@ def _normalize_component_name(component: Optional[str]) -> str:
     return raw
 
 
+def gateway_component() -> str:
+    """The component this process runs as (``ingress`` or ``proc``), as each service's entry point sets it."""
+    return _normalize_component_name(os.getenv("GATEWAY_COMPONENT"))
+
+
 def _config_from_dict(data: Dict[str, Any], *, component_override: Optional[str] = None) -> GatewayConfiguration:
     def _looks_like_scope_placeholder(value: Any) -> bool:
         text = str(value or "").strip()
