@@ -152,6 +152,8 @@ async def sweep_data_bus_streams(
             if report.deletes_allowed and int(
                     await redis.eval(_IDLE_SCRIPT, 1, key, idle_ms, "1" if bundle_id in deployed else "0") or 0):
                 report.deleted += 1
+                logger.info("[data_bus.sweep] deleted idle stream key_kind=%s bundle=%s deployed=%s",
+                            kind, bundle_id, bundle_id in deployed)
                 continue
             report.trimmed_entries[kind] += await _trim(redis, key, kind, now_ms=now_ms, retention=retention)
         except Exception:

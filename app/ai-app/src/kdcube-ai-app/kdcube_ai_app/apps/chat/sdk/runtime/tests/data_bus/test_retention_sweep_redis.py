@@ -202,3 +202,16 @@ def test_an_empty_read_then_a_partial_one_still_counts_as_a_shrink():
     assert previous == full
     assert not deletes_allowed({"a@1"}, previous), "the partial read after it is a shrink"
     assert deletes_allowed(full, previous)
+
+
+@pytest.mark.asyncio
+async def test_each_deleted_stream_is_logged_by_its_kind_and_app_never_its_content(redis, caplog):
+    gone = _stream(redis, "gone@1")
+    await _old(redis, gone.messages_key, 2)
+
+    with caplog.at_level("INFO", logger="kdcube.data_bus.retention_sweep"):
+        report = await _sweep(redis, deployed=("b@1",))
+
+    assert report.deleted == 1
+    lines = [r.getMessage() for r in caplog.records if "deleted idle stream" in r.getMessage()]
+    assert lines == ["[data_bus.sweep] deleted idle stream key_kind=messages bundle=gone@1 deployed=False"]
