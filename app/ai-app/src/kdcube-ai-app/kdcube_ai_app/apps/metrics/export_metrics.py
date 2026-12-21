@@ -43,6 +43,14 @@ def extract_metrics(ingress: Optional[Dict[str, Any]], proc: Optional[Dict[str, 
             cur = cur.get(key)
         return _num(cur)
 
+    def _nested_dict(data: Optional[Dict[str, Any]], *path: str) -> Optional[Dict[str, Any]]:
+        cur: Any = data
+        for key in path:
+            if not isinstance(cur, dict):
+                return None
+            cur = cur.get(key)
+        return cur if isinstance(cur, dict) else None
+
     def _latency_window_p95(data: Optional[Dict[str, Any]], metric_key: str) -> Optional[float]:
         # Current system monitoring shape is windowed:
         # components.proc.latency.<metric>.1m.p95
@@ -99,6 +107,35 @@ def extract_metrics(ingress: Optional[Dict[str, Any]], proc: Optional[Dict[str, 
             w = _num(wait_times.get(role))
             if w is not None:
                 metrics[f"proc.queue.avg_wait_seconds.{role}"] = w
+
+    # The Data Bus backlog and the board's admission counters. Each reading names how many
+    # sources reported against how many were expected; a partial reading sends those two counts and nothing else, so
+    # the alarm reads its series as missing (a scale-in veto), never as a quiet zero.
+    data_bus = _nested_dict(proc, "components", "proc", "data_bus")
+    if data_bus is not None:
+        expected, reporting = _num(data_bus.get("expected_streams")), _num(data_bus.get("reporting_streams"))
+        if expected is not None and reporting is not None:
+            metrics["data_bus.expected_streams"] = expected
+            metrics["data_bus.reporting_streams"] = reporting
+            if expected > 0 and reporting == expected:
+                for key, name in (("pending_total", "data_bus.pending.total"),
+                                  ("pending_oldest_age_ms", "data_bus.pending.oldest_age_ms"),
+                                  ("unseen_total", "data_bus.unseen.total"),
+                                  ("unseen_oldest_age_ms", "data_bus.unseen.oldest_age_ms")):
+                    value = _num(data_bus.get(key))
+                    if value is not None:
+                        metrics[name] = value
+    board = _nested_dict(proc, "components", "proc", "board_pressure")
+    if board is not None:
+        expected, reporting = _num(board.get("expected_processes")), _num(board.get("reporting_processes"))
+        if expected is not None and reporting is not None:
+            metrics["board.pressure.expected_processes"] = expected
+            metrics["board.pressure.reporting_processes"] = reporting
+            if expected > 0 and reporting == expected:
+                for key in ("busy_refusals", "work_slots_in_use", "work_slots_peak", "work_slots_capacity"):
+                    value = _num(board.get(key))
+                    if value is not None:
+                        metrics[f"board.pressure.{key}"] = value
 
     if isinstance(proc, dict) and "throttling_stats" in proc:
         ts = proc.get("throttling_stats") or {}

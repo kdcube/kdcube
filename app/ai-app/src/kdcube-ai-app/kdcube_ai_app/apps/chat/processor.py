@@ -770,6 +770,12 @@ class EnhancedChatRequestProcessor:
             "stale_requeue_count": self._stale_requeue_count,
             "stale_interrupted_count": self._stale_interrupted_count,
         }
+        manager = getattr(self, "_data_bus_manager", None)
+        if manager is not None:
+            try:
+                metadata["data_bus_streams"] = manager.stream_refs()
+            except Exception:
+                logger.debug("Data Bus stream refs unavailable", exc_info=True)
         try:
             metadata["task_protection"] = self._task_scale_in_protection.snapshot()
         except Exception:
