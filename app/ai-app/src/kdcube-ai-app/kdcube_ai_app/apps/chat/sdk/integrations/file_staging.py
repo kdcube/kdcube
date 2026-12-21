@@ -15,10 +15,22 @@ capability. Consumers pass their trusted context explicitly as ``owner`` for
 loads and cleanup; provider-fetch reads explicitly pass ``None`` after checking
 their signed capability. Public uploads use ``owner=None`` only to write an
 existing slot. Trusted actions stage new provider copies with ``owner=ctx``.
+
+Where staged files live: with a local ``STORAGE_PATH`` a folder under it, as
+before. With a URI ``STORAGE_PATH`` (``s3://...``, several replicas) the shared
+storage backend itself (``SharedStagingArea``), so a slot created on one
+replica is written, read, consumed and refused the same on every other. Each
+staged file costs one write and one read there, and its deletion after use.
+Expiry is enforced by the consumer (a slot older than the TTL is refused on
+every replica); the stored bytes of a slot nobody consumed are removed by the
+store's own expiry rule on the staging prefix (see ``SharedStagingArea``),
+never by a sweep per replica.
 """
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import contextlib
 import json
 import math
@@ -27,9 +39,10 @@ import pathlib
 import re
 import shutil
 import stat
-import tempfile
+import threading
 import time
 import uuid
+from typing import Any, Union
 
 STAGED_REF_PREFIX = "staged:"
 STAGED_TTL_SECONDS = 3600
@@ -38,6 +51,8 @@ _STAGING_DIRNAME = "kdcube-integration-staging"
 _STAGED_ID = re.compile(r"[0-9a-f]{32}")
 _OWNER_FILENAME = ".owner.json"
 _NOT_FOUND = "staged file not found (expired, already used, or never uploaded)"
+# Replicas' clocks differ a little: a slot created "in the future" by this much is still valid.
+_CLOCK_SKEW_SECONDS = 60
 
 
 def _safe_filename(raw: str) -> str:
@@ -47,17 +62,66 @@ def _safe_filename(raw: str) -> str:
     return name
 
 
-def staging_root(storage_path: str = "") -> pathlib.Path:
-    """Directory staged files live in until an action consumes them.
+class SharedStagingArea:
+    """Staged files on the shared storage backend, the same for every replica.
 
-    Prefers a local ``STORAGE_PATH`` (shared by all proc workers on the host);
-    falls back to the system temp dir. Upload route and action resolution must
+    Layout, under the backend's root: ``kdcube-integration-staging/<id>/.owner.json``
+    (written create-only when the slot is made) and ``.../<id>/<filename>``.
+    The owner record carries its creation time; every read checks it, so an
+    expired slot is refused everywhere. Nothing sweeps the prefix per replica:
+    on S3 the deployment gives ``<prefix>/kdcube-integration-staging/`` an
+    expiration lifecycle rule (one day is the shortest S3 offers), which
+    removes what was never consumed.
+    """
+
+    def __init__(self, backend: Any, *, prefix: str = _STAGING_DIRNAME) -> None:
+        self.backend = backend
+        self.prefix = prefix.strip("/")
+
+    def key(self, staged_id: str, filename: str = "") -> str:
+        if not _STAGED_ID.fullmatch(staged_id):
+            raise ValueError("Invalid staged file identity.")
+        slot = f"{self.prefix}/{staged_id}"
+        if not filename:
+            return slot
+        if filename != _OWNER_FILENAME and _safe_filename(filename) != filename:
+            raise ValueError("Invalid staged filename.")
+        return f"{slot}/{filename}"
+
+
+StagingRoot = Union[pathlib.Path, SharedStagingArea]
+
+_shared_areas: dict[str, SharedStagingArea] = {}
+_shared_areas_lock = threading.Lock()
+
+
+def staging_root(storage_path: str = "") -> StagingRoot:
+    """Where staged files live until an action consumes them.
+
+    A local ``STORAGE_PATH``: a folder under it, shared by every proc worker on
+    the host. A URI ``STORAGE_PATH``: the shared storage backend, so every
+    replica sees the same slots. Without a ``STORAGE_PATH``: the system temp
+    folder (a single local process). Upload route and action resolution must
     agree on this, so both derive it from the same entrypoint settings.
     """
     base = str(storage_path or "").strip()
-    if base and "://" not in base:
+    if base and "://" in base and not base.startswith("file://"):
+        with _shared_areas_lock:
+            area = _shared_areas.get(base)
+            if area is None:
+                from kdcube_ai_app.storage.storage import create_storage_backend
+
+                area = _shared_areas[base] = SharedStagingArea(create_storage_backend(base))
+            return area
+    if base.startswith("file://"):
+        from urllib.parse import unquote, urlparse
+
+        base = unquote(urlparse(base).path)
+    if base:
         root = pathlib.Path(base) / _STAGING_DIRNAME
     else:
+        import tempfile
+
         root = pathlib.Path(tempfile.gettempdir()) / _STAGING_DIRNAME
     root.mkdir(parents=True, exist_ok=True)
     return root
@@ -139,21 +203,51 @@ def _read_file(slot_fd: int, filename: str, limit: int) -> bytes:
         return data
 
 
-def _slot_owner(slot_fd: int, owner) -> dict:
+def _checked_owner(raw: bytes, owner, *, skew: float = 0) -> dict:
+    """The slot's owner record, when it is well formed, unexpired and (unless None) owned by ``owner``."""
     try:
-        record = json.loads(_read_file(slot_fd, _OWNER_FILENAME, 4096))
+        record = json.loads(raw)
         if not isinstance(record, dict) or set(record) != {"user", "tenant", "project", "created"}:
             raise ValueError
         if not all(isinstance(record[key], str) and record[key].strip() for key in ("user", "tenant", "project")):
             raise ValueError
         created = record["created"]
-        if type(created) not in (int, float) or not math.isfinite(created) or created > time.time() or created + STAGED_TTL_SECONDS < time.time():
+        now = time.time()
+        if type(created) not in (int, float) or not math.isfinite(created) or created > now + skew or created + STAGED_TTL_SECONDS < now:
             raise ValueError
         if owner is not None and any(record[key] != value for key, value in _owner_identity(owner).items()):
             raise ValueError
         return record
     except (OSError, ValueError, TypeError) as exc:
         raise FileNotFoundError(_NOT_FOUND) from exc
+
+
+def _slot_owner(slot_fd: int, owner) -> dict:
+    try:
+        raw = _read_file(slot_fd, _OWNER_FILENAME, 4096)
+    except (OSError, ValueError) as exc:
+        raise FileNotFoundError(_NOT_FOUND) from exc
+    return _checked_owner(raw, owner)
+
+
+def _run(coro):
+    """Run a backend coroutine from these synchronous functions, also when the caller's thread runs a loop."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+def _shared_owner(area: SharedStagingArea, staged_id: str, owner) -> dict:
+    try:
+        raw = area.backend.read_bytes(area.key(staged_id, _OWNER_FILENAME))
+    except (OSError, ValueError) as exc:  # missing (FileNotFoundError) or unreadable
+        raise FileNotFoundError(_NOT_FOUND) from exc
+    if len(raw) > 4096:
+        raise FileNotFoundError(_NOT_FOUND)
+    return _checked_owner(raw, owner, skew=_CLOCK_SKEW_SECONDS)
 
 
 def _write_file(slot_fd: int, filename: str, data: bytes) -> None:
@@ -174,6 +268,10 @@ def create_slot(root: pathlib.Path, staged_ref: str, owner) -> pathlib.Path:
     """Create a new slot bound to the authenticated request's user and scope."""
     staged_id, _ = parse_staged_ref(staged_ref)
     record = {**_owner_identity(owner), "created": time.time()}
+    if isinstance(root, SharedStagingArea):
+        # Create-only: a slot that exists raises FileExistsError, as the local mkdir does.
+        _run(root.backend.create_bytes_a(root.key(staged_id, _OWNER_FILENAME), json.dumps(record).encode()))
+        return root.key(staged_id)
     slot = _staged_dir(root, staged_id)
     slot.parent.mkdir(parents=True, exist_ok=True)
     slot.mkdir(mode=0o700)
@@ -192,6 +290,14 @@ def save_staged(root: pathlib.Path, staged_ref: str, data: bytes, *, owner) -> p
             create_slot(root, staged_ref, owner)
         except FileExistsError:
             pass
+    if isinstance(root, SharedStagingArea):
+        _shared_owner(root, staged_id, owner)
+        target = root.key(staged_id, filename)
+        try:
+            root.backend.write_bytes(target, data)
+        except OSError as exc:
+            raise FileNotFoundError(_NOT_FOUND) from exc
+        return target
     target = _staged_path(root, staged_id, filename)
     try:
         with _open_slot(root, staged_id) as (_, slot_fd):
@@ -206,6 +312,15 @@ def save_staged(root: pathlib.Path, staged_ref: str, data: bytes, *, owner) -> p
 def load_staged(root: pathlib.Path, staged_ref: str, *, owner) -> tuple[str, bytes]:
     """Read an owned slot. Only a verified provider-fetch capability uses None."""
     staged_id, filename = parse_staged_ref(staged_ref)
+    if isinstance(root, SharedStagingArea):
+        _shared_owner(root, staged_id, owner)
+        try:
+            data = root.backend.read_bytes(root.key(staged_id, filename))
+        except (OSError, ValueError) as exc:
+            raise FileNotFoundError(_NOT_FOUND) from exc
+        if len(data) > MAX_STAGED_FILE_BYTES:
+            raise FileNotFoundError(_NOT_FOUND)
+        return filename, data
     try:
         _staged_path(root, staged_id, filename)
         with _open_slot(root, staged_id) as (_, slot_fd):
@@ -218,6 +333,10 @@ def load_staged(root: pathlib.Path, staged_ref: str, *, owner) -> tuple[str, byt
 def delete_staged(root: pathlib.Path, staged_ref: str, *, owner) -> None:
     try:
         staged_id, _filename = parse_staged_ref(staged_ref)
+        if isinstance(root, SharedStagingArea):
+            _shared_owner(root, staged_id, owner)
+            root.backend.delete_tree(root.key(staged_id))
+            return
         with _open_slot(root, staged_id) as (slot, slot_fd):
             _slot_owner(slot_fd, owner)
             # rmtree's directory-fd implementation refuses substituted links.
@@ -232,7 +351,13 @@ def delete_staged(root: pathlib.Path, staged_ref: str, *, owner) -> None:
 
 
 def sweep_expired(root: pathlib.Path, *, ttl_seconds: int = STAGED_TTL_SECONDS) -> None:
-    """Best-effort removal of staged dirs older than the TTL."""
+    """Best-effort removal of staged dirs older than the TTL.
+
+    Local folders only. A shared area is never swept by a replica: its unread
+    slots expire by the store's own rule (see ``SharedStagingArea``).
+    """
+    if isinstance(root, SharedStagingArea):
+        return
     cutoff = time.time() - max(60, int(ttl_seconds))
     try:
         for entry in pathlib.Path(root).iterdir():
@@ -254,6 +379,7 @@ __all__ = [
     "MAX_STAGED_FILE_BYTES",
     "STAGED_REF_PREFIX",
     "STAGED_TTL_SECONDS",
+    "SharedStagingArea",
     "create_slot",
     "delete_staged",
     "load_staged",

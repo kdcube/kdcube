@@ -31,8 +31,8 @@ EXTERNAL AGENT (MCP)            KDCUBE GATEWAY APP                    PROVIDER (
 
 INBOUND: agent file -> provider
 request_upload  ------------->  mint signed upload slot
-POST bytes to slot URL ------>  staging area on disk
-                                $STORAGE_PATH/kdcube-integration-staging/<id>/
+POST bytes to slot URL ------>  staging area (local folder, or the shared store)
+                                <STORAGE_PATH>/kdcube-integration-staging/<id>/
 action with staged_ref ------>  ephemeral turn workspace runs
                                 the same tool chat runs  ----------->  mail sent / file posted
                                 on success: staged file consumed + deleted
@@ -51,7 +51,7 @@ removes them within ~1h. Bytes never ride inside tool calls.
 
 | Piece | Module | Role |
 | --- | --- | --- |
-| Staging area | `sdk/integrations/file_staging.py` | Holds inbound files between upload and use: `staged:<id>:<filename>` refs, save/load/delete, single-use consumption, 25MB per file, 1h TTL sweep. Rooted under `STORAGE_PATH` (temp-dir fallback) so all proc workers on a host agree. |
+| Staging area | `sdk/integrations/file_staging.py` | Holds inbound files between upload and use: `staged:<id>:<filename>` refs, save/load/delete, single-use consumption, 25MB per file, 1h TTL. A folder under a local `STORAGE_PATH`; on a URI `STORAGE_PATH` (`s3://…`) the shared store itself (`SharedStagingArea`), so every replica agrees. |
 | Provider byte fetch | `sdk/integrations/file_delivery.py` | Turn-free outbound bytes: resolves the provider credential through the Connection Hub facade (`ensure_claim`) under the token-bound identity and fetches the Gmail attachment or Slack file directly. Owns no credentials, re-implements no broker logic. |
 | Ephemeral workspace | `sdk/integrations/inline_files.py` | Lets the unchanged tools run without a turn: binds a disposable outdir plus a synthetic turn id around a single tool call (task-local contextvars), materializes payload files into it, deletes it afterwards. Normalizes payload entries (`staged_ref` or tiny inline `content_base64`) to bytes. |
 | Signed tokens | `sdk/solutions/conversation/download_links.py` | Stateless HMAC stamp binding one object ref + requester (tenant/project/user) + expiry. The same mint/verify pair signs conversation file links, integration downloads, and upload slots. |
@@ -98,21 +98,34 @@ issue HTTP requests.
 
 ## Storage and lifecycle
 
-Staged bytes live on the **local filesystem of the proc host**, one directory
-per staged id:
+Staged bytes live where `STORAGE_PATH` (from the entrypoint settings) points,
+one slot per staged id, with its owner record beside the file:
 
 ```text
-$STORAGE_PATH/kdcube-integration-staging/<staged-id>/<filename>
+<STORAGE_PATH>/kdcube-integration-staging/<staged-id>/.owner.json
+<STORAGE_PATH>/kdcube-integration-staging/<staged-id>/<filename>
 ```
 
-`STORAGE_PATH` comes from the entrypoint settings and is shared by all proc
-workers on the host; when it is unset or is a URI (an object-store path), the
-system temp dir is used instead. The upload route and the consuming action
-derive the root from the same settings, so they always agree. Staging is
-deliberately NOT durable storage: it is a hand-off buffer between two HTTP
-calls. On multi-host deployments the staging root must be a shared mount
-(for example EFS) — otherwise the upload may land on one host and the
-consuming action run on another.
+- **A local path or a `file://` URI:** a folder on the host, shared by every
+  proc worker there.
+- **An object-store URI (`s3://…`), as on a deployment with several
+  replicas:** the store itself (`SharedStagingArea`). The upload, the
+  consuming action and its cleanup may each run on a different replica and
+  still see the same slot. The owner record is written create-only, so a slot
+  is never taken over. Each read checks its owner and its age (allowing 60 s
+  of clock difference between replicas).
+- **Unset:** the system temp folder, for a single local process.
+
+The upload route and the consuming action derive the root from the same
+settings, so they always agree. Staging is deliberately NOT durable storage:
+it is a hand-off buffer between two HTTP calls.
+
+**Server cost.**
+- **Per agent per minute:** nothing.
+- **Per user:** nothing.
+- **Per change:** nothing.
+- **Per staged file:** one owner-record write, one file write, one read of
+  each when consumed, and the deletion after use.
 
 Bounds: 25MB per staged file (`MAX_STAGED_FILE_BYTES`), one file per slot.
 
@@ -122,7 +135,7 @@ A staged file leaves the staging area in exactly one of three ways:
 | --- | --- | --- |
 | **Consumed** | the send/forward/upload action succeeds | the action deletes every staged ref it used — refs are single-use |
 | **Discarded** | the agent changes its mind | `object.action discard_upload {staged_ref}` (mail and slack namespaces) — idempotent, removes the file at once |
-| **Expired** | nothing ever used it | the TTL sweep removes directories older than 1h (`STAGED_TTL_SECONDS`); the sweep runs on every save |
+| **Expired** | nothing ever used it | every load refuses a slot older than 1h (`STAGED_TTL_SECONDS`), on every replica. Its bytes go: in a local folder, by the sweep that runs on every save; on an object store, by the store's own expiration rule on the `kdcube-integration-staging/` prefix (on S3 a lifecycle rule, one day at the shortest), never by a sweep per replica |
 
 A ref that was consumed, discarded, or expired answers subsequent loads with
 "staged file not found (expired, already used, or never uploaded)".
