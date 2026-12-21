@@ -14,12 +14,14 @@ no ``object.search`` and ``object.get`` performs no provider read.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import pathlib
 from typing import Any, Mapping
 
 from kdcube_ai_app.apps.chat.sdk.integrations.file_staging import (
     delete_staged,
+    delete_staged_a,
     staging_root,
 )
 from kdcube_ai_app.apps.chat.sdk.integrations.inline_files import (
@@ -1172,7 +1174,7 @@ class LinkedInNamedServiceProvider(NamedServiceProvider):
         if action == ACTION_REQUEST_UPLOAD:
             return await self._request_upload(ctx, request)
         if action == ACTION_DISCARD_UPLOAD:
-            return self._discard_upload(ctx, request)
+            return await asyncio.to_thread(self._discard_upload, ctx, request)
         if action == ACTION_PUBLISH_ORG_POST:
             return await self._publish_org_post(ctx, request)
         if action == ACTION_LIST_ORG_POSTS:
@@ -1343,7 +1345,7 @@ class LinkedInNamedServiceProvider(NamedServiceProvider):
         root = self._staging_root()
         if root is not None:
             for staged_ref in consumed:
-                delete_staged(root, staged_ref, owner=ctx)
+                await delete_staged_a(root, staged_ref, owner=ctx)
 
         ret = dict(result.get("ret") or {})
         account_id = _text(ret.get("account_id"))
@@ -1392,7 +1394,7 @@ class LinkedInNamedServiceProvider(NamedServiceProvider):
                 details={"action": ACTION_PUBLISH_POST},
             )
         try:
-            files, consumed, error = self._resolve_image_files(ctx, entries)
+            files, consumed, error = await asyncio.to_thread(self._resolve_image_files, ctx, entries)
         except InlineFileError as exc:
             return NamedServiceResponse.error_response(
                 code="linkedin_invalid_files",
@@ -1447,7 +1449,7 @@ class LinkedInNamedServiceProvider(NamedServiceProvider):
         consumed: list[str] = []
         if entries:
             try:
-                files, consumed, error = self._resolve_image_files(ctx, entries)
+                files, consumed, error = await asyncio.to_thread(self._resolve_image_files, ctx, entries)
             except InlineFileError as exc:
                 return NamedServiceResponse.error_response(
                     code="linkedin_invalid_files",
@@ -1547,7 +1549,7 @@ class LinkedInNamedServiceProvider(NamedServiceProvider):
             root = self._staging_root()
             if root is not None:
                 for staged_ref in consumed:
-                    delete_staged(root, staged_ref, owner=ctx)
+                    await delete_staged_a(root, staged_ref, owner=ctx)
         return response
 
     def _resolve_media_files(

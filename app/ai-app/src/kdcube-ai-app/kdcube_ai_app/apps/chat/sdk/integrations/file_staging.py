@@ -44,6 +44,8 @@ import time
 import uuid
 from typing import Any, Union
 
+from kdcube_ai_app.storage.storage import StorageUnavailableError
+
 STAGED_REF_PREFIX = "staged:"
 STAGED_TTL_SECONDS = 3600
 MAX_STAGED_FILE_BYTES = 25 * 1024 * 1024
@@ -243,6 +245,8 @@ def _run(coro):
 def _shared_owner(area: SharedStagingArea, staged_id: str, owner) -> dict:
     try:
         raw = area.backend.read_bytes(area.key(staged_id, _OWNER_FILENAME))
+    except StorageUnavailableError:
+        raise  # the store did not answer: retryable, never "not found"
     except (OSError, ValueError) as exc:  # missing (FileNotFoundError) or unreadable
         raise FileNotFoundError(_NOT_FOUND) from exc
     if len(raw) > 4096:
@@ -295,6 +299,8 @@ def save_staged(root: pathlib.Path, staged_ref: str, data: bytes, *, owner) -> p
         target = root.key(staged_id, filename)
         try:
             root.backend.write_bytes(target, data)
+        except StorageUnavailableError:
+            raise
         except OSError as exc:
             raise FileNotFoundError(_NOT_FOUND) from exc
         return target
@@ -316,6 +322,8 @@ def load_staged(root: pathlib.Path, staged_ref: str, *, owner) -> tuple[str, byt
         _shared_owner(root, staged_id, owner)
         try:
             data = root.backend.read_bytes(root.key(staged_id, filename))
+        except StorageUnavailableError:
+            raise
         except (OSError, ValueError) as exc:
             raise FileNotFoundError(_NOT_FOUND) from exc
         if len(data) > MAX_STAGED_FILE_BYTES:
@@ -375,7 +383,37 @@ def sweep_expired(root: pathlib.Path, *, ttl_seconds: int = STAGED_TTL_SECONDS) 
         pass
 
 
+# ---- from async code ------------------------------------------------------
+# On a shared area every call above is a network round trip (an S3 GET, a PUT
+# of up to MAX_STAGED_FILE_BYTES), and even a local folder is disk I/O: async
+# code awaits these, so the event loop never waits on the store.
+
+
+async def create_slot_a(root: StagingRoot, staged_ref: str, owner):
+    """``create_slot`` in a worker thread."""
+    return await asyncio.to_thread(create_slot, root, staged_ref, owner)
+
+
+async def save_staged_a(root: StagingRoot, staged_ref: str, data: bytes, *, owner):
+    """``save_staged`` in a worker thread."""
+    return await asyncio.to_thread(save_staged, root, staged_ref, data, owner=owner)
+
+
+async def load_staged_a(root: StagingRoot, staged_ref: str, *, owner) -> tuple[str, bytes]:
+    """``load_staged`` in a worker thread."""
+    return await asyncio.to_thread(load_staged, root, staged_ref, owner=owner)
+
+
+async def delete_staged_a(root: StagingRoot, staged_ref: str, *, owner) -> None:
+    """``delete_staged`` in a worker thread."""
+    await asyncio.to_thread(delete_staged, root, staged_ref, owner=owner)
+
+
 __all__ = [
+    "create_slot_a",
+    "save_staged_a",
+    "load_staged_a",
+    "delete_staged_a",
     "MAX_STAGED_FILE_BYTES",
     "STAGED_REF_PREFIX",
     "STAGED_TTL_SECONDS",

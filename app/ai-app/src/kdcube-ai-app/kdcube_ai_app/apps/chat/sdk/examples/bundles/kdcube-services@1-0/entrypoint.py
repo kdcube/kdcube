@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import importlib
 import logging
 import traceback
@@ -30,12 +31,13 @@ from kdcube_ai_app.apps.chat.sdk.integrations.file_delivery import (
 )
 from kdcube_ai_app.apps.chat.sdk.integrations.file_staging import (
     MAX_STAGED_FILE_BYTES,
-    create_slot,
-    delete_staged,
+    create_slot_a,
+    delete_staged_a,
     new_staged_ref,
-    save_staged,
+    save_staged_a,
     staging_root,
 )
+from kdcube_ai_app.storage.storage import StorageUnavailableError
 from kdcube_ai_app.apps.chat.sdk.integrations.docs.named_service import (
     make_docs_named_service_provider,
     parse_docs_export_ref,
@@ -646,7 +648,7 @@ class KDCubeServicesEntrypoint(BaseEntrypoint):
         try:
             staged_ref = new_staged_ref(filename)
             root = staging_root(str(getattr(self.settings, "STORAGE_PATH", "") or ""))
-            create_slot(root, staged_ref, ns_ctx)
+            await create_slot_a(root, staged_ref, ns_ctx)
             token, expires_at = mint_file_download_token(
                 secret,
                 fi_ref=staged_ref,
@@ -665,7 +667,7 @@ class KDCubeServicesEntrypoint(BaseEntrypoint):
             )
         except Exception:
             if root is not None and staged_ref:
-                delete_staged(root, staged_ref, owner=ns_ctx)
+                await delete_staged_a(root, staged_ref, owner=ns_ctx)
             return None
         return {
             "upload_url": url,
@@ -776,7 +778,8 @@ class KDCubeServicesEntrypoint(BaseEntrypoint):
         secret = await self._conv_download_secret()
         if not secret:
             return JSONResponse(status_code=503, content={"error": "fetch_not_configured"})
-        answer = serve_provider_fetch(
+        answer = await asyncio.to_thread(
+            serve_provider_fetch,
             secret=secret,
             root=staging_root(str(getattr(self.settings, "STORAGE_PATH", "") or "")),
             ref=ref,
@@ -823,12 +826,14 @@ class KDCubeServicesEntrypoint(BaseEntrypoint):
         if len(data) > MAX_STAGED_FILE_BYTES:
             return JSONResponse(status_code=413, content={"error": "upload_too_large"})
         try:
-            save_staged(
+            await save_staged_a(
                 staging_root(str(getattr(self.settings, "STORAGE_PATH", "") or "")),
                 ref,
                 data,
                 owner=None,  # The signed capability writes only a pre-created owned slot.
             )
+        except StorageUnavailableError:
+            return JSONResponse(status_code=503, content={"error": "upload_storage_unavailable"})
         except (FileNotFoundError, ValueError):
             return JSONResponse(status_code=404, content={"error": "upload_file_not_found"})
         return JSONResponse(

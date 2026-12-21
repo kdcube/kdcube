@@ -159,3 +159,92 @@ def test_a_slot_can_be_created_from_inside_a_running_event_loop(tmp_path, monkey
 def test_a_local_storage_path_keeps_its_folder(tmp_path):
     assert staging.staging_root(str(tmp_path)) == tmp_path / "kdcube-integration-staging"
     assert staging.staging_root(tmp_path.as_uri()) == tmp_path / "kdcube-integration-staging"
+
+
+# ---- the event loop never waits on the store (review of #667) ---------------
+
+import ast as _ast
+import threading
+from pathlib import Path as _Path
+
+from kdcube_ai_app.storage.storage import StorageUnavailableError
+
+
+class _ThreadRecordingBackend(InMemoryStorageBackend):
+    def __init__(self):
+        super().__init__()
+        self.threads = set()
+
+    def read_bytes(self, path):
+        self.threads.add(threading.get_ident())
+        return super().read_bytes(path)
+
+    def write_bytes(self, path, data, meta=None, **kwargs):
+        self.threads.add(threading.get_ident())
+        return super().write_bytes(path, data, meta, **kwargs)
+
+    def delete_tree(self, path):
+        self.threads.add(threading.get_ident())
+        return super().delete_tree(path)
+
+
+def test_the_async_variants_never_touch_the_store_on_the_loop_thread(monkeypatch):
+    backend = _ThreadRecordingBackend()
+    area = staging.SharedStagingArea(backend)
+    ref = staging.new_staged_ref("image.png")
+
+    async def flow():
+        loop_thread = threading.get_ident()
+        await staging.create_slot_a(area, ref, OWNER)
+        await staging.save_staged_a(area, ref, b"bytes", owner=None)
+        assert await staging.load_staged_a(area, ref, owner=OWNER) == ("image.png", b"bytes")
+        await staging.delete_staged_a(area, ref, owner=OWNER)
+        return loop_thread
+
+    loop_thread = asyncio.run(flow())
+    assert backend.threads and loop_thread not in backend.threads
+
+
+# Staging calls that reach the store, and the sync helpers that make them.
+_BLOCKING = {
+    "create_slot", "save_staged", "load_staged", "delete_staged",
+    "resolve_payload_file_entries", "serve_provider_fetch",
+    "_image_file_item", "_discard_upload", "load_staged_image", "_resolve_image_files",
+}
+
+
+def test_no_async_function_calls_a_blocking_staging_function_directly():
+    """Async code awaits the `_a` variants or `asyncio.to_thread`; a direct call would block the loop on S3."""
+    sdk = _Path(staging.__file__).resolve().parents[1]
+    found = []
+    for root in (sdk / "integrations", sdk / "examples" / "bundles"):
+        for path in root.rglob("*.py"):
+            if "tests" in path.parts:
+                continue
+            tree = _ast.parse(path.read_text())
+
+            def walk(node, fn):
+                for child in _ast.iter_child_nodes(node):
+                    current = child if isinstance(child, (_ast.FunctionDef, _ast.AsyncFunctionDef)) else fn
+                    if isinstance(child, _ast.Call) and isinstance(fn, _ast.AsyncFunctionDef):
+                        func = child.func
+                        name = func.attr if isinstance(func, _ast.Attribute) else getattr(func, "id", None)
+                        if name in _BLOCKING:
+                            found.append(f"{path.relative_to(sdk)}:{child.lineno} {name} in async {fn.name}")
+                    walk(child, current)
+
+            walk(tree, None)
+    assert found == []
+
+
+def test_an_unavailable_store_is_not_reported_as_a_missing_file(tmp_path, monkeypatch, bucket):
+    area = _replica(tmp_path, "a", monkeypatch)
+    ref = staging.new_staged_ref("image.png")
+    staging.save_staged(area, ref, b"bytes", owner=OWNER)
+
+    def down(_path):
+        raise StorageUnavailableError(_path, retryable=True, code="SlowDown")
+
+    monkeypatch.setattr(bucket, "read_bytes", down)
+    with pytest.raises(StorageUnavailableError):
+        staging.load_staged(area, ref, owner=OWNER)

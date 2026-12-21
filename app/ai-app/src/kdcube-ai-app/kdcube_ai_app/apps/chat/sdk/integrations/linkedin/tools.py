@@ -10,6 +10,7 @@ in :mod:`.rest_api`. Does not use the bundle-owned OAuth layer in
 
 from __future__ import annotations
 
+import asyncio
 import io
 import logging
 import mimetypes
@@ -989,7 +990,7 @@ class LinkedInTools:
         files: list[dict[str, Any]] = []
         consumed: list[str] = []
         for staged_ref in staged_refs or ():
-            file_obj, error = load_staged_image(str(staged_ref or "").strip(), owner=owner)
+            file_obj, error = await asyncio.to_thread(load_staged_image, str(staged_ref or "").strip(), owner=owner)
             if error is not None:
                 return _error_result(
                     code=str(error.get("code") or "staged_file_unavailable"),
@@ -1010,12 +1011,12 @@ class LinkedInTools:
             where=where,
         )
         if isinstance(result, dict) and result.get("ok"):
-            from kdcube_ai_app.apps.chat.sdk.integrations.file_staging import delete_staged
+            from kdcube_ai_app.apps.chat.sdk.integrations.file_staging import delete_staged, delete_staged_a
 
             root = staging_root_for_service()
             if root is not None:
                 for staged_ref in consumed:
-                    delete_staged(root, staged_ref, owner=owner)
+                    await delete_staged_a(root, staged_ref, owner=owner)
         return result
 
     @kernel_function(

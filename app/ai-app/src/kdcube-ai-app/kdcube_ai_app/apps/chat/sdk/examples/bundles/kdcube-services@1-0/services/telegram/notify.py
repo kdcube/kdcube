@@ -26,6 +26,7 @@ The image contract mirrors the Slack/LinkedIn named-services paradigm:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import mimetypes
 from typing import Any
@@ -35,7 +36,7 @@ from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.connection_edges im
     connection_hub_bundle_id,
 )
 from kdcube_ai_app.apps.chat.sdk.integrations.file_staging import (
-    delete_staged,
+    delete_staged_a,
     load_staged,
     staging_root,
 )
@@ -321,7 +322,10 @@ async def send_images(
     try:
         for position, image in enumerate(images):
             image = image if isinstance(image, dict) else {}
-            file_item, staged = _image_file_item(image, staging_base=staging_base, owner=identity)
+            # A staged image is read from the store: off the event loop.
+            file_item, staged = await asyncio.to_thread(
+                _image_file_item, image, staging_base=staging_base, owner=identity
+            )
             if staged:
                 consumed.append(staged)
             mime = str(file_item.get("mime_type") or "")
@@ -341,7 +345,7 @@ async def send_images(
     if sent.get("ok"):
         for staged_ref in consumed:
             try:
-                delete_staged(staging_base, staged_ref, owner=identity)
+                await delete_staged_a(staging_base, staged_ref, owner=identity)
             except Exception:  # the sweep collects leftovers; a send is not failed by cleanup
                 pass
     return {

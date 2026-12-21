@@ -120,6 +120,16 @@ The upload route and the consuming action derive the root from the same
 settings, so they always agree. Staging is deliberately NOT durable storage:
 it is a hand-off buffer between two HTTP calls.
 
+**From async code, await the `_a` variants** (`create_slot_a`, `save_staged_a`,
+`load_staged_a`, `delete_staged_a`, and `resolve_payload_file_entries_a` in
+`inline_files.py`), or run a synchronous helper through `asyncio.to_thread`.
+On an object store each call is a network round trip (a staged file's PUT can
+be 25MB), and a direct call from an `async def` would stop the worker's event
+loop, and every turn on it, for its whole length. A test fails on any direct
+call from an `async def` in the integrations and the example apps. An
+unavailable store raises `StorageUnavailableError` (retryable), never the
+"not found" answer.
+
 **Server cost.**
 - **Per agent per minute:** nothing.
 - **Per user:** nothing.

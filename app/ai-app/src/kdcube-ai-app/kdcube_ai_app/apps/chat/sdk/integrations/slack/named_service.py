@@ -12,6 +12,7 @@ stable object model.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any, Mapping
 
@@ -31,6 +32,7 @@ from kdcube_ai_app.apps.chat.sdk.integrations.slack.tools import (
 )
 from kdcube_ai_app.apps.chat.sdk.integrations.file_staging import (
     delete_staged,
+    delete_staged_a,
     staging_root,
 )
 from kdcube_ai_app.apps.chat.sdk.integrations.inline_files import (
@@ -39,6 +41,7 @@ from kdcube_ai_app.apps.chat.sdk.integrations.inline_files import (
     materialize_inline_files,
     materialized_conversation_file_ref,
     resolve_payload_file_entries,
+    resolve_payload_file_entries_a,
 )
 from kdcube_ai_app.apps.chat.sdk.integrations.named_service_consent import (
     ACCOUNT_SELECTION_CONTRACT,
@@ -1592,7 +1595,7 @@ class SlackNamedServiceProvider(NamedServiceProvider):
             return await self._request_upload(ctx, request)
 
         if action == ACTION_DISCARD_UPLOAD:
-            return self._discard_upload(ctx, request)
+            return await asyncio.to_thread(self._discard_upload, ctx, request)
 
         if action == ACTION_UPLOAD_FILE:
             staged_ref = _text(payload.get("staged_ref"))
@@ -1619,7 +1622,7 @@ class SlackNamedServiceProvider(NamedServiceProvider):
                 else:
                     entry["content_base64"] = inline_content
                 try:
-                    resolved, consumed = resolve_payload_file_entries([entry], staging_root=self._staging_root(), owner=ctx)
+                    resolved, consumed = await resolve_payload_file_entries_a([entry], staging_root=self._staging_root(), owner=ctx)
                     with inline_files_workspace() as artifact_root:
                         staged = materialize_inline_files(
                             artifact_root,
@@ -1639,7 +1642,7 @@ class SlackNamedServiceProvider(NamedServiceProvider):
                 if isinstance(result, Mapping) and result.get("ok"):
                     root = self._staging_root()
                     for ref in consumed if root is not None else []:
-                        delete_staged(root, ref, owner=ctx)
+                        await delete_staged_a(root, ref, owner=ctx)
             else:
                 file_path = _text(payload.get("file_path") or payload.get("path"))
                 if file_path.startswith("conv:fi:"):

@@ -25,6 +25,8 @@ def test_every_staged_file_consumer_supplies_an_explicit_owner():
                 name = aliases.get(node.func.id) if isinstance(node.func, ast.Name) else None
                 if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id in modules:
                     name = node.func.attr
+                if name and name.endswith("_a"):  # the async variants keep the same owner contract
+                    name = name[:-2]
                 if name not in {"load_staged", "save_staged", "delete_staged"}:
                     continue
                 owner = next((k.value for k in node.keywords if k.arg == "owner"), None)
