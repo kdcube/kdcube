@@ -1246,7 +1246,12 @@ async def compute_system_monitoring(
         throttling_windows = {}
 
     # Get circuit breaker status
-    circuit_breakers = await gateway_adapter.gateway.circuit_manager.get_all_stats()
+    # Plain values: this result is answered through plain ``JSONResponse`` (``/metrics/combined``, the ingress
+    # monitoring endpoint), which refuses the stats objects (W470).
+    circuit_breakers = {
+        name: stats.to_dict()
+        for name, stats in (await gateway_adapter.gateway.circuit_manager.get_all_stats()).items()
+    }
 
     # DB connection capacity warnings (optional)
     db_max_connections, db_max_source = await _resolve_db_max_connections(pg_pool, gateway_config)
