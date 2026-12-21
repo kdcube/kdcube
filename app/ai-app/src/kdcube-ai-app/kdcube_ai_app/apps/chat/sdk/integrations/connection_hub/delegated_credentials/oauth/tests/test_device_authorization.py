@@ -1115,7 +1115,7 @@ def test_board_device_decision_binds_the_run_metadata_and_uses_shared_consent(mo
         req = SimpleNamespace(client=client, scopes=["work:profile:worker"], resource=RESOURCE)
         prompt = {"client_id": "board-client", "context": {"authorize_params": {}}}
         decisions = []
-        receipts = set()
+        receipts = {}
 
         async def catalog(_request):
             return "catalog-7"
@@ -1128,7 +1128,7 @@ def test_board_device_decision_binds_the_run_metadata_and_uses_shared_consent(mo
             return DeviceUserCodeResult(status="found", device_digest="d" * 64, user_digest="u" * 64, request=prompt)
 
         async def receipt(key):
-            return key in receipts
+            return receipts.get(key)
 
         async def draft(subject, *, context):
             assert subject == "owner" and context["device_authorization"]["device_digest"] == "d" * 64
@@ -1137,7 +1137,8 @@ def test_board_device_decision_binds_the_run_metadata_and_uses_shared_consent(mo
         async def decide(_request, owner, payload, *, device_receipt):
             decisions.append(payload)
             assert owner == {"user_id": "owner"}
-            receipts.add(device_receipt)
+            key, recorded = device_receipt
+            receipts[key] = recorded
             return JSONResponse({"ok": True})
 
         monkeypatch.setattr(oauth_routes, "get_device_grant_store", lambda _: SimpleNamespace(
@@ -1157,6 +1158,7 @@ def test_board_device_decision_binds_the_run_metadata_and_uses_shared_consent(mo
             "project_ref": "work:project:p", "run_request_id": "ar_exact_run", "machine": "studio",
             "runtime": "codex", "runtime_session_id": "native-one", "user_code": "BCDF-GHJK",
             "catalog_version": "catalog-7",
+            "actor_principal": "card:coordinator", "grant_version": "grant-1",
             "account_fingerprint": hashlib.sha256(b"worker@example.test").hexdigest(),
         }
         for changes in ({"machine": "laptop"}, {"runtime_session_id": "native-two"}, {"account_fingerprint": "x"}):
@@ -1167,9 +1169,12 @@ def test_board_device_decision_binds_the_run_metadata_and_uses_shared_consent(mo
         assert decisions == []
 
         first = await oauth_routes.approve_board_launch_device(object(), **request)
-        retry = await oauth_routes.approve_board_launch_device(object(), **request)
-        assert json.loads(first.body) == {"ok": True, "state": "approved", "replayed": False}
-        assert json.loads(retry.body) == {"ok": True, "state": "approved", "replayed": True}
+        retry = await oauth_routes.approve_board_launch_device(
+            object(), **{**request, "actor_principal": "user:owner", "grant_version": ""},
+        )
+        approval = {"actor_principal": "card:coordinator", "grant_version": "grant-1"}
+        assert json.loads(first.body) == {"ok": True, "state": "approved", "replayed": False, "approval": approval}
+        assert json.loads(retry.body) == {"ok": True, "state": "approved", "replayed": True, "approval": approval}
         assert len(decisions) == 1
         assert decisions[0]["expected_card_revision"] == 0
         assert decisions[0]["invocation_policies"] == {RESOURCE: {"records.list": "always"}}

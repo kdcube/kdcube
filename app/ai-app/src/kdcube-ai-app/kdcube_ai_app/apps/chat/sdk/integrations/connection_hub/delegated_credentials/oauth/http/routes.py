@@ -2287,7 +2287,7 @@ async def _apply_consent_decision(
     user: Mapping[str, Any],
     payload: Mapping[str, Any],
     *,
-    device_receipt: str = "",
+    device_receipt: tuple[str, Mapping[str, str]] | None = None,
 ) -> Response:
     issuer = resolve_issuer(request)
     subject = _user_subject(user)
@@ -2566,7 +2566,7 @@ async def _apply_consent_decision(
             user_digest=str(device_binding["user_digest"]),
             approving_subject=subject,
             authorization=authorization,
-            **({"receipt": device_receipt} if device_receipt else {}),
+            **({"receipt": device_receipt[0], "receipt_data": device_receipt[1]} if device_receipt else {}),
         )
         if decision_state != "approved":
             return JSONResponse(
@@ -2635,6 +2635,8 @@ async def approve_board_launch_device(
     account_fingerprint: str,
     user_code: str,
     catalog_version: str,
+    actor_principal: str,
+    grant_version: str,
 ) -> Response:
     """Apply the standard worker profile to an exact machine-verified Board device request.
 
@@ -2650,8 +2652,14 @@ async def approve_board_launch_device(
         account_fingerprint, user_code,
     ], separators=(",", ":"))
     receipt = hashlib.sha256(basis.encode("utf-8")).hexdigest()
-    if await store.approval_receipt(receipt):
-        return JSONResponse({"ok": True, "state": "approved", "replayed": True})
+    decision = {"actor_principal": actor_principal, "grant_version": grant_version}
+
+    def approved(original: Mapping[str, str], *, replayed: bool) -> Response:
+        return JSONResponse({"ok": True, "state": "approved", "replayed": replayed, "approval": dict(original)})
+
+    original = await store.approval_receipt(receipt)
+    if original is not None:
+        return approved(original, replayed=True)
     if catalog_version != await _active_catalog_version_for_consent(request):
         return JSONResponse(status_code=409, content={"error": "consent_catalog_changed"})
     found = await store.read_user_code(user_code, attempt_key=f"board-launch:{subject}")
@@ -2659,8 +2667,9 @@ async def approve_board_launch_device(
         return JSONResponse(status_code=429, content={"error": "oauth_device_approval_rate_limited"})
     if found.status != "found" or found.request is None:
         # A concurrent approval can consume the user-code index after our first receipt read.
-        if await store.approval_receipt(receipt):
-            return JSONResponse({"ok": True, "state": "approved", "replayed": True})
+        original = await store.approval_receipt(receipt)
+        if original is not None:
+            return approved(original, replayed=True)
         return JSONResponse(status_code=409, content={"error": "oauth_device_decision_unavailable"})
 
     context = found.request.get("context")
@@ -2709,12 +2718,13 @@ async def approve_board_launch_device(
             "account_scope": {},
             "invocation_policies": {expected_resource: dict.fromkeys(operations[expected_resource], "always")},
         },
-        device_receipt=receipt,
+        device_receipt=(receipt, decision),
     )
     if response.status_code == 200:
-        return JSONResponse({"ok": True, "state": "approved", "replayed": False})
-    if await store.approval_receipt(receipt):
-        return JSONResponse({"ok": True, "state": "approved", "replayed": True})
+        return approved(decision, replayed=False)
+    original = await store.approval_receipt(receipt)
+    if original is not None:
+        return approved(original, replayed=True)
     return response
 
 
