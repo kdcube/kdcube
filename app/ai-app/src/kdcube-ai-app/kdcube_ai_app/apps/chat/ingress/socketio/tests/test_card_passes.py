@@ -81,6 +81,26 @@ def keys():
     return card_pass._parse_keys(_pem(ec.generate_private_key(ec.SECP256R1())), "")
 
 
+def composed(read, *, project: str = ""):
+    """A Card read as Connection Hub's composition gives it: the Card is the Effective Card; bound to a project's
+    application Control when ``project`` is named, else to none."""
+    async def composition(*args, **kwargs):
+        card = await read(*args, **kwargs)
+        if card is None:
+            return None
+        if not project:
+            return SimpleNamespace(caller_card=SimpleNamespace(control_card=None), control_card=None,
+                                   effective_card=card)
+        control_id = f"control-{project}"
+        return SimpleNamespace(
+            caller_card=SimpleNamespace(control_card=SimpleNamespace(
+                control_id=control_id, issuer_ref=project, issuer_kind="application")),
+            control_card=SimpleNamespace(access_id=control_id, issuer_ref=project, issuer_kind="application"),
+            effective_card=card)
+
+    return composition
+
+
 @pytest.fixture
 def card_reads(monkeypatch):
     counted: list[str] = []
@@ -89,7 +109,7 @@ def card_reads(monkeypatch):
         counted.append(f"{kwargs.get('access_id')}")
         return _Card(access_id=kwargs.get("access_id") or CARD)
 
-    monkeypatch.setattr(passes_module, "resolve_live_grant_card", read)
+    monkeypatch.setattr(passes_module, "resolve_live_grant_composition", composed(read))
     monkeypatch.setattr(passes_module, "delegated_card_store", lambda **scope: None)
     monkeypatch.setattr(worker_module, "resolve_live_grant_card", read)
     monkeypatch.setattr(worker_module, "resolve_live_grant_for", read)
@@ -224,7 +244,7 @@ async def test_a_card_that_is_gone_at_renewal_closes_its_socket(monkeypatch, key
     async def gone(*args, **kwargs):
         return None
 
-    monkeypatch.setattr(passes_module, "resolve_live_grant_card", gone)
+    monkeypatch.setattr(passes_module, "resolve_live_grant_composition", gone)
     await passes.apply(SCOPE, ChangeBatch((AuthorityChange(card=CARD),)))
     await asyncio.gather(*passes._renewals.values())
     assert sio.closed == ["socket-1"]
@@ -252,7 +272,7 @@ async def test_a_change_that_gives_two_entries_reads_each_card_once(monkeypatch,
 def _in_a_change(monkeypatch, times: int | None) -> list[int]:
     """The Card answers "updating" ``times`` times (always when None), then as it is."""
     monkeypatch.setattr(passes_module, "UPDATING_RETRY_SECONDS", 0.01)
-    read = passes_module.resolve_live_grant_card
+    read = passes_module.resolve_live_grant_composition
     asked = [0]
 
     async def updating(*args, **kwargs):
@@ -261,7 +281,7 @@ def _in_a_change(monkeypatch, times: int | None) -> list[int]:
             raise passes_module.LiveGrantCardError("card_updating")
         return await read(*args, **kwargs)
 
-    monkeypatch.setattr(passes_module, "resolve_live_grant_card", updating)
+    monkeypatch.setattr(passes_module, "resolve_live_grant_composition", updating)
     return asked
 
 
@@ -315,7 +335,7 @@ async def test_a_busy_socket_with_an_ended_pass_is_renewed_once(monkeypatch, key
     passes = _passes(sio, keys)
     await _connect(passes, sio, "socket-1")
     del card_reads[:]
-    read = passes_module.resolve_live_grant_card
+    read = passes_module.resolve_live_grant_composition
 
     started = []
 
@@ -331,7 +351,7 @@ async def test_a_busy_socket_with_an_ended_pass_is_renewed_once(monkeypatch, key
             raise passes_module.PassNotUsable("pass_expired")
         return real(keys_, token, **kwargs)
 
-    monkeypatch.setattr(passes_module, "resolve_live_grant_card", slow)
+    monkeypatch.setattr(passes_module, "resolve_live_grant_composition", slow)
     monkeypatch.setattr(passes_module, "read_pass", ended)
     for _ in range(20):
         card, token, rejection = await passes.pass_for_command(

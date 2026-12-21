@@ -274,6 +274,32 @@ project:
   command with a pass is refused with `delegated_card_unavailable` (503),
   `retryable: true`, and is never stored or dropped silently.
 
+**The socket is told about its own pass**, so that a client can answer a read
+from its own copy only when the server would answer it too. Ingress sends a
+`chat_service` frame to that socket alone, once per change of its pass, never
+per command:
+
+- **`kdcube.card_pass`**, when the socket gets a pass, with what a read is
+  decided on:
+  - `n`, the pass's number on this socket;
+  - `aid` and `rev`, the Card;
+  - `exp`, when the pass ends;
+  - `res`, the resource;
+  - `grants` and `ops`, the Effective Card's grants and operations for that
+    resource (the Control's rule applied);
+  - `selected`, the application operations the Card selects, or null without
+    an application policy;
+  - `project`, only when the Card is bound to an application's Control and the
+    binding checks out (the Card names that Control, and both carry the same
+    issuer reference and the application kind): that Control's issuer
+    reference. Otherwise the key is left out, and a client decides as without
+    it.
+- **`kdcube.card_pass_withdrawn`**, with its number, before the pass is
+  dropped, whichever way it ends. A change of the Card or its Control, a
+  binding's included, withdraws the pass and sends a new frame.
+
+Neither frame carries the pass, its signature or a key.
+
 **Strict.** A Card whose effective properties hold `kdcube.card_checks:
 strict` (a project's Control can set it) gets no pass, so each of its commands
 is checked on the real Card.

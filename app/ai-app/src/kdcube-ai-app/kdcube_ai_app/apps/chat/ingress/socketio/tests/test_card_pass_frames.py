@@ -33,6 +33,7 @@ from kdcube_ai_app.apps.chat.ingress.socketio.tests.test_card_passes import (  #
     _renewals_done,
     _Sio,
     card_reads,
+    composed,
     keys,
 )
 from kdcube_ai_app.apps.chat.ingress.socketio.tests.test_data_bus_publish import _patch_registered_bundle
@@ -82,7 +83,7 @@ async def test_ops_are_the_cards_operations_for_this_resource_only(monkeypatch, 
         return _Card(access_id=kwargs.get("access_id") or CARD, resource_operations={
             RESOURCE: ("made.up.read",), "https://other.example.test/mcp": ("other.write",)})
 
-    monkeypatch.setattr(passes_module, "resolve_live_grant_card", read)
+    monkeypatch.setattr(passes_module, "resolve_live_grant_composition", composed(read))
     monkeypatch.setattr(passes_module, "delegated_card_store", lambda **scope: None)
     sio = _Sio()
     await _connect(_passes(sio, keys), sio, "socket-1")
@@ -93,7 +94,7 @@ async def test_a_card_without_an_application_policy_says_selected_null(monkeypat
     async def read(*args, **kwargs):
         return _Card(access_id=kwargs.get("access_id") or CARD, properties={})
 
-    monkeypatch.setattr(passes_module, "resolve_live_grant_card", read)
+    monkeypatch.setattr(passes_module, "resolve_live_grant_composition", composed(read))
     monkeypatch.setattr(passes_module, "delegated_card_store", lambda **scope: None)
     sio = _Sio()
     await _connect(_passes(sio, keys), sio, "socket-1")
@@ -138,7 +139,7 @@ async def test_a_failed_renewal_and_a_pass_that_no_longer_fits_are_told(monkeypa
     async def broken(*args, **kwargs):
         raise RuntimeError("the Card store is down")
 
-    monkeypatch.setattr(passes_module, "resolve_live_grant_card", broken)
+    monkeypatch.setattr(passes_module, "resolve_live_grant_composition", broken)
     passes._renew_later("socket-1", keys=keys, data_bus_scope=sio.sessions["socket-1"]["data_bus_scope"], delay=0.0)
     await _renewals_done(passes)
     assert [kind for kind, *_ in _told(sio)] == [PASS_FRAME, PASS_WITHDRAWN_FRAME]
@@ -146,8 +147,8 @@ async def test_a_failed_renewal_and_a_pass_that_no_longer_fits_are_told(monkeypa
 
     sio = _Sio()
     passes = _passes(sio, keys)
-    monkeypatch.setattr(passes_module, "resolve_live_grant_card",
-                        lambda *a, **k: asyncio.sleep(0, _Card(access_id=CARD)))
+    monkeypatch.setattr(passes_module, "resolve_live_grant_composition",
+                        composed(lambda *a, **k: asyncio.sleep(0, _Card(access_id=CARD))))
     await _connect(passes, sio, "socket-1")
     monkeypatch.setattr(passes_module, "issue_pass", lambda *a, **k: None)  # a Card now Strict, or too long
     assert not await passes._issue("socket-1", keys=keys, data_bus_scope=sio.sessions["socket-1"]["data_bus_scope"])
@@ -237,3 +238,71 @@ async def test_a_close_of_a_deaf_socket_still_forgets_it(keys, card_reads):
     assert await _connect(passes, sio, "socket-1")
     await passes._close("socket-1", reason="test")  # must not raise
     assert not passes._held("socket-1")
+
+
+PROJECT = "work:project:project-a"
+
+
+def _bound(monkeypatch, project=PROJECT, **binding):
+    """The Card bound to ``project``'s application Control; ``binding`` changes one coordinate of the Card's binding."""
+    async def read(*args, **kwargs):
+        return _Card(access_id=kwargs.get("access_id") or CARD)
+
+    compose = composed(read, project=project)
+
+    async def composition(*args, **kwargs):
+        result = await compose(*args, **kwargs)
+        if binding and result is not None:
+            fields = {**vars(result.caller_card.control_card), **binding}
+            result.caller_card.control_card = type(result.caller_card.control_card)(**fields)
+        return result
+
+    monkeypatch.setattr(passes_module, "resolve_live_grant_composition", composition)
+    monkeypatch.setattr(passes_module, "delegated_card_store", lambda **scope: None)
+
+
+async def test_a_card_bound_to_a_project_control_is_told_that_project_to_its_socket_only(monkeypatch, keys):
+    _bound(monkeypatch)
+    sio = _Sio()
+    await _connect(_passes(sio, keys), sio, "socket-1")
+    (kind, data, to, room, _held), = _told(sio)
+    assert (kind, to, room) == (PASS_FRAME, "socket-1", None)
+    assert set(data) == KEYS | {"project"} and data["project"] == PROJECT
+    token = sio.sessions["socket-1"][SESSION_PASS]
+    assert token not in repr(data) and token.split(".")[-1] not in repr(data), "still neither the pass nor its signature"
+
+
+async def test_a_card_without_a_control_binding_is_told_no_project(keys, card_reads):
+    sio = _Sio()
+    await _connect(_passes(sio, keys), sio, "socket-1")
+    assert "project" not in _told(sio)[0][1]
+
+
+async def test_a_binding_that_does_not_check_out_is_told_no_project(monkeypatch, keys):
+    cases = {
+        "another Control": {"control_id": "control-elsewhere"},
+        "another issuer reference": {"issuer_ref": "work:project:elsewhere"},
+        "not an application's Control": {"issuer_kind": "kdcube_agent_descriptor"},
+    }
+    for name, binding in cases.items():
+        _bound(monkeypatch, **binding)
+        sio = _Sio()
+        await _connect(_passes(sio, keys), sio, "socket-1")
+        assert "project" not in _told(sio)[0][1], name
+
+
+async def test_a_withdrawn_binding_gives_a_new_frame_without_the_project(monkeypatch, keys):
+    monkeypatch.setattr(passes_module.random, "uniform", lambda low, high: 0.0)
+    _bound(monkeypatch)
+    sio = _Sio()
+    passes = _passes(sio, keys)
+    await _connect(passes, sio, "socket-1")
+    assert _told(sio)[0][1]["project"] == PROJECT
+
+    _bound(monkeypatch, project="")  # the Card's Control binding ended: a Card change
+    await passes.apply(SCOPE, ChangeBatch((AuthorityChange(card=CARD),)))
+    await _renewals_done(passes)
+    frames = _told(sio, "socket-1")
+    assert [kind for kind, *_ in frames] == [PASS_FRAME, PASS_WITHDRAWN_FRAME, PASS_FRAME]
+    assert frames[1][1] == {"n": 1} and frames[1][4], "the old pass, project and all, is withdrawn while still held"
+    assert frames[2][1]["n"] == 2 and "project" not in frames[2][1]
