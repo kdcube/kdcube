@@ -62,10 +62,21 @@ def redis_pool_stats(client) -> Optional[Dict[str, Any]]:
     }
 
 
+def _sdk_pool_stats():
+    try:
+        from kdcube_ai_app.infra.relational.psql.sdk_pools import sdk_pool_stats
+
+        return sdk_pool_stats()
+    except Exception:
+        return []
+
+
 def build_pool_metadata(pg_pool=None, redis_clients: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     return {
         "pools": {
             "postgres": pg_pool_stats(pg_pool),
+            # Every pool the SDK opened in this process (memory, vector indexes, budgets, instructions), by name.
+            "postgres_sdk": _sdk_pool_stats(),
             "redis": {
                 "async": redis_pool_stats((redis_clients or {}).get("async")),
                 "async_decode": redis_pool_stats((redis_clients or {}).get("async_decode")),

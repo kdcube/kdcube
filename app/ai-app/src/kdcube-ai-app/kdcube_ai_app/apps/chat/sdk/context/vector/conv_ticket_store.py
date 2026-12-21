@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple, Callable, Awaitable
 from kdcube_ai_app.apps.chat.sdk.config import get_settings, resolve_asyncpg_ssl
 import asyncpg, uuid, json
 from kdcube_ai_app.infra.embedding.embedding import convert_embedding_to_string
+from kdcube_ai_app.infra.relational.psql.sdk_pools import create_sdk_pool
 
 def _new_id(prefix: str) -> str:
     return f"{prefix}-{uuid.uuid4().hex[:12]}"
@@ -103,7 +104,8 @@ class ConvTicketStore:
             await conn.set_type_codec('json',  encoder=json.dumps, decoder=json.loads, schema='pg_catalog')
             await conn.set_type_codec('jsonb', encoder=json.dumps, decoder=json.loads, schema='pg_catalog')
         if not self._pool:
-            self._pool = await asyncpg.create_pool(
+            self._pool = await create_sdk_pool(
+                "context.conv_tickets",
                 host=self._settings.PGHOST, port=self._settings.PGPORT,
                 user=self._settings.PGUSER, password=self._settings.PGPASSWORD, database=self._settings.PGDATABASE,
                 ssl=resolve_asyncpg_ssl(self._settings),

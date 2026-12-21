@@ -46,6 +46,29 @@ Requires a valid admin session (`auth_without_pressure`).
 - `throttling_windows` (1m/15m/1h 429/503 counts)
 - `db_connections` (max_connections + estimated usage)
 
+Postgres pools note:
+- **The SDK's pools are bounded and counted.** Besides the gateway pool, each process may open Postgres pools for the
+  SDK's stores: memory, the vector indexes, user budgets and agentic instructions. Every one is created through
+  `infra/relational/psql/sdk_pools.create_sdk_pool`:
+  - its bounds are min 0 and max `pools.pg_sdk_pool_max_size` (2 when unset), so an idle process holds none of those
+    connections (asyncpg's default opened 10 per pool at once). The gateway pool's own `pg_pool_max_size` doesn't size
+    them, because a process may open several;
+  - the process heartbeat reports it by name under `pools.postgres_sdk`.
+- **What the aggregate shows.** `components.*.pools_aggregate` keeps `postgres` for the gateway pools alone, and adds:
+  - `postgres_sdk`: the SDK pools' count, their bounds, open and in-use totals, and `by_name`;
+  - `postgres_connections`: `max_total`, every connection the live processes may open, and `open_total`, what they
+    hold now.
+- **The DB warning reads the larger estimate.** `db_connections.estimated_total` is the larger of
+  `configured_total` (gateway pool size × processes × instances) and `observed_max_total` (the live processes'
+  reported bounds, SDK pools included).
+- **Server cost:**
+  - per agent per minute 0;
+  - per user 0;
+  - per change one deploy;
+  - per piece of work 0.
+
+  The counts ride the heartbeat each process already sends.
+
 Proc-specific note:
 - `components.proc.pools_aggregate` may report only `postgres` and `redis_async`.
 - That is expected: proc now runs on a single steady-state shared async Redis pool per worker.

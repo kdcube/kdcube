@@ -8,6 +8,7 @@ import asyncpg, hashlib
 from typing import Optional, List, Dict, Any, Sequence
 from kdcube_ai_app.apps.chat.sdk.config import get_settings, resolve_asyncpg_ssl
 from kdcube_ai_app.infra.embedding.embedding import convert_embedding_to_string
+from kdcube_ai_app.infra.relational.psql.sdk_pools import create_sdk_pool
 
 class RAGIndex:
     def __init__(self):
@@ -19,7 +20,8 @@ class RAGIndex:
         self.schema = schema
 
     async def init(self):
-        self._pool = await asyncpg.create_pool(
+        self._pool = await create_sdk_pool(
+            "context.rag_index",
             host=self._settings.PGHOST, port=self._settings.PGPORT,
             user=self._settings.PGUSER, password=self._settings.PGPASSWORD,
             database=self._settings.PGDATABASE, ssl=resolve_asyncpg_ssl(self._settings)
