@@ -32,6 +32,7 @@ from kdcube_ai_app.apps.chat.sdk.context.memory.scoring import (
     rank_candidate,
     search_query_terms,
 )
+from kdcube_ai_app.infra.relational.psql.sdk_pools import create_sdk_pool
 
 logger = logging.getLogger(__name__)
 
@@ -316,7 +317,8 @@ class UserMemoryStore:
         from kdcube_ai_app.apps.chat.sdk.config import get_settings, resolve_asyncpg_ssl
 
         settings = get_settings()
-        self._pool = await asyncpg.create_pool(
+        self._pool = await create_sdk_pool(
+            "context.memory",
             host=settings.PGHOST,
             port=settings.PGPORT,
             user=settings.PGUSER,

@@ -14,6 +14,7 @@ from typing import List, Dict, Any, Optional, Sequence, Union, Callable, Iterabl
 
 from kdcube_ai_app.apps.chat.sdk.config import get_settings, resolve_asyncpg_ssl
 from kdcube_ai_app.infra.embedding.embedding import convert_embedding_to_string
+from kdcube_ai_app.infra.relational.psql.sdk_pools import create_sdk_pool
 
 logger = logging.getLogger(__name__)
 
@@ -118,7 +119,8 @@ class ConvIndex:
         if not self._pool:
             if self._settings is None:
                 self._settings = get_settings()
-            self._pool = await asyncpg.create_pool(
+            self._pool = await create_sdk_pool(
+                "context.conv_index",
                 host=self._settings.PGHOST,
                 port=self._settings.PGPORT,
                 user=self._settings.PGUSER,

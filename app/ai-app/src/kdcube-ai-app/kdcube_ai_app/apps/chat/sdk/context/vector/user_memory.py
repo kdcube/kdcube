@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 
 from kdcube_ai_app.apps.chat.sdk.config import get_settings, resolve_asyncpg_ssl
 from kdcube_ai_app.infra.embedding.embedding import convert_embedding_to_string
+from kdcube_ai_app.infra.relational.psql.sdk_pools import create_sdk_pool
 
 def _aware(dt: Union[str, datetime]) -> datetime:
     if isinstance(dt, datetime):
@@ -27,7 +28,8 @@ class UserMemoryStore:
         self.schema = schema
 
     async def init(self):
-        self._pool = await asyncpg.create_pool(
+        self._pool = await create_sdk_pool(
+            "context.user_memory",
             host=self._settings.PGHOST, port=self._settings.PGPORT,
             user=self._settings.PGUSER, password=self._settings.PGPASSWORD,
             database=self._settings.PGDATABASE, ssl=resolve_asyncpg_ssl(self._settings)

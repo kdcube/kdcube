@@ -272,8 +272,14 @@ def _compute_capacity_transparency_from_heartbeats(
     }
 
 
+def _add_optional(*values: Optional[float]) -> Optional[float]:
+    known = [v for v in values if isinstance(v, (int, float))]
+    return sum(known) if known else None
+
+
 def _aggregate_pool_stats_from_processes(processes: List[Dict[str, Any]]) -> Dict[str, Any]:
     pg_stats: List[Dict[str, Any]] = []
+    sdk_stats: List[Dict[str, Any]] = []
     redis_stats: Dict[str, List[Dict[str, Any]]] = {"async": [], "async_decode": [], "sync": []}
 
     for proc in processes:
@@ -282,6 +288,9 @@ def _aggregate_pool_stats_from_processes(processes: List[Dict[str, Any]]) -> Dic
         pg = pools.get("postgres")
         if isinstance(pg, dict):
             pg_stats.append(pg)
+        for item in pools.get("postgres_sdk") or []:
+            if isinstance(item, dict):
+                sdk_stats.append(item)
         redis = pools.get("redis") or {}
         for key in ("async", "async_decode", "sync"):
             item = redis.get(key)
@@ -316,7 +325,34 @@ def _aggregate_pool_stats_from_processes(processes: List[Dict[str, Any]]) -> Dic
             "reported_processes": len(items),
         }
 
+    sdk_max_total, _ = _sum_numeric([p.get("max_size") for p in sdk_stats])
+    sdk_size_total, _ = _sum_numeric([p.get("size") for p in sdk_stats])
+    sdk_in_use_total, _ = _sum_numeric([p.get("in_use") for p in sdk_stats])
+    sdk_util = None
+    if sdk_max_total and sdk_in_use_total is not None and sdk_max_total > 0:
+        sdk_util = round((sdk_in_use_total / sdk_max_total) * 100, 1)
+    by_name: Dict[str, Dict[str, Any]] = {}
+    for item in sdk_stats:
+        entry = by_name.setdefault(str(item.get("name") or "unnamed"), {"pools": 0, "max_total": 0, "size_total": 0})
+        entry["pools"] += 1
+        for key, field in (("max_total", "max_size"), ("size_total", "size")):
+            if isinstance(item.get(field), (int, float)):
+                entry[key] += item[field]
+
     return {
+        "postgres_sdk": {
+            "pools": len(sdk_stats),
+            "max_total": sdk_max_total,
+            "size_total": sdk_size_total,
+            "in_use_total": sdk_in_use_total,
+            "utilization_percent": sdk_util,
+            "by_name": by_name,
+        },
+        # Every Postgres connection the processes may hold (the gateway pool and the SDK's) and hold now.
+        "postgres_connections": {
+            "max_total": _add_optional(pg_max_total, sdk_max_total),
+            "open_total": _add_optional(pg_size_total, sdk_size_total),
+        },
         "postgres": {
             "max_total": pg_max_total,
             "size_total": pg_size_total,
@@ -947,12 +983,14 @@ async def compute_system_monitoring(
 
         pool_util_map = {
             "postgres": (pools_agg.get("postgres") or {}).get("utilization_percent"),
+            "postgres_sdk": (pools_agg.get("postgres_sdk") or {}).get("utilization_percent"),
             "redis_async": (pools_agg.get("redis", {}).get("async") or {}).get("utilization_percent"),
             "redis_async_decode": (pools_agg.get("redis", {}).get("async_decode") or {}).get("utilization_percent"),
             "redis_sync": (pools_agg.get("redis", {}).get("sync") or {}).get("utilization_percent"),
         }
         pool_in_use_map = {
             "postgres": (pools_agg.get("postgres") or {}).get("in_use_total"),
+            "postgres_sdk": (pools_agg.get("postgres_sdk") or {}).get("in_use_total"),
             "redis_async": (pools_agg.get("redis", {}).get("async") or {}).get("in_use_total"),
             "redis_async_decode": (pools_agg.get("redis", {}).get("async_decode") or {}).get("in_use_total"),
             "redis_sync": (pools_agg.get("redis", {}).get("sync") or {}).get("in_use_total"),
@@ -1199,6 +1237,17 @@ async def compute_system_monitoring(
     estimated_per_instance = pool_max_per_worker * processes_per_instance
     instance_count = queue_data["capacity_context"]["instance_count"] or 1
     estimated_total = estimated_per_instance * instance_count
+    # What the live processes may actually open: each heartbeat reports every pool's bound, the SDK's included,
+    # which the configured gateway pool size alone misses.
+    observed_max_total = None
+    observed_open_total = None
+    for data in components.values():
+        conns = (data.get("pools_aggregate") or {}).get("postgres_connections") or {}
+        observed_max_total = _add_optional(observed_max_total, conns.get("max_total"))
+        observed_open_total = _add_optional(observed_open_total, conns.get("open_total"))
+    configured_total = estimated_total
+    if observed_max_total is not None and observed_max_total > estimated_total:
+        estimated_total = int(observed_max_total)
     db_warning = False
     db_warning_reason = None
     db_warning_level = None
@@ -1357,6 +1406,9 @@ async def compute_system_monitoring(
             "estimated_per_instance": estimated_per_instance,
             "instance_count": instance_count,
             "estimated_total": estimated_total,
+            "configured_total": configured_total,
+            "observed_max_total": observed_max_total,
+            "observed_open_total": observed_open_total,
             "percent_of_max": db_percent_of_max,
             "warning": db_warning,
             "warning_reason": db_warning_reason,

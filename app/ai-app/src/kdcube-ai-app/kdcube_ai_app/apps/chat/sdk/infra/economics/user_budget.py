@@ -20,6 +20,7 @@ from kdcube_ai_app.apps.chat.sdk.config import resolve_asyncpg_ssl
 from kdcube_ai_app.apps.chat.sdk.infra.economics.subscription import SubscriptionManager
 from kdcube_ai_app.apps.chat.sdk.infra.economics.subscription_budget import SubscriptionBudgetLimiter
 from kdcube_ai_app.ops.deployment.sql.db_deployment import project_schema as _project_schema
+from kdcube_ai_app.infra.relational.psql.sdk_pools import create_sdk_pool
 
 logger = logging.getLogger(__name__)
 
@@ -279,7 +280,8 @@ class PlanOverrideManager:
 
     async def init(self, *, redis_url: Optional[str] = None):
         if not self._pg_pool:
-            self._pg_pool = await asyncpg.create_pool(
+            self._pg_pool = await create_sdk_pool(
+                "economics.user_budget",
                 host=self._settings.PGHOST,
                 port=self._settings.PGPORT,
                 user=self._settings.PGUSER,
@@ -472,7 +474,8 @@ class UserCreditsManager:
 
     async def init(self, *, redis_url: Optional[str] = None):
         if not self._pg_pool:
-            self._pg_pool = await asyncpg.create_pool(
+            self._pg_pool = await create_sdk_pool(
+                "economics.user_budget",
                 host=self._settings.PGHOST,
                 port=self._settings.PGPORT,
                 user=self._settings.PGUSER,

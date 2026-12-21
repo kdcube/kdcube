@@ -31,6 +31,7 @@ from typing import Any, Optional
 from kdcube_ai_app.apps.chat.sdk.solutions.agentic_config.instructions.refs import (
     is_valid_instruction_id,
 )
+from kdcube_ai_app.infra.relational.psql.sdk_pools import create_sdk_pool
 
 LOGGER = logging.getLogger(__name__)
 
@@ -140,7 +141,8 @@ class AgenticInstructionsStore:
         from kdcube_ai_app.apps.chat.sdk.config import get_settings, resolve_asyncpg_ssl
 
         settings = get_settings()
-        self._pool = await asyncpg.create_pool(
+        self._pool = await create_sdk_pool(
+            "agentic_config.instructions",
             host=settings.PGHOST,
             port=settings.PGPORT,
             user=settings.PGUSER,
