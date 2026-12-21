@@ -40,11 +40,11 @@ DATA_BUS_DLQ_RETENTION_SECONDS = 7 * 24 * 3600
 DLQ_BODY_SCHEMA = "kdcube.data_bus.dlq_body.v1"
 
 # Result data above this many UTF-8 bytes is stored once under its own key and the results-stream entry
-# keeps a digest- and size-bound reference (live: p50 574 B, p90 158 KB). The body lives at least
-# DATA_BUS_RESULT_BODY_TTL_SECONDS, and at least the polling caller's declared wait plus a margin, capped at a day.
+# keeps a digest- and size-bound reference (live: p50 574 B, p90 158 KB). The body lives as long as the result that
+# names it, plus RESULT_BODY_KEY_MARGIN_SECONDS so it never expires before that result: nothing else reads a body.
 DATA_BUS_RESULT_INLINE_BYTES = max(1024, int(os.getenv("DATA_BUS_RESULT_INLINE_BYTES", "16384") or "16384"))
-DATA_BUS_RESULT_BODY_TTL_SECONDS = max(60, int(os.getenv("DATA_BUS_RESULT_BODY_TTL_SECONDS", "3600") or "3600"))
 RESULT_BODY_WAIT_MARGIN_SECONDS = 300
+RESULT_BODY_KEY_MARGIN_SECONDS = 60
 RESULT_BODY_TTL_CAP_SECONDS = 86400
 RESULT_BODY_SCHEMA = "kdcube.data_bus.result_body.v1"
 # The longest wait a polling caller may declare: its body then lives past the deadline by the margin, within the cap
@@ -70,15 +70,11 @@ class DataBusResultBodyUnavailable(RuntimeError):
 
 
 def result_body_ttl_seconds(wait_ms: Any = None) -> int:
-    """The body's lifetime: the default, or the caller's declared wait plus a margin, capped at one day."""
-    ttl = DATA_BUS_RESULT_BODY_TTL_SECONDS
-    try:
-        wait_seconds = int(wait_ms) // 1000 if wait_ms is not None else 0
-    except (TypeError, ValueError):
-        wait_seconds = 0
-    if wait_seconds > 0:
-        ttl = max(ttl, wait_seconds + RESULT_BODY_WAIT_MARGIN_SECONDS)
-    return min(ttl, RESULT_BODY_TTL_CAP_SECONDS)
+    """The body's lifetime: its result's (``result_ttl_seconds``) plus RESULT_BODY_KEY_MARGIN_SECONDS.
+
+    The result key is the only way to a body, so a body that outlived it was memory nobody could read. Before, a body
+    lived at least an hour (an environment-only floor), whatever its caller's wait."""
+    return result_ttl_seconds(wait_ms) + RESULT_BODY_KEY_MARGIN_SECONDS
 
 
 def result_body_key(results_key: str, key_suffix: str) -> str:
