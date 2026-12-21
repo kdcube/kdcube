@@ -159,3 +159,27 @@ async def read_board_pressure(redis: Any, processes: Sequence[Mapping[str, Any]]
     for f in BOARD_PRESSURE_FIELDS:
         result[f] = sum(float(s[f]) for s in samples)
     return result
+
+
+def ingress_socket_pressure(processes: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """socket.io sockets per ingress process and how late each process's event loop runs, from the heartbeats.
+
+    Expected is every live ingress process; one that sent no socket count or no lag makes the reading partial."""
+    live = _live(processes)
+    result: Dict[str, Any] = {"expected_processes": len(live), "reporting_processes": 0}
+    sockets: List[float] = []
+    lags: List[float] = []
+    for proc in live:
+        meta = proc.get("metadata") or {}
+        count = (meta.get("socketio") or {}).get("sockets")
+        lag = (meta.get("event_loop_lag") or {}).get("max_ms")
+        if isinstance(count, (int, float)) and isinstance(lag, (int, float)):
+            sockets.append(float(count))
+            lags.append(float(lag))
+    result["reporting_processes"] = len(sockets)
+    if not live or len(sockets) != len(live):
+        return result
+    result["sockets_total"] = sum(sockets)
+    result["sockets_max_per_process"] = max(sockets)
+    result["event_loop_lag_max_ms"] = max(lags)
+    return result

@@ -66,6 +66,8 @@ Current exported scalar keys:
   with `data_bus.expected_streams` and `data_bus.reporting_streams`
 - `board.pressure.busy_refusals`, `board.pressure.work_slots_in_use`, `board.pressure.work_slots_peak`,
   `board.pressure.work_slots_capacity`, with `board.pressure.expected_processes` and `board.pressure.reporting_processes`
+- `ingress.socketio.sockets.total`, `ingress.socketio.sockets.max_per_process`, `ingress.event_loop.lag.max_ms`, with
+  `ingress.socketio.expected_processes` and `ingress.socketio.reporting_processes`
 
 Processor pressure note (the Data Bus backlog and the board's admission counters):
 - **What they measure.**
@@ -88,6 +90,22 @@ Processor pressure note (the Data Bus backlog and the board's admission counters
   - per piece of work 0.
 
   Per export: three Redis reads per Data Bus stream and one `MGET` over the processor processes.
+
+Ingress socket note:
+- **What they measure.** An ingress process runs socket.io, the answer fan-out and the REST API on one event loop.
+  - `ingress.socketio.sockets.*`: the sockets each process holds (Engine.IO's own count). Sent as the total and the
+    largest per process.
+  - `ingress.event_loop.lag.max_ms`: the worst lateness of each process's loop over the last minute, from a timer
+    that asks to wake every 0.5 s (`infra/metrics/loop_lag.py`). Sent as the largest across processes.
+- **Where they come from.** Both ride the ingress heartbeat the process already sends. A process missing either value
+  makes the reading partial, and then only the two counts are exported.
+- **Server cost:**
+  - per agent per minute 0;
+  - per user 0;
+  - per change one deploy;
+  - per piece of work 0.
+
+  One timer per ingress process, and no new Redis key.
 
 Raw proc watchdog note:
 - proc heartbeat/debug fields such as `processor.task_idle_timeout_sec`,
