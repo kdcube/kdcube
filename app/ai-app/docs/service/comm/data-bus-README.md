@@ -266,7 +266,11 @@ project:
 - **A Card whose access ended** closes its sockets.
 - **A changed Card, or a changed Control** (which may concern any Card under
   it), takes the pass of the sockets it concerns away at once. Their commands
-  are read on the Card until each gets a new pass, spread over 3 s.
+  are read on the Card until each gets a new pass, spread over 3 s. A Card
+  that is still being changed gives no pass yet: it is asked again after 15 s,
+  up to three times. The answers that mean this are Connection Hub's
+  `AUTHORITY_UPDATE_REASONS`, `card_version_effects_pending`,
+  `control_card_dependency_changed` and `control_card_lookup_unavailable`.
 - **A change that may have been missed** (Redis restarted, or more time passed
   than the stream keeps) closes every Card socket of the scope; they connect
   again.

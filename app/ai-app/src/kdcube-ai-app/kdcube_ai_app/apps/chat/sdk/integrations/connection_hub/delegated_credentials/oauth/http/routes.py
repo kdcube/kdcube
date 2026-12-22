@@ -34,6 +34,7 @@ from connection_hub.delegated_credentials.oauth.clients import (
     normalize_public_client_metadata,
 )
 from connection_hub.delegated_credentials.live_grant import (
+    AUTHORITY_UPDATE_REASONS,
     LiveGrantCardError,
     live_grants_for_resource,
     resolve_live_grant_card,
@@ -3112,15 +3113,21 @@ _PERMANENT_CARD_IDENTITY_REFUSALS = frozenset({
 # Live-grant states that end on their own: the Card sweep completes, an
 # in-flight Card mutation commits, or a store read succeeds again. The token is
 # still valid, so the client is told to retry after the wait instead of being
-# told its grant is invalid.
+# told its grant is invalid. The reasons of a Card or Control being changed come
+# from Connection Hub's own list, so a reason added there is retryable here too;
+# the entries after it are store reads, waits other than the default, and
+# temporary reasons that list does not hold.
 _TRANSIENT_LIVE_GRANT_REASONS = {
+    **dict.fromkeys(AUTHORITY_UPDATE_REASONS, 5),
     "lookup_unavailable": 5,
     "cache_unavailable": 5,
     "card_projection_reconciling": 60,
-    "card_updating": 5,
     "card_projection_missing": 5,
     "control_card_lookup_unavailable": 5,
-    "control_card_updating": 5,
+    # A published Card version whose effects are not all recorded yet.
+    "card_version_effects_pending": 5,
+    # A Control changed between the two reads of one check; the next check reads it anew.
+    "control_card_dependency_changed": 5,
     "durable_card_unreadable": 30,
     "durable_card_history_unreadable": 30,
 }

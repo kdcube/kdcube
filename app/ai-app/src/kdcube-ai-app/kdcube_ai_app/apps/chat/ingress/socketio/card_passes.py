@@ -48,6 +48,7 @@ from typing import Any, Callable, Mapping
 from connection_hub.delegated_credentials.change_signal import AuthorityChangeReader
 from connection_hub.delegated_credentials.resource_operations import operations_for_resource
 from connection_hub.delegated_credentials.live_grant import (
+    AUTHORITY_UPDATE_REASONS,
     LiveGrantCardError,
     live_grants_for_resource,
     resolve_live_grant_composition,
@@ -80,11 +81,14 @@ RENEW_SPREAD_SECONDS = 3.0
 # times, in case the change stopped before its last step.
 UPDATING_RETRY_SECONDS = 15.0
 UPDATING_RETRIES = 3
-# The answers of a Card read while the Card, or its Control, is in a change. A bound Card's Control read under its
-# marker answers ``control_card_lookup_unavailable`` (Connection Hub wraps what the Control's read raised), so a real
-# outage of that read also gets these few tries.
-_UPDATING = frozenset({"card_updating", "card_projection_reconciling", "control_card_updating",
-                       "control_card_lookup_unavailable"})
+# The answers of a Card read while the Card, or its Control, is in a change: Connection Hub's own list, and three it
+# does not hold in every version. A published Card version whose effects are not all recorded yet answers
+# ``card_version_effects_pending``; a Control that changed between the two reads of one check answers
+# ``control_card_dependency_changed``. A bound Card's Control read under its marker answers
+# ``control_card_lookup_unavailable`` (Connection Hub wraps what the Control's read raised), so a real outage of that
+# read also gets these few tries.
+_UPDATING = AUTHORITY_UPDATE_REASONS | {"card_version_effects_pending", "control_card_dependency_changed",
+                                        "control_card_lookup_unavailable"}
 _READ_BLOCK_MS = 5000
 _RETRY_SECONDS = 1.0
 Scope = tuple[str, str]  # (tenant, project)

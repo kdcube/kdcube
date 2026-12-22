@@ -26,6 +26,10 @@ from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentia
 from connection_hub.delegated_credentials.oauth.authority import (
     DELEGATED_CLIENT_CREDENTIAL_KIND,
 )
+from connection_hub.delegated_credentials.live_grant import (
+    AUTHORITY_UPDATE_REASONS,
+    LiveGrantCardError,
+)
 from connection_hub.delegated_credentials.oauth.store import GrantStore
 from connection_hub.authority_registry import (
     DELEGATED_CLIENT_AUTHENTICATOR_ID,
@@ -980,14 +984,8 @@ def test_every_refused_refresh_names_its_reason(ctx, caplog):
 
 
 
-@pytest.mark.asyncio
-async def test_a_reconciling_card_is_a_retryable_503_that_keeps_the_token(ctx, monkeypatch):
-    # 2026-09-21: the reconciling state answered 400 invalid_grant, so the
-    # relay marked the channel permanently refused for a wait of a minute.
-    from connection_hub.delegated_credentials.live_grant import LiveGrantCardError
-    from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.oauth.http import (
-        routes as token_routes,
-    )
+async def _refresh_with_live_grant(ctx, monkeypatch, resolve):
+    """One refresh of a fresh family whose live Card check is ``resolve``."""
 
     client, store = ctx
     code = await _seed_code(store)
@@ -999,22 +997,47 @@ async def test_a_reconciling_card_is_a_retryable_503_that_keeps_the_token(ctx, m
         "code_verifier": VERIFIER,
     }).json()
     refresh_token = first["refresh_token"]
-
-    async def reconciling(*_args, **_kwargs):
-        raise LiveGrantCardError("card_projection_reconciling")
-
-    monkeypatch.setattr(token_routes, "resolve_live_grant_card", reconciling)
-
+    monkeypatch.setattr(oauth_routes, "resolve_live_grant_card", resolve)
     response = client.post("/oauth/token", data={
         "grant_type": "refresh_token",
         "refresh_token": refresh_token,
         "client_id": "claude",
     })
+    return response, await store.validate_refresh_token(refresh_token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reason",
+    sorted(AUTHORITY_UPDATE_REASONS | {"card_version_effects_pending", "control_card_dependency_changed"}),
+)
+async def test_a_card_being_changed_is_a_retryable_503_that_keeps_the_token(ctx, monkeypatch, reason):
+    # 2026-09-21 and 2026-12-22: a temporary state answered 400 invalid_grant,
+    # so the client took its channel as refused for good.
+    async def being_changed(*_args, **_kwargs):
+        raise LiveGrantCardError(reason)
+
+    response, kept = await _refresh_with_live_grant(ctx, monkeypatch, being_changed)
 
     assert response.status_code == 503
     assert response.json()["error"] == "temporarily_unavailable"
     assert int(response.headers["Retry-After"]) > 0
-    assert await store.validate_refresh_token(refresh_token) is not None
+    assert kept is not None
+
+
+@pytest.mark.asyncio
+async def test_a_revoked_card_and_a_mismatched_card_stay_final(ctx, monkeypatch):
+    async def revoked(*_args, **_kwargs):
+        return None
+
+    async def mismatched(*_args, **_kwargs):
+        raise LiveGrantCardError("client_id_mismatch")
+
+    for resolve in (revoked, mismatched):
+        response, _ = await _refresh_with_live_grant(ctx, monkeypatch, resolve)
+        assert response.status_code == 400
+        assert response.json()["error"] == "invalid_grant"
+        assert "Retry-After" not in response.headers
 
 
 @pytest.mark.asyncio
