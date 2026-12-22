@@ -557,7 +557,8 @@ the interactive login sends `prompt=select_account` to the configured OIDC
 authorization endpoint. The normal Cognito hosted sign-in page remains the
 entry point: no identity provider or email is forced. Cognito managed login
 forwards the prompt when the user selects an external provider such as Google;
-classic hosted UI does not support this prompt. See the
+classic hosted UI does not support this prompt. A sign-in that goes straight to a
+listed provider (`?idp=Google`) sends the prompt too. See the
 [Cognito authorization endpoint](https://docs.aws.amazon.com/cognito/latest/developerguide/authorization-endpoint.html)
 and [Google OIDC parameters](https://developers.google.com/identity/openid-connect/openid-connect#authenticationuriparameters).
 This policy requests account selection, not renewed consent. It does not add a
