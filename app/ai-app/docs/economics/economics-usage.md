@@ -163,7 +163,7 @@ Important semantics:
 
 The customer widget at `src/kdcube-ai-app/kdcube_ai_app/apps/chat/ingress/economics/UserBillingDashboard.tsx` is intended to explain the user-facing side of economics for the authenticated user.
 
-- `GET /api/economics/me/budget-breakdown` resolves the effective plan for the authenticated user.
+- `GET /api/economics/me/budget-breakdown` resolves the effective plan for the authenticated user from their session, the same way as their turns: a platform admin sees `admin`.
 - By default, the endpoint uses limiter bundle id `__project__`, which matches the real quota scope enforced at runtime.
 - This means the usage shown in the widget is combined across all bundles/apps in the same tenant/project, not scoped to the currently loaded app.
 - The widget should present:
