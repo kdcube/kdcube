@@ -551,3 +551,112 @@ def test_main_reports_the_card_pass_key_by_name_only(monkeypatch, capsys):
     from kdcube_cli.hub_signers import public_bootstrap_created_lines
 
     assert public_bootstrap_created_lines(out) == (out.strip(),)
+
+
+def _broker_http_app(tmp_path, monkeypatch, broker):
+    """The real host-vault HTTP app (broker_server.py) over a given broker."""
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    for name in ("host-vault-client.crt", "host-vault-client.key", "host-vault-ca.crt"):
+        (tmp_path / name).write_text("synthetic identity; no TLS connection is made")
+    monkeypatch.setenv("KDCUBE_HOST_VAULT_IDENTITY_DIR", str(tmp_path))
+    monkeypatch.setenv("KDCUBE_HOST_VAULT_ADDR", "127.0.0.1:1")
+    monkeypatch.setenv("KDCUBE_SECRETS_TENANT", "fixture")
+    monkeypatch.setenv("KDCUBE_SECRETS_PROJECT", "fixture")
+    monkeypatch.setenv("ASSEMBLY_YAML_DESCRIPTOR_PATH", str(tmp_path / "absent-assembly.yaml"))
+    script = Path(__file__).resolve().parents[6] / "deployment/docker/all_in_one_kdcube/secrets/host_vault/broker_server.py"
+    spec = importlib.util.spec_from_file_location("broker_http_app_health_under_test", script)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "BROKER", broker)
+    monkeypatch.setattr(module, "ADMIN_TOKEN", "writer")
+    monkeypatch.setattr(module, "READ_TOKENS", {"reader"})
+    return module.app
+
+
+def _healthy_broker_answer(**extra):
+    """A healthy broker answer as host_vault/broker.py builds it: ok/code, the
+    deployment id, and both certificates' expiry from transport.expiry_status."""
+    import time
+
+    from kdcube_ai_app.infra.secrets.host_vault.transport import expiry_status
+
+    now = time.time()
+    answer = {
+        "ok": True, "code": "ok", "deployment_id": "local-fixture",
+        "server_certificate": expiry_status(now + 83 * 86400, now=now),
+        "client_certificate": expiry_status(now + 20 * 86400, now=now),
+    }
+    answer.update(extra)
+    return answer
+
+
+@pytest.mark.asyncio
+async def test_card_pass_key_is_created_through_a_host_vault_broker_that_reports_its_certificates(tmp_path, monkeypatch):
+    """A runtime whose host vault reports certificate expiry in /health can still create the Card pass key."""
+    import httpx
+    from kdcube_ai_app.infra.secrets.host_vault.broker import BrokerReadResult, BrokerResult
+    from kdcube_ai_app.infra.secrets.host_vault.protocol import ErrorCode
+
+    values = {}
+
+    class CertificateReportingBroker:
+        def health(self):
+            return _healthy_broker_answer()
+
+        def read(self, *, application, key):
+            return BrokerReadResult(True, ErrorCode.OK, values[key], 1) if key in values else BrokerReadResult(False, ErrorCode.NOT_FOUND)
+
+        def set(self, *, application, key, value, expected_generation):
+            assert expected_generation == 0
+            if key in values:
+                return BrokerResult(False, ErrorCode.CONFLICT)
+            values[key] = value
+            return BrokerResult(True, ErrorCode.OK, 1)
+
+    transport = httpx.ASGITransport(app=_broker_http_app(tmp_path, monkeypatch, CertificateReportingBroker()))
+    monkeypatch.setattr(providers, "_get_httpx", lambda: SimpleNamespace(
+        AsyncClient=lambda **kwargs: httpx.AsyncClient(transport=transport, **kwargs),
+    ))
+    manager = SecretsServiceSecretsManager(SecretsManagerConfig(
+        provider="secrets-service", component="test", url="http://fixture", token="reader", admin_token="writer",
+    ))
+    assert await manager.qualify_host_vault() is True
+    assert await bootstrap.ensure_card_pass_key(manager, bundles=descriptor()) == (bootstrap.CARD_PASS_SIGNING_KEY,)
+    assert list(values) == [bootstrap.CARD_PASS_SIGNING_KEY]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("vault, qualified", [
+    ({"ok": True, "code": "ok"}, True),
+    (_healthy_broker_answer(), True),
+    (_healthy_broker_answer(server_certificate={"not_after": "", "days_left": None, "code": "expired"}), True),
+    (_healthy_broker_answer(extra=True), False),
+    (_healthy_broker_answer(server_certificate="2027-03-15T17:04:23Z"), False),
+    (_healthy_broker_answer(server_certificate={"not_after": "x", "days_left": 1.0, "code": "unknown"}), False),
+    (_healthy_broker_answer(client_certificate={"not_after": "x", "days_left": 1.0, "code": "ok", "key": "x"}), False),
+    (_healthy_broker_answer(client_certificate={"not_after": "x", "days_left": "1", "code": "ok"}), False),
+    (_healthy_broker_answer(ok=False), False),
+    (_healthy_broker_answer(code="backend_unavailable"), False),
+    (_healthy_broker_answer(deployment_id=""), False),
+])
+async def test_host_vault_qualification_accepts_the_broker_health_shape_and_nothing_else(monkeypatch, vault, qualified):
+    class OneHealth:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        async def get(self, url, **_):
+            assert url == "http://fixture/health"
+            return Response(200, {"status": "ok", "vault": vault})
+
+    monkeypatch.setattr(providers, "_get_httpx", lambda: SimpleNamespace(AsyncClient=lambda **_: OneHealth()))
+    manager = SecretsServiceSecretsManager(SecretsManagerConfig(
+        provider="secrets-service", component="test", url="http://fixture", token="reader", admin_token="writer",
+    ))
+    assert await manager.qualify_host_vault() is qualified

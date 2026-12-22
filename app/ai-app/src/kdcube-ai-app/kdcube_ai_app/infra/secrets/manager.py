@@ -1605,6 +1605,21 @@ class SecretsFileSecretsManager(ISecretsManager):
             raise SecretsManagerWriteError(str(exc)) from None
 
 
+# A healthy host-vault broker reports each certificate's expiry beside ok/code
+# (host_vault/broker.py ``health``; transport.py ``expiry_status``).
+_HOST_VAULT_CERTIFICATE_KEYS = ("server_certificate", "client_certificate")
+_HOST_VAULT_HEALTH_KEYS = frozenset({"ok", "code", "deployment_id", *_HOST_VAULT_CERTIFICATE_KEYS})
+
+
+def _is_certificate_status(value: Any) -> bool:
+    """The broker's certificate expiry object: ``not_after``, ``days_left``, ``code``."""
+    return (type(value) is dict and set(value) == {"not_after", "days_left", "code"}
+            and value["code"] in {"ok", "expiring", "expired"}
+            and type(value["not_after"]) is str and len(value["not_after"]) <= 64
+            and (value["days_left"] is None
+                 or (type(value["days_left"]) in (int, float) and value["days_left"] == value["days_left"])))
+
+
 class SecretsServiceSecretsManager(ISecretsManager):
     provider_type = "secrets-service"
 
@@ -1729,13 +1744,15 @@ class SecretsServiceSecretsManager(ISecretsManager):
         vault = payload.get("vault") if type(payload) is dict else None
         return (type(payload) is dict and set(payload) == {"status", "vault"}
                 and payload["status"] == "ok" and type(vault) is dict
-                and {"ok", "code"} <= set(vault) <= {"ok", "code", "deployment_id"}
+                and {"ok", "code"} <= set(vault) <= _HOST_VAULT_HEALTH_KEYS
                 and vault["ok"] is True and vault["code"] == "ok"
                 and ("deployment_id" not in vault or (
                     type(vault["deployment_id"]) is str
                     and bool(vault["deployment_id"].strip())
                     and len(vault["deployment_id"]) <= 1024
-                )))
+                ))
+                and all(_is_certificate_status(vault[name])
+                        for name in _HOST_VAULT_CERTIFICATE_KEYS if name in vault))
 
     @staticmethod
     def _validate_write_response(response: Any, *, operation: str) -> int | None:
