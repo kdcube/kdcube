@@ -547,8 +547,10 @@ hooks:
 A POST operation also accepts `multipart/form-data`. The ingress parses the
 form itself; the bundle never touches raw multipart:
 
-- one form field named `payload` (or `data`) carries the JSON payload — the
-  same object the JSON body would carry under `data`;
+- a form field named `payload` carries the full JSON envelope, such as
+  `{"conversation_id":"conv-1","data":{"title":"Report"}}`. When it is
+  omitted, `data` carries only the operation's JSON data object; optional
+  `conversation_id`, `bundle_id` and JSON `config_request` use separate fields;
 - every file part becomes a `BundleUploadedFile` (`filename`, `content_type`,
   `content: bytes`, `field_name`) and the list is delivered to the operation
   as `uploaded_files`.
@@ -578,6 +580,24 @@ Notes:
   [Files, attachments, and citations](#8-files-attachments-and-citations));
 - the operation owns validation: filter by `content_type`/`filename` and
   ignore parts it did not ask for.
+
+The operation envelope must be a JSON object. A zero-length or whitespace-only
+JSON request body represents an empty envelope. Invalid JSON, non-object
+envelopes, invalid envelope fields and malformed multipart metadata return
+HTTP `400` with `detail.code` equal to `invalid_bundle_request`. The error
+response has a fixed message and does not include submitted values or the
+Pydantic validation report. This applies to public operations (including
+trailing paths), authenticated operations and default-app operations.
+Multipart metadata is validated before file contents are copied into
+`BundleUploadedFile` objects; normal multipart buffering still applies.
+
+For an operation that reads a raw file from its `Request`, send the outer
+HTTP request as `Content-Type: application/octet-stream`, including when the
+file itself contains JSON. The generic parser interprets `application/json`
+and `application/*+json` as an operation envelope. A JSON file may also be
+sent as a multipart file part with `application/json`: the outer request then
+uses `multipart/form-data`, so file bytes remain separate from envelope
+metadata. The operation owns raw-body parsing and its file metadata contract.
 
 Example declaration:
 
