@@ -1544,7 +1544,7 @@ async def _parse_bundle_request_payload(request: Request) -> Tuple[BundleSuggest
     if is_json:
         try:
             raw_body = await request.json()
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        except (ValueError, RecursionError) as exc:
             raise _invalid_bundle_request() from exc
         return _validate_bundle_request_payload(raw_body, normalize=True), []
 
@@ -1566,14 +1566,14 @@ async def _parse_bundle_request_payload(request: Request) -> Tuple[BundleSuggest
     if isinstance(payload_raw, str) and payload_raw.strip():
         try:
             payload_data = json.loads(payload_raw)
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
             raise _invalid_bundle_request() from exc
     else:
         data_raw = form.get("data")
         if isinstance(data_raw, str) and data_raw.strip():
             try:
                 payload_data["data"] = json.loads(data_raw)
-            except json.JSONDecodeError as exc:
+            except (ValueError, RecursionError) as exc:
                 raise _invalid_bundle_request() from exc
 
         conversation_id = form.get("conversation_id")
@@ -1586,7 +1586,7 @@ async def _parse_bundle_request_payload(request: Request) -> Tuple[BundleSuggest
         if isinstance(config_raw, str) and config_raw.strip():
             try:
                 payload_data["config_request"] = json.loads(config_raw)
-            except json.JSONDecodeError as exc:
+            except (ValueError, RecursionError) as exc:
                 raise _invalid_bundle_request() from exc
 
     payload = _validate_bundle_request_payload(payload_data)

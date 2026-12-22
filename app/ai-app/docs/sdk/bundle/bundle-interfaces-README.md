@@ -547,8 +547,10 @@ hooks:
 A POST operation also accepts `multipart/form-data`. The ingress parses the
 form itself; the bundle never touches raw multipart:
 
-- one form field named `payload` (or `data`) carries the JSON payload — the
-  same object the JSON body would carry under `data`;
+- a form field named `payload` carries the full JSON envelope, such as
+  `{"conversation_id":"conv-1","data":{"title":"Report"}}`. When it is
+  omitted, `data` carries only the operation's JSON data object; optional
+  `conversation_id`, `bundle_id` and JSON `config_request` use separate fields;
 - every file part becomes a `BundleUploadedFile` (`filename`, `content_type`,
   `content: bytes`, `field_name`) and the list is delivered to the operation
   as `uploaded_files`.

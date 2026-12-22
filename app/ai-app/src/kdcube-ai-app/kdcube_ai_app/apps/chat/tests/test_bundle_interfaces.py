@@ -2595,6 +2595,9 @@ def _assert_invalid_bundle_request(response, calls):
     [], [1], None, False, 0, "private-input",
     {"data": []}, {"data": "private-input" * 1000},
     {"conversation_id": []}, {"config_request": []},
+], ids=[
+    "empty-array", "array", "null", "false", "zero", "text",
+    "data-array", "data-string", "conversation-array", "config-array",
 ])
 def test_bundle_routes_reject_invalid_json_envelopes(monkeypatch, path, body):
     client, calls = _bundle_payload_client(monkeypatch)
@@ -2608,6 +2611,12 @@ def test_bundle_routes_reject_invalid_json_envelopes(monkeypatch, path, body):
     ("payload", '{"data":[]}'), ("payload", '{"config_request":[]}'),
     ("payload", "private-input{"), ("data", "[]"), ("data", "private-input{"),
     ("config_request", "[]"), ("config_request", "private-input{"),
+    ("payload", "[" * 2000 + "0" + "]" * 2000),
+    ("data", "9" * 5000),
+], ids=[
+    "payload-array", "payload-null", "payload-data-array", "payload-config-array",
+    "payload-malformed", "data-array", "data-malformed", "config-array", "config-malformed",
+    "payload-nested", "data-integer-limit",
 ])
 def test_bundle_routes_reject_bad_multipart_metadata(monkeypatch, path, field, value):
     client, calls = _bundle_payload_client(monkeypatch)
@@ -2616,10 +2625,44 @@ def test_bundle_routes_reject_bad_multipart_metadata(monkeypatch, path, field, v
 
 
 @pytest.mark.parametrize("path", _BUNDLE_PAYLOAD_ROUTES)
-@pytest.mark.parametrize("body", [b"", b'{"private-input":', b"\xff"])
+@pytest.mark.parametrize("body", [
+    b"", b'{"private-input":', b"\xff",
+    b"[" * 2000 + b"0" + b"]" * 2000, b"9" * 5000,
+], ids=["empty", "truncated", "invalid-utf8", "nested", "integer-limit"])
 def test_bundle_routes_reject_malformed_json(monkeypatch, path, body):
     client, calls = _bundle_payload_client(monkeypatch)
     response = client.post(path, content=body, headers={"Content-Type": "application/problem+json; charset=utf-8"})
+    _assert_invalid_bundle_request(response, calls)
+
+
+@pytest.mark.parametrize("path", _BUNDLE_PAYLOAD_ROUTES)
+@pytest.mark.parametrize("multipart", [False, True])
+def test_bundle_routes_reject_json_decoder_recursion_errors(monkeypatch, path, multipart):
+    from starlette.datastructures import FormData
+
+    client, calls = _bundle_payload_client(monkeypatch)
+
+    if multipart:
+        async def form(_request):
+            return FormData({"payload": "deep-json-marker"})
+
+        original_loads = json.loads
+
+        def loads(value, *args, **kwargs):
+            if value == "deep-json-marker":
+                raise RecursionError("private-input exceeded decoder depth")
+            return original_loads(value, *args, **kwargs)
+
+        monkeypatch.setattr(Request, "form", form)
+        monkeypatch.setattr(json, "loads", loads)
+    else:
+        async def decode(_request):
+            raise RecursionError("private-input exceeded decoder depth")
+
+        monkeypatch.setattr(Request, "json", decode)
+
+    content_type = "multipart/form-data; boundary=test" if multipart else "application/json"
+    response = client.post(path, content=b"body", headers={"Content-Type": content_type})
     _assert_invalid_bundle_request(response, calls)
 
 
