@@ -352,6 +352,15 @@ Terminal expiry or revocation remains `invalid_grant`. The host logs a fixed
 reason without disclosing a bearer or exception detail, and performs no
 additional old-generation lookup to classify this refusal.
 
+A Card or Control that is being changed is a temporary state, not a refused
+grant. The host answers a refresh with HTTP 503 (`temporarily_unavailable`, with
+`Retry-After`) for every reason in Connection Hub's `AUTHORITY_UPDATE_REASONS`
+(`connection_hub.delegated_credentials.live_grant`), which it reads from the
+package instead of keeping a copy, and for a Control that changed during the
+check (`control_card_dependency_changed`). A Card store that cannot be read is
+answered the same way. The refresh token is not consumed, so the client retries
+with the same one. A revoked or expired Card stays `invalid_grant`.
+
 A Card identity refusal from the Hub is permanent, and the host does not
 report it as `503 temporarily_unavailable` with a retry hint. The refusals
 are `card_identity_entry_resource_missing` (a connector Card without its entry
