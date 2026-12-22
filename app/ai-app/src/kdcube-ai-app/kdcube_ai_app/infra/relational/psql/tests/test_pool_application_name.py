@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Elena Viter
 
 """Every platform Postgres pool names itself on the server: ``application_name`` is ``kdcube-<component>-<site>``,
-so ``pg_stat_activity`` shows each pool's connections against the engine's ``max_connections`` (W475)."""
+so ``pg_stat_activity`` shows each pool's connections against the engine's ``max_connections``."""
 from __future__ import annotations
 
 import os

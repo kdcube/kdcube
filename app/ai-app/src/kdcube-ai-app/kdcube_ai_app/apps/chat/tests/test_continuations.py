@@ -1244,7 +1244,7 @@ async def _busy_followup_with_two_files(store):
 
 @pytest.mark.asyncio
 async def test_a_failed_followup_attachment_removes_only_what_the_request_stored(_patch_ingress_dependencies):
-    """W466: the follow-up's files are hosted under the running turn; a failure must not delete that turn."""
+    """The follow-up's files are hosted under the running turn; a failure must not delete that turn."""
     store = _FailingSecondAttachmentStore(fail_at=2)
     result = await _busy_followup_with_two_files(store)
 

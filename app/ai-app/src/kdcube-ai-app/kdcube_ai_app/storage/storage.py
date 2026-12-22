@@ -469,7 +469,7 @@ class S3StorageBackend(IStorageBackend):
             _raise_s3_failure(path, e)
 
     def write_bytes(self, path: str, data: bytes, meta: Optional[dict] = None) -> None:
-        # No meta is an empty one: write_text, file_staging and AIBundleStorage pass none (W472).
+        # No meta is an empty one: write_text, file_staging and AIBundleStorage pass none.
         meta = meta if isinstance(meta, dict) else {}
         try:
             key = self._get_s3_key(path)

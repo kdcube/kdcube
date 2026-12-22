@@ -1,4 +1,4 @@
-"""W472: staged files on a real S3 backend, through real boto clients, across two processes.
+"""Staged files on a real S3 backend, through real boto clients, across two processes.
 
 ``S3StorageBackend.write_bytes`` read ``meta`` without its ``None`` guard, so every staged save on S3 failed, and
 ``save_staged`` reported the failure as a missing file. The in-memory tests never reached that method. Here a small
@@ -167,7 +167,7 @@ def test_a_staged_file_is_saved_on_s3_and_finalized_by_another_process(s3):
     area = staging.staging_root(STORAGE_PATH)
     ref = staging.new_staged_ref("report.pdf")
     staging.create_slot(area, ref, OWNER)                       # async client: create-only PUT
-    staging.save_staged(area, ref, b"pdf bytes", owner=None)    # sync client: PUT with no meta (the W472 crash)
+    staging.save_staged(area, ref, b"pdf bytes", owner=None)    # sync client: PUT with no meta (the old crash)
     assert any(k.endswith("/report.pdf") for k in _S3.objects), sorted(_S3.objects)
 
     env = {**os.environ, **s3.env, "PYTHONPATH": os.pathsep.join(sys.path)}

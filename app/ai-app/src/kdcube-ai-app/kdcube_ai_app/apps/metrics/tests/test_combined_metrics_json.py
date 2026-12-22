@@ -1,4 +1,4 @@
-"""W470: /metrics/combined answered 500 in Redis mode on the circuit breakers' stats objects."""
+"""/metrics/combined answered 500 in Redis mode on the circuit breakers' stats objects."""
 import json
 import time
 
@@ -36,7 +36,7 @@ def _client(monkeypatch, system):
 
 @pytest.mark.parametrize("shape", ["stats-objects", "plain"])
 def test_combined_answers_200_with_the_circuit_breakers_as_plain_json(monkeypatch, shape):
-    # stats-objects: as compute_system_monitoring returned them before W470; plain: as it returns them now
+    # stats-objects: as compute_system_monitoring returned them before the fix; plain: as it returns them now
     stats = _stats()
     circuit_breakers = {"chat": stats if shape == "stats-objects" else stats.to_dict()}
     response = _client(monkeypatch, {"circuit_breakers": circuit_breakers}).get("/metrics/combined")
