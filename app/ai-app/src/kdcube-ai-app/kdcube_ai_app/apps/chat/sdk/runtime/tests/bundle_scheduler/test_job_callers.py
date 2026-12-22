@@ -361,7 +361,7 @@ def test_scheduled_job_uses_real_dispatch_and_target_admission(monkeypatch, rest
 
 
 def test_a_completed_job_logs_its_elapsed_time_at_info(invocation, caplog):
-    """W2360: tick durations are readable at the default INFO level, one line per run."""
+    """Tick durations are readable at the default INFO level, one line per run."""
 
     async def run():
         return None
