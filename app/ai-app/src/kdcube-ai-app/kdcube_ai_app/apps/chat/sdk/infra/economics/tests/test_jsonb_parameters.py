@@ -14,6 +14,8 @@ All exercised with in-memory fakes, no real Postgres.
 
 from __future__ import annotations
 
+from kdcube_ai_app.apps.chat.sdk.infra.economics.external_events import ExternalEconomicsLedger, LedgerKey
+
 import asyncio
 import json
 from datetime import datetime, timezone
@@ -99,22 +101,22 @@ def test_jsonb_mapping_refuses_what_is_not_a_mapping():
 def test_internal_event_metadata_is_json_text_cast_to_jsonb():
     conn = _Recorder(row={"status": "pending"})
     mgr = SubscriptionManager(pg_pool=None)
-    asyncio.run(mgr._lock_or_create_internal_event(
-        conn=conn, kind="subscription_rollover", external_id="k", tenant="t", project="p",
+    asyncio.run(mgr.ledger.claim(
+        conn=conn, key=LedgerKey("internal", "subscription_rollover", "k"), tenant="t", project="p",
         user_id="u", amount_cents=0, metadata={"by": "operator"}))
 
     sql, args = conn.calls[0]
-    assert "($7::text)::jsonb" in sql
-    assert json.loads(args[6]) == {"by": "operator"}
+    assert "($11::text)::jsonb" in sql
+    assert json.loads(args[10]) == {"by": "operator"}
 
 
 def test_internal_event_metadata_update_is_json_text_cast_to_jsonb():
     conn = _Recorder()
-    service = StripeEconomicsAdminService.__new__(StripeEconomicsAdminService)
-    asyncio.run(service._update_internal_event_metadata(
-        conn=conn, tenant="t", project="p", kind="wallet_refund", external_id="k",
+    service = ExternalEconomicsLedger()
+    asyncio.run(service.merge_metadata(
+        conn=conn, tenant="t", project="p", key=LedgerKey("internal", "wallet_refund", "k"),
         metadata={"refund_id": "re_1"}))
 
     sql, args = conn.calls[0]
-    assert "($3::text)::jsonb" in sql
-    assert json.loads(args[2]) == {"refund_id": "re_1"}
+    assert "($4::text)::jsonb" in sql
+    assert json.loads(args[3]) == {"refund_id": "re_1"}

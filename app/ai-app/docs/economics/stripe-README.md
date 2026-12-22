@@ -16,6 +16,24 @@ This document covers the full Stripe integration in the economics subsystem:
 routes, payment flows, webhook handling, the reconcile job, local development setup,
 and configuration prerequisites.
 
+
+## Identity sent to Stripe
+
+New Customer, Checkout Session, PaymentIntent, Subscription and Refund metadata
+carry the tenant, project and an opaque `kdcube_customer_ref`. Checkout also
+carries the operation kind and plan where applicable. The platform stores the
+Customer-to-user mapping in `user_plans.stripe_customer_id` before creating a
+Checkout Session. Webhook handlers resolve the user within that tenant and
+project through this mapping.
+
+Older Stripe objects may carry `user_id`. Handlers continue to accept that
+metadata. When both the mapping and legacy metadata identify a user, they must
+agree. A disagreement fails processing before a payment effect is applied.
+Refund requests verify the PaymentIntent Customer against the requested user's
+mapping. A missing mapping on a new object leaves it unprocessed, while a
+database lookup error fails processing so Stripe can retry.
+
+
 ## What Stripe Is Used For
 
 1. **Wallet top-ups** — one-time lifetime credit purchases via Checkout.
@@ -120,6 +138,9 @@ throttled and Stripe will retry — causing duplicate processing attempts.
 - Configure webhook endpoint: `POST https://<your-domain>/api/economics/webhooks/stripe`
 - Select events to listen for (see "Webhook Events Handled" below).
 - Copy signing secret → `platform.services.stripe.webhook_secret` in `secrets.yaml`.
+- To charge tax, enable Stripe Tax on the account and set
+  `stripe.checkout.automatic_tax` in `economics.yaml`; see
+  [Economics Descriptor: `stripe`](../configuration/economics-descriptor-README.md#stripe-runtime-read).
 
 ---
 
@@ -131,11 +152,24 @@ All Stripe objects created by KDCube carry metadata for routing webhook events:
 |-----|---------|---------|
 | `tenant` | `my-tenant` | Tenant scope |
 | `project` | `my-project` | Project scope |
-| `user_id` | `user-123` | Identifies the user |
+| `kdcube_customer_ref` | `cu_opaque` | Opaque reference; the local Customer mapping identifies the user |
 | `plan_id` | `pro-monthly` | Internal plan identifier |
 | `kdcube_invoice_kind` | `subscription` / `wallet_topup` | Distinguishes event type |
 
 If metadata is missing, the webhook handler attempts fallback lookups via the DB.
+
+**Customers** carry
+`tenant`, `project` and an opaque `kdcube_customer_ref`, and its description reads
+`Customer <ref> from <tenant>/<project>`. It carries no platform user id. The
+mapping of record is `user_plans.stripe_customer_id`, written when the customer is
+created; `invoice.paid` resolves a user that no invoice, line, subscription or
+customer metadata names through that row. The reference is an HMAC of the user id
+under a sub-key derived from `platform.services.session_token.secret`, so an
+operator holding the secret can compute a user's reference (random when the
+secret is not configured). Older objects may retain `user_id` metadata. The
+scoped Customer mapping and this legacy value must agree when both exist;
+either can resolve the user when the other is absent. See
+[Identity sent to Stripe](#identity-sent-to-stripe) for the shared routing rules.
 
 ---
 
@@ -151,6 +185,15 @@ If metadata is missing, the webhook handler attempts fallback lookups via the DB
 | `customer.subscription.deleted`     | Mark subscription as canceled                                 |
 
 All events are idempotent via `external_economics_events` table (keyed by Stripe event ID).
+
+Every rail claims and marks its row through one module,
+[`external_events.py`](../../src/kdcube-ai-app/kdcube_ai_app/apps/chat/sdk/infra/economics/external_events.py)
+(`ExternalEconomicsLedger`). A row is identified by `(source, kind, external_id)`;
+`source` is `stripe` for provider events and `internal` for admin/subscription
+operations. `ExternalEconomicsLedger.apply_once` claims the row, runs the
+caller's effect and marks it applied on the caller's connection, so the credit
+and the ledger mark commit or roll back together. A new payment rail uses a new
+`source` value with the same ledger.
 
 **Event ordering matters in the reconcile job.** Events are replayed in ascending
 `created` timestamp order to guarantee causal consistency:
