@@ -1,6 +1,6 @@
 """Staged files on a URI ``STORAGE_PATH`` live on the shared storage, the same for every replica.
 
-The regression (codex-eng@mac-pro, W1386): with ``STORAGE_PATH`` an ``s3://``
+The regression: with ``STORAGE_PATH`` an ``s3://``
 URI, staging fell back to each container's own temp folder, so an upload staged
 on replica A was "missing" when replica B finalized it. Here two replicas have
 different temp folders and share one bucket (one in-memory backend).

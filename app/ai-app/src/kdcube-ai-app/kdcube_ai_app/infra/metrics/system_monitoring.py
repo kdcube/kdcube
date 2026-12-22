@@ -1247,7 +1247,7 @@ async def compute_system_monitoring(
 
     # Get circuit breaker status
     # Plain values: this result is answered through plain ``JSONResponse`` (``/metrics/combined``, the ingress
-    # monitoring endpoint), which refuses the stats objects (W470).
+    # monitoring endpoint), which refuses the stats objects.
     circuit_breakers = {
         name: stats.to_dict()
         for name, stats in (await gateway_adapter.gateway.circuit_manager.get_all_stats()).items()

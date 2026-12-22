@@ -550,7 +550,7 @@ async def metrics_combined():
     proc_missing = None
     if METRICS_MODE == "redis":
         data = await _collect_system_redis(app)
-        # Through FastAPI's encoder, as /metrics/ingress/system answers the same data (W470).
+        # Through FastAPI's encoder, as /metrics/ingress/system answers the same data.
         return JSONResponse(content=jsonable_encoder({"timestamp": time.time(), "mode": "redis", "system": data}))
     if INGRESS_BASE_URL:
         tasks.append(_fetch_json(app.state.http, f"{INGRESS_BASE_URL.rstrip('/')}/monitoring/system"))

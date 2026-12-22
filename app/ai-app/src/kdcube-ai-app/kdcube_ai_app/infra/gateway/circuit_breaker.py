@@ -57,7 +57,7 @@ class CircuitBreakerStats:
 
     def to_dict(self) -> Dict[str, Any]:
         """Plain JSON values, the state as its value: what FastAPI's encoder gives, for a plain ``json.dumps``
-        (``JSONResponse``) too (W470: ``/metrics/combined`` answered 500 on these objects)."""
+        (``JSONResponse``) too: ``/metrics/combined`` once answered 500 on these objects."""
         out = asdict(self)
         out["state"] = self.state.value
         return out

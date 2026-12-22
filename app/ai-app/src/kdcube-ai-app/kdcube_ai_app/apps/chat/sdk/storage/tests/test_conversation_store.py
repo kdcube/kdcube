@@ -169,7 +169,7 @@ async def test_without_a_name_an_upload_still_draws_a_stamped_name(tmp_path):
 
 @pytest.mark.asyncio
 async def test_delete_attachments_deletes_exactly_the_keys_and_nothing_else(tmp_path):
-    """W466: undoing one request's files never touches the turn's other files."""
+    """Undoing one request's files never touches the turn's other files."""
     store = ConversationStore(storage_uri=tmp_path.as_uri())
     _u1, mine, _r1 = await store.put_attachment(
         tenant="t", project="p", user="u1", fingerprint=None, conversation_id="c1", turn_id="turn_1",
