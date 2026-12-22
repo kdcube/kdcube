@@ -123,6 +123,23 @@ async def test_invoice_paid_records_but_funds_nothing_for_an_entitlement_only_pl
     assert again.action == "duplicate" and budget.topups == []
 
 
+async def test_board_access_tier_invoice_records_payment_without_model_budget(econ_pg, monkeypatch):
+    db = econ_pg
+    plan_id = "problem-board@1-0-pro"
+    await _seed_plan(db, plan_id, price_cents=1999,
+                     metadata={"entitlement_only": True, "bundle_id": "problem-board@1-0"})
+    handler, budget = _handler(db, monkeypatch)
+    invoice = _invoice(db, plan_id=plan_id, amount_paid=1999, invoice_id="in_board_tier")
+    result = await _invoice_paid(handler, invoice)
+    assert result.action == "applied"
+    assert budget.topups == []
+    subscription = await SubscriptionManager(db.pool).get_subscription(
+        tenant=db.tenant, project=db.project, user_id=USER)
+    assert subscription.plan_id == plan_id and subscription.status == "active"
+    duplicate = await _invoice_paid(handler, invoice)
+    assert duplicate.action == "duplicate" and budget.topups == []
+
+
 # ---------------------------------------------------------------------------
 # payment_intent.succeeded: wallet top-ups credit the pre-tax price
 # ---------------------------------------------------------------------------
