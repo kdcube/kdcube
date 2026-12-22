@@ -1163,7 +1163,11 @@ class StripeEconomicsWebhookHandler:
         user_id = await user_for_stripe_customer(
             self.pg_pool, tenant, project, customer_id, meta.get("user_id"))
         if not user_id:
-            raise ValueError("Refund Customer mapping could not be resolved")
+            return StripeHandleResult(
+                status="ok", action="ignored",
+                message="Refund Customer mapping could not be resolved",
+                tenant=tenant, project=project,
+            )
         stripe_event_id = str(event.get("id") or "")
         async with self.pg_pool.acquire() as conn:
             async with conn.transaction():

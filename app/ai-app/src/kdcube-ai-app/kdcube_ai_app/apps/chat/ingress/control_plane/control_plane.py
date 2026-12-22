@@ -31,6 +31,7 @@ from kdcube_ai_app.ops.deployment.sql.db_deployment import project_schema as _pr
 from kdcube_ai_app.apps.chat.sdk.infra.economics.project_budget import ProjectBudgetLimiter
 from kdcube_ai_app.apps.chat.sdk.infra.economics.subscription_budget import SubscriptionBudgetLimiter
 from kdcube_ai_app.apps.chat.sdk.infra.economics.plan_resolution import (
+    ENTITLEMENT_ONLY_KEY,
     plan_metadata,
     plan_metadata_with_entitlement_only,
 )
@@ -852,13 +853,19 @@ async def upsert_subscription_plan(
     settings = get_settings()
     mgr = _get_control_plane_manager(router)
     metadata = payload.metadata
-    if payload.entitlement_only is not None:
+    if metadata is not None or payload.entitlement_only is not None:
+        existing = await mgr.subscription_mgr.get_plan(
+            tenant=settings.TENANT, project=settings.PROJECT,
+            plan_id=payload.plan_id, include_inactive=True,
+        )
+        existing_metadata = plan_metadata(existing)
         if metadata is None:
-            existing = await mgr.subscription_mgr.get_plan(
-                tenant=settings.TENANT, project=settings.PROJECT,
-                plan_id=payload.plan_id, include_inactive=True,
-            )
-            metadata = plan_metadata(existing)
+            metadata = existing_metadata
+        elif payload.entitlement_only is None and ENTITLEMENT_ONLY_KEY not in metadata:
+            # Replacing ordinary metadata leaves the separate plan property intact.
+            metadata = dict(metadata)
+            if ENTITLEMENT_ONLY_KEY in existing_metadata:
+                metadata[ENTITLEMENT_ONLY_KEY] = existing_metadata[ENTITLEMENT_ONLY_KEY]
         metadata = plan_metadata_with_entitlement_only(metadata, payload.entitlement_only)
     plan = await mgr.subscription_mgr.upsert_plan(
         tenant=settings.TENANT,

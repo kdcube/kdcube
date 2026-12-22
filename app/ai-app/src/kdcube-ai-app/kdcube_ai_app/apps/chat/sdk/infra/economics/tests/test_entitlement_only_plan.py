@@ -161,3 +161,51 @@ async def test_descriptor_write_back_keeps_entitlement_only_and_metadata():
     assert payload["plans"]["access"]["metadata"] == {"tier": "basic"}
     assert "entitlement_only" not in payload["plans"]["pro"]
     assert "metadata" not in payload["plans"]["pro"]
+
+
+@pytest.mark.parametrize("stored_metadata", [
+    {"entitlement_only": True, "old": "value"},
+    '{"entitlement_only": true, "old": "value"}',
+])
+@pytest.mark.parametrize("changes, expected", [
+    ({"metadata": {"tier": "new"}}, {"tier": "new", "entitlement_only": True}),
+    ({"metadata": {}}, {"entitlement_only": True}),
+    ({"metadata": {"tier": "new"}, "entitlement_only": False}, {"tier": "new"}),
+    ({"entitlement_only": False}, {"old": "value"}),
+    ({"metadata": {"entitlement_only": False}}, {"entitlement_only": False}),
+])
+async def test_plan_api_preserves_entitlement_unless_explicitly_changed(
+        monkeypatch, stored_metadata, changes, expected):
+    from unittest.mock import AsyncMock
+    from kdcube_ai_app.apps.chat.ingress.control_plane import control_plane as api
+
+    mgr = types.SimpleNamespace(subscription_mgr=types.SimpleNamespace(
+        get_plan=AsyncMock(return_value=_plan(stored_metadata)),
+        upsert_plan=AsyncMock(return_value=_plan(expected)),
+    ))
+    monkeypatch.setattr(api, "get_settings", lambda: types.SimpleNamespace(TENANT="t", PROJECT="p"))
+    monkeypatch.setattr(api, "_get_control_plane_manager", lambda router: mgr)
+    monkeypatch.setattr(api, "_sync_economics_descriptor_best_effort", AsyncMock())
+    await api.upsert_subscription_plan(
+        api.UpsertSubscriptionPlanRequest(plan_id="access", **changes),
+        session=types.SimpleNamespace(username="admin", user_id="admin"),
+    )
+    assert mgr.subscription_mgr.upsert_plan.call_args.kwargs["metadata"] == expected
+
+
+async def test_plan_api_metadata_update_creates_an_ordinary_plan(monkeypatch):
+    from unittest.mock import AsyncMock
+    from kdcube_ai_app.apps.chat.ingress.control_plane import control_plane as api
+
+    mgr = types.SimpleNamespace(subscription_mgr=types.SimpleNamespace(
+        get_plan=AsyncMock(return_value=None),
+        upsert_plan=AsyncMock(return_value=_plan({"tier": "new"})),
+    ))
+    monkeypatch.setattr(api, "get_settings", lambda: types.SimpleNamespace(TENANT="t", PROJECT="p"))
+    monkeypatch.setattr(api, "_get_control_plane_manager", lambda router: mgr)
+    monkeypatch.setattr(api, "_sync_economics_descriptor_best_effort", AsyncMock())
+    await api.upsert_subscription_plan(
+        api.UpsertSubscriptionPlanRequest(plan_id="new", metadata={"tier": "new"}),
+        session=types.SimpleNamespace(username="admin", user_id="admin"),
+    )
+    assert mgr.subscription_mgr.upsert_plan.call_args.kwargs["metadata"] == {"tier": "new"}

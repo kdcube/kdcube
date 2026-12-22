@@ -152,13 +152,13 @@ All Stripe objects created by KDCube carry metadata for routing webhook events:
 |-----|---------|---------|
 | `tenant` | `my-tenant` | Tenant scope |
 | `project` | `my-project` | Project scope |
-| `user_id` | `user-123` | Identifies the user |
+| `kdcube_customer_ref` | `cu_opaque` | Opaque reference; the local Customer mapping identifies the user |
 | `plan_id` | `pro-monthly` | Internal plan identifier |
 | `kdcube_invoice_kind` | `subscription` / `wallet_topup` | Distinguishes event type |
 
 If metadata is missing, the webhook handler attempts fallback lookups via the DB.
 
-**Customers** are the exception: a Stripe Customer the platform creates carries
+**Customers** carry
 `tenant`, `project` and an opaque `kdcube_customer_ref`, and its description reads
 `Customer <ref> from <tenant>/<project>`. It carries no platform user id. The
 mapping of record is `user_plans.stripe_customer_id`, written when the customer is
@@ -166,8 +166,10 @@ created; `invoice.paid` resolves a user that no invoice, line, subscription or
 customer metadata names through that row. The reference is an HMAC of the user id
 under a sub-key derived from `platform.services.session_token.secret`, so an
 operator holding the secret can compute a user's reference (random when the
-secret is not configured). Customers created before this behaviour keep `user_id`
-in their metadata, and it still takes precedence.
+secret is not configured). Older objects may retain `user_id` metadata. The
+scoped Customer mapping and this legacy value must agree when both exist;
+either can resolve the user when the other is absent. See
+[Identity sent to Stripe](#identity-sent-to-stripe) for the shared routing rules.
 
 ---
 

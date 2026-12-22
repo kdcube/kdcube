@@ -427,6 +427,46 @@ async def test_customer_mapping_rejects_disagreeing_legacy_user(econ_pg):
     assert await stripe_mod.user_for_stripe_customer(db.pool, db.tenant, db.project, "cus_unknown") is None
 
 
+@pytest.mark.parametrize("event_type", ["refund.created", "refund.updated"])
+@pytest.mark.parametrize("via_payment_intent", [False, True])
+async def test_unmapped_refund_is_ignored_without_financial_effects(
+        econ_pg, monkeypatch, event_type, via_payment_intent):
+    db = econ_pg
+    handler, budget = _handler(db, monkeypatch, user_credits_mgr=_credits_manager(db))
+    refund = {"id": "re_unknown", "status": "succeeded", "amount": 100,
+              "currency": "usd", "metadata": {"tenant": db.tenant, "project": db.project}}
+    if via_payment_intent:
+        refund["payment_intent"] = "pi_unknown"
+        handler._stripe = lambda: _FakeStripe({"customer": "cus_unknown"})
+    else:
+        refund["customer"] = "cus_unknown"
+    result = await handler.process_event({
+        "id": "evt_unknown", "type": event_type, "data": {"object": refund},
+    })
+    assert (result.status, result.action) == ("ok", "ignored")
+    assert result.user_id is None
+    assert await db.event_count() == 0
+    assert budget.topups == []
+
+
+async def test_refund_customer_lookup_database_failure_remains_retryable(econ_pg, monkeypatch):
+    handler, _ = _handler(econ_pg, monkeypatch)
+
+    async def unavailable(*args, **kwargs):
+        raise ConnectionError("customer mapping database unavailable")
+
+    monkeypatch.setattr(stripe_mod, "user_for_stripe_customer", unavailable)
+    result = await handler.process_event({
+        "id": "evt_db_failure", "type": "refund.updated", "data": {"object": {
+            "id": "re_db_failure", "customer": "cus_unknown", "status": "succeeded",
+            "amount": 100, "currency": "usd", "metadata": {},
+        }},
+    })
+    assert (result.status, result.action) == ("error", "failed")
+    assert "database unavailable" in result.message
+    assert await econ_pg.event_count() == 0
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 async def test_refund_uses_customer_mapping_and_sends_opaque_metadata(econ_pg, monkeypatch, legacy):
     db = econ_pg
