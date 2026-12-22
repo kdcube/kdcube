@@ -632,6 +632,43 @@ class ConnectionHubAuthenticationSurface:
         )
         return session
 
+    async def resolve_card_rate_limit_projection(self, request: Request) -> dict[str, Any]:
+        """Resolve the dedicated Card header for quota accounting only."""
+        if "authorization" in request.headers:
+            return {}
+        token = _str(request.headers.get("x-connection-hub-card-bearer"))
+        if token.lower().startswith("bearer "):
+            token = token[7:].strip()
+        if not token:
+            return {}
+
+        path = request.url.path.strip("/").split("/")
+        if len(path) < 7 or path[:3] != ["api", "integrations", "bundles"]:
+            return {}
+        bundle = path[5]
+        route = path[6:]
+        issue = bundle == "connection-hub@1-0" and route == ["public", "project_agent_github_token_issue"]
+        board = bundle == "problem-board@1-0" and route in (
+            ["public", "mcp", "problem_board"], ["public", "inbox_file_upload"],
+        )
+        if not (issue or board):
+            return {}
+
+        # Keep the verifier's admitted credential and operation state on a
+        # separate request. The application still performs its own admission.
+        probe = Request({**request.scope, "state": {}})
+        try:
+            self._bind_delegated_oauth_config(probe)
+            await self._bind_delegated_grant_store(probe)
+            return await resolve_delegated_card_session_projection(
+                probe,
+                authority_id=DEFAULT_DELEGATED_AUTHORITY_ID,
+                token=token,
+                match_request_resource=not issue,
+            )
+        except (AuthenticationError, AuthorizationError, GrantStoreUnavailable):
+            return {}
+
     async def authenticate_delegated_bearer(
         self,
         request: Request,

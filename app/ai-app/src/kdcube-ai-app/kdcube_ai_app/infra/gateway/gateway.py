@@ -183,7 +183,8 @@ class RequestGateway:
                               bypass_throttling: bool = False,
                               bypass_gate: bool = False,
                               bypass_backpressure: bool = False,
-                              preauthenticated_session: UserSession | None = None) -> UserSession:
+                              preauthenticated_session: UserSession | None = None,
+                              card_rate_limit_subject: str = "") -> UserSession:
         """Process request through all gateway layers with optional bypass"""
 
         # Check if this is a privileged admin/monitoring endpoint
@@ -240,7 +241,12 @@ class RequestGateway:
             if not bypass_throttling and not (is_admin_endpoint and session.user_type == UserType.PRIVILEGED):
                 try:
                     await rate_limit_circuit.check_request_allowed(session)
-                    await self.rate_limiter.check_and_record(session, context, endpoint)
+                    quota_session = session
+                    if card_rate_limit_subject and session.user_type == UserType.ANONYMOUS:
+                        from copy import copy
+                        quota_session = copy(session)
+                        quota_session.rate_limit_subject = card_rate_limit_subject
+                    await self.rate_limiter.check_and_record(quota_session, context, endpoint)
                     await rate_limit_circuit.record_success()
 
                 except (RateLimitError, CircuitBreakerError) as e:

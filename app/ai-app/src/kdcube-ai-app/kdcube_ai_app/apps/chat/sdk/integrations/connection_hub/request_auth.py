@@ -75,6 +75,11 @@ class RequestAuthResolver(_core.RequestAuthResolver):
         kwargs.setdefault("debug_enabled", _auth_debug_enabled)
         super().__init__(session_factory=session_factory, **kwargs)
 
+    async def resolve_card_rate_limit_projection(self, request: Any) -> dict[str, Any]:
+        surface = getattr(self, "_connection_hub_surface", None)
+        resolve = getattr(surface, "resolve_card_rate_limit_projection", None)
+        return await resolve(request) if callable(resolve) else {}
+
     async def resolve_delegated_resource_session(
         self,
         *,

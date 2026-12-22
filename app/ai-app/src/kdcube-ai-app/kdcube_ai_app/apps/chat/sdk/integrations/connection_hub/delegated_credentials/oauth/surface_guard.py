@@ -1341,6 +1341,8 @@ async def resolve_delegated_card_session_projection(
     request: Request,
     *,
     authority_id: str,
+    token: str = "",
+    match_request_resource: bool = True,
 ) -> dict[str, Any]:
     """Resolve a live card bearer into gateway session facts.
 
@@ -1359,6 +1361,8 @@ async def resolve_delegated_card_session_projection(
         permissions=(),
         logger=LOGGER,
         surface_label="gateway_identity",
+        token=token,
+        match_request_resource=match_request_resource,
     )
     if denial is not None:
         if int(getattr(denial, "status_code", 0) or 0) == 503:

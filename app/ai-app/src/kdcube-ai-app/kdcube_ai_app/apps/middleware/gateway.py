@@ -267,6 +267,13 @@ class FastAPIGatewayAdapter:
                     connection_hub if connection_hub is not None else not header_only_auth
                 ),
             )
+            quota = {}
+            resolve_quota = getattr(self.request_auth_resolver, "resolve_card_rate_limit_projection", None)
+            if callable(resolve_quota) and not bypass_throttling:
+                projection = await resolve_quota(request)
+                if subject := projection.get("card_principal"):
+                    request.state.card_rate_limit_subject = subject
+                    quota["card_rate_limit_subject"] = subject
             session = await self.gateway.process_request(
                 context,
                 requirements,
@@ -275,6 +282,7 @@ class FastAPIGatewayAdapter:
                 bypass_gate=bypass_gate,
                 bypass_backpressure=bypass_backpressure,
                 preauthenticated_session=session,
+                **quota,
             )
             await self._enforce_user_session_ownership(request, session)
             return session
