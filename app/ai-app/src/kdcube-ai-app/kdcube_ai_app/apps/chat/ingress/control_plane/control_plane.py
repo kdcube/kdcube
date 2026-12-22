@@ -30,6 +30,7 @@ from kdcube_ai_app.apps.chat.sdk.infra.economics.limiter import UserEconomicsRat
 from kdcube_ai_app.ops.deployment.sql.db_deployment import project_schema as _project_schema
 from kdcube_ai_app.apps.chat.sdk.infra.economics.project_budget import ProjectBudgetLimiter
 from kdcube_ai_app.apps.chat.sdk.infra.economics.subscription_budget import SubscriptionBudgetLimiter
+from kdcube_ai_app.apps.chat.sdk.infra.economics.session_role import stored_session_plan_role
 from kdcube_ai_app.apps.chat.sdk.infra.economics.plan_resolution import (
     ENTITLEMENT_ONLY_KEY,
     plan_metadata,
@@ -100,31 +101,16 @@ async def _resolve_role_from_session(
         project: str,
         user_id: str,
 ) -> Optional[str]:
-    if not redis or not user_id:
-        return None
     try:
-        from kdcube_ai_app.infra.namespaces import REDIS, ns_key
-        prefix = ns_key(REDIS.SESSION, tenant=tenant, project=project)
-        keys = [
-            f"{prefix}:paid:{user_id}",
-            f"{prefix}:registered:{user_id}",
-        ]
-        for key in keys:
-            raw = await redis.get(key)
-            if not raw:
-                continue
-            if isinstance(raw, (bytes, bytearray)):
-                raw = raw.decode("utf-8", errors="ignore")
-            try:
-                payload = json.loads(raw)
-            except Exception:
-                continue
-            session_role = payload.get("user_type") or payload.get("role")
-            if session_role:
-                return str(session_role).strip().lower()
+        return await stored_session_plan_role(
+            redis=redis, tenant=tenant, project=project, user_id=user_id,
+        )
     except Exception:
+        logger.warning(
+            "[economics] session role lookup failed; plan falls back to the subscription",
+            exc_info=True,
+        )
         return None
-    return None
 
 async def _resolve_plan_id_for_user(
         *,

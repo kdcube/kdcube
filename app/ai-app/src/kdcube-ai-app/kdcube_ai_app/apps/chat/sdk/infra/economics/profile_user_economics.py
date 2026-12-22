@@ -42,6 +42,7 @@ from kdcube_ai_app.apps.chat.sdk.infra.economics.subscription import (
     build_subscription_period_descriptor,
 )
 from kdcube_ai_app.apps.chat.sdk.infra.economics.subscription_budget import SubscriptionBudgetLimiter
+from kdcube_ai_app.apps.chat.sdk.infra.economics.session_role import stored_session_plan_role
 from kdcube_ai_app.apps.chat.sdk.infra.economics.user_budget import UserBudgetBreakdownService
 from kdcube_ai_app.apps.chat.sdk.infra.economics.plan_resolution import (
     PLAN_ADMIN,
@@ -51,9 +52,14 @@ from kdcube_ai_app.apps.chat.sdk.infra.economics.plan_resolution import (
     resolve_plan_id,
     subscription_is_active,
 )
+from kdcube_ai_app.auth.platform_session_store import PostgresPlatformSessionStore
+from kdcube_ai_app.auth.session_authority_runtime import (
+    AUTHORITY_BACKEND_POSTGRESQL,
+    platform_session_backend_from_settings,
+    session_authority_config_from_settings,
+)
 from kdcube_ai_app.infra.accounting.usage import llm_output_price_usd_per_token, llm_reference_service
 from kdcube_ai_app.ops.deployment.sql.db_deployment import project_schema as _project_schema
-from kdcube_ai_app.infra.namespaces import REDIS, ns_key
 from kdcube_ai_app.infra.redis.client import get_async_redis_client
 
 
@@ -106,48 +112,42 @@ def _parse_reservation_meta(meta: Optional[str]) -> dict[str, Any]:
     }
 
 
+def _platform_session_store(settings, *, pg_pool, tenant: str, project: str):
+    """The durable session store when this deployment uses it, else None.
+
+    This tool is its own process: nothing has bound the store for it.
+    """
+    config = session_authority_config_from_settings(settings)
+    if (
+        config.backend != AUTHORITY_BACKEND_POSTGRESQL
+        or platform_session_backend_from_settings(settings) != "authority"
+    ):
+        return None
+    return PostgresPlatformSessionStore(pg_pool=pg_pool, tenant=tenant, project=project)
+
+
 async def _resolve_role_from_session(
     redis,
     *,
     tenant: str,
     project: str,
     user_id: str,
+    session_store=None,
 ) -> dict[str, Any]:
-    result = {
-        "resolved_role": None,
-        "source": None,
-        "matched_key": None,
-        "checked_keys": [],
-    }
-    if redis is None:
-        return result
-
+    result: dict[str, Any] = {"resolved_role": None, "source": None}
     try:
-        prefix = ns_key(REDIS.SESSION, tenant=tenant, project=project)
-        keys = [
-            f"{prefix}:paid:{user_id}",
-            f"{prefix}:registered:{user_id}",
-        ]
-        result["checked_keys"] = list(keys)
-        for key in keys:
-            raw = await redis.get(key)
-            if not raw:
-                continue
-            if isinstance(raw, (bytes, bytearray)):
-                raw = raw.decode("utf-8", errors="ignore")
-            try:
-                payload = json.loads(raw)
-            except Exception:
-                continue
-            session_role = payload.get("user_type") or payload.get("role")
-            if session_role:
-                result["resolved_role"] = str(session_role).strip().lower()
-                result["source"] = "session"
-                result["matched_key"] = key
-                return result
+        role = await stored_session_plan_role(
+            redis=redis,
+            tenant=tenant,
+            project=project,
+            user_id=user_id,
+            authority_store=session_store,
+        )
     except Exception as exc:
         result["error"] = str(exc)
-
+        return result
+    if role:
+        result.update(resolved_role=role, source="session")
     return result
 
 
@@ -160,6 +160,7 @@ async def _resolve_plan_id_for_user(
     user_id: str,
     role: Optional[str],
     explicit_plan_id: Optional[str],
+    session_store=None,
 ) -> dict[str, Any]:
     if explicit_plan_id:
         return {
@@ -179,6 +180,7 @@ async def _resolve_plan_id_for_user(
             tenant=tenant,
             project=project,
             user_id=user_id,
+            session_store=session_store,
         )
         role_norm = role_info.get("resolved_role")
         role_source = role_info.get("source")
@@ -186,8 +188,6 @@ async def _resolve_plan_id_for_user(
         role_info = {
             "resolved_role": role_norm,
             "source": role_source,
-            "matched_key": None,
-            "checked_keys": [],
         }
 
     if role_norm in ("privileged", "admin"):
@@ -746,6 +746,9 @@ async def _main(args) -> int:
             user_id=args.user_id,
             role=args.role,
             explicit_plan_id=args.plan_id,
+            session_store=_platform_session_store(
+                settings, pg_pool=pg_pool, tenant=tenant, project=project,
+            ),
         )
         role = role_plan_info.get("role") or "registered"
         plan_id = role_plan_info["plan_id"]

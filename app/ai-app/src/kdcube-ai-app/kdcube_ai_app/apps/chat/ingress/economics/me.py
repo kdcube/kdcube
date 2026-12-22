@@ -12,6 +12,7 @@ from kdcube_ai_app.auth.sessions import UserSession
 from kdcube_ai_app.apps.chat.ingress.resolvers import require_auth
 from kdcube_ai_app.apps.chat.sdk.config import get_settings, get_secret
 from kdcube_ai_app.apps.chat.sdk.infra.economics.limiter import GLOBAL_BUNDLE_ID
+from kdcube_ai_app.apps.chat.sdk.infra.economics.session_role import plan_role_from_session
 from kdcube_ai_app.apps.chat.sdk.infra.economics.stripe import StripeEconomicsAdminService
 
 from kdcube_ai_app.apps.chat.ingress.economics.stripe_router import router, _get_stripe, _get_control_plane_manager
@@ -50,7 +51,8 @@ async def get_my_budget_breakdown(
         tenant=settings.TENANT,
         project=settings.PROJECT,
         user_id=user_id,
-        role=None,
+        # The caller's own session decides, as it does for their turns.
+        role=plan_role_from_session(session),
         explicit_plan_id=None,
     )
 
