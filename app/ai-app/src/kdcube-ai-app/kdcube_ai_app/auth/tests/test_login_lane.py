@@ -681,4 +681,4 @@ async def test_a_listed_provider_reaches_the_authorize_url_only_when_asked(monke
     attempt = LoginAttempt(state="st", binding="b", nonce="n", code_verifier="v" * 43, next_path="/",
                            created_at=0, expires_at=999, metadata={"identity_provider": "Google"})
     query = parse_qs(urlsplit(await flow.begin(attempt)).query)
-    assert query["identity_provider"] == ["Google"] and "prompt" not in query
+    assert query["identity_provider"] == ["Google"] and query["prompt"] == ["select_account"]
