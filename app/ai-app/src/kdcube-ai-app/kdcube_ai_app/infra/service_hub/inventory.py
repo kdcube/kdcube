@@ -32,7 +32,7 @@ from kdcube_ai_app.infra.accounting.usage import (
     ClientConfigHint,
 )
 from kdcube_ai_app.infra.llm.llm_data_model import ModelRecord, AIProvider, AIProviderName
-from kdcube_ai_app.infra.embedding.embedding import get_embedding
+from kdcube_ai_app.infra.embedding.embedding import get_embedding_async
 from kdcube_ai_app.infra.plugin.bundle_registry import BundleSpec
 import kdcube_ai_app.infra.service_hub.errors as service_errors
 import kdcube_ai_app.apps.chat.sdk.tools.citations as citation_utils
@@ -1335,18 +1335,17 @@ class ModelServiceBase:
 
     async def embed_texts(self, texts: List[str]) -> List[List[float]]:
         """
-        Uses your accounting-aware embedding path via get_embedding().
-        Kept simple; if you want to offload to thread pool, you can wrap get_embedding in run_in_executor.
+        Run provider I/O off the event loop and await accounting before returning.
         """
         if self._custom_embeddings is not None:
-            return self._custom_embeddings.embed_documents(texts)
+            return await self._custom_embeddings.aembed_documents(texts)
 
         if self._emb_model is None:
             self._init_embeddings()
 
         out: List[List[float]] = []
         for t in texts:
-            out.append(get_embedding(model=self._emb_model, text=t))
+            out.append(await get_embedding_async(model=self._emb_model, text=t))
         return out
 
     # ---------- helper ----------Ya vypil chay
@@ -3255,7 +3254,7 @@ class CustomEmbeddings(Embeddings):
         self.endpoint = endpoint; self.model = model; self.size = size
         self.logger = AgentLogger("CustomEmbeddings")
 
-    @track_embedding(
+    _documents_tracker = track_embedding(
         provider_extractor=lambda _result, self, *_args, **_kwargs: "custom",
         model_extractor=lambda _result, self, *_args, **_kwargs: str(getattr(self, "model", "") or "custom"),
         usage_extractor=lambda result, _self, texts, **_kwargs: ServiceUsage(
@@ -3275,7 +3274,16 @@ class CustomEmbeddings(Embeddings):
             "endpoint": getattr(self, "endpoint", ""),
         },
     )
+
+    @_documents_tracker
     def embed_documents(self, texts: List[str]) -> List[List[float]]:
+        return self._request_documents(texts)
+
+    @_documents_tracker
+    async def aembed_documents(self, texts: List[str]) -> List[List[float]]:
+        return await asyncio.to_thread(self._request_documents, texts)
+
+    def _request_documents(self, texts: List[str]) -> List[List[float]]:
         out = []
         for t in texts:
             try:

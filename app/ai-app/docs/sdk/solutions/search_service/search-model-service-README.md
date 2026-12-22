@@ -104,6 +104,29 @@ Inside `embed_texts` / `embed_search_query`, the service:
 You write none of that. The economics and accounting wiring lives behind the
 facade.
 
+## Async embedding execution and accounting
+
+Search and indexing can wait for an embedding provider while the same worker
+continues handling other requests. `ModelServiceBase.embed_texts` runs the
+synchronous provider request in the event loop's worker pool, then awaits
+`track_embedding` storage on the calling event loop before returning. The
+tenant, project, user and flow accounting context stays with the request.
+`EconomicSearchModelService` reserves and settles around this awaited call.
+
+The built-in provider adapter uses `get_embedding_async`; synchronous callers
+can continue using `get_embedding`. Both share the provider request code.
+Custom endpoints use `CustomEmbeddings.aembed_documents` through the same
+service, with accounting awaited on the caller loop. Sync custom callers keep
+`embed_documents`.
+
+Each input text still produces one provider request, in input order. This
+preserves the existing provider payloads, accounting quantities and custom
+endpoint contract. A list of texts is an ordered service batch; it does not
+imply that every endpoint accepts a multi-text HTTP payload. Provider batching
+is a separate optimization. Requests within one service call remain serial;
+the worker pool bounds concurrent blocking operations across calls. Cancelling
+an await cannot stop an HTTP request already running in a thread.
+
 ## The fallback (read this)
 
 `search_model_service(...)` returns the **raw `models_service`** — embeddings
