@@ -1008,7 +1008,8 @@ async def _refresh_with_live_grant(ctx, monkeypatch, resolve):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "reason", sorted(AUTHORITY_UPDATE_REASONS | {"control_card_dependency_changed"})
+    "reason",
+    sorted(AUTHORITY_UPDATE_REASONS | {"card_version_effects_pending", "control_card_dependency_changed"}),
 )
 async def test_a_card_being_changed_is_a_retryable_503_that_keeps_the_token(ctx, monkeypatch, reason):
     # 2026-09-21 and 2026-12-22: a temporary state answered 400 invalid_grant,

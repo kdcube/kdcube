@@ -3115,7 +3115,8 @@ _PERMANENT_CARD_IDENTITY_REFUSALS = frozenset({
 # still valid, so the client is told to retry after the wait instead of being
 # told its grant is invalid. The reasons of a Card or Control being changed come
 # from Connection Hub's own list, so a reason added there is retryable here too;
-# the entries after it are store reads, and waits other than the default.
+# the entries after it are store reads, waits other than the default, and
+# temporary reasons that list does not hold.
 _TRANSIENT_LIVE_GRANT_REASONS = {
     **dict.fromkeys(AUTHORITY_UPDATE_REASONS, 5),
     "lookup_unavailable": 5,
@@ -3123,6 +3124,8 @@ _TRANSIENT_LIVE_GRANT_REASONS = {
     "card_projection_reconciling": 60,
     "card_projection_missing": 5,
     "control_card_lookup_unavailable": 5,
+    # A published Card version whose effects are not all recorded yet.
+    "card_version_effects_pending": 5,
     # A Control changed between the two reads of one check; the next check reads it anew.
     "control_card_dependency_changed": 5,
     "durable_card_unreadable": 30,

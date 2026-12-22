@@ -356,9 +356,11 @@ A Card or Control that is being changed is a temporary state, not a refused
 grant. The host answers a refresh with HTTP 503 (`temporarily_unavailable`, with
 `Retry-After`) for every reason in Connection Hub's `AUTHORITY_UPDATE_REASONS`
 (`connection_hub.delegated_credentials.live_grant`), which it reads from the
-package instead of keeping a copy, and for a Control that changed during the
-check (`control_card_dependency_changed`). A Card store that cannot be read is
-answered the same way. The refresh token is not consumed, so the client retries
+package instead of keeping a copy. Two temporary reasons outside that list are
+answered the same way: a published Card version whose effects are not all
+recorded yet (`card_version_effects_pending`), and a Control that changed during
+the check (`control_card_dependency_changed`). So is a Card store that cannot be
+read. The refresh token is not consumed, so the client retries
 with the same one. A revoked or expired Card stays `invalid_grant`.
 
 A Card identity refusal from the Hub is permanent, and the host does not
