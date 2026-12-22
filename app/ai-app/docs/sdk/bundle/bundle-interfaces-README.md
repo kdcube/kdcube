@@ -581,7 +581,8 @@ Notes:
 - the operation owns validation: filter by `content_type`/`filename` and
   ignore parts it did not ask for.
 
-The operation envelope must be a JSON object. Invalid JSON, non-object
+The operation envelope must be a JSON object. A zero-length or whitespace-only
+JSON request body represents an empty envelope. Invalid JSON, non-object
 envelopes, invalid envelope fields and malformed multipart metadata return
 HTTP `400` with `detail.code` equal to `invalid_bundle_request`. The error
 response has a fixed message and does not include submitted values or the

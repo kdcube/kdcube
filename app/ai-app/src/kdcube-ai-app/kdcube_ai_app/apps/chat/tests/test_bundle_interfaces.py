@@ -2626,13 +2626,25 @@ def test_bundle_routes_reject_bad_multipart_metadata(monkeypatch, path, field, v
 
 @pytest.mark.parametrize("path", _BUNDLE_PAYLOAD_ROUTES)
 @pytest.mark.parametrize("body", [
-    b"", b'{"private-input":', b"\xff",
+    b'{"private-input":', b"\xff",
     b"[" * 2000 + b"0" + b"]" * 2000, b"9" * 5000,
-], ids=["empty", "truncated", "invalid-utf8", "nested", "integer-limit"])
+], ids=["truncated", "invalid-utf8", "nested", "integer-limit"])
 def test_bundle_routes_reject_malformed_json(monkeypatch, path, body):
     client, calls = _bundle_payload_client(monkeypatch)
     response = client.post(path, content=body, headers={"Content-Type": "application/problem+json; charset=utf-8"})
     _assert_invalid_bundle_request(response, calls)
+
+
+@pytest.mark.parametrize("path", _BUNDLE_PAYLOAD_ROUTES)
+@pytest.mark.parametrize("content_type", ["application/json", "application/problem+json; charset=utf-8"])
+@pytest.mark.parametrize("body", [b"", b" \t\r\n"], ids=["empty", "whitespace"])
+def test_bundle_routes_accept_empty_json_envelopes(monkeypatch, path, content_type, body):
+    client, calls = _bundle_payload_client(monkeypatch)
+    response = client.post(path, content=body, headers={"Content-Type": content_type})
+    assert response.status_code == 200, response.text
+    assert len(calls) == 1
+    assert calls[0]["payload"].model_dump(exclude_none=True) == {}
+    assert calls[0]["uploaded_files"] == []
 
 
 @pytest.mark.parametrize("path", _BUNDLE_PAYLOAD_ROUTES)

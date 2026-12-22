@@ -1542,6 +1542,9 @@ async def _parse_bundle_request_payload(request: Request) -> Tuple[BundleSuggest
         or "+json;" in content_type
     )
     if is_json:
+        body = await request.body()
+        if not body or body.isspace():
+            return BundleSuggestionsRequest(), []
         try:
             raw_body = await request.json()
         except (ValueError, RecursionError) as exc:
