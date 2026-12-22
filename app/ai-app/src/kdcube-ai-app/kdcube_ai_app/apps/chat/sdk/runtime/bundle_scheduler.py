@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import time
 import uuid
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
@@ -506,6 +507,7 @@ async def _invoke_job(
         _log.debug("[scheduler] pg_pool not available for bundle=%s; proceeding without", bundle_id)
 
     _log.debug("[scheduler] Job started: bundle=%s method=%s", bundle_id, method_name)
+    started = time.monotonic()
     try:
         auth_context = AuthContext.for_bundle_job(
             tenant=str(getattr(bundle_config, "tenant", "") or ""),
@@ -571,9 +573,12 @@ async def _invoke_job(
                 await fn()
             else:
                 await asyncio.to_thread(fn)
-        _log.debug("[scheduler] Job completed: bundle=%s method=%s", bundle_id, method_name)
+        # One INFO line per run, with its elapsed time, so an operator can read tick durations at the default level.
+        _log.info("[scheduler] Job completed: bundle=%s alias=%s method=%s elapsed_ms=%d",
+                  bundle_id, job_alias, method_name, int((time.monotonic() - started) * 1000))
     except Exception:
-        _log.exception("[scheduler] Job raised: bundle=%s method=%s", bundle_id, method_name)
+        _log.exception("[scheduler] Job raised: bundle=%s alias=%s method=%s elapsed_ms=%d",
+                       bundle_id, job_alias, method_name, int((time.monotonic() - started) * 1000))
         raise
 
 
