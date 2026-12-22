@@ -579,6 +579,23 @@ Notes:
 - the operation owns validation: filter by `content_type`/`filename` and
   ignore parts it did not ask for.
 
+The operation envelope must be a JSON object. Invalid JSON, non-object
+envelopes, invalid envelope fields and malformed multipart metadata return
+HTTP `400` with `detail.code` equal to `invalid_bundle_request`. The error
+response has a fixed message and does not include submitted values or the
+Pydantic validation report. This applies to public operations (including
+trailing paths), authenticated operations and default-app operations.
+Multipart metadata is validated before file contents are copied into
+`BundleUploadedFile` objects; normal multipart buffering still applies.
+
+For an operation that reads a raw file from its `Request`, send the outer
+HTTP request as `Content-Type: application/octet-stream`, including when the
+file itself contains JSON. The generic parser interprets `application/json`
+and `application/*+json` as an operation envelope. A JSON file may also be
+sent as a multipart file part with `application/json`: the outer request then
+uses `multipart/form-data`, so file bytes remain separate from envelope
+metadata. The operation owns raw-body parsing and its file metadata contract.
+
 Example declaration:
 
 ```python

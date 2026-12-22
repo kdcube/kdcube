@@ -23,8 +23,9 @@ from urllib.parse import quote
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from starlette.datastructures import UploadFile as StarletteUploadFile
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect
 
 from kdcube_ai_app.infra.secrets import records as secret_records
@@ -1510,6 +1511,25 @@ async def _bundle_mcp_lifespan_context(mcp_app: Any):
         yield
 
 
+def _invalid_bundle_request() -> HTTPException:
+    return HTTPException(status_code=400, detail={
+        "code": "invalid_bundle_request",
+        "message": "Expected a valid request envelope and metadata containing JSON objects.",
+    })
+
+
+def _validate_bundle_request_payload(raw: Any, *, normalize: bool = False) -> BundleSuggestionsRequest:
+    if not isinstance(raw, dict):
+        raise _invalid_bundle_request()
+    try:
+        return BundleSuggestionsRequest.model_validate(
+            _normalize_bundle_request_body(raw) if normalize else raw,
+        )
+    except ValidationError as exc:
+        # Validation errors can contain arbitrary input values; keep the HTTP reply bounded.
+        raise _invalid_bundle_request() from exc
+
+
 async def _parse_bundle_request_payload(request: Request) -> Tuple[BundleSuggestionsRequest, List[BundleUploadedFile]]:
     method = str(getattr(request, "method", "POST") or "POST").upper()
     if method == "GET":
@@ -1524,32 +1544,37 @@ async def _parse_bundle_request_payload(request: Request) -> Tuple[BundleSuggest
     if is_json:
         try:
             raw_body = await request.json()
-        except Exception:
-            raw_body = {}
-        if not raw_body:
-            return BundleSuggestionsRequest(), []
-        return BundleSuggestionsRequest.model_validate(_normalize_bundle_request_body(raw_body)), []
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise _invalid_bundle_request() from exc
+        return _validate_bundle_request_payload(raw_body, normalize=True), []
 
     if "multipart/form-data" not in content_type:
         # Form-url-encoded OAuth/authorization callbacks, webhooks with custom
         # bodies, and other protocol adapters own their raw Request parsing.
         return BundleSuggestionsRequest(), []
 
-    form = await request.form()
+    try:
+        form = await request.form()
+    except StarletteHTTPException as exc:
+        if exc.status_code != 400:
+            raise
+        raise _invalid_bundle_request() from exc
+    except ValueError as exc:
+        raise _invalid_bundle_request() from exc
     payload_data: Dict[str, Any] = {}
     payload_raw = form.get("payload")
     if isinstance(payload_raw, str) and payload_raw.strip():
         try:
             payload_data = json.loads(payload_raw)
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid multipart payload JSON: {exc}") from exc
+        except json.JSONDecodeError as exc:
+            raise _invalid_bundle_request() from exc
     else:
         data_raw = form.get("data")
         if isinstance(data_raw, str) and data_raw.strip():
             try:
                 payload_data["data"] = json.loads(data_raw)
-            except Exception as exc:
-                raise HTTPException(status_code=400, detail=f"Invalid multipart data JSON: {exc}") from exc
+            except json.JSONDecodeError as exc:
+                raise _invalid_bundle_request() from exc
 
         conversation_id = form.get("conversation_id")
         if isinstance(conversation_id, str) and conversation_id.strip():
@@ -1561,9 +1586,10 @@ async def _parse_bundle_request_payload(request: Request) -> Tuple[BundleSuggest
         if isinstance(config_raw, str) and config_raw.strip():
             try:
                 payload_data["config_request"] = json.loads(config_raw)
-            except Exception as exc:
-                raise HTTPException(status_code=400, detail=f"Invalid multipart config_request JSON: {exc}") from exc
+            except json.JSONDecodeError as exc:
+                raise _invalid_bundle_request() from exc
 
+    payload = _validate_bundle_request_payload(payload_data)
     uploaded_files: List[BundleUploadedFile] = []
     for field_name, value in form.multi_items():
         if not isinstance(value, (UploadFile, StarletteUploadFile)):
@@ -1578,7 +1604,7 @@ async def _parse_bundle_request_payload(request: Request) -> Tuple[BundleSuggest
             )
         )
 
-    return BundleSuggestionsRequest.model_validate(payload_data or {}), uploaded_files
+    return payload, uploaded_files
 
 
 class AdminBundlesUpdateRequest(BaseModel):

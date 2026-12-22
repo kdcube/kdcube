@@ -2548,6 +2548,99 @@ def test_parse_bundle_request_payload_merges_reserved_fields_with_raw_json_objec
     assert payload.data == {"project_code": "PRJ", "dry_run": True}
 
 
+_BUNDLE_PAYLOAD_ROUTES = [
+    "/bundles/t/p/b/public/upload",
+    "/bundles/t/p/b/public/upload/nested/path",
+    "/bundles/t/p/b/operations/upload",
+    "/bundles/t/p/operations/upload",
+]
+
+
+def _bundle_payload_client(monkeypatch):
+    calls = []
+
+    async def dispatch(**kwargs):
+        if kwargs["request"].headers.get("content-type") == "application/octet-stream":
+            kwargs["raw_body"] = await kwargs["request"].body()
+        calls.append(kwargs)
+        return {"ok": True}
+
+    monkeypatch.setattr(integrations, "_call_bundle_op_limited", dispatch)
+    app = FastAPI()
+    app.include_router(integrations.router)
+    endpoints = {
+        integrations.call_bundle_op_public,
+        integrations.call_bundle_op_public_with_path,
+        integrations.call_bundle_op,
+        integrations.call_bundle_op_default,
+    }
+    for route in app.routes:
+        if getattr(route, "endpoint", None) in endpoints:
+            for dependency in route.dependant.dependencies:
+                if dependency.name == "session":
+                    app.dependency_overrides[dependency.call] = lambda: _session()
+    return TestClient(app, raise_server_exceptions=False), calls
+
+
+def _assert_invalid_bundle_request(response, calls):
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"]["code"] == "invalid_bundle_request"
+    assert len(response.content) < 256
+    assert "private-input" not in response.text
+    assert calls == []
+
+
+@pytest.mark.parametrize("path", _BUNDLE_PAYLOAD_ROUTES)
+@pytest.mark.parametrize("body", [
+    [], [1], None, False, 0, "private-input",
+    {"data": []}, {"data": "private-input" * 1000},
+    {"conversation_id": []}, {"config_request": []},
+])
+def test_bundle_routes_reject_invalid_json_envelopes(monkeypatch, path, body):
+    client, calls = _bundle_payload_client(monkeypatch)
+    response = client.post(path, content=json.dumps(body), headers={"Content-Type": "application/json"})
+    _assert_invalid_bundle_request(response, calls)
+
+
+@pytest.mark.parametrize("path", _BUNDLE_PAYLOAD_ROUTES)
+@pytest.mark.parametrize("field, value", [
+    ("payload", "[]"), ("payload", "null"),
+    ("payload", '{"data":[]}'), ("payload", '{"config_request":[]}'),
+    ("payload", "private-input{"), ("data", "[]"), ("data", "private-input{"),
+    ("config_request", "[]"), ("config_request", "private-input{"),
+])
+def test_bundle_routes_reject_bad_multipart_metadata(monkeypatch, path, field, value):
+    client, calls = _bundle_payload_client(monkeypatch)
+    response = client.post(path, data={field: value}, files={"file": ("data.json", b"[1]", "application/json")})
+    _assert_invalid_bundle_request(response, calls)
+
+
+@pytest.mark.parametrize("path", _BUNDLE_PAYLOAD_ROUTES)
+@pytest.mark.parametrize("body", [b"", b'{"private-input":', b"\xff"])
+def test_bundle_routes_reject_malformed_json(monkeypatch, path, body):
+    client, calls = _bundle_payload_client(monkeypatch)
+    response = client.post(path, content=body, headers={"Content-Type": "application/problem+json; charset=utf-8"})
+    _assert_invalid_bundle_request(response, calls)
+
+
+@pytest.mark.parametrize("path", _BUNDLE_PAYLOAD_ROUTES)
+@pytest.mark.parametrize("content_type", ["multipart/form-data", "multipart/form-data; boundary=expected"])
+def test_bundle_routes_reject_malformed_multipart(monkeypatch, path, content_type):
+    client, calls = _bundle_payload_client(monkeypatch)
+    response = client.post(path, content=b"--wrong\r\nprivate-input", headers={"Content-Type": content_type})
+    _assert_invalid_bundle_request(response, calls)
+
+
+@pytest.mark.parametrize("path", _BUNDLE_PAYLOAD_ROUTES)
+def test_bundle_routes_preserve_raw_json_file_for_operation(monkeypatch, path):
+    client, calls = _bundle_payload_client(monkeypatch)
+    response = client.post(path, content=b"[1,2]", headers={"Content-Type": "application/octet-stream"})
+    assert response.status_code == 200
+    assert len(calls) == 1
+    assert calls[0]["payload"].data is None
+    assert calls[0]["raw_body"] == b"[1,2]"
+
+
 @pytest.mark.asyncio
 async def test_call_bundle_op_inner_passes_uploaded_files_and_returns_binary_response(monkeypatch):
     captured: dict[str, object] = {}
