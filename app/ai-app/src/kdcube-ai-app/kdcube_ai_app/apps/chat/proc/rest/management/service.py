@@ -213,6 +213,29 @@ def _admission_recovery(
     return recovery
 
 
+def _admission_refusal(decision: AdmissionDecision) -> tuple[str, str, bool]:
+    """The code, message and retryability of a refused admission.
+
+    Connection Hub's admission operation answers ``error`` as an object. The
+    platform guard in front of that operation can refuse the same bearer first,
+    and it answers ``error`` as text, with the cause in ``reason``.
+    """
+    payload = decision.payload
+    error = payload.get("error")
+    if isinstance(error, Mapping):
+        code, message = error.get("code"), error.get("message")
+        retryable = bool(error.get("retryable", False))
+    else:
+        code = payload.get("reason") or error
+        message = payload.get("error_description")
+        retryable = decision.status_code == 503
+    return (
+        str(code or "delegated_admission_denied"),
+        str(message or "Connection Hub denied this operation."),
+        retryable,
+    )
+
+
 class DelegatedManagementService:
     def __init__(
         self,
@@ -343,12 +366,7 @@ class DelegatedManagementService:
             )
 
         if not decision.allowed:
-            error = _mapping(decision.payload.get("error"))
-            code = str(error.get("code") or "delegated_admission_denied")
-            message = str(
-                error.get("message") or "Connection Hub denied this operation."
-            )
-            retryable = bool(error.get("retryable", False))
+            code, message, retryable = _admission_refusal(decision)
             status_code = (
                 decision.status_code
                 if decision.status_code in {400, 401, 403, 409, 503}

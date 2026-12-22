@@ -715,3 +715,31 @@ async def test_secret_write_digest_covers_value_but_audit_and_receipt_do_not(
     assert "secret-input-canary" not in str(response.payload)
     assert "secret-input-canary" not in str(record)
     assert "secret-input-canary" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status_code", "payload", "code", "message", "retryable"),
+    [
+        (403, {"error": "insufficient_scope", "reason": "target_authority_identity_unresolved",
+               "error_description": "Current grantor authority does not admit this request"},
+         "target_authority_identity_unresolved", "Current grantor authority does not admit this request", False),
+        (503, {"error": "temporarily_unavailable", "reason": "agent_authority_updating",
+               "error_description": "Try again later."}, "agent_authority_updating", "Try again later.", True),
+        (403, {"error": "insufficient_scope"}, "insufficient_scope", "Connection Hub denied this operation.", False),
+        (403, {}, "delegated_admission_denied", "Connection Hub denied this operation.", False),
+    ],
+)
+async def test_a_refusal_by_the_guard_before_admission_keeps_its_reason(
+    status_code, payload, code, message, retryable,
+) -> None:
+    class _GuardRefusal(_Admission):
+        async def evaluate(self, **kwargs: Any) -> AdmissionDecision:
+            return AdmissionDecision(status_code, payload)
+
+    response = await _service(_GuardRefusal(), _Ledger(), _Runtime()).execute(
+        operation=INSPECT_OPERATION, delegated_bearer="opaque-bearer", invocation_id="inspect-3")
+
+    assert response.status_code == status_code
+    error = response.payload["error"]
+    assert (error["code"], error["message"], error["retryable"]) == (code, message, retryable)

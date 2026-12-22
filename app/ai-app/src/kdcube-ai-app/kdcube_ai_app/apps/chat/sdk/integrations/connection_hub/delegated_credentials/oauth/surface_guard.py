@@ -1359,6 +1359,12 @@ async def _authorize_delegated_managed_request(
             _credential_grants_for_resource(envelope, effective_resource)
         ))
     except GrantorAuthorityFailure as exc:
+        logger.warning(
+            "[connection-hub.oauth.%s_guard] denied reason=%s resource=%s",
+            surface_label,
+            exc.reason,
+            effective_resource,
+        )
         return (
             _json_response(
                 exc.status_code,
