@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 from connection_hub.delegated_credentials.change_signal import AuthorityChange, ChangeBatch
+from connection_hub.delegated_credentials.live_grant import AUTHORITY_UPDATE_REASONS
 
 from kdcube_ai_app.apps.chat.ingress.socketio import card_passes as passes_module
 from kdcube_ai_app.apps.chat.ingress.socketio.card_passes import SESSION_PASS, SESSION_PASS_NUMBER, CardPasses
@@ -269,8 +270,8 @@ async def test_a_change_that_gives_two_entries_reads_each_card_once(monkeypatch,
     assert passes._renewals == {}
 
 
-def _in_a_change(monkeypatch, times: int | None) -> list[int]:
-    """The Card answers "updating" ``times`` times (always when None), then as it is."""
+def _in_a_change(monkeypatch, times: int | None, reason: str = "card_updating") -> list[int]:
+    """The Card answers ``reason`` ``times`` times (always when None), then as it is."""
     monkeypatch.setattr(passes_module, "UPDATING_RETRY_SECONDS", 0.01)
     read = passes_module.resolve_live_grant_composition
     asked = [0]
@@ -278,7 +279,7 @@ def _in_a_change(monkeypatch, times: int | None) -> list[int]:
     async def updating(*args, **kwargs):
         asked[0] += 1
         if times is None or asked[0] <= times:
-            raise passes_module.LiveGrantCardError("card_updating")
+            raise passes_module.LiveGrantCardError(reason)
         return await read(*args, **kwargs)
 
     monkeypatch.setattr(passes_module, "resolve_live_grant_composition", updating)
@@ -300,6 +301,30 @@ async def test_a_card_in_a_change_gives_no_pass_yet_and_is_asked_again(monkeypat
     assert asked == [3]
     assert sio.sessions["socket-1"][SESSION_PASS_NUMBER] == 2
     assert sio.closed == []
+
+
+@pytest.mark.parametrize("reason", sorted(AUTHORITY_UPDATE_REASONS | {
+    "card_version_effects_pending", "control_card_dependency_changed", "control_card_lookup_unavailable"}))
+async def test_every_reason_of_a_change_is_asked_again(monkeypatch, keys, card_reads, reason):
+    sio = _Sio()
+    passes = _passes(sio, keys)
+    await _connect(passes, sio, "socket-1")
+    asked = _in_a_change(monkeypatch, 1, reason)
+    await passes.apply(SCOPE, ChangeBatch((AuthorityChange(card=CARD),)))
+    await _renewals_done(passes)
+    assert asked == [2]
+    assert sio.sessions["socket-1"][SESSION_PASS_NUMBER] == 2
+
+
+async def test_a_card_that_does_not_fit_is_not_asked_again(monkeypatch, keys, card_reads):
+    sio = _Sio()
+    passes = _passes(sio, keys)
+    await _connect(passes, sio, "socket-1")
+    asked = _in_a_change(monkeypatch, None, "client_id_mismatch")
+    await passes.apply(SCOPE, ChangeBatch((AuthorityChange(card=CARD),)))
+    await _renewals_done(passes)
+    assert asked == [1]
+    assert SESSION_PASS not in sio.sessions["socket-1"]
 
 
 async def test_a_card_that_stays_in_a_change_leaves_the_socket_on_the_card_after_a_few_tries(
