@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2025 Elena Viter
 
+import asyncio
+
 # infra/embedding/embedding.py
 from typing import Callable
 
@@ -53,14 +55,35 @@ def _metadata_from_context(model,
     base.update(extra)
     return base
 
-@track_embedding(
+_embedding_tracker = track_embedding(
     usage_extractor=_usage_from_result,
     metadata_extractor=_metadata_from_context
 )
+
+
+@_embedding_tracker
 def get_embedding(model: ModelRecord,
                   text: str,
                   size: int = None,
                   self_hosted_serving_endpoint: str = None) -> list[float]:
+    return _request_embedding(model, text, size, self_hosted_serving_endpoint)
+
+
+@_embedding_tracker
+async def get_embedding_async(model: ModelRecord,
+                              text: str,
+                              size: int = None,
+                              self_hosted_serving_endpoint: str = None) -> list[float]:
+    """Run provider I/O in a worker thread and await accounting on the caller loop."""
+    return await asyncio.to_thread(
+        _request_embedding, model, text, size, self_hosted_serving_endpoint,
+    )
+
+
+def _request_embedding(model: ModelRecord,
+                       text: str,
+                       size: int = None,
+                       self_hosted_serving_endpoint: str = None) -> list[float]:
     if size == 1536 and model.provider.provider != AIProviderName.open_ai:
         raise ValueError(f"Invalid embedding size for provider {model.provider.provider}")
 
