@@ -167,7 +167,11 @@ typed, request-local **required-authority cast**:
 
 A missing target or an unwired native provider returns 403
 `target_authority_identity_unresolved`; direct Cognito deployments use this
-result until a native IdP lookup is wired. A disabled target is denied, and a
+result until a native IdP lookup is wired. There, every call with a delegated
+bearer that reaches this check is refused, the management commands of
+`connection-hub secrets host` included. The guard logs the reason
+(`denied reason=...`), and the management service returns it as its error code.
+A disabled target is denied, and a
 native-store outage returns 503 `target_authority_unavailable`. There is no
 fallback to consent metadata or a fabricated registered identity. A native
 record is not a live upstream IdP lookup or an immutable writer-audit ledger:

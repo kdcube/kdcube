@@ -1603,6 +1603,40 @@ def test_managed_rest_guard_resource_policy_requires_selected_operation(monkeypa
     )
 
 
+def test_a_refused_grantor_is_named_in_the_answer_and_in_the_log(monkeypatch, caplog):
+    from kdcube_ai_app.apps.chat.sdk.identity_authority import PlatformAuthorityResolutionError
+    from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.oauth import current_grantor
+
+    async def resolve(**_kwargs):
+        raise PlatformAuthorityResolutionError("target_authority_identity_unresolved")
+
+    async def fake_authenticate(_token: str):
+        return {"sub": "integration:automation:admin", "roles": ["kdcube:role:delegated-client"], "permissions": []}
+
+    monkeypatch.setattr(current_grantor, "resolve_native_platform_identity", resolve)
+    monkeypatch.setattr(surface_guard, "_authenticate_delegated_client_access_token", fake_authenticate)
+    # A Card without an application row, like the one the Connection Hub CLI presents.
+    resource = "urn:kdcube:management:deployment:home:demo"
+    app = FastAPI()
+    app.state.oauth_grant_store = _GrantStore({"operations": [], "credential": _authority(resource=resource)})
+    app.state.oauth_delegated_config = {"tenant": "home", "project": "demo"}
+    bind_delegated_catalog(app, {"delegated_credentials": {"oauth": {
+        "enabled": True, "resources": [{"resource": resource, "grants": ["records:read"]}]}}})
+
+    @app.post("/public/delegated_admission")
+    async def admission(request: Request):
+        denial = await surface_guard.authorize_delegated_application_operation_request(
+            request=request, operation="connection-hub.delegated_admission", method="POST")
+        return denial or JSONResponse({"ok": True})
+
+    with caplog.at_level("WARNING"):
+        response = TestClient(app).post("/public/delegated_admission", headers={"Authorization": "Bearer reader"})
+
+    assert response.status_code == 403
+    assert response.json()["reason"] == "target_authority_identity_unresolved"
+    assert "application_operation_guard] denied reason=target_authority_identity_unresolved" in caplog.text
+
+
 def test_application_operation_guard_uses_the_cards_wildcard_selection(monkeypatch):
     _native_grantor(monkeypatch, ("kdcube:role:registered",))
     selected = application_operation_ref(
