@@ -358,3 +358,29 @@ def test_scheduled_job_uses_real_dispatch_and_target_admission(monkeypatch, rest
         [] if restricted else [("dispatch", {"intent": "original"})]
     )
     assert operations.get_current_bundle_operation_caller() is None
+
+
+def test_a_completed_job_logs_its_elapsed_time_at_info(invocation, caplog):
+    """Tick durations are readable at the default INFO level, one line per run."""
+
+    async def run():
+        return None
+
+    with caplog.at_level("INFO", logger=scheduler._log.name):
+        asyncio.run(invocation.invoke(run))
+    lines = [record for record in caplog.records
+             if record.levelname == "INFO" and "[scheduler] Job completed" in record.getMessage()]
+    assert len(lines) == 1
+    message = lines[0].getMessage()
+    assert "bundle=source@1-0 alias=recover method=run elapsed_ms=" in message
+    assert int(message.rsplit("elapsed_ms=", 1)[1]) >= 0
+
+
+def test_a_failed_job_logs_its_elapsed_time(invocation, caplog):
+    async def run():
+        raise RuntimeError("job failed")
+
+    with caplog.at_level("INFO", logger=scheduler._log.name), pytest.raises(RuntimeError):
+        asyncio.run(invocation.invoke(run))
+    assert any("[scheduler] Job raised: bundle=source@1-0 alias=recover method=run elapsed_ms=" in record.getMessage()
+               for record in caplog.records)
