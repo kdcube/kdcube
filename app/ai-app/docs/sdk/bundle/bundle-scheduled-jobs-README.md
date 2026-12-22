@@ -321,8 +321,9 @@ guard appropriate to the side effect.
 
 The skip is logged at `INFO` level.
 
-Each run that executes logs one `INFO` line when it ends: `[scheduler] Job completed` with `bundle`,
-`alias`, `method` and `elapsed_ms`, or `[scheduler] Job raised` with the same fields when the method raises.
+Each run that executes logs one line when it ends: `[scheduler] Job completed` at `INFO` with `bundle`,
+`alias`, `method` and `elapsed_ms`, or `[scheduler] Job raised` at `ERROR`, with the same fields and the
+traceback, when the method raises.
 Read tick durations from those lines at the default log level.
 
 ---
