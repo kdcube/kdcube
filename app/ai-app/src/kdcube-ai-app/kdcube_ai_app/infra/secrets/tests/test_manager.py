@@ -614,7 +614,7 @@ async def test_aws_sm_stores_and_reads_a_cognito_users_secret():
         SecretsManagerConfig(provider="aws-sm", component="proc", aws_sm_prefix="kdcube/demo/demo-march")
     )
     client = _AwsNamingClient({})
-    manager._session = _FakeAwsSession(client)
+    manager._client_cm = _FakeAwsSession(client).client
     key = f"users.{COGNITO_USER}.bundles.problem-board@1-0.secrets.github.token"
 
     await manager.set_secret(key, "token-value")
@@ -646,7 +646,7 @@ async def test_aws_sm_encoded_users_cannot_read_or_overwrite_legacy_literal_ids(
     new_key = f"users.{user_id}.{suffix}"
     legacy_path = f"{prefix}/users/{legacy_id}/{document_suffix}"
     client = _AwsNamingClient({legacy_path: json.dumps({"token": "legacy-value"})})
-    manager._session = _FakeAwsSession(client)
+    manager._client_cm = _FakeAwsSession(client).client
 
     assert manager._secret_id(legacy_key) == legacy_path
     assert manager._secret_id(new_key) != legacy_path
@@ -696,7 +696,7 @@ async def test_aws_sm_manager_reads_grouped_documents_and_virtual_metadata():
             ),
         }
     )
-    manager._session = _FakeAwsSession(client)
+    manager._client_cm = _FakeAwsSession(client).client
 
     assert await manager.get_secret("platform.services.openai.api_key") == "sk-openai"
     assert (
@@ -739,7 +739,7 @@ async def test_aws_inventory_is_complete_and_provider_owned() -> None:
             ),
         }
     )
-    manager._session = _FakeAwsSession(client)
+    manager._client_cm = _FakeAwsSession(client).client
 
     assert await manager.list_secret_keys(metadata_key) == [grouped_key]
     assert json.loads(await manager.get_secret(metadata_key) or "[]") == [grouped_key]
@@ -768,7 +768,7 @@ async def test_aws_inventory_rejects_invalid_or_duplicate_keys() -> None:
             )
         }
     )
-    manager._session = _FakeAwsSession(client)
+    manager._client_cm = _FakeAwsSession(client).client
 
     client.data["kdcube/demo/demo-march/inventory"] = client.data.pop(
         "kdcube/demo/demo-march/bundles/user-mgmt@1-0/secrets/__keys"
@@ -797,7 +797,7 @@ async def test_aws_sm_manager_does_not_read_legacy_aggregate_or_leafs():
             "kdcube/demo/demo-march/services/openai/api_key": "sk-legacy-openai",
         }
     )
-    manager._session = _FakeAwsSession(client)
+    manager._client_cm = _FakeAwsSession(client).client
 
     assert await manager.get_secret(
         "bundles.user-mgmt@1-0.secrets.user_management.cognito_user_pool_id"
@@ -814,7 +814,7 @@ async def test_aws_sm_manager_writes_and_deletes_grouped_bundle_documents():
         SecretsManagerConfig(provider="aws-sm", component="proc", aws_sm_prefix="kdcube/demo/demo-march")
     )
     client = _FakeAwsSecretsClient()
-    manager._session = _FakeAwsSession(client)
+    manager._client_cm = _FakeAwsSession(client).client
 
     await manager.set_secret("bundles.user-mgmt@1-0.secrets.user_management.cognito_user_pool_id", "pool-123")
     await manager.set_secret("bundles.user-mgmt@1-0.secrets.user_management.sheets_key", "sheet-1")
@@ -855,7 +855,7 @@ async def test_aws_inventory_absence_and_interrupted_write_fail_closed():
         )
     )
     client = _FakeAwsSecretsClient()
-    manager._session = _FakeAwsSession(client)
+    manager._client_cm = _FakeAwsSession(client).client
 
     with pytest.raises(SecretsManagerError, match="not initialized"):
         await manager.list_all_secret_keys()
@@ -894,7 +894,7 @@ async def test_aws_sm_strict_read_and_write_fail_without_clobbering(caplog):
             )
         }
     )
-    manager._session = _FakeAwsSession(client)
+    manager._client_cm = _FakeAwsSession(client).client
 
     assert await manager.get_secret("platform.services.new.token") is None
     with pytest.raises(SecretsManagerError) as read_error:
@@ -931,8 +931,8 @@ async def test_aws_sm_manager_cross_replica_writes_use_distributed_doc_lock(monk
     )
     manager_a = AwsSecretsManagerSecretsManager(cfg)
     manager_b = AwsSecretsManagerSecretsManager(cfg)
-    manager_a._session = _FakeAwsSession(shared_client)
-    manager_b._session = _FakeAwsSession(shared_client)
+    manager_a._client_cm = _FakeAwsSession(shared_client).client
+    manager_b._client_cm = _FakeAwsSession(shared_client).client
 
     secret_id = "kdcube/demo/demo-project/bundles/user-mgmt@1-0/secrets"
     lock_key = namespaces.CONFIG.BUNDLES.SECRETS_AWS_SM_LOCK_FMT.format(
@@ -1477,7 +1477,7 @@ async def test_aws_ephemeral_store_uses_dedicated_prefix_and_force_deletes():
         )
     )
     client = _FakeAwsSecretsClient()
-    manager._session = _FakeAwsSession(client)
+    manager._client_cm = _FakeAwsSession(client).client
     store = KDCubeEphemeralSecretStore(manager, namespace="login-attempts")
     expired_ref = "c" * 32
     live_ref = "d" * 32
@@ -1523,7 +1523,7 @@ async def test_aws_ephemeral_create_preserves_existing_record():
         )
     )
     client = _FakeAwsSecretsClient()
-    manager._session = _FakeAwsSession(client)
+    manager._client_cm = _FakeAwsSession(client).client
     store = KDCubeEphemeralSecretStore(manager, namespace="resident-secrets")
     secret_ref = "e" * 32
     secret_id = f"kdcube/demo/demo-march/runtime/resident-secrets/{secret_ref}"
@@ -1555,7 +1555,7 @@ async def test_aws_ephemeral_create_replays_after_a_lost_success_response():
         )
     )
     client = _LostAwsCreateResponseClient()
-    manager._session = _FakeAwsSession(client)
+    manager._client_cm = _FakeAwsSession(client).client
     store = KDCubeEphemeralSecretStore(manager, namespace="resident-secrets")
     secret_ref = "f" * 32
     secret_id = f"kdcube/demo/demo-march/runtime/resident-secrets/{secret_ref}"
@@ -1593,7 +1593,7 @@ async def test_aws_ephemeral_create_uses_canonical_ref_as_idempotency_token():
         )
     )
     client = _FakeAwsSecretsClient()
-    manager._session = _FakeAwsSession(client)
+    manager._client_cm = _FakeAwsSession(client).client
     store = KDCubeEphemeralSecretStore(manager, namespace="resident-secrets")
     canonical_ref = "f" * 32
 
@@ -1622,7 +1622,7 @@ async def test_aws_ephemeral_purge_scans_at_most_three_pages():
     client.page_size = 1
     for name in client.data:
         client.tags[name] = [{"Key": "kdcube:expires-at", "Value": "30"}]
-    manager._session = _FakeAwsSession(client)
+    manager._client_cm = _FakeAwsSession(client).client
     store = KDCubeEphemeralSecretStore(manager, namespace="login-attempts")
 
     assert await store.purge_expired(now=20, limit=100) == 0

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import AsyncIterator, Optional, List, Dict, Any, Tuple
 from urllib.parse import urlparse
 
+from kdcube_ai_app.infra.aws.shared_clients import shared_async_client, shared_client
 from kdcube_ai_app.storage.uri import local_file_uri_path
 
 logger = logging.getLogger("KnowledgeBase.Storage")
@@ -24,6 +25,10 @@ logger = logging.getLogger("KnowledgeBase.Storage")
 mimetypes.add_type("application/json", ".json")
 mimetypes.add_type("image/webp", ".webp")
 mimetypes.add_type("application/wasm", ".wasm")
+
+
+# Buckets this process has reached, each with the session arguments it was reached with.
+_reachable_buckets: set[tuple[str, tuple[tuple[str, str], ...]]] = set()
 
 
 class StorageUnavailableError(OSError):
@@ -400,22 +405,22 @@ class S3StorageBackend(IStorageBackend):
 
         self.s3_client = self._create_s3_client(session_kwargs)
 
-        # Test connection (can be skipped for testing)
-        if not skip_bucket_check:
+        # Test connection (can be skipped for testing), once per process: a backend is built often, on the event loop,
+        # and this call waits for the network. Only a success is remembered; a failure is tried again.
+        checked = (bucket_name, tuple(sorted(session_kwargs.items())))
+        if not skip_bucket_check and checked not in _reachable_buckets:
             try:
                 self.s3_client.head_bucket(Bucket=bucket_name)
             except Exception as e:
                 raise ConnectionError(f"Cannot connect to S3 bucket {bucket_name}: {e}")
+            _reachable_buckets.add(checked)
 
     def _create_s3_client(self, session_kwargs):
-        """Create S3 client - separated for easier testing."""
+        """The process's S3 client - separated for easier testing."""
         try:
-            import boto3
+            return shared_client("s3", **session_kwargs)
         except ImportError:
             raise ImportError("boto3 is required for S3 storage backend. Install with: pip install boto3")
-
-        session = boto3.Session(**session_kwargs)
-        return session.client('s3')
 
     # ---------- Async (native) client helpers ----------
     def _build_async_session_kwargs(self) -> dict:
@@ -430,15 +435,8 @@ class S3StorageBackend(IStorageBackend):
         }
 
     async def _get_async_client(self):
-        try:
-            import aioboto3
-        except ImportError as e:
-            raise ImportError("aioboto3 is required for async S3 methods (pip install aioboto3)") from e
-
-        # We build a short-lived client per call via async context managers below.
-        # If you want connection reuse, you can lift this into a pool and reuse it.
-        session = aioboto3.Session(**self._build_async_session_kwargs())
-        return session.client("s3")
+        # The event loop's kept client; the ``async with`` blocks below don't close it.
+        return shared_async_client("s3", **self._build_async_session_kwargs())
 
     def _get_s3_key(self, path: str) -> str:
         """Convert local path to S3 key."""
