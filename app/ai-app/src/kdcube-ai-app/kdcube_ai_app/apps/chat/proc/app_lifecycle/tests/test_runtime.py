@@ -311,6 +311,28 @@ async def test_only_an_app_with_another_source_or_configuration_counts_as_change
 
 
 @pytest.mark.asyncio
+async def test_an_app_whose_configuration_cannot_be_read_counts_as_changed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "app"
+    source.mkdir()
+    _patch_preparation(monkeypatch)
+
+    async def _unreadable(**kwargs):
+        raise OSError("configuration is not readable")
+
+    monkeypatch.setattr(runtime, "get_bundle_props_from_authority", _unreadable)
+    lifecycle = _lifecycle(ApplicationReadinessRegistry())
+    await lifecycle.reconcile(_registry(source))
+    await asyncio.wait_for(lifecycle.wait_for_current(), timeout=1)
+
+    # Unreadable both times: the two generations are alike, and that must not read as "nothing changed".
+    assert await lifecycle.changed_application_ids(_registry(source)) == {"app@1-0"}
+    await lifecycle.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_explicit_retry_reprepares_only_the_selected_application(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
