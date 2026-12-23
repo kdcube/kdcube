@@ -2403,6 +2403,11 @@ class EnhancedChatRequestProcessor:
                 normalized_changed_bundle_ids,
             )
             evictions: dict[str, dict[str, int]] = {}
+            lifecycle = self._application_lifecycle
+            # The apps whose present version answers until the new one is prepared: nothing of theirs is removed here.
+            kept_serving: set[str] = set()
+            if lifecycle is not None and normalized_changed_bundle_ids and not local_bundle_changes_applied:
+                kept_serving = await lifecycle.versions_kept_serving(current, normalized_changed_bundle_ids)
             if normalized_changed_bundle_ids and not local_bundle_changes_applied:
                 for bundle_id in normalized_changed_bundle_ids:
                     entry = (current.bundles or {}).get(bundle_id) or previous_bundles.get(bundle_id)
@@ -2430,6 +2435,9 @@ class EnhancedChatRequestProcessor:
                             module=module,
                             singleton=bool(singleton),
                         )
+                        if bundle_id in kept_serving:
+                            evictions[bundle_id] = lifecycle.evict_unless_serving(spec)
+                            continue
                         evictions[bundle_id] = evict_bundle_scope(spec, drop_sys_modules=True)
                         invalidate_static_bundle_entrypoint_loads(
                             bundle_id=bundle_id,
@@ -2476,7 +2484,7 @@ class EnhancedChatRequestProcessor:
                     from kdcube_ai_app.apps.chat.sdk.runtime.local_sidecars import stop_local_sidecars_for_bundle_ids
 
                     stopped_sidecars = stop_local_sidecars_for_bundle_ids(
-                        bundle_ids=set(normalized_changed_bundle_ids),
+                        bundle_ids=set(normalized_changed_bundle_ids) - kept_serving,
                         tenant=tenant,
                         project=project,
                         terminate_timeout_sec=2.0,
@@ -2520,6 +2528,7 @@ class EnhancedChatRequestProcessor:
                     await self._application_lifecycle.reconcile(
                         current,
                         force=set(normalized_changed_bundle_ids),
+                        keep_serving=kept_serving,
                     )
             if self._scheduler is not None:
                 if normalized_removed_bundle_ids:
@@ -2732,6 +2741,8 @@ class EnhancedChatRequestProcessor:
                                 ))
                             except Exception:
                                 continue
+                        if self._application_lifecycle is not None:
+                            active_specs.extend(self._application_lifecycle.serving_specs())
                         drop_sys_modules = bool(evt.get("drop_sys_modules", True))
                         result = evict_inactive_specs(
                             active_specs=active_specs,

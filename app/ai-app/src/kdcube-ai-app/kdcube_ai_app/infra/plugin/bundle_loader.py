@@ -3955,6 +3955,13 @@ def evict_spec(spec: BundleSpec, *, drop_sys_modules: bool = True) -> bool:
     return removed
 
 
+def stop_bundle_background_work(spec: BundleSpec) -> int:
+    """End what one version's ``on_bundle_load`` left running, and keep its code for calls that still run in it."""
+    key = cache_key_for_spec(spec)
+    _advance_bundle_scope_generation(key)
+    return len(_cancel_bundle_background_tasks_where(lambda load_key: load_key.startswith(f"{key}::")))
+
+
 def evict_bundle_scope(spec: BundleSpec, *, drop_sys_modules: bool = True) -> Dict[str, int]:
     """
     Evict one bundle from loader caches and remove all sys.modules entries that

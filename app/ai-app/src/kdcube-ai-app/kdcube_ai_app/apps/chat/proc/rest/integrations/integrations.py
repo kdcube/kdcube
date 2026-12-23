@@ -2984,6 +2984,9 @@ async def _internal_bundle_status_one(request: Request, *, tenant_id: str, proje
     from kdcube_ai_app.infra.plugin.bundle_snapshot import pinned_snapshot_path
 
     prepared = application_readiness_registry.snapshot(tenant=tenant_id, project=project_id, application_id=bundle_id)
+    serving = application_readiness_registry.serving_version(
+        tenant=tenant_id, project=project_id, application_id=bundle_id
+    )
     consumers: Dict[str, Any] = {
         "scope": "this process",
         "pid": os.getpid(),
@@ -2994,7 +2997,9 @@ async def _internal_bundle_status_one(request: Request, *, tenant_id: str, proje
     if entry is not None:
         try:
             consumers["path"] = (
-                pinned_snapshot_path(entry, tenant=tenant_id, project=project_id) or str(entry.path or "")
+                getattr(serving, "path", None)
+                or pinned_snapshot_path(entry, tenant=tenant_id, project=project_id)
+                or str(entry.path or "")
             )
         except Exception as exc:
             consumers["refused"] = str(getattr(exc, "code", "") or type(exc).__name__)
@@ -3196,6 +3201,29 @@ async def _invalidate_deployed_widget_manifests(
         await invalidate_deployment_manifest(storage_root)
 
 
+async def _versions_kept_serving(
+        request: Request,
+        *,
+        tenant: str,
+        project: str,
+        registry: BundlesRegistry,
+        bundle_ids: Set[str] | List[str],
+) -> Set[str]:
+    """The changed apps whose present version answers until the new one is prepared (ProcApplicationLifecycle)."""
+    settings = get_settings()
+    lifecycle = getattr(request.app.state, "application_lifecycle", None)
+    if lifecycle is None or tenant != settings.TENANT or project != settings.PROJECT:
+        return set()
+    return await lifecycle.versions_kept_serving(registry, set(bundle_ids))
+
+
+def _evict_changed_bundle(request: Request, spec: BundleSpec, *, kept_serving: Set[str]) -> Dict[str, int]:
+    """Drop a changed app's code, except of the version that goes on answering."""
+    if spec.id in kept_serving:
+        return request.app.state.application_lifecycle.evict_unless_serving(spec)
+    return evict_bundle_scope(spec, drop_sys_modules=True)
+
+
 async def _reconcile_local_application_lifecycle(
         request: Request,
         *,
@@ -3203,6 +3231,7 @@ async def _reconcile_local_application_lifecycle(
         project: str,
         registry: BundlesRegistry | None = None,
         force: Set[str] | List[str] | None = None,
+        keep_serving: Set[str] | None = None,
 ) -> None:
     """Publish changed desired state without making the admin request own preparation."""
     settings = get_settings()
@@ -3215,6 +3244,7 @@ async def _reconcile_local_application_lifecycle(
     await lifecycle.reconcile(
         desired,
         force={str(value).strip() for value in (force or ()) if str(value).strip()},
+        keep_serving=keep_serving,
     )
 
 
@@ -3327,6 +3357,9 @@ async def _do_set_bundles(
 
     reg = {bid: be.model_dump() for bid, be in updated.bundles.items()}
     default_id = updated.default_bundle_id
+    kept_serving = await _versions_kept_serving(
+        request, tenant=tenant_id, project=project_id, registry=updated, bundle_ids=changed_bundle_ids
+    )
     if tenant_id == settings.TENANT and project_id == settings.PROJECT:
         await set_registry_async(
             reg,
@@ -3335,7 +3368,7 @@ async def _do_set_bundles(
             source="admin.save",
         )
         stopped_sidecars = stop_local_sidecars_for_bundle_ids(
-            bundle_ids=changed_bundle_ids,
+            bundle_ids=set(changed_bundle_ids) - kept_serving,
             tenant=tenant_id,
             project=project_id,
             terminate_timeout_sec=2.0,
@@ -3353,15 +3386,18 @@ async def _do_set_bundles(
             entry = (updated.bundles or {}).get(bundle_id) or (current.bundles or {}).get(bundle_id)
             if entry is None:
                 continue
-            evict_bundle_scope(
+            _evict_changed_bundle(
+                request,
                 BundleSpec(
                     id=bundle_id,
                     path=entry.path,
                     module=entry.module,
                     singleton=bool(entry.singleton),
                 ),
-                drop_sys_modules=True,
+                kept_serving=kept_serving,
             )
+            if bundle_id in kept_serving:
+                continue
             invalidate_static_bundle_entrypoint_loads(
                 bundle_id=bundle_id,
                 tenant=tenant_id,
@@ -3371,7 +3407,7 @@ async def _do_set_bundles(
     await _invalidate_deployed_widget_manifests(
         tenant=tenant_id,
         project=project_id,
-        bundle_ids=changed_bundle_ids,
+        bundle_ids=set(changed_bundle_ids) - kept_serving,
     )
     await _reconcile_local_application_lifecycle(
         request,
@@ -3379,6 +3415,7 @@ async def _do_set_bundles(
         project=project_id,
         registry=updated,
         force=changed_bundle_ids,
+        keep_serving=kept_serving,
     )
     try:
         msg = {
@@ -3538,6 +3575,13 @@ async def _do_reload_bundles_from_authority(
             # This process can't tell what changed, so nothing is left out.
             only_changed = False
     eviction_result: dict[str, int] | None = None
+    # A reload of everything starts everything anew; one of named or of changed apps lets each app answer until its
+    # new version is prepared, where that version has a folder of its own.
+    kept_serving: Set[str] = set()
+    if requested_bundle_id or only_changed:
+        kept_serving = await _versions_kept_serving(
+            request, tenant=tenant_id, project=project_id, registry=reg, bundle_ids=changed_bundle_ids
+        )
     if tenant_id == settings.TENANT and project_id == settings.PROJECT:
         # The path this process loaded last time may differ from the
         # descriptor path (a snapshot), and eviction is keyed by path.
@@ -3549,7 +3593,7 @@ async def _do_reload_bundles_from_authority(
             resolve_git=False,
             source="admin.reload-authority",
         )
-        target_bundle_ids = set(changed_bundle_ids)
+        target_bundle_ids = set(changed_bundle_ids) - kept_serving
         stopped_sidecars = stop_local_sidecars_for_bundle_ids(
             bundle_ids=target_bundle_ids,
             tenant=tenant_id,
@@ -3573,17 +3617,18 @@ async def _do_reload_bundles_from_authority(
                 module=target_payload.get("module"),
                 singleton=bool(target_payload.get("singleton")),
             )
-            eviction_result = evict_bundle_scope(target_spec, drop_sys_modules=True)
+            eviction_result = _evict_changed_bundle(request, target_spec, kept_serving=kept_serving)
             previous_path = str(previously_loaded.get("path") or "").strip()
             if previous_path and previous_path != str(target_payload.get("path") or ""):
-                previous_eviction = evict_bundle_scope(
+                previous_eviction = _evict_changed_bundle(
+                    request,
                     BundleSpec(
                         id=target_spec.id,
                         path=previous_path,
                         module=str(previously_loaded.get("module") or target_payload.get("module") or "") or None,
                         singleton=bool(previously_loaded.get("singleton", target_payload.get("singleton"))),
                     ),
-                    drop_sys_modules=True,
+                    kept_serving=kept_serving,
                 )
                 eviction_result = {
                     key: int(eviction_result.get(key, 0)) + int(previous_eviction.get(key, 0))
@@ -3595,11 +3640,12 @@ async def _do_reload_bundles_from_authority(
                     previous_path,
                     previous_eviction,
                 )
-            invalidate_static_bundle_entrypoint_loads(
-                bundle_id=requested_bundle_id,
-                tenant=tenant_id,
-                project=project_id,
-            )
+            if requested_bundle_id not in kept_serving:
+                invalidate_static_bundle_entrypoint_loads(
+                    bundle_id=requested_bundle_id,
+                    tenant=tenant_id,
+                    project=project_id,
+                )
             logger.info(
                 "[bundle.reload] local bundle eviction complete: tenant=%s project=%s bundle=%s pid=%s eviction=%s",
                 tenant_id,
@@ -3613,15 +3659,18 @@ async def _do_reload_bundles_from_authority(
                 # Eviction is keyed by path: drop what was loaded and what the descriptor names now.
                 for entry in (registry_before.get(changed_id), get_registry_entries().get(changed_id)):
                     if entry and str(entry.get("path") or "").strip():
-                        evict_bundle_scope(
+                        _evict_changed_bundle(
+                            request,
                             BundleSpec(
                                 id=changed_id,
                                 path=entry.get("path"),
                                 module=entry.get("module"),
                                 singleton=bool(entry.get("singleton")),
                             ),
-                            drop_sys_modules=True,
+                            kept_serving=kept_serving,
                         )
+                if changed_id in kept_serving:
+                    continue
                 invalidate_static_bundle_entrypoint_loads(
                     bundle_id=changed_id,
                     tenant=tenant_id,
@@ -3647,13 +3696,13 @@ async def _do_reload_bundles_from_authority(
     await _invalidate_deployed_widget_manifests(
         tenant=tenant_id,
         project=project_id,
-        bundle_ids=changed_bundle_ids,
+        bundle_ids=set(changed_bundle_ids) - kept_serving,
     )
 
     if tenant_id == settings.TENANT and project_id == settings.PROJECT:
         lifecycle = getattr(request.app.state, "application_lifecycle", None)
         if lifecycle is not None:
-            await lifecycle.reconcile(reg, force=set(changed_bundle_ids))
+            await lifecycle.reconcile(reg, force=set(changed_bundle_ids), keep_serving=kept_serving)
     msg = {
         "type": "bundles.update",
         "op": "replace",
@@ -3690,6 +3739,8 @@ async def _do_reload_bundles_from_authority(
         "authority": authority,
         "eviction": eviction_result,
         "changed_bundle_ids": changed_bundle_ids,
+        # Their present version answers until the new one is prepared.
+        "kept_serving_bundle_ids": sorted(kept_serving),
         "broadcast_receivers": receivers,
         # What this activation loads: a snapshot named by commit, or the
         # mounted tree with its head and dirty state at the moment of the read.
@@ -4060,6 +4111,9 @@ async def admin_cleanup_bundles(
                 )
             except Exception:
                 continue
+        lifecycle = getattr(request.app.state, "application_lifecycle", None)
+        if lifecycle is not None:
+            active_specs.extend(lifecycle.serving_specs())
 
         result = evict_inactive_specs(
             active_specs=active_specs,

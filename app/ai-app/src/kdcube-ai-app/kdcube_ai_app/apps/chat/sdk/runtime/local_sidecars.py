@@ -275,6 +275,13 @@ def get_local_sidecar(
         return record.handle
 
 
+def has_running_local_sidecar(*, bundle_id: str, tenant: str, project: str) -> bool:
+    """Whether this process runs a sidecar for the bundle, of any name."""
+    prefix = f"{bundle_id}:{tenant}:{project}:"
+    with _lock:
+        return any(key.startswith(prefix) and _is_running(record.process) for key, record in _registry.items())
+
+
 def stop_local_sidecar(
     *,
     bundle_id: str,
