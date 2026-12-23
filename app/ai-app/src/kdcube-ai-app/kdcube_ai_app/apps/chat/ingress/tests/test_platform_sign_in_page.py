@@ -26,7 +26,7 @@ from connection_hub.server_side_login.model import SessionPolicy
 from connection_hub.server_side_login.oidc import OidcClientConfig, OidcCodeFlow, OidcEndpoints
 
 from kdcube_ai_app.apps.chat.ingress.platform_session import client_address, create_platform_session_router
-from kdcube_ai_app.auth.bundle.sign_in_throttle import MemoryCounters, SignInThrottle, ThrottleRule
+from kdcube_ai_app.auth.bundle.sign_in_throttle import MemoryCounters, RedisCounters, SignInThrottle, ThrottleRule
 
 ORIGIN = "https://app.example.test"
 ISSUER = "https://cognito-idp.eu-west-1.amazonaws.com/eu-west-1_POOL"
@@ -206,6 +206,81 @@ def test_the_throttle_refuses_before_cognito_and_keeps_the_state():
     refused = _post(client, "/api/platform/session/password", {"state": state, "email": "Person@Example.test", "password": "x"})
     assert refused.status_code == 429 and refused.json() == {"status": "error", "reason": "try_later", "state": state}
     assert len(cognito.calls) == 2
+
+
+def test_many_people_behind_one_address_sign_in_with_a_password_and_a_code():
+    client, cognito = _harness(rules={"address": ThrottleRule(limit=3, window_seconds=600)})
+    challenge = {"ChallengeName": "SOFTWARE_TOKEN_MFA", "Session": "cognito-session", "ChallengeParameters": {}}
+    for n in range(20):
+        cognito.script.update(InitiateAuth=[challenge], RespondToAuthChallenge=[TOKENS])
+        client.cookies.clear()
+        _page, state = _open_page(client)
+        step = _post(client, "/api/platform/session/password", {"state": state, "email": f"person-{n}@example.test", "password": "pw"})
+        assert step.json()["status"] == "challenge", (n, step.json())
+        done = _post(client, "/api/platform/session/challenge", {"state": step.json()["state"], "answers": {"code": "123456"}})
+        assert done.json()["status"] == "signed_in", (n, done.json())
+
+
+def test_accepted_sign_ins_give_back_no_refused_try_of_their_address_and_none_of_their_account():
+    refusal = CognitoError("NotAuthorizedException", "Incorrect username or password.")
+    client, cognito = _harness(rules={"address": ThrottleRule(limit=3, window_seconds=600),
+                                      "account": ThrottleRule(limit=4, window_seconds=900)})
+
+    def sign_in(email, answer):
+        cognito.script["InitiateAuth"] = [answer]
+        client.cookies.clear()
+        _page, state = _open_page(client)
+        return _post(client, "/api/platform/session/password", {"state": state, "email": email, "password": "x"})
+
+    # Guessing at others, with a good sign-in of one's own after each guess: the third guess is still the last.
+    for n in range(2):
+        assert sign_in(f"other-{n}@example.test", refusal).json()["reason"] != "try_later"
+        assert sign_in("own@example.test", TOKENS).json()["status"] == "signed_in"
+    assert sign_in("other-3@example.test", refusal).json()["reason"] != "try_later"
+    assert sign_in("own@example.test", TOKENS).status_code == 429
+
+    client, cognito = _harness(rules={"account": ThrottleRule(limit=2, window_seconds=900)})
+    assert [sign_in("own@example.test", TOKENS).status_code for _ in range(3)] == [200, 200, 429]
+
+
+@pytest.mark.asyncio
+async def test_a_count_is_given_back_in_its_own_window_only():
+    class Redis:
+        def __init__(self):
+            self.values = {}
+
+        async def incr(self, name):
+            self.values[name] = self.values.get(name, 0) + 1
+            return self.values[name]
+
+        async def decr(self, name):
+            self.values[name] = self.values.get(name, 0) - 1
+            return self.values[name]
+
+        async def expire(self, _name, _seconds):
+            return True
+
+        async def delete(self, name):
+            self.values.pop(name, None)
+
+    for make in (lambda clock: MemoryCounters(clock), lambda clock: RedisCounters(Redis(), clock)):
+        now = [1_000.0]
+        throttle = SignInThrottle(make(lambda: now[0]), rules={"address": ThrottleRule(limit=1, window_seconds=600)})
+        accepted = await throttle.address_attempt("203.0.113.7")
+        await accepted.give_back()
+        assert accepted.allowed and (await throttle.address_attempt("203.0.113.7")).allowed
+        assert not (await throttle.address_attempt("203.0.113.7")).allowed
+        late = await throttle.address_attempt("198.51.100.1")
+        now[0] += 600
+        assert (await throttle.address_attempt("198.51.100.1")).allowed
+        await late.give_back()
+        assert not (await throttle.address_attempt("198.51.100.1")).allowed
+
+    redis = Redis()
+    gone = await SignInThrottle(RedisCounters(redis, lambda: 1_000.0)).address_attempt("203.0.113.7")
+    redis.values.clear()  # its window's counter ran out
+    await gone.give_back()
+    assert redis.values == {}
 
 
 def test_another_browser_cannot_continue_the_sign_in():
