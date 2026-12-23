@@ -74,6 +74,7 @@ from kdcube_ai_app.infra.gateway.config import (
     gateway_config_cache_key,
 )
 from kdcube_ai_app.infra.gateway.backpressure import create_atomic_chat_queue_manager
+from kdcube_ai_app.infra.aws.shared_clients import close_shared_async_clients
 from kdcube_ai_app.infra.plugin.bundle_loader import BundleSpec
 from kdcube_ai_app.infra.rendering.link_preview import close_shared_link_preview
 from kdcube_ai_app.infra.rendering.shared_browser import close_shared_browser
@@ -810,6 +811,7 @@ async def lifespan(app: FastAPI):
         await _safe_shutdown_step("pg_pool.close", app.state.pg_pool.close(), timeout=10.0)
     if hasattr(app.state, "redis_async"):
         await _safe_shutdown_step("redis_clients.close", close_redis_clients(), timeout=5.0)
+    await _safe_shutdown_step("aws_clients.close", close_shared_async_clients(), timeout=5.0)
     await close_shared_link_preview()
     await close_shared_browser()
     logger.info("Chat processor service stopped")

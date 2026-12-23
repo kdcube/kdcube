@@ -64,6 +64,7 @@ except Exception:
 
 from kdcube_ai_app.apps.chat.sdk.infra.economics.policy import EconomicsLimitException
 
+from kdcube_ai_app.infra.aws.shared_clients import close_shared_async_clients
 from kdcube_ai_app.infra.rendering.link_preview import close_shared_link_preview
 from kdcube_ai_app.infra.rendering.shared_browser import close_shared_browser
 
@@ -551,6 +552,7 @@ async def lifespan(app: FastAPI):
         await _safe_shutdown_step("redis_monitor.stop", app.state.redis_monitor.stop(), timeout=5.0)
 
     await _safe_shutdown_step("redis.close_all", close_redis_clients(), timeout=5.0)
+    await _safe_shutdown_step("aws_clients.close", close_shared_async_clients(), timeout=5.0)
     await _safe_shutdown_step("link_preview.close", close_shared_link_preview(), timeout=5.0)
     await _safe_shutdown_step("shared_browser.close", close_shared_browser(), timeout=5.0)
 
