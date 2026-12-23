@@ -27,6 +27,7 @@ import dataclasses
 from datetime import datetime as _datetime, timezone as _timezone
 from dataclasses import dataclass
 from pathlib import Path
+from contextlib import contextmanager
 from typing import Awaitable, Callable, Optional, Tuple, Any, Dict, List, Mapping
 
 from kdcube_ai_app.apps.chat.sdk.application_operations import (
@@ -2374,6 +2375,30 @@ def peek_cached_singleton_for_spec(spec: BundleSpec) -> Optional[Any]:
         return None
     instance, _mod = cached
     return instance
+
+
+@contextmanager
+def keep_shared_instance_contexts():
+    """
+    Put the request context of shared (singleton) instances back when a call between two apps ends.
+
+    Yields ``keep(spec)``, to call before that app is loaded for the call: loading rebinds the shared
+    instance, which may already be serving the surrounding request. An app that is not a singleton gets
+    an instance of its own, so there is nothing to put back.
+    """
+    restores: List[Callable[[], None]] = []
+
+    def keep(spec: BundleSpec) -> None:
+        instance = peek_cached_singleton_for_spec(spec) if spec.singleton else None
+        remember = getattr(instance, "remember_request_context", None)
+        if callable(remember):
+            restores.append(remember())
+
+    try:
+        yield keep
+    finally:
+        for restore in reversed(restores):
+            restore()
 
 
 def static_bundle_entrypoint_load_key(
