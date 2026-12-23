@@ -77,16 +77,18 @@ PASS_WITHDRAWN_FRAME = "kdcube.card_pass_withdrawn"
 # The new passes a change gives are spread over this long, so that the Cards are not all read at once.
 RENEW_SPREAD_SECONDS = 3.0
 # A Card in the middle of a change ("updating") gives no pass yet: the socket stays on the Card, and its pass is asked
-# again when the change's last entry comes, or after a Card change marker's lifetime (Connection Hub's 15 s), a few
-# times, in case the change stopped before its last step.
-UPDATING_RETRY_SECONDS = 15.0
-UPDATING_RETRIES = 3
+# again when the change's last entry comes, and after these waits, in case that entry never does. The first ones are
+# short, because most changes are; then it is a Card change marker's lifetime (Connection Hub's 15 s), until a crashed
+# change is over at the latest (its ``AUTHORITY_UPDATE_RETRY_SECONDS``, 120 s). What lasts longer is an outage: the
+# socket asks once a minute, for as long as it is open.
+UPDATING_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0, *(15.0,) * 7)
+STILL_UPDATING_RETRY_SECONDS = 60.0
 # The answers of a Card read while the Card, or its Control, is in a change: Connection Hub's own list, and three it
 # does not hold in every version. A published Card version whose effects are not all recorded yet answers
 # ``card_version_effects_pending``; a Control that changed between the two reads of one check answers
 # ``control_card_dependency_changed``. A bound Card's Control read under its marker answers
 # ``control_card_lookup_unavailable`` (Connection Hub wraps what the Control's read raised), so a real outage of that
-# read also gets these few tries.
+# read is asked again too.
 _UPDATING = AUTHORITY_UPDATE_REASONS | {"card_version_effects_pending", "control_card_dependency_changed",
                                         "control_card_lookup_unavailable"}
 _READ_BLOCK_MS = 5000
@@ -136,6 +138,11 @@ def _pass_facts(card: Any, grants: Any, *, resource: str, number: int, end: int,
     return facts
 
 
+def _retry_delay(attempt: int) -> float:
+    """The wait before the next try after ``attempt`` earlier ones."""
+    return UPDATING_RETRY_DELAYS[attempt] if attempt < len(UPDATING_RETRY_DELAYS) else STILL_UPDATING_RETRY_SECONDS
+
+
 def _text(value: Any) -> str:
     return str(value or "").strip()
 
@@ -172,8 +179,7 @@ class CardPasses:
         issued = await self._issue(sid, keys=keys, data_bus_scope=data_bus_scope)
         if issued is None and self._held(sid) and sid not in self._renewals:
             # A change's entry may have planned a sooner renewal meanwhile, or the socket may be gone.
-            self._renew_later(sid, keys=keys, data_bus_scope=data_bus_scope, delay=UPDATING_RETRY_SECONDS,
-                              retries=UPDATING_RETRIES - 1)
+            self._renew_later(sid, keys=keys, data_bus_scope=data_bus_scope, delay=_retry_delay(0), attempt=1)
         return bool(issued)
 
     def _held(self, sid: str) -> bool:
@@ -331,9 +337,10 @@ class CardPasses:
         return True
 
     def _renew_later(self, sid: str, *, keys: PassKeys, data_bus_scope: Mapping[str, Any], delay: float,
-                     retries: int = UPDATING_RETRIES) -> None:
+                     attempt: int = 0) -> None:
         """Plan the socket's one renewal. A newer change plans it again in its place, so a change that gives two
-        entries (its start and its end) reads the Card once."""
+        entries (its start and its end) reads the Card once. While the Card is in a change, or can't be read, it plans
+        the next try, until the socket closes; ``attempt`` counts them."""
 
         async def renew() -> None:
             if delay:
@@ -345,12 +352,16 @@ class CardPasses:
             except Exception:  # noqa: BLE001 - the socket keeps no pass; its commands are checked on the Card
                 LOGGER.warning("[card_passes] pass renewal failed sid=%s", sid, exc_info=True)
                 await self._forget_pass(sid)
-                issued = False
+                issued = None
             if self._renewals.get(sid) is task:
                 del self._renewals[sid]
-                if issued is None and retries > 0:
-                    self._renew_later(sid, keys=keys, data_bus_scope=data_bus_scope,
-                                      delay=UPDATING_RETRY_SECONDS, retries=retries - 1)
+                # Planned while the socket closed, a try ends here: ``disconnected`` has already run and cancels nothing.
+                if issued is None and self._held(sid):
+                    if attempt == len(UPDATING_RETRY_DELAYS):
+                        LOGGER.warning("[card_passes] still no pass sid=%s after %s tries; asking every %.0f s",
+                                       sid, attempt, STILL_UPDATING_RETRY_SECONDS)
+                    self._renew_later(sid, keys=keys, data_bus_scope=data_bus_scope, delay=_retry_delay(attempt),
+                                      attempt=attempt + 1)
 
         planned = self._renewals.pop(sid, None)
         if planned is not None and planned is not asyncio.current_task():
