@@ -381,10 +381,11 @@ async def test_a_boundary_refusal_asks_for_the_operation_it_was_refused(
 
     assert admission is None
     assert result["error"]["code"] == "delegated_capability_not_granted"
-    grant = result["consent"]["grant"]["payload"]
-    assert grant["named_service_operations"] == {"mem": [operation]}
+    consent = result["consent"]
+    assert (consent["namespace"], consent["operation"]) == ("mem", operation)
     # No claim is missing, so the demand asks for the operation alone.
-    assert grant["claims"] == []
+    assert consent["claims"] == []
+    assert consent["agent_card_consent"] is True and "grant" not in consent
     assert len(announced) == 1
     assert announced[0].consent["operation"] == operation
     assert announced[0].consent["namespace"] == "mem"
