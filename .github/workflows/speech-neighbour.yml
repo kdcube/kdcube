@@ -1,0 +1,35 @@
+name: Speech beside other work
+
+# How much slower other work on the same core gets while the published speech program makes a text. Needs no secret.
+on:
+  push:
+    branches:
+      - work/speech-beside-other-work
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch the program, the models and a public recording
+        run: |
+          python3 -m venv "$RUNNER_TEMP/v"
+          "$RUNNER_TEMP/v/bin/pip" install --quiet kdcube-speech==2026.12.02.0008
+          "$RUNNER_TEMP/v/bin/python" -c "import json, kdcube_speech; print(json.dumps({k: str(v) for k, v in dict(kdcube_speech.paths()).items()}))" | tee paths.json
+          for m in base small-q5_1 small large-v3-turbo-q5_0 large-v3-turbo; do
+            curl -sSfL -o "ggml-$m.bin" "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-$m.bin"
+          done
+          curl -sSfL -o jfk.wav https://github.com/ggml-org/whisper.cpp/raw/master/samples/jfk.wav
+          lscpu | grep -E 'Model name|Thread'
+      - name: Measure
+        run: |
+          server="$(python3 -c 'import json; print(json.load(open("paths.json"))["whisper_server"])')"
+          python3 .github/ci/speech_neighbour.py "$server" jfk.wav ggml-base.bin ggml-small-q5_1.bin ggml-small.bin ggml-large-v3-turbo-q5_0.bin ggml-large-v3-turbo.bin
