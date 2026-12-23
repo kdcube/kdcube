@@ -625,7 +625,10 @@ same session cookie, the same platform user for the same person. The default is
   throttling: per client address (30 in 10 minutes), per account (10 in 15
   minutes, counted by a hash of the email) and per account for the reset (5 an
   hour), in Redis when configured, else in memory. Past a limit the step answers
-  `try_later` without asking Cognito and keeps its `state`. The client address
+  `try_later` without asking Cognito and keeps its `state`. A password or
+  challenge step that Cognito accepts gives its own count back to the address,
+  so an office or a class can sign in behind one address; its account keeps the
+  count, and refused steps stay counted. The client address
   is read from the right of `X-Forwarded-For`: the platform's nginx appends the
   peer it saw, which no client can forge, and every entry left of it may be
   invented. `issuer.sign_in.trusted_proxy_hops` (default 0) says how many
