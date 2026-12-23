@@ -564,6 +564,9 @@ from that call.
   or their `_config` forms. An app that declares it elsewhere fails to load,
   naming the operation.
 - Direct HTTP requests to the operation behave as before.
+- In an app kept as one shared instance (`singleton: true`), the instance gets
+  its own request context back when the call ends, as after any call between
+  two apps. The app must be built on `BaseEntrypoint` for that.
 - A platform version that doesn't know the argument can't load an app that
   uses it. Deploy the platform first, then the app; go back in the opposite
   order.
