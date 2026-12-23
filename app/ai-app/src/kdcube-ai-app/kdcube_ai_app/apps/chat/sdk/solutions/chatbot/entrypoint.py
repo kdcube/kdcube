@@ -22,7 +22,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, Mapping, Optional
+from typing import Any, Dict, Mapping, Optional
 
 from kdcube_ai_app.apps.chat.emitters import (
     ChatCommunicator,
@@ -229,23 +229,6 @@ class BaseEntrypoint:
             self.pg_pool = pg_pool
         if redis is not None:
             self.redis = redis
-
-    def remember_request_context(self) -> Callable[[], None]:
-        """
-        Return a function that puts this instance's request-bound state back as it is now.
-
-        A shared (singleton) instance is rebound by every call that loads it. A call between two
-        apps that comes back to an instance already serving this request uses this, so the outer
-        handler finds its own context again.
-        """
-        comm_context = self._comm_context_cv.get()
-        comm = self._comm_cv.get()
-
-        def restore() -> None:
-            self._comm_context_cv.set(comm_context)
-            self._comm_cv.set(comm)
-
-        return restore
 
     @contextmanager
     def bind_request_context(

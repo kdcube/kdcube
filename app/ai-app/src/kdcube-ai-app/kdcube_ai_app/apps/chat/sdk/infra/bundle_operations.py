@@ -496,22 +496,7 @@ async def _invoke_local_bundle_operation_raw(
     bundle through the runtime registry, applies descriptor-backed props, checks
     operation visibility, and awaits the target API method directly.
     """
-    from kdcube_ai_app.infra.plugin.bundle_loader import keep_shared_instance_contexts
 
-    with keep_shared_instance_contexts() as keep:
-        return await _invoke_local_bundle_operation_kept(
-            call, comm_context=comm_context, redis=redis, pg_pool=pg_pool, keep=keep,
-        )
-
-
-async def _invoke_local_bundle_operation_kept(
-    call: BundleOperationCall,
-    *,
-    comm_context: ExternalEventPayload,
-    redis: Any,
-    pg_pool: Any,
-    keep: Callable[[Any], None],
-) -> Any:
     from kdcube_ai_app.apps.chat.sdk.infra.auth_context import AuthContext, PRINCIPAL_ANONYMOUS, bind_auth_context
     from kdcube_ai_app.apps.chat.sdk.runtime.comm_ctx import bind_current_request_context
     from kdcube_ai_app.apps.chat.sdk.solutions.named_services_providers.discovery import (
@@ -567,7 +552,6 @@ async def _invoke_local_bundle_operation_kept(
         module=spec_resolved.module,
         singleton=bool(getattr(spec_resolved, "singleton", False)),
     )
-    keep(spec)
     target_context = _target_comm_context(
         comm_context,
         bundle_id=spec_resolved.id,
@@ -788,22 +772,7 @@ async def invoke_local_bundle_named_service(
     pg_pool: Any,
 ) -> BundleNamedServiceResult:
     """Invoke a peer bundle named-service registry directly in this runtime."""
-    from kdcube_ai_app.infra.plugin.bundle_loader import keep_shared_instance_contexts
 
-    with keep_shared_instance_contexts() as keep:
-        return await _invoke_local_bundle_named_service_kept(
-            call, comm_context=comm_context, redis=redis, pg_pool=pg_pool, keep=keep,
-        )
-
-
-async def _invoke_local_bundle_named_service_kept(
-    call: BundleNamedServiceCall,
-    *,
-    comm_context: ExternalEventPayload,
-    redis: Any,
-    pg_pool: Any,
-    keep: Callable[[Any], None],
-) -> BundleNamedServiceResult:
     from kdcube_ai_app.apps.chat.sdk.infra.auth_context import AuthContext
     from kdcube_ai_app.apps.chat.sdk.runtime.comm_ctx import bind_current_request_context
     from kdcube_ai_app.apps.chat.sdk.solutions.named_services_providers.discovery import (
@@ -856,7 +825,6 @@ async def _invoke_local_bundle_named_service_kept(
         module=spec_resolved.module,
         singleton=bool(getattr(spec_resolved, "singleton", False)),
     )
-    keep(spec)
     target_context = _target_comm_context(
         comm_context,
         bundle_id=spec_resolved.id,

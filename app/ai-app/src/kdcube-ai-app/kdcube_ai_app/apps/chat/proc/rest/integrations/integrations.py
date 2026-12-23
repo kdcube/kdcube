@@ -17,7 +17,7 @@ import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Optional, Dict, Any, Set, List, Tuple, Mapping
+from typing import Optional, Dict, Any, Set, List, Tuple, Mapping
 from urllib.parse import quote
 
 import httpx
@@ -132,7 +132,6 @@ from kdcube_ai_app.infra.plugin.bundle_loader import (
     get_cached_manifest,
     get_workflow_instance,
     get_workflow_instance_async,
-    keep_shared_instance_contexts,
     load_bundle_manifest,
     provider_surface_auth,
     provider_surface_csrf,
@@ -6041,18 +6040,16 @@ def _build_peer_bundle_mcp_caller(
             return {"type": "http.request", "body": body, "more_body": False}
 
         peer_request = Request(peer_scope, _receive)
-        with keep_shared_instance_contexts() as keep:
-            response = await _call_bundle_mcp_inner(
-                tenant=target_tenant,
-                project=target_project,
-                bundle_id=call.bundle_id,
-                request=peer_request,
-                endpoint_alias=call.endpoint_alias,
-                route=call.route,
-                mcp_path=call.mcp_path,
-                session=session,
-                keep=keep,
-            )
+        response = await _call_bundle_mcp_inner(
+            tenant=target_tenant,
+            project=target_project,
+            bundle_id=call.bundle_id,
+            request=peer_request,
+            endpoint_alias=call.endpoint_alias,
+            route=call.route,
+            mcp_path=call.mcp_path,
+            session=session,
+        )
         response_body = bytes(getattr(response, "body", b""))
         return BundleMCPResult(
             status_code=int(response.status_code),
@@ -6075,7 +6072,6 @@ async def _call_bundle_mcp_inner(
         route: str,
         mcp_path: str,
         session: UserSession | None = None,
-        keep: Optional[Callable[[BundleSpec], None]] = None,
 ):
     resolved_session = session or _build_mcp_request_session(request)
     workflow, spec_resolved, tenant_id, project_id, comm_context = _unpack_loaded_bundle_workflow(
@@ -6086,7 +6082,6 @@ async def _call_bundle_mcp_inner(
             payload=BundleSuggestionsRequest(),
             request=request,
             session=resolved_session,
-            keep=keep,
         )
     )
 
@@ -6498,13 +6493,11 @@ async def _load_bundle_workflow(
         session: UserSession,
         phases: Optional[Dict[str, float]] = None,
         peer_operation: Optional[tuple[str, str, str]] = None,
-        keep: Optional[Callable[[BundleSpec], None]] = None,
 ) -> tuple[Any, Any, str, str, ExternalEventPayload]:
     """Load the app for one call, with the caller's identity in its context.
 
     ``peer_operation`` (alias, HTTP method, route) is set for a call between two apps. When that operation proves
     its caller by the calling app's signature, the instance and the returned context carry nobody's identity.
-    ``keep`` remembers a shared instance's context before this load rebinds it (``keep_shared_instance_contexts``).
     """
     cfg_req = payload.config_request or ConfigRequest()
     tenant_id, project_id = _resolve_path_scope(tenant=tenant, project=project)
@@ -6550,8 +6543,6 @@ async def _load_bundle_workflow(
 
     redis = _get_app_redis(request)
     pg_pool = _get_app_pg_pool(request)
-    if keep is not None:
-        keep(spec)
     try:
         workflow, _mod = await get_workflow_instance_async(
             spec, wf_config, comm_context=comm_context, redis=redis, pg_pool=pg_pool,
@@ -6799,16 +6790,14 @@ async def _call_bundle_op_inner(
     phases: Dict[str, float] = {"start": time.monotonic()}
     outcome = "error"
     try:
-        with keep_shared_instance_contexts() as keep:
-            result = await _call_bundle_op_phases(
-                tenant=tenant, project=project, bundle_id=bundle_id, payload=payload,
-                uploaded_files=uploaded_files, request=request, operation=operation, route=route,
-                session=session, path_tail=path_tail, method_override=method_override,
-                _internal_peer_call=_internal_peer_call, phases=phases,
-                # Only a platform peer closure names a caller; a direct request has none.
-                peer_caller_bundle_id=(_peer_caller_bundle_id if _internal_peer_call else ""),
-                keep=(keep if _internal_peer_call else None),
-            )
+        result = await _call_bundle_op_phases(
+            tenant=tenant, project=project, bundle_id=bundle_id, payload=payload,
+            uploaded_files=uploaded_files, request=request, operation=operation, route=route,
+            session=session, path_tail=path_tail, method_override=method_override,
+            _internal_peer_call=_internal_peer_call, phases=phases,
+            # Only a platform peer closure names a caller; a direct request has none.
+            peer_caller_bundle_id=(_peer_caller_bundle_id if _internal_peer_call else ""),
+        )
         outcome = "ok"
         return result
     except HTTPException as exc:
@@ -6840,7 +6829,6 @@ async def _call_bundle_op_phases(
         _internal_peer_call: bool,
         phases: Optional[Dict[str, float]],
         peer_caller_bundle_id: str = "",
-        keep: Optional[Callable[[BundleSpec], None]] = None,
 ):
     request_method = str(method_override or getattr(request, "method", "POST") or "POST").upper()
     workflow, spec_resolved, tenant_id, project_id, comm_context = _unpack_loaded_bundle_workflow(
@@ -6853,7 +6841,6 @@ async def _call_bundle_op_phases(
             session=session,
             phases=phases,
             peer_operation=((operation, request_method, route) if _internal_peer_call else None),
-            keep=keep,
         )
     )
 
