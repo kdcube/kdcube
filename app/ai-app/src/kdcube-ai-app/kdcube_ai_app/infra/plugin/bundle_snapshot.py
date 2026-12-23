@@ -464,6 +464,41 @@ def _entry_field(entry: Any, name: str) -> Any:
     return getattr(entry, name, None)
 
 
+def fixed_source_key(entry: Any) -> Optional[tuple[str, ...]]:
+    """What names an entry's source when that source has a folder of its own, else None.
+
+    A Git ref and a commit each load from their own folder, so the folder of the version before stays as it was. A
+    mounted folder has no key: its files are edited in place.
+    """
+
+    def text(name: str) -> str:
+        return str(_entry_field(entry, name) or "").strip()
+
+    if text("repo"):
+        return "git", text("repo"), text("ref"), text("subdir")
+    block = activation_block(entry if isinstance(entry, Mapping) else {"activation": _entry_field(entry, "activation")})
+    commit = str(block.get("commit") or "").strip()
+    if commit:
+        return "commit", text("mounted_path") or text("path"), commit
+    return None
+
+
+def running_entry(entry: Any, *, tenant: str, project: str, readiness: Any = None) -> Any:
+    """The entry this process runs for a registry entry: the version it serves, or the entry itself.
+
+    While a new version is prepared the registry already names it, and calls, the Data Bus and scheduled jobs still
+    run the version before it. They all ask here, so they switch together.
+    """
+
+    from kdcube_ai_app.infra.plugin.app_readiness import application_readiness_registry
+
+    registry = readiness if readiness is not None else application_readiness_registry
+    serving = registry.serving_version(
+        tenant=tenant, project=project, application_id=str(_entry_field(entry, "id") or "")
+    )
+    return dict(serving.entry) if serving is not None else entry
+
+
 def pinned_snapshot_path(entry: Any, *, tenant: str, project: str, readiness: Any = None) -> Optional[str]:
     """The snapshot a pinned app runs in this process, from this process's own preparation.
 

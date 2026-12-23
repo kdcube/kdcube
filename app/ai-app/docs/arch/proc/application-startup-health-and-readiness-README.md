@@ -246,7 +246,8 @@ The supervisor owns every task reference and observes every completion. One
 slow or retrying application therefore leaves other application tasks and
 processor work running. The readiness mode changes only aggregate `/health`:
 every application remains admission-gated until its desired generation is
-ready.
+ready, or its present version goes on serving
+([below](#the-present-version-serves-until-the-new-one-is-prepared)).
 
 Preparation concurrency and retry timing are descriptor-owned:
 
@@ -294,13 +295,15 @@ A long app build, checkout, or retry must not fail liveness.
 This endpoint reports aggregate readiness:
 
 - `200` when the process is not draining and all `required` applications are
-  ready;
-- `503` while draining or while any required application is not ready;
+  available: ready, or served by their present version;
+- `503` while draining or while any required application is not available;
 - independent applications appear in the response but do not change the
   status code.
 
 The payload contains the required and blocking application ids plus bounded
-per-app readiness mode, state, and ready flag.
+per-app readiness mode, state, `ready` (the desired generation) and
+`available` (some version answers). `ready: false` with `available: true`
+means: the present version answers while the new one is prepared or fails.
 
 ### Monitoring and admin diagnostics
 
@@ -308,7 +311,7 @@ per-app readiness mode, state, and ready flag.
 It omits reconciliation fingerprints and errors.
 
 `GET /admin/integrations/applications/readiness` is the authenticated operator
-view. It includes desired and ready generations, attempts, retry timing,
+view. It includes desired, ready and serving generations, attempts, retry timing,
 timestamps, and the bounded preparation error.
 
 The localhost-internal bundle status operation includes the same preparation
@@ -389,6 +392,53 @@ The retry publishes `pending` immediately and replaces the current task even
 when the generation fingerprint is unchanged. A superseded task remains owned
 until cancellation cleanup completes. Late completion cannot mark the new
 desired generation ready.
+
+### The present version serves until the new one is prepared
+
+When a reload gives an app another version, the present version goes on
+answering until the new one is ready. Then all its doors, its Data Bus
+handlers and its schedules move at once, in that proc. A version that can't be
+prepared never takes over: the app stays `available` with its present version,
+`ready` stays false, and diagnostics carry the error and the serving
+generation.
+
+This needs two versions that can be loaded side by side. It applies when all
+of these hold:
+
+- the present and the new version are fixed and have their own folders: a Git
+  source, or an activation at a commit;
+- the app runs no local sidecar;
+- the app has no Python environment of its own (`@venv`);
+- the app imports its own modules relatively. A module imported by a plain name
+  exists once per process.
+
+Otherwise, and for a mounted folder, a props change alone, a fresh load of the same
+version, a reload of everything and a removal, the app is not admitted until
+its desired generation is ready. The reload answer names the apps that go on
+answering in `kept_serving_bundle_ids`.
+
+A change of settings while a new version is prepared starts that preparation
+again; the present version goes on answering, under the settings of now.
+
+**Pages.** All versions of an app share one storage folder, and each page is
+exchanged as soon as it is built. Until the switch a page on disk may
+therefore be of either version. When its record doesn't match the version that
+serves or the settings of now, that version itself decides who may see the
+page, and the page isn't refused. If a later page's build fails, the present
+version goes on with some new pages.
+
+After the switch:
+
+- the replaced version's background work ends at once;
+- its code stays loaded for 60 seconds, so that calls admitted before can end
+  in it.
+
+**While the new version is prepared, background work started in
+`on_bundle_load` runs in both versions.** It must tolerate a second copy of
+itself, as it already must with several proc workers.
+
+Which version serves is known to each proc alone. It costs no server call and
+no stored state; for the preparation both versions are in memory.
 
 ## Failure And Recovery
 
