@@ -157,8 +157,8 @@ async def test_agent_caller_denial_carries_the_consent_block():
     assert consent["resource"].endswith("named_services*")
     assert consent["claims"] == ["mail:read"]
     assert consent["tool_name"] == "mail"
-    assert consent["grant"]["operation"] == "delegated_agent_grant_create"
-    assert consent["grant"]["payload"]["claims"] == ["mail:read"]
+    # Reviewed on the agent's Card, never granted by a payload the block carries.
+    assert consent["agent_card_consent"] is True and "grant" not in consent
     assert "Connection Hub" in denial["next_step"]
 
 
@@ -208,7 +208,8 @@ async def test_agent_identity_falls_back_to_the_delegate_subject():
     consent = denial["consent"]
     assert consent["agent_client_id"] == "kdcube-agent:ported-langgraph-agents@2026-07-13:lg-react"
     assert consent["resource"] == "*/kdcube-services@1-0/public/mcp/named_services*"
-    assert consent["grant"]["payload"]["claims"] == ["mail:read"]
+    assert consent["claims"] == ["mail:read"]
+    assert consent["agent_card_consent"] is True and "grant" not in consent
 
 
 async def test_get_forwards_provider_filters() -> None:

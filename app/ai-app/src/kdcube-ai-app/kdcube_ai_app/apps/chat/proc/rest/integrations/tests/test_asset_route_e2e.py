@@ -143,9 +143,10 @@ class _Harness:
         policy.resolve = _resolve
         adapter = FastAPIGatewayAdapter(gateway, policy)
         adapter.request_auth_resolver = _Auth()
-        monkeypatch.setattr(web_app.app.state, "gateway_adapter", adapter, raising=False)
-        monkeypatch.setattr(web_app.app.state, "test_run", self.run, raising=False)
-        monkeypatch.setattr(web_app.app.state, "draining", False, raising=False)
+        # The state keeps its values in this dictionary, not as attributes. Set as attributes, a second harness in one
+        # test makes pytest 9.2 remove them twice at the end.
+        for name, value in (("gateway_adapter", adapter), ("test_run", self.run), ("draining", False)):
+            monkeypatch.setitem(web_app.app.state._state, name, value)
 
         site = SimpleNamespace(
             alias="project-board", application_id="problem-board@1-0", auth_mode=site_auth_mode,

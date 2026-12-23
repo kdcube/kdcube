@@ -2877,6 +2877,7 @@ async def test_a_revoked_card_can_be_granted_again(card_persistence):
         grantor_subject="platform-user-1", client_id="dcr-claude", client_label="Claude",
         scopes=["records:read"], resource="https://example.test/mcp",
         access_token="kst1.b", refresh_token="r-b",
+        replace_authority=True,  # a reviewed consent, as the consent page records it
     )
     assert again is not None, "reconnect after revoke produced no card"
     assert again.access_id == first.access_id

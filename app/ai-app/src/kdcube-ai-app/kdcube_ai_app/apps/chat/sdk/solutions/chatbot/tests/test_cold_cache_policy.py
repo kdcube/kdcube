@@ -43,6 +43,7 @@ from kdcube_ai_app.apps.chat.sdk.solutions.user_settings.tests.test_user_selecti
     _FakePool,  # the WRITING fake: deferred writes + promotion persist
 )
 from kdcube_ai_app.apps.chat.sdk.solutions.chatbot.tests.test_agent_selection_apply import (  # noqa: E501
+    _legacy_selection_as_card_projection,  # noqa: F401  (autouse here too: the stored row stands in for the Card)
     _Logger,
     _tool_cfg,
 )
@@ -207,37 +208,52 @@ async def test_cold_delta_marker_not_warm():
 # ── user-held policies at the choke point ─────────────────────────────────────
 
 
+_HAIKU = {"provider": "anthropic", "model": "claude-haiku-4-5-20251001"}
+
+
 @pytest.mark.asyncio
-async def test_defer_conversation_pins_snapshot_on_warm_delta():
-    prev = selection_snapshot({}, None)
+@pytest.mark.parametrize("policy", ["defer_conversation", "defer_cold"])
+async def test_a_capability_change_applies_at_once_whatever_the_policy(policy):
+    """The Card and the conversation's own selection decide what the agent may use: no cache policy puts that off."""
     rows = {("u1", "bundle@1-0", agent_selection_key("main")): _row(
         disabled={"tools": {"gmail": True}},
-        cache_policy={"capability_toggle": "defer_conversation"},
+        cache_policy={"capability_toggle": policy},
+    )}
+    stub = _stub(rows=rows, warm=True, snapshot=selection_snapshot({}, None))
+    out_tools, _ = await BaseWorkflow.apply_user_agent_selection(stub, _tool_cfg(), AgentSkillConfig())
+    assert "gmail" not in out_tools.allowed_plugins
+    assert stub.runtime_ctx.cold_turn_marker["warm"] is True
+    assert stub.ctx_browser.timeline.agent_selection_snapshot["disabled"] == {"tools": {"gmail": True}}
+
+
+@pytest.mark.asyncio
+async def test_defer_conversation_pins_the_model_on_a_warm_conversation():
+    prev = selection_snapshot({}, None)
+    rows = {("u1", "bundle@1-0", agent_selection_key("main")): _row(
+        model=_HAIKU, cache_policy={"model_switch": "defer_conversation"},
     )}
     stub = _stub(rows=rows, warm=True, snapshot=prev)
-    out_tools, _ = await BaseWorkflow.apply_user_agent_selection(stub, _tool_cfg(), AgentSkillConfig())
-    # Pinned: the active delta does not apply; the snapshot stays authoritative.
-    assert "gmail" in out_tools.allowed_plugins
+    await BaseWorkflow.apply_user_agent_selection(stub, _tool_cfg(), AgentSkillConfig())
     assert stub.runtime_ctx.cold_turn_marker is None
     assert stub.ctx_browser.timeline.agent_selection_snapshot == prev
 
 
 @pytest.mark.asyncio
-async def test_defer_cold_applies_free_when_cache_is_cold():
+async def test_defer_cold_switches_the_model_once_the_cache_is_cold():
     prev = selection_snapshot({}, None)
     rows = {("u1", "bundle@1-0", agent_selection_key("main")): _row(
-        disabled={"tools": {"gmail": True}},
-        cache_policy={"capability_toggle": "defer_cold"},
+        model=_HAIKU, cache_policy={"model_switch": "defer_cold"},
     )}
     # Warm: pinned.
     stub = _stub(rows=dict(rows), warm=True, snapshot=dict(prev))
-    out_tools, _ = await BaseWorkflow.apply_user_agent_selection(stub, _tool_cfg(), AgentSkillConfig())
-    assert "gmail" in out_tools.allowed_plugins
+    await BaseWorkflow.apply_user_agent_selection(stub, _tool_cfg(), AgentSkillConfig())
+    assert stub.ctx_browser.timeline.agent_selection_snapshot == prev
     # Cold: adopts (free by definition), marker records warm=False.
     stub = _stub(rows=dict(rows), warm=False, snapshot=dict(prev))
-    out_tools, _ = await BaseWorkflow.apply_user_agent_selection(stub, _tool_cfg(), AgentSkillConfig())
-    assert "gmail" not in out_tools.allowed_plugins
+    await BaseWorkflow.apply_user_agent_selection(stub, _tool_cfg(), AgentSkillConfig())
+    assert stub.runtime_ctx.cold_turn_marker["reasons"] == ["model_switch"]
     assert stub.runtime_ctx.cold_turn_marker["warm"] is False
+    assert stub.ctx_browser.timeline.agent_selection_snapshot["model"]["model"] == _HAIKU["model"]
 
 
 # ── pending promotion ─────────────────────────────────────────────────────────
@@ -247,17 +263,17 @@ async def test_defer_cold_applies_free_when_cache_is_cold():
 async def test_pending_next_conversation_promotes_in_a_different_conversation():
     rows = {("u1", "bundle@1-0", agent_selection_key("main")): _row(
         pending={
-            "disabled": {"tools": {"gmail": True}},
+            "model": _HAIKU,
             "apply": "next_conversation",
             "since_conversation_id": "conv-0",
         },
     )}
     stub = _stub(rows=rows, warm=True, snapshot=None, conversation_id="conv-1")
-    out_tools, _ = await BaseWorkflow.apply_user_agent_selection(stub, _tool_cfg(), AgentSkillConfig())
-    assert "gmail" not in out_tools.allowed_plugins
+    await BaseWorkflow.apply_user_agent_selection(stub, _tool_cfg(), AgentSkillConfig())
+    assert stub.ctx_browser.timeline.agent_selection_snapshot["model"]["model"] == _HAIKU["model"]
     stored = json.loads(rows[("u1", "bundle@1-0", agent_selection_key("main"))]["value_json"])
     assert "pending" not in stored
-    assert stored["disabled"] == {"tools": {"gmail": True}}
+    assert stored["model"]["model"] == _HAIKU["model"]
 
 
 @pytest.mark.asyncio
