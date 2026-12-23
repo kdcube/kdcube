@@ -44,6 +44,7 @@ class _Amazon:
         self.built, self.async_built, self.closed = [], [], []
         self.heads, self.reads, self.head_failures, self.open_failures = [], [], 0, 0
         self.value, self.gate, self.credentials, self.bodies = "one", None, True, []
+        self.credential_misses = 0
         amazon = self
 
         class Client:
@@ -83,10 +84,14 @@ class _Amazon:
                 self.kwargs = kwargs
 
             def client(self, service, config=None):
+                self.get_credentials()  # as the library does
                 amazon.built.append((service, self.kwargs))
                 return Client()
 
             def get_credentials(self):
+                if amazon.credential_misses:
+                    amazon.credential_misses -= 1
+                    return None
                 return object() if amazon.credentials else None
 
         class AsyncSession(Session):
@@ -214,6 +219,12 @@ def test_a_client_made_without_credentials_is_not_kept(amazon):
     second = shared_clients.shared_client("s3")
     assert first is not second
     assert second is shared_clients.shared_client("s3")
+
+
+def test_credentials_that_come_while_a_client_is_made_do_not_keep_it(amazon):
+    amazon.credential_misses = 1
+    first = shared_clients.shared_client("s3")
+    assert shared_clients.shared_client("s3") is not first
 
 
 @pytest.mark.asyncio

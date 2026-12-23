@@ -72,8 +72,10 @@ def shared_client(service: str, **session_kwargs: Any) -> Any:
             from botocore.config import Config
 
             session = boto3.Session(**dict(key[1]))
+            # Asked before the client is made: the session looks again after finding none, the client doesn't.
+            has_credentials = session.get_credentials() is not None
             client = session.client(service, config=Config(max_pool_connections=_MAX_POOL_CONNECTIONS))
-            if session.get_credentials() is not None:
+            if has_credentials:
                 _sync_clients[key] = client
         return client
 
