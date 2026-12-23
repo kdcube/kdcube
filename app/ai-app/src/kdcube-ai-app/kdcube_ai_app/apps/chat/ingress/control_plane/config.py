@@ -17,6 +17,7 @@ from kdcube_ai_app.apps.chat.sdk.config_cache import get_plain_cache
 from kdcube_ai_app.apps.chat.sdk.infra.bundle_urls import bundle_operation_url
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.connection_edges import request_origin
 from kdcube_ai_app.apps.middleware.platform_auth import platform_authenticator_provider
+from kdcube_ai_app.auth.bundle.turnstile_switch import turnstile_switch
 from kdcube_ai_app.infra.config.frontend_config import build_frontend_config as build_frontend_config_payload
 
 router = APIRouter()
@@ -192,6 +193,9 @@ def build_frontend_config(request: Request | None = None) -> dict[str, Any]:
         id_token_cookie_name=_text(getattr(auth_cfg, "ID_TOKEN_COOKIE_NAME", "")) or None,
         platform_auth_config=platform_auth_config,
     )
+    if turnstile_switch().is_off() and isinstance(config.get("auth"), dict):
+        # An administrator switched the check off for now: a page shows no widget.
+        config["auth"].pop("turnstileSiteKey", None)
     _resolve_bundle_auth_login_url(
         config,
         platform_auth_config=platform_auth_config,

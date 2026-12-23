@@ -8,7 +8,7 @@ from dataclasses import asdict
 from datetime import datetime
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
 
-from fastapi import Depends
+from fastapi import Depends, Request
 from fastapi.responses import JSONResponse
 
 from kdcube_ai_app.apps.chat.ingress.resolvers import auth_without_pressure, INSTANCE_ID, get_fastapi_adapter, require_auth, \
@@ -17,6 +17,10 @@ from kdcube_ai_app.apps.middleware.gateway import CircuitBreakersResponse, Circu
     CircuitBreakerStatusResponse
 from kdcube_ai_app.apps.middleware.platform_auth import is_simple_platform_auth
 from kdcube_ai_app.auth.AuthManager import RequireUser, RequireRoles
+from kdcube_ai_app.auth.bundle.login_lane import public_origin
+from kdcube_ai_app.auth.bundle.turnstile import turnstile_config
+from kdcube_ai_app.auth.bundle.turnstile_switch import DEFAULT_MINUTES, TurnstileSwitchRefused, \
+    read_turnstile_switch, set_turnstile_switch
 from kdcube_ai_app.auth.sessions import UserSession
 from kdcube_ai_app.infra.availability.health_and_heartbeat import get_expected_services
 from kdcube_ai_app.infra.gateway.circuit_breaker import CircuitState
@@ -110,6 +114,53 @@ async def reset_circuit_breaker_endpoint(
     except Exception as e:
         logger.error(f"Error resetting circuit breaker {circuit_name}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# ================================
+# TURNSTILE AT SIGN-IN, SWITCHED OFF FOR A WHILE
+# ================================
+
+@router.get("/admin/sign-in/turnstile")
+async def get_turnstile_switch(
+        session: UserSession = Depends(require_auth(
+            RequireUser(),
+            RequireRoles("kdcube:role:super-admin")
+        ))
+):
+    """Whether the check at sign-in is configured and switched off, and who switched it when (admin only)"""
+    settings = get_settings()
+    stored = await read_turnstile_switch(_get_router_redis(), tenant=settings.TENANT, project=settings.PROJECT)
+    return {"configured": turnstile_config() is not None, **stored}
+
+
+@router.post("/admin/sign-in/turnstile")
+async def post_turnstile_switch(
+        payload: Dict[str, Any],
+        request: Request,
+        session: UserSession = Depends(require_auth(
+            RequireUser(),
+            RequireRoles("kdcube:role:super-admin")
+        ))
+):
+    """
+    Switch the check off until a set time, or on again (admin only).
+    Payload: {"state": "off", "minutes": 60, "reason": "..."} or {"state": "on"}.
+    """
+    origin = str(request.headers.get("origin") or "").rstrip("/").lower()
+    if origin and origin != public_origin(request).rstrip("/").lower():
+        raise HTTPException(status_code=403, detail="Only a page of this platform may switch it.")
+    state = payload.get("state")
+    if state not in ("off", "on"):
+        raise HTTPException(status_code=400, detail='state must be "off" or "on".')
+    settings = get_settings()
+    try:
+        return await set_turnstile_switch(
+            _get_router_redis(), tenant=settings.TENANT, project=settings.PROJECT, off=state == "off",
+            actor=session.username or session.user_id or "",
+            minutes=payload.get("minutes", DEFAULT_MINUTES), reason=payload.get("reason") or "",
+        )
+    except TurnstileSwitchRefused as refused:
+        raise HTTPException(status_code=400, detail=str(refused))
 
 
 async def _scan_delete(redis, pattern: str, batch_size: int = 1000) -> int:
