@@ -77,6 +77,8 @@ from kdcube_ai_app.apps.chat.sdk.infra.bundle_operations import (
     BUNDLE_OPERATION_CALLER_NOT_ALLOWED,
     bind_peer_caller_bundle_id,
     peer_caller_allowed,
+    service_call_context,
+    service_call_session,
     BundleMCPCall,
     BundleMCPCaller,
     BundleMCPResult,
@@ -6445,6 +6447,42 @@ def _get_query_kwargs(request: Request) -> Dict[str, Any]:
     return out
 
 
+def _surrounding_comm_context(
+        *,
+        request: Request,
+        session: UserSession,
+        tenant_id: str,
+        project_id: str,
+        bundle_id: str,
+        request_id: Optional[str] = None,
+) -> ExternalEventPayload:
+    """The runtime context of one call to an app under the request's own session."""
+    return ExternalEventPayload(
+        request=ExternalEventRequest(request_id=request_id or request_id_or_new()),
+        routing=_build_rest_bundle_routing(
+            request=request,
+            session_id=session.session_id,
+            bundle_id=bundle_id,
+        ),
+        actor=ExternalEventActor(
+            tenant_id=tenant_id,
+            project_id=project_id,
+        ),
+        user=ExternalEventUser(
+            user_type=session.user_type.value,
+            user_id=session.user_id,
+            username=session.username,
+            email=session.email,
+            fingerprint=session.fingerprint,
+            roles=session.roles,
+            permissions=session.permissions,
+            timezone=session.request_context.user_timezone,
+            utc_offset_min=session.request_context.user_utc_offset_min,
+            identity_authority=dict(getattr(session, "identity_authority", None) or {}),
+        ),
+    )
+
+
 async def _load_bundle_workflow(
         *,
         tenant: str,
@@ -6454,7 +6492,13 @@ async def _load_bundle_workflow(
         request: Request,
         session: UserSession,
         phases: Optional[Dict[str, float]] = None,
+        peer_operation: Optional[tuple[str, str, str]] = None,
 ) -> tuple[Any, Any, str, str, ExternalEventPayload]:
+    """Load the app for one call, with the caller's identity in its context.
+
+    ``peer_operation`` (alias, HTTP method, route) is set for a call between two apps. When that operation proves
+    its caller by the calling app's signature, the instance and the returned context carry nobody's identity.
+    """
     cfg_req = payload.config_request or ConfigRequest()
     tenant_id, project_id = _resolve_path_scope(tenant=tenant, project=project)
     _bind_route_scope_to_config_request(cfg_req, tenant=tenant_id, project=project_id)
@@ -6492,30 +6536,9 @@ async def _load_bundle_workflow(
         module=spec_resolved.module,
         singleton=bool(spec_resolved.singleton),
     )
-    routing = _build_rest_bundle_routing(
-        request=request,
-        session_id=session.session_id,
-        bundle_id=spec_resolved.id,
-    )
-    comm_context = ExternalEventPayload(
-        request=ExternalEventRequest(request_id=request_id),
-        routing=routing,
-        actor=ExternalEventActor(
-            tenant_id=tenant_id,
-            project_id=project_id,
-        ),
-        user=ExternalEventUser(
-            user_type=session.user_type.value,
-            user_id=session.user_id,
-            username=session.username,
-            email=session.email,
-            fingerprint=session.fingerprint,
-            roles=session.roles,
-            permissions=session.permissions,
-            timezone=session.request_context.user_timezone,
-            utc_offset_min=session.request_context.user_utc_offset_min,
-            identity_authority=dict(getattr(session, "identity_authority", None) or {}),
-        ),
+    comm_context = _surrounding_comm_context(
+        request=request, session=session, tenant_id=tenant_id, project_id=project_id,
+        bundle_id=spec_resolved.id, request_id=request_id,
     )
 
     redis = _get_app_redis(request)
@@ -6524,6 +6547,14 @@ async def _load_bundle_workflow(
         workflow, _mod = await get_workflow_instance_async(
             spec, wf_config, comm_context=comm_context, redis=redis, pg_pool=pg_pool,
         )
+        if peer_operation is not None and _peer_operation_service_proved(
+                workflow, peer_operation, bundle_id=spec_resolved.id):
+            comm_context = service_call_context(
+                bundle_id=spec_resolved.id, tenant=tenant_id, project=project_id,
+            )
+            workflow, _mod = await get_workflow_instance_async(
+                spec, wf_config, comm_context=comm_context, redis=redis, pg_pool=pg_pool,
+            )
     except ApplicationNotReadyError:
         raise
     except Exception as e:
@@ -6539,6 +6570,15 @@ async def _load_bundle_workflow(
     _bind_proc_runtime_services_to_workflow(workflow=workflow, request=request)
     _mark_peer_phase(phases, "instance")
     return workflow, spec_resolved, tenant_id, project_id, comm_context
+
+
+def _peer_operation_service_proved(workflow: Any, operation: tuple[str, str, str], *, bundle_id: str) -> bool:
+    """Whether a call between two apps reaches an operation that proves its caller by the calling app's signature."""
+    alias, http_method, route = operation
+    endpoint_spec, _allowed = resolve_bundle_api_endpoint(
+        workflow, alias=alias, http_method=http_method, route=route, bundle_id=bundle_id,
+    )
+    return endpoint_spec is not None and endpoint_spec.service_proved
 
 
 def _mark_peer_phase(phases: Optional[Dict[str, float]], name: str) -> None:
@@ -6790,6 +6830,7 @@ async def _call_bundle_op_phases(
         phases: Optional[Dict[str, float]],
         peer_caller_bundle_id: str = "",
 ):
+    request_method = str(method_override or getattr(request, "method", "POST") or "POST").upper()
     workflow, spec_resolved, tenant_id, project_id, comm_context = _unpack_loaded_bundle_workflow(
         await _load_bundle_workflow(
             tenant=tenant,
@@ -6799,6 +6840,7 @@ async def _call_bundle_op_phases(
             request=request,
             session=session,
             phases=phases,
+            peer_operation=((operation, request_method, route) if _internal_peer_call else None),
         )
     )
 
@@ -6815,7 +6857,6 @@ async def _call_bundle_op_phases(
             path_tail=path_tail,
         )
 
-    request_method = str(method_override or getattr(request, "method", "POST") or "POST").upper()
     endpoint_spec, allowed_methods = resolve_bundle_api_endpoint(
         workflow,
         alias=operation,
@@ -6830,6 +6871,12 @@ async def _call_bundle_op_phases(
                 detail=f"Bundle operation {operation} does not support {request_method}. Allowed: {', '.join(allowed_methods)}",
             )
         raise HTTPException(status_code=404, detail=f"Bundle does not support operation {operation}")
+    # A call between two apps to an operation that authenticates the calling app itself is made as that app. The
+    # Card of the surrounding request admitted that request; it says nothing about this call, and the call may be
+    # part of a change that has reserved that very Card. ``session`` stays the surrounding one, for the calls the
+    # handler makes in turn; the handler itself gets ``handler_session`` and no request.
+    service_call = _internal_peer_call and endpoint_spec.service_proved
+    handler_session = service_call_session() if service_call else session
     _props = _authoritative_bundle_props(
         tenant=tenant_id,
         project=project_id,
@@ -6854,14 +6901,16 @@ async def _call_bundle_op_phases(
         route=endpoint_spec.route,
         operation_id=endpoint_spec.operation_id or None,
     )
-    denial = await authorize_delegated_application_operation_request(
-        request=request,
-        operation=application_operation,
-        method=request_method,
-    )
-    if denial is not None:
-        return denial
-    application_card = has_delegated_application_operation_card(request)
+    application_card = False
+    if not service_call:
+        denial = await authorize_delegated_application_operation_request(
+            request=request,
+            operation=application_operation,
+            method=request_method,
+        )
+        if denial is not None:
+            return denial
+        application_card = has_delegated_application_operation_card(request)
     managed_rest_auth = rest_auth_mode(endpoint_auth) == "managed"
     if managed_rest_auth:
         denial = await authorize_delegated_rest_request(
@@ -6871,6 +6920,12 @@ async def _call_bundle_op_phases(
             method=request_method,
         )
         if denial is not None:
+            if service_call:
+                logger.warning(
+                    "[call_bundle_op.peer] refused bundle=%s operation=%s: its settings add managed sign-in, "
+                    "which a call proved by the calling application's signature does not carry",
+                    spec_resolved.id, endpoint_spec.alias,
+                )
             return denial
     elif route == "operations" and not _internal_peer_call:
         # Direct operations HTTP requests require an authenticated user. A
@@ -6878,7 +6933,7 @@ async def _call_bundle_op_phases(
         # boundary; target visibility below remains authoritative for the peer
         # operation itself.
         _ensure_operations_session_authorized(session)
-    if application_card or managed_rest_auth:
+    if (application_card or managed_rest_auth) and not service_call:
         _apply_delegated_rest_runtime_projection(
             request=request,
             session=session,
@@ -6886,7 +6941,7 @@ async def _call_bundle_op_phases(
             bundle_id=spec_resolved.id,
             operation=application_operation,
         )
-    if not _endpoint_visible(endpoint_spec.user_types, endpoint_spec.roles, session, endpoint_auth):
+    if not _endpoint_visible(endpoint_spec.user_types, endpoint_spec.roles, handler_session, endpoint_auth):
         raise HTTPException(status_code=403, detail=f"Bundle operation {operation} is not visible to this user")
     await _apply_rest_bundle_props_to_workflow(workflow=workflow, props=_props)
     if not is_bundle_enabled(effective_props):
@@ -6913,21 +6968,29 @@ async def _call_bundle_op_phases(
     try:
         fn = getattr(workflow, endpoint_spec.method_name)
         extra = payload.data or {}
-        if request_method == "GET":
+        if request_method == "GET" and not service_call:
             extra = _get_query_kwargs(request)
         elif uploaded_files:
             extra = dict(extra or {})
             extra["uploaded_files"] = uploaded_files
         if _callable_accepts_kwarg(fn, "request"):
             extra = dict(extra or {})
-            extra["request"] = request
+            extra["request"] = None if service_call else request
         if path_tail and _callable_accepts_kwarg(fn, "path_tail"):
             extra = dict(extra or {})
             extra["path_tail"] = path_tail
         extra = _with_implicit_bundle_kwargs(
             extra,
-            user_id=session.user_id or session.fingerprint,
-            fingerprint=session.fingerprint,
+            user_id=handler_session.user_id or handler_session.fingerprint,
+            fingerprint=handler_session.fingerprint,
+        )
+        # Streams and named services the handler calls in turn go out under the surrounding identity, as before.
+        surrounding_context = (
+            _surrounding_comm_context(
+                request=request, session=session, tenant_id=tenant_id, project_id=project_id,
+                bundle_id=spec_resolved.id,
+            )
+            if service_call else comm_context
         )
         runtime_comm = _resolve_bound_runtime_comm(workflow=workflow, comm_context=comm_context)
 
@@ -6955,7 +7018,7 @@ async def _call_bundle_op_phases(
         async def _call_peer_bundle_operation_stream(call: BundleOperationStreamCall) -> BundleOperationStreamResult:
             return await invoke_local_bundle_operation_stream(
                 call,
-                comm_context=comm_context,
+                comm_context=surrounding_context,
                 redis=peer_redis,
                 pg_pool=_get_app_pg_pool(request),
             )
@@ -6963,7 +7026,7 @@ async def _call_bundle_op_phases(
         async def _call_peer_bundle_named_service(call: BundleNamedServiceCall) -> BundleNamedServiceResult:
             return await invoke_local_bundle_named_service(
                 call,
-                comm_context=comm_context,
+                comm_context=surrounding_context,
                 redis=peer_redis,
                 pg_pool=_get_app_pg_pool(request),
             )
@@ -6986,7 +7049,7 @@ async def _call_bundle_op_phases(
             comm_context,
             source="bundle_operation",
             principal_kind=(
-                PRINCIPAL_ANONYMOUS if session.user_type == UserType.ANONYMOUS else None
+                PRINCIPAL_ANONYMOUS if handler_session.user_type == UserType.ANONYMOUS else None
             ),
         )
         with (

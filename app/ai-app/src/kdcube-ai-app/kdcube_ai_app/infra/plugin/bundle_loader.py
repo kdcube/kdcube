@@ -106,6 +106,36 @@ _BUNDLE_VENV_STRIP_ENV_KEYS = {
 }
 
 
+CALLER_PROOF_SERVICE = "service"
+
+
+def _normalize_caller_proof(
+        value: Any,
+        *,
+        alias: str,
+        route: str,
+        user_types: Any = (),
+        user_types_config: Any = None,
+        roles: Any = (),
+        roles_config: Any = None,
+) -> str:
+    """The declared caller proof, or ValueError where the declaration could widen access.
+
+    Only an operation that a stranger already reaches may declare it: the signature is then the one thing that
+    protects it, and skipping the surrounding request's checks gives a caller nothing it did not have.
+    """
+    proof = str(value or "").strip()
+    if not proof:
+        return ""
+    if proof != CALLER_PROOF_SERVICE:
+        raise ValueError(f"caller_proof of operation {alias} must be {CALLER_PROOF_SERVICE!r}")
+    if route != "public":
+        raise ValueError(f"caller_proof={proof!r} needs the public route (operation {alias}, route {route})")
+    if user_types or user_types_config or roles or roles_config:
+        raise ValueError(f"caller_proof={proof!r} cannot be combined with user types or roles (operation {alias})")
+    return proof
+
+
 @dataclass(frozen=True)
 class APIEndpointSpec:
     method_name: str
@@ -126,6 +156,14 @@ class APIEndpointSpec:
     # peer-only even when the configured list is missing, empty or invalid (fail closed); the effective list is the
     # literal list plus the configured one.
     peer_callers_config: str | None = None
+    # "service": the operation proves its caller by the calling application's own signature, so a call between two
+    # applications is made as the calling application, never as the person or agent of the surrounding request.
+    caller_proof: str = ""
+
+    @property
+    def service_proved(self) -> bool:
+        """A platform peer call to this operation carries no person, agent, bearer or request."""
+        return self.caller_proof == CALLER_PROOF_SERVICE
 
     @property
     def peer_only(self) -> bool:
@@ -925,6 +963,7 @@ def api(
         roles_config: str | None = None,
         peer_callers: List[str] | Tuple[str, ...] | None = None,
         peer_callers_config: str | None = None,
+        caller_proof: str | None = None,
 ):
     """
     ``peer_callers`` names the bundles that may call this operation through a platform
@@ -935,6 +974,11 @@ def api(
     callers, so the deployment, not the code, says which applications may call the operation. Declaring
     it makes the operation peer-only even when the configured value is missing, empty or invalid: nobody
     may call it then. Without it, props cannot add callers to a literal ``peer_callers`` list.
+
+    ``caller_proof="service"`` declares that the handler authenticates the calling application itself, by a
+    signature in the payload. A platform peer call to it is then made as that application: the surrounding
+    request's delegated Card is not checked again, and the handler sees no request, bearer, person or agent. Only
+    a ``public`` operation without user types and roles may declare it; a direct request is unchanged.
 
     ``user_types`` / ``roles`` / ``csrf`` are decorator defaults. The matching
     ``surfaces.as_provider.api`` descriptor node overrides them at request
@@ -962,6 +1006,15 @@ def api(
     def _wrap(fn):
         method_name = getattr(fn, "__name__", "api_method")
         resolved_alias = _clean_alias(alias, method_name)
+        resolved_caller_proof = _normalize_caller_proof(
+            caller_proof,
+            alias=resolved_alias,
+            route=resolved_route,
+            user_types=resolved_user_types,
+            user_types_config=resolved_user_types_config,
+            roles=resolved_roles,
+            roles_config=resolved_roles_config,
+        )
         resolved_operation_id, operation_id_explicit = api_application_operation_id(
             alias=resolved_alias,
             method=http_method,
@@ -985,6 +1038,7 @@ def api(
                 roles_config=resolved_roles_config,
                 peer_callers=resolved_peer_callers,
                 peer_callers_config=resolved_peer_callers_config,
+                caller_proof=resolved_caller_proof,
             ),
         )
         return fn
@@ -2977,6 +3031,7 @@ def discover_bundle_interface_manifest(target: Any, *, bundle_id: str | None = N
                 roles_config=getattr(api_spec, "roles_config", None),
                 peer_callers=tuple(getattr(api_spec, "peer_callers", ()) or ()),
                 peer_callers_config=getattr(api_spec, "peer_callers_config", None),
+                caller_proof=str(getattr(api_spec, "caller_proof", "") or ""),
             )
             api_key = (resolved.alias, resolved.http_method, resolved.route)
             if api_key in seen_api:
