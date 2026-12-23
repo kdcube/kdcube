@@ -104,6 +104,7 @@ from kdcube_ai_app.apps.chat.ingress.resolvers import (
 from kdcube_ai_app.infra.metrics.rolling_stats import record_metric
 from kdcube_ai_app.infra.namespaces import REDIS
 from kdcube_ai_app.infra.platform_settings.updates import PlatformSettingsUpdateListener
+from kdcube_ai_app.auth.bundle.turnstile_switch import SECTION as TURNSTILE_SWITCH_SECTION, turnstile_switch
 from kdcube_ai_app.infra.secrets.projections import apply_bundle_secret_update, bundle_secret_update_channel
 from kdcube_ai_app.infra.availability.shutdown_diagnostics import (
     install_uvicorn_shutdown_diagnostics,
@@ -276,7 +277,10 @@ async def lifespan(app: FastAPI):
         app.state.redis_async,
         tenant=settings.TENANT,
         project=settings.PROJECT,
-        handlers={"auth": PlatformAuthSettingsHandler(get_auth_manager())},
+        handlers={
+            "auth": PlatformAuthSettingsHandler(get_auth_manager()),
+            TURNSTILE_SWITCH_SECTION: turnstile_switch().handler(app.state.redis_async),
+        },
         stop_event=app.state.platform_settings_stop,
         # Operator 2026-10-09: every process that caches secrets hears bundles.secrets.update; ingress
         # reads secrets through the same SDK cache, so its existing listener clears the changed entry.

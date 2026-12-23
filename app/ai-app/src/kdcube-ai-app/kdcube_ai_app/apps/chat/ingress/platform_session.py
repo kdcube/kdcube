@@ -90,6 +90,7 @@ from kdcube_ai_app.auth.bundle.login_lane import (
 )
 from kdcube_ai_app.auth.bundle.sign_in_throttle import AddressAttempt, SignInThrottle, default_throttle
 from kdcube_ai_app.auth.bundle.turnstile import TOKEN_FIELD, TurnstileRefused, TurnstileVerifier, default_verifier
+from kdcube_ai_app.auth.bundle.turnstile_switch import turnstile_switch
 from kdcube_ai_app.apps.chat.ingress.sign_in_page import content_security_policy, render_sign_in_page
 from kdcube_ai_app.auth.bundle.sign_in_look import BASE_CSS, SignInLook, brand_html
 from kdcube_ai_app.infra.redis.one_time_state import OneTimeStateUnavailable
@@ -214,6 +215,8 @@ def _with_next(target: str, raw_next: str | None) -> str:
 
 
 def _default_turnstile(_request: Request) -> TurnstileVerifier | None:
+    if turnstile_switch().is_off():
+        return None
     try:
         return default_verifier()
     except Exception:  # noqa: BLE001 - an unreadable setting is "off", as the descriptor reads

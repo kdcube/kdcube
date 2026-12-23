@@ -549,7 +549,14 @@ auth:
 | `turnstile_failed` | 400 | Siteverify says the token is not valid (bad, expired or already used), or its hostname or action is not the configured one. |
 | `turnstile_unavailable` | 503 | Siteverify did not answer in time, did not give a verdict or reported its own `internal-error`, or the secret is not set. |
 
-**Turnstile fails closed, deliberately.** When Siteverify cannot be reached or the secret is missing, password sign-in and reset are refused (`turnstile_unavailable`) rather than let through unchecked: a deployment that turned Turnstile on must never silently lose it. Social sign-in is unaffected. To sign in without Turnstile during an outage, an operator empties `site_key`.
+**Turnstile fails closed, deliberately.** When Siteverify cannot be reached or the secret is missing, password sign-in and reset are refused (`turnstile_unavailable`) rather than let through unchecked: a deployment that turned Turnstile on must never silently lose it. Social sign-in is unaffected.
+
+**Switching it off during an outage.** An administrator switches the check off for a while, with no new settings and no restart. Every ingress worker hears it at once, and the next sign-in page has no widget:
+
+- **Signed in as `kdcube:role:super-admin`:** `POST /admin/sign-in/turnstile` with `{"state": "off", "minutes": 60, "reason": "…"}`, or `{"state": "on"}` to end it early. `GET` on the same path shows the state and the last 100 changes: who, when, until when, why.
+- **When no administrator is signed in,** in the ingress container: `python -m kdcube_ai_app.auth.bundle.turnstile_switch off --minutes 60 --by "<who>" --reason "<why>"` (also `on` and `status`).
+
+It is off for 60 minutes unless told otherwise, 24 hours at most, and then on again by itself. The descriptor stays the configuration: when the switch is missing, expired or unreadable, `auth.turnstile` decides. A page opened before the switch may still show the widget; reloading it helps. Without the check, the per-address and per-account sign-in throttles still hold.
 
 **Testing.** Cloudflare publishes test site keys and secrets that always pass or always fail. Their tokens report a test hostname, so leave `allowed_hostnames` empty while using them.
 
