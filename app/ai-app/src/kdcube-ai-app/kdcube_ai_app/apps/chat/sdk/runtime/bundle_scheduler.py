@@ -650,6 +650,7 @@ class BundleSchedulerManager:
             BundleSpec,
             load_bundle_manifest,
         )
+        from kdcube_ai_app.infra.plugin.bundle_snapshot import running_entry
         from kdcube_ai_app.infra.plugin.bundle_store import ADMIN_BUNDLE_ID, get_bundle_props
         from kdcube_ai_app.infra.plugin.app_readiness import (
             ApplicationNotReadyError,
@@ -677,6 +678,7 @@ class BundleSchedulerManager:
                     bundle_id,
                 )
                 continue
+            entry = running_entry(entry, tenant=self._tenant, project=self._project)
             path = entry.path if hasattr(entry, "path") else entry.get("path", "")
             module = entry.module if hasattr(entry, "module") else entry.get("module")
             singleton = (
@@ -775,7 +777,8 @@ class BundleSchedulerManager:
                     bundle_id, job_spec.alias, effective, effective_tz, job_spec.span,
                 )
                 desired[key] = (
-                    f"{effective} @ {effective_tz}",
+                    # With the folder, so that another version of the app gets its own job loop.
+                    f"{effective} @ {effective_tz} @ {path}",
                     effective,
                     effective_tz,
                     job_spec.method_name,

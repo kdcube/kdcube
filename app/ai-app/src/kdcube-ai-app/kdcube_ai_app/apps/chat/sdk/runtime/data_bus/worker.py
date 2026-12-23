@@ -109,7 +109,7 @@ from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.types import (
     data_bus_live_run_key,
     now_ms,
 )
-from kdcube_ai_app.infra.plugin.bundle_snapshot import pinned_snapshot_path
+from kdcube_ai_app.infra.plugin.bundle_snapshot import pinned_snapshot_path, running_entry
 from kdcube_ai_app.infra.plugin.bundle_loader import (
     BundleSpec,
     apply_bundle_overrides,
@@ -1811,6 +1811,7 @@ class DataBusRuntimeManager:
                     bundle_id,
                 )
                 continue
+            entry = running_entry(entry, tenant=self._tenant, project=self._project)
             path = entry.path if hasattr(entry, "path") else entry.get("path", "")
             # A pinned app's consumers run its prepared snapshot; when it is not
             # ready they stay inactive with a log line, never on the mounted folder.
@@ -1873,6 +1874,8 @@ class DataBusRuntimeManager:
             if handler_admitted:
                 signature = f"{signature}|handler_admitted={','.join(sorted(handler_admitted))}"
             handler_timeout = _application_handler_timeout(bundle_id, props)
+            # Another version of the app loads from another folder: its worker must be a new one.
+            signature = f"{signature}|path={path}"
             if handler_timeout is not None:
                 # A changed timeout restarts this application's worker with it.
                 signature = f"{signature}|handler_timeout={handler_timeout}"

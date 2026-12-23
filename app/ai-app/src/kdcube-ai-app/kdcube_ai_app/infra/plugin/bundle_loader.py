@@ -3743,16 +3743,27 @@ def _is_platform_module_name(mod_name: str) -> bool:
     return mod_name == _PLATFORM_PACKAGE or mod_name.startswith(_PLATFORM_PACKAGE + ".")
 
 
-def _module_matches_bundle_scope(mod: types.ModuleType, bundle_root: Path) -> bool:
+def _module_matches_bundle_scope(
+    mod: types.ModuleType,
+    bundle_root: Path,
+    resolved_folders: Optional[Dict[str, Path]] = None,
+) -> bool:
+    """Whether the module's file or package folder is inside the app's folder.
+
+    ``resolved_folders`` is one caller's memory over a whole pass: thousands of modules share a few hundred folders,
+    and following each path on disk again would hold up every request of the process.
+    """
+    resolved_folders = {} if resolved_folders is None else resolved_folders
     try:
         bundle_root = bundle_root.resolve()
     except Exception:
         bundle_root = Path(bundle_root)
 
-    candidate_paths: list[Path] = []
+    # Each as (folder, name in it); a package's own folder has no name.
+    candidate_paths: list[tuple[Path, str]] = []
     mod_file = getattr(mod, "__file__", None)
     if mod_file:
-        candidate_paths.append(Path(mod_file))
+        candidate_paths.append((Path(mod_file).parent, Path(mod_file).name))
     mod_path = getattr(mod, "__path__", None)
     if mod_path:
         try:
@@ -3761,13 +3772,16 @@ def _module_matches_bundle_scope(mod: types.ModuleType, bundle_root: Path) -> bo
             iterator = ()
         for item in iterator:
             if item:
-                candidate_paths.append(Path(item))
+                candidate_paths.append((Path(item), ""))
 
-    for candidate in candidate_paths:
-        try:
-            resolved = candidate.resolve()
-        except Exception:
-            resolved = candidate
+    for folder, name in candidate_paths:
+        key = str(folder)
+        if key not in resolved_folders:
+            try:
+                resolved_folders[key] = folder.resolve()
+            except Exception:
+                resolved_folders[key] = folder
+        resolved = resolved_folders[key] / name
         try:
             resolved.relative_to(bundle_root)
             return True
@@ -3903,6 +3917,32 @@ def evict_spec(spec: BundleSpec, *, drop_sys_modules: bool = True) -> bool:
     return removed
 
 
+def can_load_beside_another_version(spec: BundleSpec) -> bool:
+    """Whether another version of this loaded app can be prepared while this one runs.
+
+    Two things are shared by all versions of an app, so with either of them the versions follow one another:
+    the app's own Python environment (one folder per app id, rebuilt for other requirements), and modules it imported
+    by a plain name (``import services`` finds the one already in ``sys.modules``).
+    """
+    if _bundle_venv_dir(spec.id).exists():
+        return False
+    # Compared as text: this runs while the app answers, and there are thousands of modules.
+    roots = tuple({f"{str(root).rstrip(os.sep)}{os.sep}" for root in (Path(spec.path), Path(spec.path).resolve())})
+    return not any(
+        isinstance(module, types.ModuleType)
+        and not name.startswith("kdcube_bundle_")
+        and str(getattr(module, "__file__", None) or "").startswith(roots)
+        for name, module in list(sys.modules.items())
+    )
+
+
+def stop_bundle_background_work(spec: BundleSpec) -> int:
+    """End what one version's ``on_bundle_load`` left running, and keep its code for calls that still run in it."""
+    key = cache_key_for_spec(spec)
+    _advance_bundle_scope_generation(key)
+    return len(_cancel_bundle_background_tasks_where(lambda load_key: load_key.startswith(f"{key}::")))
+
+
 def evict_bundle_scope(spec: BundleSpec, *, drop_sys_modules: bool = True) -> Dict[str, int]:
     """
     Evict one bundle from loader caches and remove all sys.modules entries that
@@ -3951,6 +3991,7 @@ def evict_bundle_scope(spec: BundleSpec, *, drop_sys_modules: bool = True) -> Di
                 virtual_roots.add(mod_name.split(".", 1)[0])
 
         to_delete: set[str] = set()
+        resolved_folders: Dict[str, Path] = {}
         for mod_name, candidate in list(sys.modules.items()):
             if candidate is None:
                 continue
@@ -3959,7 +4000,9 @@ def evict_bundle_scope(spec: BundleSpec, *, drop_sys_modules: bool = True) -> Di
                 continue
             if _is_platform_module_name(mod_name):
                 continue
-            if isinstance(candidate, types.ModuleType) and _module_matches_bundle_scope(candidate, bundle_root):
+            if isinstance(candidate, types.ModuleType) and _module_matches_bundle_scope(
+                candidate, bundle_root, resolved_folders
+            ):
                 to_delete.add(mod_name)
 
         for mod_name in to_delete:

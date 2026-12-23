@@ -1034,6 +1034,7 @@ async def health():
                 "readiness": snapshot.readiness.value,
                 "state": snapshot.state.value,
                 "ready": snapshot.ready,
+                "available": snapshot.available,
             }
             for application_id, snapshot in snapshots.items()
         },
@@ -1072,6 +1073,7 @@ async def monitoring_applications():
                 "readiness": snapshot.readiness.value,
                 "state": snapshot.state.value,
                 "ready": snapshot.ready,
+                "available": snapshot.available,
             }
             for application_id, snapshot in snapshots.items()
         },
