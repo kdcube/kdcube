@@ -1,0 +1,103 @@
+name: Whole backend test tree
+
+# Every backend test file of the platform, each in a process of its own, at one commit or at two. The checks of a pull
+# request run a fixed list of files; this runs all of them. Started by hand. It needs no secret and starts no service,
+# so what needs PostgreSQL, Redis or Docker is skipped.
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "Commit, branch or tag to test (empty: the one this run is started from)"
+        default: ""
+      compare_with:
+        description: "An older commit: then only what fails at the new one alone fails the run (empty: no comparison)"
+        default: ""
+      connection_hub:
+        description: "Commit of elenaviter/app-ecosystem whose Connection Hub is used at the new commit (empty: the released one)"
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  sides:
+    runs-on: ubuntu-latest
+    outputs:
+      sides: ${{ steps.sides.outputs.sides }}
+    steps:
+      - id: sides
+        env:
+          COMPARE_WITH: ${{ inputs.compare_with }}
+        run: |
+          if [ -n "$COMPARE_WITH" ]; then echo 'sides=["new","old"]'; else echo 'sides=["new"]'; fi >> "$GITHUB_OUTPUT"
+
+  run:
+    needs: sides
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        side: ${{ fromJSON(needs.sides.outputs.sides) }}
+        share: [0, 1, 2]
+    env:
+      REF: ${{ matrix.side == 'old' && inputs.compare_with || inputs.commit || github.sha }}
+      HUB: ${{ matrix.side == 'new' && inputs.connection_hub || '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REF }}
+          fetch-depth: 0
+          path: platform
+      - if: env.HUB != ''
+        uses: actions/checkout@v4
+        with:
+          repository: elenaviter/app-ecosystem
+          ref: ${{ env.HUB }}
+          path: ecosystem
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          sdk=platform/app/ai-app/src/kdcube-ai-app
+          git -C platform log -1 --format='%H %s'
+          python -m pip install --quiet --upgrade pip
+          python -m pip install --quiet -r "$sdk/requirements-chat.txt" "./$sdk/kdcube_cli"
+          if [ -n "$HUB" ]; then
+            python -m pip install --quiet "ecosystem/products/connection-hub/packages/connection-hub[test]"
+          fi
+          python -m pip freeze | grep -iE '^(connection-hub|app-foundation|service-foundation|kdcube|pytest|mcp)'
+      - name: Run the test files
+        env:
+          SHARE: ${{ matrix.share }}
+          OUT: ${{ runner.temp }}/${{ matrix.side }}-${{ matrix.share }}.json
+        run: |
+          cd platform/app/ai-app/src/kdcube-ai-app
+          export BUNDLE_UNDER_TEST="$PWD/kdcube_ai_app/apps/chat/sdk/examples/bundles/ported-langgraph-agents@2026-07-13"
+          python "$GITHUB_WORKSPACE/.github/ci/whole_test_tree.py" run "$OUT" "$SHARE" 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.side }}-${{ matrix.share }}
+          path: ${{ runner.temp }}/${{ matrix.side }}-${{ matrix.share }}.json
+          if-no-files-found: error
+
+  report:
+    needs: run
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: results
+      - name: What fails
+        run: |
+          mkdir new old
+          cp results/new-*/*.json new/
+          if ls results/old-*/*.json >/dev/null 2>&1; then
+            cp results/old-*/*.json old/
+            python3 .github/ci/whole_test_tree.py report new old
+          else
+            python3 .github/ci/whole_test_tree.py report new
+          fi
