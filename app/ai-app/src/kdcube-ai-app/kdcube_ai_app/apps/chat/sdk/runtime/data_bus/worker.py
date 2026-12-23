@@ -673,23 +673,10 @@ async def _refresh_bundle_props(
     project: str,
     bundle_id: str,
 ) -> None:
-    refresh_fn = getattr(instance, "refresh_bundle_props", None)
-    if not callable(refresh_fn):
-        return
+    from kdcube_ai_app.infra.plugin.bundle_loader import load_saved_bundle_props
+
     try:
-        refresh_kwargs = {"state": {"tenant": tenant, "project": project}}
-        try:
-            refresh_params = inspect.signature(refresh_fn).parameters
-        except (TypeError, ValueError):
-            refresh_params = {}
-        accepts_kwargs = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in refresh_params.values())
-        if accepts_kwargs or "notify" in refresh_params:
-            refresh_kwargs["notify"] = False
-        if accepts_kwargs or "reason" in refresh_params:
-            refresh_kwargs["reason"] = "data_bus"
-        result = refresh_fn(**refresh_kwargs)
-        if inspect.isawaitable(result):
-            await result
+        await load_saved_bundle_props(instance, tenant=tenant, project=project, reason="data_bus")
     except Exception:
         _log.warning(
             "[data_bus] refresh_bundle_props failed for bundle=%s; proceeding with current props",
