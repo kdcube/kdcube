@@ -233,6 +233,7 @@ class ProcApplicationLifecycle:
             await self._ready_callback(preparation)
 
     async def _build_preparation(self, entry: BundleEntry) -> ApplicationPreparation:
+        configuration_read = True
         try:
             props = await get_bundle_props_from_authority(
                 tenant=self.tenant,
@@ -248,6 +249,7 @@ class ProcApplicationLifecycle:
                 exc_info=True,
             )
             props_hash = "unavailable"
+            configuration_read = False
 
         source_hash = await app_source_fingerprint(bundle_entry_to_spec(entry))
 
@@ -260,6 +262,7 @@ class ProcApplicationLifecycle:
             ),
             readiness=_readiness_mode(entry),
             payload=entry,
+            configuration_read=configuration_read,
         )
 
     async def reconcile(
@@ -290,7 +293,9 @@ class ProcApplicationLifecycle:
             )
 
     async def changed_application_ids(self, registry: BundlesRegistry) -> set[str]:
-        """The applications whose source or configuration is not what this process was last asked to prepare."""
+        """The applications whose source or configuration is not what this process was last asked to prepare.
+
+        One whose configuration can't be read counts as changed."""
         entries = [
             entry
             for application_id, entry in (registry.bundles or {}).items()
@@ -304,7 +309,11 @@ class ProcApplicationLifecycle:
                 project=self.project,
                 application_id=preparation.application_id,
             )
-            if snapshot is None or snapshot.desired_generation != preparation.generation:
+            if (
+                snapshot is None
+                or not preparation.configuration_read
+                or snapshot.desired_generation != preparation.generation
+            ):
                 changed.add(preparation.application_id)
         return changed
 
