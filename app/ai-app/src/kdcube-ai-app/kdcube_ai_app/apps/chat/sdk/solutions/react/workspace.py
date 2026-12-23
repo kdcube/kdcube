@@ -183,9 +183,12 @@ def _guess_mime_from_path(path: str) -> str:
     try:
         import mimetypes
         guess, _ = mimetypes.guess_type(path)
-        if guess:
-            return guess.strip()
+        guess = (guess or "").strip()
+        if guess and _is_text_mime(guess):
+            return guess
         ext = pathlib.Path(path).suffix.lower().lstrip(".")
+        # What the host's own table knows differs from machine to machine: the platform's image has no
+        # entry for ".log" and calls ".toml" something that doesn't read as text.
         text_exts = {
             "md": "text/markdown",
             "markdown": "text/markdown",
@@ -197,6 +200,35 @@ def _guess_mime_from_path(path: str) -> str:
             "toml": "text/plain",
             "ini": "text/plain",
             "cfg": "text/plain",
+            "conf": "text/plain",
+            "properties": "text/plain",
+            "log": "text/plain",
+            "err": "text/plain",
+            "diff": "text/plain",
+            "patch": "text/plain",
+            "jsonl": "text/plain",
+            "ndjson": "text/plain",
+            "csv": "text/csv",
+            "tsv": "text/tab-separated-values",
+            "sql": "text/x-sql",
+            "tf": "text/plain",
+            "hcl": "text/plain",
+            "go": "text/plain",
+            "rs": "text/plain",
+            "java": "text/plain",
+            "kt": "text/plain",
+            "swift": "text/plain",
+            "c": "text/plain",
+            "h": "text/plain",
+            "cpp": "text/plain",
+            "hpp": "text/plain",
+            "cs": "text/plain",
+            "rb": "text/plain",
+            "php": "text/plain",
+            "lua": "text/plain",
+            "r": "text/plain",
+            "scala": "text/plain",
+            "vue": "text/plain",
             "py": "text/x-python",
             "js": "text/javascript",
             "ts": "text/plain",
@@ -208,7 +240,7 @@ def _guess_mime_from_path(path: str) -> str:
             "mmd": "text/plain",
             "mermaid": "text/plain",
         }
-        return text_exts.get(ext, "")
+        return text_exts.get(ext) or guess
     except Exception:
         return ""
 

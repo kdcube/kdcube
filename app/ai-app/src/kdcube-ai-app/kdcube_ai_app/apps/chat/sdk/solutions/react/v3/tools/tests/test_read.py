@@ -96,6 +96,43 @@ async def test_read_supports_current_turn_file_refs(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["docker.err.log", "pyproject.toml", "setup.ini", "events.jsonl", "App.tsx", "main.go"])
+@pytest.mark.parametrize("known_to_the_host", [None, "application/x-something"])
+async def test_a_text_file_is_read_whatever_the_host_knows_of_its_type(tmp_path, monkeypatch, name, known_to_the_host):
+    """The table of file types belongs to the machine: the platform's image has no entry for several of these."""
+    monkeypatch.setattr("mimetypes.guess_type", lambda *_args, **_kwargs: (known_to_the_host, None))
+    ctx = FakeBrowser(RuntimeCtx(turn_id="turn_read", outdir=str(tmp_path), workdir=str(tmp_path)))
+    folder = artifact_outdir_for(tmp_path) / "turn_read" / "files"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_text("boom", encoding="utf-8")
+
+    path = f"conv:fi:turn_read.files/{name}"
+    state = {"last_decision": {"tool_call": {"params": {"paths": [path]}}}}
+    await handle_react_read(ctx_browser=ctx, state=state, tool_call_id="r_type")
+
+    assert any(
+        b.get("path") == path and b.get("text") == "boom"
+        for b in ctx.timeline.blocks
+        if b.get("type") == "react.tool.result"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_binary_file_stays_binary(tmp_path, monkeypatch):
+    monkeypatch.setattr("mimetypes.guess_type", lambda *_args, **_kwargs: ("application/zip", None))
+    ctx = FakeBrowser(RuntimeCtx(turn_id="turn_read", outdir=str(tmp_path), workdir=str(tmp_path)))
+    folder = artifact_outdir_for(tmp_path) / "turn_read" / "files"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "all.zip").write_bytes(b"PK boom")
+
+    path = "conv:fi:turn_read.files/all.zip"
+    state = {"last_decision": {"tool_call": {"params": {"paths": [path]}}}}
+    await handle_react_read(ctx_browser=ctx, state=state, tool_call_id="r_zip")
+
+    assert not any("boom" in (b.get("text") or "") for b in ctx.timeline.blocks)
+
+
+@pytest.mark.asyncio
 async def test_read_external_followup_svg_attachment_as_text(tmp_path):
     runtime = RuntimeCtx(turn_id="turn_read", outdir=str(tmp_path), workdir=str(tmp_path))
     ctx = FakeBrowser(runtime)
