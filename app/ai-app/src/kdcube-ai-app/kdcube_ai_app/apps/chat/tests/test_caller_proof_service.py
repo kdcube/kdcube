@@ -429,6 +429,31 @@ async def test_the_local_path_keeps_a_shared_apps_person_too(local, shared, monk
     assert shared.comm_context is before
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["local", "rest"])
+async def test_a_stream_of_a_shared_app_is_read_as_its_caller_not_as_who_loaded_the_app_first(
+        local, shared_rest, shared, monkeypatch, path):
+    from kdcube_ai_app.infra.plugin import bundle_store
+    from kdcube_ai_app.apps.chat.sdk.runtime.http_ops import BundleStreamResponse
+
+    async def spec(_redis, *, tenant, project, bundle_id):
+        return SimpleNamespace(id=bundle_id, path="/tmp/demo", module="entrypoint", singleton=True)
+    monkeypatch.setattr(bundle_store, "resolve_bundle_spec_from_store", spec)
+    shared.comm_context = _context("first-loader")  # what the instance was created with; no request is bound
+
+    async def chunks():
+        yield shared.comm_context.user.user_id.encode()
+
+    async def streaming(**_kwargs):
+        return BundleStreamResponse(chunks=chunks(), filename="f", media_type="text/plain")
+    monkeypatch.setattr(shared, "ordinary", streaming)
+    if path == "local":
+        body = (await local("ordinary")).chunks
+    else:
+        body = (await shared_rest("ordinary", peer=BOARD)).body_iterator
+    assert [chunk async for chunk in body] == [b"person-1"]
+
+
 # ---- the declaration ----
 
 @pytest.mark.parametrize("options", [

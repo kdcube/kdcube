@@ -237,9 +237,15 @@ class BaseEntrypoint:
         A shared (singleton) instance is rebound by every call that loads it. A call between two
         apps that comes back to an instance already serving this request uses this, so the outer
         handler finds its own context again.
+
+        With no request bound there is no outer handler, and nothing is put back: unbinding would make
+        ``comm_context`` fall back to whoever loaded the instance first, and a stream the call returned
+        is read after the call has ended.
         """
         comm_context = self._comm_context_cv.get()
         comm = self._comm_cv.get()
+        if comm_context is _REQUEST_LOCAL_UNSET:
+            return lambda: None
 
         def restore() -> None:
             self._comm_context_cv.set(comm_context)

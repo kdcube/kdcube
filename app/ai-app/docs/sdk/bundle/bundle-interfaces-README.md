@@ -566,7 +566,9 @@ from that call.
 - Direct HTTP requests to the operation behave as before.
 - In an app kept as one shared instance (`singleton: true`), the instance gets
   its own request context back when the call ends, as after any call between
-  two apps. The app must be built on `BaseEntrypoint` for that.
+  two apps. The app must be built on `BaseEntrypoint` for that. Such an
+  operation must not return a stream there: its chunks are read after the call
+  has ended, under the surrounding person's context.
 - A platform version that doesn't know the argument can't load an app that
   uses it. Deploy the platform first, then the app; go back in the opposite
   order.

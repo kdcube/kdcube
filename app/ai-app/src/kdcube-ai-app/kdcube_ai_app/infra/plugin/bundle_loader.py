@@ -2384,7 +2384,8 @@ def keep_shared_instance_contexts():
 
     Yields ``keep(spec)``, to call before that app is loaded for the call: loading rebinds the shared
     instance, which may already be serving the surrounding request. An app that is not a singleton gets
-    an instance of its own, so there is nothing to put back.
+    an instance of its own, so there is nothing to put back. An instance that served no request stays bound
+    to the call, for a stream the call returned.
     """
     restores: List[Callable[[], None]] = []
 
