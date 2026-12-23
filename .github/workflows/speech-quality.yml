@@ -1,0 +1,31 @@
+name: Speech quality by model
+
+# Word error rate of the published speech program on public recordings with their texts. Needs no secret.
+on:
+  push:
+    branches:
+      - work/speech-quality-by-model
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        model: [large-v3-turbo, large-v3-turbo-q5_0, medium-q5_0, small, small-q5_1, base]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch the program and the model
+        run: |
+          python3 -m venv "$RUNNER_TEMP/v"
+          "$RUNNER_TEMP/v/bin/pip" install --quiet kdcube-speech==2026.12.02.0008
+          "$RUNNER_TEMP/v/bin/python" -c "import json, kdcube_speech; print(json.dumps({k: str(v) for k, v in dict(kdcube_speech.paths()).items()}))" | tee paths.json
+          curl -sSfL -o "ggml-${{ matrix.model }}.bin" "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-${{ matrix.model }}.bin"
+      - name: Measure
+        run: |
+          read -r server ffmpeg < <(python3 -c 'import json; p = json.load(open("paths.json")); print(p["whisper_server"], p["ffmpeg"])')
+          python3 .github/ci/speech_quality.py "$server" "$ffmpeg" "ggml-${{ matrix.model }}.bin" 12
