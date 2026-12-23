@@ -269,6 +269,42 @@ deployment's own configuration authority, the same authority that already
 sets the operation's `user_types` and `roles`. Shared-secret checks between apps (for example an
 HMAC) remain until the operator decides to retire them for a runtime.
 
+#### Calls An App Makes As Itself
+
+By default a peer call carries the surrounding request's identity, and when
+that request came with a Card, the call is checked against the Card again.
+An operation declared with `caller_proof="service"` is different: its caller
+is an app that proves itself with a signature in the body.
+
+| | An ordinary operation | `caller_proof="service"` |
+| --- | --- | --- |
+| Surrounding Card checked again at the call | yes | no |
+| User, roles, permissions, session in the target | the surrounding request's | none (anonymous) |
+| `request` in the target | the surrounding request | `None` |
+| Query parameters of the surrounding request | visible on a `GET` | not visible; only the call's own arguments |
+| `current_peer_caller_bundle_id()` | the calling app | the calling app |
+| `peer_callers`, enabled state, managed sign-in on the endpoint | enforced | enforced |
+| Who authenticates the caller | the platform | the operation, by the signature |
+
+Calls the operation makes in turn, and streams and named services it opens,
+follow the ordinary rule with the identity that surrounded the first call. One
+declared operation therefore never frees the operations behind it.
+
+**Why it exists.** A change to a Card reserves that Card until the change is
+decided, and a reserved Card is refused everywhere. When the change runs
+inside a request made with that same Card, the two apps that carry it out
+still have to talk to each other. Checking the surrounding Card at those calls
+would make the change refuse itself.
+
+**What withdrawing a Card does meanwhile.** The Card is checked when the
+request arrives, and every later request is refused at once. A change that is
+already being carried out is not re-checked at the calls between the apps. So
+when an agent's Card is withdrawn in the very moment that agent is adding
+another agent, the addition may still finish. This is accepted and deliberate:
+the withdrawn Card can do nothing further, and a person can remove the added
+agent.
+
+
 ### 2. Named Services
 
 Named services are the semantic app-to-app contract. The consumer asks for a

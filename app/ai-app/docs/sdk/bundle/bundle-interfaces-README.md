@@ -542,6 +542,38 @@ hooks:
   See [Peer Caller Identity And `peer_callers`](../../runtime/cross-app-surface-interoperability-README.md#peer-caller-identity-and-peer_callers)
   for the threat model.
 
+### Operations another app proves with its own signature (`caller_proof="service"`)
+
+An operation that authenticates its caller itself, from a signature in its own
+body, can say so:
+
+```python
+@api(method="POST", alias="authority_read", route="public", caller_proof="service")
+async def authority_read(self, data=None, **kwargs): ...
+```
+
+A platform peer call to it is then made as the calling app, not as the person
+or agent whose request happens to surround it. The surrounding Card is not
+checked, and the target sees no user, roles, permissions, session or request
+from that call.
+
+- The operation **must verify the signature itself, and use each one once**.
+  The platform doesn't check it. The route is public, so anyone can already
+  reach the operation directly; the declaration adds no new way in.
+- It is allowed only on `route="public"`, and never with `user_types`, `roles`
+  or their `_config` forms. An app that declares it elsewhere fails to load,
+  naming the operation.
+- Direct HTTP requests to the operation behave as before.
+- An app kept as one shared instance (`singleton: true`) can't declare it. The
+  app fails to load, naming the operations.
+- A platform version that doesn't know the argument can't load an app that
+  uses it. Deploy the platform first, then the app; go back in the opposite
+  order.
+
+Use it when the call must work while the surrounding Card can't be read, for
+example inside a change to that very Card. Leave every other operation as it
+is. See [Calls An App Makes As Itself](../../runtime/cross-app-surface-interoperability-README.md#calls-an-app-makes-as-itself).
+
 ### File uploads (multipart) into an operation
 
 A POST operation also accepts `multipart/form-data`. The ingress parses the
