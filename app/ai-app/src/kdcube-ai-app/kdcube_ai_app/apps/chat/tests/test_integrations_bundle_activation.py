@@ -22,7 +22,10 @@ def _mount(monkeypatch, *, registry: BundlesRegistry, previously_loaded: dict | 
     calls: dict[str, object] = {"evictions": []}
 
     class _Lifecycle:
-        async def reconcile(self, reg, *, force=None):
+        async def versions_kept_serving(self, reg, bundle_ids):
+            return set()
+
+        async def reconcile(self, reg, *, force=None, keep_serving=()):
             calls["lifecycle"] = (reg, force)
 
         async def publish_authority_discovery_change(self, reg):
