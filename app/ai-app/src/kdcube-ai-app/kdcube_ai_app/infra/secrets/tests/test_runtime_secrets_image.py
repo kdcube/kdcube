@@ -8,6 +8,7 @@ do not claim a built image, a fresh package install or deployed AWS custody.
 """
 from __future__ import annotations
 
+import ast
 import json
 import shlex
 import shutil
@@ -38,6 +39,38 @@ def test_secrets_image_explicitly_packages_aws_pg_module(module):
     source = APP / f"src/kdcube-ai-app/{LEAF}/{module}.py"
     assert (source, Path(f"{LEAF}/{module}.py")) in set(_copies())
     assert source.is_file()
+
+
+def _files_in_image():
+    for source, destination in _copies():
+        if source.is_dir():
+            for path in source.rglob("*.py"):
+                if "tests" not in path.relative_to(source).parts:
+                    yield path, destination / path.relative_to(source)
+        elif source.suffix == ".py":
+            yield source, destination
+
+
+def test_every_platform_module_the_image_needs_at_import_is_copied():
+    """The image copies single files, so a new import in one of them needs a new COPY line."""
+    files = dict((destination, source) for source, destination in _files_in_image())
+    sdk = APP / "src/kdcube-ai-app"
+    missing = set()
+    for destination, source in files.items():
+        for node in ast.parse(source.read_text(encoding="utf-8")).body:
+            if isinstance(node, ast.ImportFrom) and node.level == 0:
+                # "from package import name": the name can be a module of its own.
+                names = [node.module, *(f"{node.module}.{alias.name}" for alias in node.names)]
+            elif isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            else:
+                continue
+            for name in names:
+                path = Path(*name.split("."))
+                for relative in (path.with_suffix(".py"), path / "__init__.py"):
+                    if name.startswith("kdcube_ai_app") and (sdk / relative).is_file() and relative not in files:
+                        missing.add(f"{destination} needs {relative}")
+    assert not missing, sorted(missing)
 
 
 def test_secrets_image_uses_shared_pinned_aws_stack_and_service_pg_dependency():

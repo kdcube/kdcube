@@ -29,6 +29,7 @@ BACKEND_SUITES=(
   kdcube_ai_app/infra/redis/tests/test_observed_client.py
   kdcube_ai_app/infra/gateway/tests/test_config_async_pool.py
   kdcube_ai_app/infra/platform_settings/tests
+  kdcube_ai_app/infra/secrets/tests/test_runtime_secrets_image.py
   kdcube_ai_app/apps/chat/tests/test_relay_pubsub_lifecycle.py
   kdcube_ai_app/apps/chat/tests/test_config_pubsub_lifecycle.py
   kdcube_ai_app/apps/chat/tests/test_config_plain_provider.py
