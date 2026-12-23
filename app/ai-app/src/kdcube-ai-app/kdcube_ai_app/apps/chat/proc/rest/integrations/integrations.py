@@ -1810,6 +1810,25 @@ async def _resolve_bundle_spec_from_runtime(
         raise HTTPException(status_code=503, detail={"code": exc.code, "message": str(exc)}) from exc
 
 
+def running_site_spec(catalog: Any, site: Any) -> BundleSpec:
+    """The code a site's pages run. The catalog names the wanted version; its present one may still be serving."""
+    from kdcube_ai_app.infra.plugin.bundle_snapshot import running_entry
+
+    target = {
+        "id": site.application_id,
+        "path": site.target.path,
+        "module": site.target.module,
+        "singleton": site.target.singleton,
+    }
+    entry = running_entry(target, tenant=catalog.tenant, project=catalog.project)
+    return BundleSpec(
+        id=site.application_id,
+        path=entry["path"],
+        module=entry.get("module"),
+        singleton=bool(entry.get("singleton")),
+    )
+
+
 async def _load_bundle_props_defaults(
         *,
         bundle_id: str,
@@ -4393,12 +4412,7 @@ async def _serve_application_site(
             status_code=503,
             detail=f"Application site owner '{site.application_id}' is unavailable",
         )
-    site_spec = BundleSpec(
-        id=site.application_id,
-        path=site.target.path,
-        module=site.target.module,
-        singleton=site.target.singleton,
-    )
+    site_spec = running_site_spec(catalog, site)
 
     try:
         return await serve_static_asset(

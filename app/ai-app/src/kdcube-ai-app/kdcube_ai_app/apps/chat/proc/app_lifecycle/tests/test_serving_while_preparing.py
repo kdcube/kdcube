@@ -176,6 +176,26 @@ async def test_between_the_descriptor_and_the_announcement_a_call_runs_what_is_l
 
 
 @pytest.mark.asyncio
+async def test_the_pages_of_an_apps_site_run_the_version_that_serves(world):
+    from kdcube_ai_app.apps.chat.proc.rest.integrations.integrations import running_site_spec
+
+    def site(version: str):
+        """The site catalog names a new version as soon as the descriptor does."""
+        target = SimpleNamespace(path=str(world.folder / version), module="entrypoint", singleton=False)
+        return SimpleNamespace(tenant=T, project=P), SimpleNamespace(application_id=APP, target=target)
+
+    await world.reload("v1")
+    await world.settled()
+    world.gates["v2"] = asyncio.Event()
+    await world.reload("v2")
+    assert running_site_spec(*site("v2")).path.endswith("v1")
+    world.gates["v2"].set()
+    await world.settled()
+    assert running_site_spec(*site("v2")).path.endswith("v2")
+    await world.lifecycle.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_a_new_version_that_cannot_start_leaves_the_app_available_and_says_so(world):
     await world.reload("v1")
     await world.settled()
