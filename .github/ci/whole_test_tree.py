@@ -8,12 +8,13 @@
                                                            something fails, or, beside an old commit, fails only now
 
 The files are started as docs/procedures/platform-source-testing-README.md says: collected with
-``--import-mode=importlib``, and with the reference app for the shared app tests (BUNDLE_UNDER_TEST, set by the
-workflow). A file that fails is run once more, alone, and the second result counts.
+``--import-mode=importlib`` (TEST_IMPORT_MODE names another), and with the reference app for the shared app tests
+(BUNDLE_UNDER_TEST, set by the workflow). A file that fails is run once more, alone, and the second result counts.
 
 With TEST_SERVICES=1, on a machine with Docker, the tests that need PostgreSQL or Redis get them: every file a database
 of its own, and a Redis that is emptied before it and that no other file uses at that time, since many of these tests
-empty the Redis they are given. Without it they have to skip. The report counts the skipped tests by their reason.
+empty the Redis they are given. Without it they have to skip. TEST_POSTGRES_NAMES and TEST_REDIS_NAMES name further
+settings under which tests of another repository look for the two. The report counts the skipped tests by their reason.
 """
 import atexit
 import concurrent.futures
@@ -86,10 +87,12 @@ class Services:
             docker("exec", redis, "redis-cli", "flushall")
             self.sql(f"CREATE DATABASE {database}")
             url = f"redis://127.0.0.1:{port}/0"
+            dsn = f"postgresql://postgres:tests@127.0.0.1:{self.postgres_port}/{database}"
             return run_file(path, {
-                "REDIS_URL": url, "KDCUBE_TEST_REDIS_URL": url, "DATA_BUS_TEST_REDIS_URL": url,
                 "W812_LEASE_TEST_REDIS_PORT": port, "CONNECTION_HUB_TEST_DISPOSABLE_REDIS": "1",
-                "KDCUBE_TEST_POSTGRES_DSN": f"postgresql://postgres:tests@127.0.0.1:{self.postgres_port}/{database}"})
+                **dict.fromkeys(["REDIS_URL", "KDCUBE_TEST_REDIS_URL", "DATA_BUS_TEST_REDIS_URL",
+                                 *os.environ.get("TEST_REDIS_NAMES", "").split()], url),
+                **dict.fromkeys(["KDCUBE_TEST_POSTGRES_DSN", *os.environ.get("TEST_POSTGRES_NAMES", "").split()], dsn)})
         finally:
             self.sql(f"DROP DATABASE IF EXISTS {database} WITH (FORCE)")
             self.lanes.put(lane)
@@ -99,7 +102,7 @@ def run_file(path, services=None):
     with tempfile.TemporaryDirectory() as folder:
         report = pathlib.Path(folder) / "report.xml"
         command = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=short",
-                   "--import-mode=importlib",
+                   f"--import-mode={os.environ.get('TEST_IMPORT_MODE', 'importlib')}",
                    f"--junitxml={report}", path]
         try:
             done = subprocess.run(command, capture_output=True, text=True, timeout=FILE_TIMEOUT_SECONDS,
