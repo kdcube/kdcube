@@ -9,6 +9,7 @@ alias and a fixed outcome. A direct (non-peer) call logs nothing.
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import re
 
@@ -35,8 +36,17 @@ def _peer_lines(caplog) -> list[re.Match]:
     return [m for m in (LINE.match(r.getMessage()) for r in caplog.records) if m]
 
 
+@pytest.fixture
+def no_garbage_collection():
+    """A full collection pauses longer than the phases measured here, and would count as the phase it falls into."""
+    gc.collect()
+    gc.disable()
+    yield
+    gc.enable()
+
+
 @pytest.mark.asyncio
-async def test_a_peer_call_logs_each_phase_and_the_slow_one_shows(monkeypatch, caplog) -> None:
+async def test_a_peer_call_logs_each_phase_and_the_slow_one_shows(monkeypatch, caplog, no_garbage_collection) -> None:
     _patch_bundle_runtime(monkeypatch)
     original = integrations.get_workflow_instance_async
 
