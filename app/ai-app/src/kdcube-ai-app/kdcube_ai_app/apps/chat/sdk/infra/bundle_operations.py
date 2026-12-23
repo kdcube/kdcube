@@ -8,7 +8,7 @@ import copy
 import inspect
 import logging
 from collections.abc import AsyncIterable, AsyncIterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -427,7 +427,7 @@ def _apply_request_projection_to_session(session: Any, comm_context: ExternalEve
 
 
 def _target_comm_context(
-    source: ExternalEventPayload,
+    source: ExternalEventPayload | None,
     *,
     bundle_id: str,
     tenant: str,
@@ -460,6 +460,28 @@ def _target_comm_context(
     )
 
 
+def service_call_session() -> Any:
+    """The session of a call an application proves with its own signature: nobody's."""
+    from kdcube_ai_app.auth.sessions import RequestContext, UserSession
+
+    return UserSession(
+        session_id="",
+        user_type="anonymous",
+        request_context=RequestContext(client_ip="", user_agent=""),
+    )
+
+
+def service_call_context(*, bundle_id: str, tenant: str, project: str) -> ExternalEventPayload:
+    """The context of such a call: the target application and the request id, no person, agent or session."""
+    return _target_comm_context(
+        None,
+        bundle_id=bundle_id,
+        tenant=tenant,
+        project=project,
+        session=service_call_session(),
+    )
+
+
 async def _invoke_local_bundle_operation_raw(
     call: BundleOperationCall,
     *,
@@ -475,6 +497,7 @@ async def _invoke_local_bundle_operation_raw(
     operation visibility, and awaits the target API method directly.
     """
 
+    from kdcube_ai_app.apps.chat.sdk.infra.auth_context import AuthContext, PRINCIPAL_ANONYMOUS, bind_auth_context
     from kdcube_ai_app.apps.chat.sdk.runtime.comm_ctx import bind_current_request_context
     from kdcube_ai_app.apps.chat.sdk.solutions.named_services_providers.discovery import (
         RedisNamedServiceDiscovery,
@@ -558,6 +581,24 @@ async def _invoke_local_bundle_operation_raw(
                 f"Bundle operation {operation} does not support POST. Allowed: {', '.join(allowed_methods)}"
             )
         raise RuntimeError(f"Bundle does not support operation {operation}")
+    # What the handler sees. Calls it makes in turn keep the surrounding context (target_context).
+    handler_context = target_context
+    auth_binding: Any = nullcontext()
+    if endpoint_spec.service_proved:
+        session = service_call_session()
+        handler_context = service_call_context(bundle_id=spec_resolved.id, tenant=tenant, project=project)
+        auth_binding = bind_auth_context(
+            AuthContext.from_external_event_payload(
+                handler_context, source="bundle_operation", principal_kind=PRINCIPAL_ANONYMOUS,
+            )
+        )
+        workflow, _mod = await get_workflow_instance_async(
+            spec,
+            wf_config,
+            comm_context=handler_context,
+            redis=redis,
+            pg_pool=pg_pool,
+        )
     endpoint_spec = apply_api_overrides(endpoint_spec, props or {})
     endpoint_auth = provider_surface_auth(
         props or {},
@@ -598,7 +639,8 @@ async def _invoke_local_bundle_operation_raw(
         comm_context=target_context,
     )
     with (
-        bind_current_request_context(target_context, comm=None),
+        auth_binding,
+        bind_current_request_context(handler_context, comm=None),
         bind_named_service_discovery(RedisNamedServiceDiscovery(redis, tenant=tenant, project=project)),
         bind_bundle_named_service_caller(nested_named_service_caller),
         bind_bundle_operation_caller(nested_caller),
