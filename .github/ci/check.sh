@@ -20,6 +20,7 @@ WEB_APP="$ROOT/app/ai-app/ui/chat-web-app"
 # Suites that need no PostgreSQL, Redis, network or credentials. A suite joins this list once it
 # passes here; one that needs a service stays out until it has its own job.
 BACKEND_SUITES=(
+  kdcube_ai_app/auth/tests
   kdcube_ai_app/storage/tests
   kdcube_ai_app/infra/redis/tests/test_factory.py
   kdcube_ai_app/infra/redis/tests/test_pool.py

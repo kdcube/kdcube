@@ -4,7 +4,7 @@ title: "Run Platform Source Tests"
 summary: "Contributor procedure for selecting the correct checkout, Python environment, extracted package sources, bundle fixture, and verification depth when testing KDCube platform code."
 tags: ["procedures", "contributors", "testing", "pytest", "frontend", "pull-requests"]
 keywords: ["platform source tests", "python interpreter", "PYTHONPATH", "app foundation source overlay", "connection hub source overlay", "real Redis", "REDIS_URL", "KDCUBE_TEST_REDIS_URL", "bundle under test", "bundle path", "regression test", "pull request head"]
-updated_at: 2026-09-24
+updated_at: 2026-12-23
 see_also:
   - repo:kdcube-ai-app/AGENTS.md
   - repo:kdcube-ai-app/app/ai-app/docs/sdk/bundle/build/how-to-test-bundle-README.md
@@ -328,6 +328,31 @@ Some integration tests use Redis, Postgres, Docker, browser, or provider
 fixtures. Bring up the required local service before interpreting those
 failures. Name unavailable integration layers and skipped tests in the final
 verification report.
+
+### Run the whole tree on GitHub
+
+The checks of a pull request run a fixed list of files, `BACKEND_SUITES` in
+`.github/ci/check.sh`. The workflow
+[Whole backend test tree](../../../../.github/workflows/whole-backend-test-tree.yml)
+runs every backend test file, each in a process of its own, in about ten
+minutes on GitHub's machines. Start it by hand before a release, and for a
+change that many parts of the platform import:
+
+```bash
+# one commit: every failure is named, and the run fails when there is one
+gh workflow run whole-backend-test-tree.yml -f commit=<commit or branch>
+
+# two commits: only what fails at the new one alone fails the run
+gh workflow run whole-backend-test-tree.yml -f commit=<new> -f compare_with=<old>
+```
+
+`connection_hub=<commit of elenaviter/app-ecosystem>` tests the new commit with
+that Connection Hub in place of the released one.
+
+It starts no service. Tests that need PostgreSQL, Redis or Docker are skipped
+there, and so are the frontend checks and everything a running KDCube shows: a
+green run says nothing about those. A test that can't run without a service has
+to skip itself with the reason, never fail.
 
 ## 6. Run frontend checks for every changed UI
 
