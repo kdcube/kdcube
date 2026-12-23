@@ -254,7 +254,7 @@ async def test_a_hosted_agent_card_missing_the_operation_carries_a_consent_block
     assert consent["namespace"] == "mail"
     assert consent["operation"] == "object.search"
     assert consent["claims"] == []
-    assert consent["grant"]["payload"]["named_service_operations"] == {"mail": ["object.search"]}
+    assert consent["agent_card_consent"] is True and "grant" not in consent
 
 
 async def test_an_external_client_card_denial_keeps_no_grant_action(monkeypatch):
