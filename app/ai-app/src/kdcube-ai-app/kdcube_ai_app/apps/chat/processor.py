@@ -1542,6 +1542,16 @@ class EnhancedChatRequestProcessor:
                                conversation_id, exc_info=True)
                 return
 
+    @staticmethod
+    def _has_conversation_state(payload: ExternalEventPayload) -> bool:
+        """False for a background job no person stands behind: its conversation id only names the job.
+
+        A job that runs for a person keeps its state at the end: the row is what later shows, to the chat
+        and to Connection Hub, that the run's conversation exists and whose it is.
+        """
+        is_job = str(getattr(payload.request, "operation", "") or "") == BACKGROUND_JOB_OPERATION
+        return not is_job or bool(str(payload.user.user_id or "").strip())
+
     async def _mark_task_interrupted(self, task_dict: Dict[str, Any], *, reason: str) -> None:
         try:
             payload = await self._resolve_queue_item_payload(task_dict)
@@ -1550,32 +1560,33 @@ class EnhancedChatRequestProcessor:
             return
 
         request_id, svc, conv, comm = self._build_runtime_context(payload)
-        try:
-            res = await self.conversation_ctx.set_conversation_state(
-                tenant=payload.actor.tenant_id,
-                project=payload.actor.project_id,
-                user_id=payload.user.user_id,
-                conversation_id=payload.routing.conversation_id,
-                new_state="error",
-                by_instance=f"{self.middleware.instance_id}:{self.process_id}",
-                request_id=request_id,
-                last_turn_id=payload.routing.turn_id,
-                require_not_in_progress=False,
-                user_type=payload.user.user_type,
-                bundle_id=payload.routing.bundle_id,
-            )
-            await self._relay.emit_conv_status(
-                svc,
-                conv,
-                routing=payload.routing,
-                state="error",
-                updated_at=res["updated_at"],
-                current_turn_id=res.get("current_turn_id"),
-                completion="interrupted",
-                target_sid=None,
-            )
-        except Exception:
-            logger.warning("Failed to mark interrupted conversation state for task %s", payload.meta.task_id, exc_info=True)
+        if self._has_conversation_state(payload):
+            try:
+                res = await self.conversation_ctx.set_conversation_state(
+                    tenant=payload.actor.tenant_id,
+                    project=payload.actor.project_id,
+                    user_id=payload.user.user_id,
+                    conversation_id=payload.routing.conversation_id,
+                    new_state="error",
+                    by_instance=f"{self.middleware.instance_id}:{self.process_id}",
+                    request_id=request_id,
+                    last_turn_id=payload.routing.turn_id,
+                    require_not_in_progress=False,
+                    user_type=payload.user.user_type,
+                    bundle_id=payload.routing.bundle_id,
+                )
+                await self._relay.emit_conv_status(
+                    svc,
+                    conv,
+                    routing=payload.routing,
+                    state="error",
+                    updated_at=res["updated_at"],
+                    current_turn_id=res.get("current_turn_id"),
+                    completion="interrupted",
+                    target_sid=None,
+                )
+            except Exception:
+                logger.warning("Failed to mark interrupted conversation state for task %s", payload.meta.task_id, exc_info=True)
 
         try:
             await comm.error(
@@ -3412,33 +3423,34 @@ class EnhancedChatRequestProcessor:
                         )
                 except Exception:
                     logger.debug("Failed to record task latency metrics", exc_info=True)
-                try:
-                    res = await self.conversation_ctx.set_conversation_state(
-                        tenant=payload.actor.tenant_id,
-                        project=payload.actor.project_id,
-                        user_id=payload.user.user_id,
-                        conversation_id=payload.routing.conversation_id,
-                        new_state=("idle" if success else "error"),
-                        by_instance=f"{self.middleware.instance_id}:{self.process_id}",
-                        request_id=request_id,
-                        last_turn_id=payload.routing.turn_id,
-                        require_not_in_progress=False,
-                        user_type=payload.user.user_type,
-                        bundle_id=payload.routing.bundle_id,
-                    )
-                    # broadcast to session
-                    await self._relay.emit_conv_status(
-                        svc,
-                        conv,
-                        routing=payload.routing,
-                        state=("idle" if success else "error"),
-                        updated_at=res["updated_at"],
-                        current_turn_id=res.get("current_turn_id"),
-                        completion="success" if success else "error",
-                        target_sid=None,
-                    )
-                except Exception as ex:
-                    logger.error(traceback.format_exc())
+                if self._has_conversation_state(payload):
+                    try:
+                        res = await self.conversation_ctx.set_conversation_state(
+                            tenant=payload.actor.tenant_id,
+                            project=payload.actor.project_id,
+                            user_id=payload.user.user_id,
+                            conversation_id=payload.routing.conversation_id,
+                            new_state=("idle" if success else "error"),
+                            by_instance=f"{self.middleware.instance_id}:{self.process_id}",
+                            request_id=request_id,
+                            last_turn_id=payload.routing.turn_id,
+                            require_not_in_progress=False,
+                            user_type=payload.user.user_type,
+                            bundle_id=payload.routing.bundle_id,
+                        )
+                        # broadcast to session
+                        await self._relay.emit_conv_status(
+                            svc,
+                            conv,
+                            routing=payload.routing,
+                            state=("idle" if success else "error"),
+                            updated_at=res["updated_at"],
+                            current_turn_id=res.get("current_turn_id"),
+                            completion="success" if success else "error",
+                            target_sid=None,
+                        )
+                    except Exception as ex:
+                        logger.error(traceback.format_exc())
             if ephemeral_task_details and current_processor_task is not None:
                 self._active_task_details.pop(current_processor_task, None)
             if ephemeral_active_task_registration and current_processor_task is not None:

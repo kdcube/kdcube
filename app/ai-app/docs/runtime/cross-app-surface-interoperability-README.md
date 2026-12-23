@@ -390,6 +390,9 @@ explicit identity and authority metadata. A queue label selects scheduling
 and fairness; it is not user authority. The target handler is async and owns
 idempotency because pending work can be reclaimed after worker loss.
 
+A job that runs for a user leaves its conversation's state (`idle` or `error`)
+at its end. A job without a user has no conversation, so it leaves none.
+
 The app's saved settings (`bundle_props`) are loaded before the handler runs. If
 they can't be loaded, the job fails and the handler doesn't run. The platform
 doesn't deliver a failed job again; an app that must not lose work keeps its own
