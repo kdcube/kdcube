@@ -5298,7 +5298,8 @@ async def _try_serve_deployed_static_widget_app(
 ):
     """Serve a predeployed widget without importing or instantiating the app.
 
-    With ``asset_root_only`` every check above the file lookup runs unchanged, and the widget's
+    ``application_generation`` is the prepared version whose pages must be there; without it every record that doesn't
+    match is a miss. With ``asset_root_only`` every check above the file lookup runs unchanged, and the widget's
     build root is returned (``WidgetBuildRoot``) instead of a file, for the asset route.
 
     A miss falls back to the legacy loader. A manifest policy denial remains a
@@ -5616,8 +5617,10 @@ async def _serve_static_widget_app(
             request=request,
             session=session,
             public=public,
+            # While another version is prepared, the pages on disk may be of either one and the settings may already be
+            # the new ones: a record that doesn't match then sends the page to the version that serves, never away.
             application_generation=(
-                readiness.desired_generation if readiness is not None else None
+                readiness.desired_generation if readiness is not None and readiness.ready else None
             ),
             asset_root_only=asset_root_only,
         )

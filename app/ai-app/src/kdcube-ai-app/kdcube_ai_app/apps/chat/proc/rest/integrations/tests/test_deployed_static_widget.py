@@ -383,7 +383,7 @@ async def test_deployed_mode_checks_manifest_against_ready_application_generatio
     monkeypatch.setattr(
         integrations,
         "_require_application_ready",
-        lambda **kwargs: SimpleNamespace(desired_generation="application-generation-current"),
+        lambda **kwargs: SimpleNamespace(desired_generation="application-generation-current", ready=True),
     )
     seen: dict[str, object] = {}
 

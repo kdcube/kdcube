@@ -392,6 +392,7 @@ class ProcApplicationLifecycle:
         """Publish desired state and start, replace, or retain per-app tasks.
 
         ``keep_serving`` is the answer of ``versions_kept_serving``. A forced app that isn't in it stops answering now.
+        For the others the same question is asked here: their settings can have changed without a message.
         """
         async with self._reconcile_lock:
             self._last_registry = registry
@@ -410,6 +411,7 @@ class ProcApplicationLifecycle:
             preparations = {item.application_id: item for item in built}
             forced = {str(value).strip() for value in (force or ()) if str(value).strip()}
             kept = {str(value).strip() for value in (keep_serving or ())}
+            kept |= await self.versions_kept_serving(registry, set(self._served) - forced)
             for application_id in forced - kept:
                 self._release_served_version(application_id)
             await self.supervisor.reconcile(preparations, force=forced, keep_serving=kept)

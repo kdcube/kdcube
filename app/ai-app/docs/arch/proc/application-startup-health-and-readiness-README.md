@@ -412,10 +412,20 @@ of these hold:
 - the app imports its own modules relatively. A module imported by a plain name
   exists once per process.
 
-Otherwise, and for a mounted folder, a props change, a fresh load of the same
+Otherwise, and for a mounted folder, a props change alone, a fresh load of the same
 version, a reload of everything and a removal, the app is not admitted until
 its desired generation is ready. The reload answer names the apps that go on
 answering in `kept_serving_bundle_ids`.
+
+A change of settings while a new version is prepared starts that preparation
+again; the present version goes on answering, under the settings of now.
+
+**Pages.** All versions of an app share one storage folder, and each page is
+exchanged as soon as it is built. Until the switch a page on disk may
+therefore be of either version. When its record doesn't match the version that
+serves or the settings of now, that version itself decides who may see the
+page, and the page isn't refused. If a later page's build fails, the present
+version goes on with some new pages.
 
 After the switch:
 

@@ -2958,15 +2958,22 @@ class EnhancedChatRequestProcessor:
                                     BundleSpec,
                                     notify_cached_bundle_props_changed,
                                 )
+                                from kdcube_ai_app.infra.plugin.bundle_snapshot import running_entry
 
                                 current = await store_load(self.redis)
                                 entry = (current.bundles or {}).get(bundle_id) if current else None
                                 if entry is not None:
+                                    running = running_entry(
+                                        {"id": bundle_id, "path": entry.path, "module": entry.module,
+                                         "singleton": bool(getattr(entry, "singleton", False))},
+                                        tenant=tenant,
+                                        project=project,
+                                    )
                                     spec = BundleSpec(
                                         id=bundle_id,
-                                        path=entry.path,
-                                        module=entry.module,
-                                        singleton=bool(getattr(entry, "singleton", False)),
+                                        path=running["path"],
+                                        module=running.get("module"),
+                                        singleton=bool(running.get("singleton")),
                                     )
                                     notified = await notify_cached_bundle_props_changed(
                                         spec,
@@ -2990,9 +2997,13 @@ class EnhancedChatRequestProcessor:
                             try:
                                 current = await store_load(self.redis, tenant, project)
                                 if self._application_lifecycle is not None:
+                                    # The settings of a version being prepared don't end the one that serves.
                                     await self._application_lifecycle.reconcile(
                                         current,
                                         force={bundle_id},
+                                        keep_serving=await self._application_lifecycle.versions_kept_serving(
+                                            current, {bundle_id}
+                                        ),
                                     )
                             except Exception:
                                 logger.warning(
