@@ -496,7 +496,7 @@ async def _invoke_job(
     """Load the bundle entrypoint instance and invoke the scheduled method."""
     from kdcube_ai_app.apps.chat.sdk.infra.auth_context import AuthContext
     from kdcube_ai_app.apps.chat.sdk.runtime.bundle_job_context import bind_bundle_job_context
-    from kdcube_ai_app.infra.plugin.bundle_loader import get_workflow_instance_async
+    from kdcube_ai_app.infra.plugin.bundle_loader import get_workflow_instance_async, load_saved_bundle_props
 
     # Resolve pg_pool lazily — same singleton used by the rest of the proc process.
     pg_pool = None
@@ -533,34 +533,19 @@ async def _invoke_job(
             # Ensure the instance has Redis-loaded bundle props overrides, not just
             # hardcoded defaults from configuration_defaults(). refresh_bundle_props
             # is normally called during execute(), but scheduled jobs bypass that path.
-            refresh_fn = getattr(instance, "refresh_bundle_props", None)
-            if callable(refresh_fn):
-                try:
-                    refresh_kwargs = {
-                        "state": {
-                            "tenant": getattr(bundle_config, "tenant", None),
-                            "project": getattr(bundle_config, "project", None),
-                        },
-                    }
-                    try:
-                        refresh_params = inspect.signature(refresh_fn).parameters
-                    except (TypeError, ValueError):
-                        refresh_params = {}
-                    accepts_kwargs = any(
-                        param.kind == inspect.Parameter.VAR_KEYWORD
-                        for param in refresh_params.values()
-                    )
-                    if accepts_kwargs or "notify" in refresh_params:
-                        refresh_kwargs["notify"] = False
-                    if accepts_kwargs or "reason" in refresh_params:
-                        refresh_kwargs["reason"] = "scheduled_job"
-                    await refresh_fn(**refresh_kwargs)
-                except Exception:
-                    _log.warning(
-                        "[scheduler] refresh_bundle_props failed for bundle=%s; "
-                        "proceeding with defaults",
-                        bundle_id, exc_info=True,
-                    )
+            try:
+                await load_saved_bundle_props(
+                    instance,
+                    tenant=getattr(bundle_config, "tenant", None),
+                    project=getattr(bundle_config, "project", None),
+                    reason="scheduled_job",
+                )
+            except Exception:
+                _log.warning(
+                    "[scheduler] refresh_bundle_props failed for bundle=%s; "
+                    "proceeding with defaults",
+                    bundle_id, exc_info=True,
+                )
 
             fn = getattr(instance, method_name, None)
             if fn is None:

@@ -390,6 +390,11 @@ explicit identity and authority metadata. A queue label selects scheduling
 and fairness; it is not user authority. The target handler is async and owns
 idempotency because pending work can be reclaimed after worker loss.
 
+The app's saved settings (`bundle_props`) are loaded before the handler runs. If
+they can't be loaded, the job fails and the handler doesn't run. The platform
+doesn't deliver a failed job again; an app that must not lose work keeps its own
+record of it and enqueues it again.
+
 Use Data Bus for durable domain messages addressed by subject and partition.
 Use background jobs for ready work addressed to the target app's job
 dispatcher.

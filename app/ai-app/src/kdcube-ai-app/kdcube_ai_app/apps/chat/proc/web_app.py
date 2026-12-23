@@ -427,10 +427,7 @@ async def lifespan(app: FastAPI):
         Entry-point invoked by the processor.
         """
         import inspect
-        from kdcube_ai_app.infra.plugin.bundle_loader import (
-            discover_bundle_interface_manifest,
-            get_workflow_instance_async,
-        )
+        from kdcube_ai_app.infra.plugin.bundle_loader import get_workflow_instance_async, run_background_job
         from kdcube_ai_app.infra.jobs.stream import BACKGROUND_JOB_OPERATION
         from kdcube_ai_app.infra.service_hub.inventory import (
             ConfigRequest,
@@ -552,13 +549,9 @@ async def lifespan(app: FastAPI):
         hook_reason = None
         try:
             if command == BACKGROUND_JOB_OPERATION:
-                manifest = discover_bundle_interface_manifest(workflow, bundle_id=bundle_id)
-                if manifest.on_job is None:
-                    raise RuntimeError(f"Bundle {bundle_id!r} does not implement @on_job")
-                fn = getattr(workflow, manifest.on_job.method_name)
-                if not inspect.iscoroutinefunction(fn):
-                    raise RuntimeError(f"Bundle {bundle_id!r} @on_job handler must be async")
-                result = await fn(**params)
+                result = await run_background_job(
+                    workflow, bundle_id=bundle_id, tenant=tenant_id, project=project_id, params=params,
+                )
             else:
                 fn = getattr(workflow, command) if (command and hasattr(workflow, command)) else workflow.run
                 if inspect.iscoroutinefunction(fn):
