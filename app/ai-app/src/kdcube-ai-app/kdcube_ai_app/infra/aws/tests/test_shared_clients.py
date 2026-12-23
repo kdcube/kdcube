@@ -33,6 +33,9 @@ class _Body:
     async def read(self, *_):
         return b"bytes"
 
+    def close(self):
+        self.closed = True
+
 
 class _Amazon:
     """Stands in for boto3 and aioboto3 and counts what is built and asked."""
@@ -40,7 +43,7 @@ class _Amazon:
     def __init__(self):
         self.built, self.async_built, self.closed = [], [], []
         self.heads, self.reads, self.head_failures, self.open_failures = [], [], 0, 0
-        self.value, self.gate = "one", None
+        self.value, self.gate, self.credentials, self.bodies = "one", None, True, []
         amazon = self
 
         class Client:
@@ -62,7 +65,8 @@ class _Amazon:
                 amazon.closed.append(self)
 
             async def get_object(self, Bucket, Key):
-                return {"Body": _Body()}
+                amazon.bodies.append(_Body())
+                return {"Body": amazon.bodies[-1]}
 
             async def get_secret_value(self, SecretId):
                 amazon.reads.append(SecretId)
@@ -82,10 +86,16 @@ class _Amazon:
                 amazon.built.append((service, self.kwargs))
                 return Client()
 
+            def get_credentials(self):
+                return object() if amazon.credentials else None
+
         class AsyncSession(Session):
             def client(self, service, config=None):
                 amazon.async_built.append((service, self.kwargs))
                 return AsyncClient()
+
+            async def get_credentials(self):
+                return object() if amazon.credentials else None
 
         self.boto3 = SimpleNamespace(Session=Session)
         self.aioboto3 = SimpleNamespace(Session=AsyncSession)
@@ -176,6 +186,61 @@ async def test_a_client_that_failed_to_open_is_tried_again(amazon):
     async with shared_clients.shared_async_client("s3") as client:
         assert client is not None
     assert len(amazon.async_built) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_failure_nobody_waited_for_is_not_given_to_the_next_caller(amazon):
+    amazon.open_failures = 1
+
+    async def use():
+        async with shared_clients.shared_async_client("s3"):
+            pass
+
+    first = asyncio.create_task(use())
+    await asyncio.sleep(0)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    for _ in range(5):
+        await asyncio.sleep(0)
+    await use()
+    assert len(amazon.async_built) == 2
+
+
+def test_a_client_made_without_credentials_is_not_kept(amazon):
+    amazon.credentials = False
+    first = shared_clients.shared_client("s3")
+    amazon.credentials = True
+    second = shared_clients.shared_client("s3")
+    assert first is not second
+    assert second is shared_clients.shared_client("s3")
+
+
+@pytest.mark.asyncio
+async def test_an_async_client_made_without_credentials_ends_with_its_caller(amazon):
+    amazon.credentials = False
+    async with shared_clients.shared_async_client("s3") as first:
+        assert amazon.closed == []
+    assert amazon.closed == [first]
+    amazon.credentials = True
+    async with shared_clients.shared_async_client("s3") as second:
+        pass
+    async with shared_clients.shared_async_client("s3") as third:
+        pass
+    assert second is third and second is not first
+    assert amazon.closed == [first]
+
+
+@pytest.mark.asyncio
+async def test_a_download_left_halfway_closes_its_response(amazon):
+    backend = storage_module.create_storage_backend("s3://synthetic-bucket/root")
+    pieces = backend.iter_bytes_a("x")
+    assert await anext(pieces) == b"bytes"
+    assert not hasattr(amazon.bodies[0], "closed")
+    await pieces.aclose()
+    assert amazon.bodies[0].closed
+    await backend.read_bytes_a("x")
+    assert amazon.bodies[1].closed
 
 
 @pytest.mark.asyncio

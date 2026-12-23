@@ -16,7 +16,12 @@ one per call. Only the client is kept: no answer, object or secret.
   calls it when it stops.
 
 The credentials given in ``session_kwargs`` are part of the key: two accounts
-never share a client. Role credentials are renewed by the client itself.
+never share a client. Role credentials are renewed by the client itself. A
+client made while the process has no credentials would never look for them
+again, so that one serves its caller and isn't kept.
+
+Whoever reads a response body closes it, also when it stops halfway: the kept
+client doesn't end with the call, so nothing else gives the connection back.
 """
 
 from __future__ import annotations
@@ -29,8 +34,9 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# More than botocore's 10: one client now serves every caller of the process.
-_MAX_POOL_CONNECTIONS = 50
+# botocore's default is 10 for each client. One client serves the whole process here, and an async caller beyond the
+# limit waits: slow downloads must not hold up every other file.
+_MAX_POOL_CONNECTIONS = 1000
 
 _Key = tuple[str, tuple[tuple[str, Any], ...]]
 
@@ -65,9 +71,10 @@ def shared_client(service: str, **session_kwargs: Any) -> Any:
             import boto3
             from botocore.config import Config
 
-            client = boto3.Session(**dict(key[1])).client(
-                service, config=Config(max_pool_connections=_MAX_POOL_CONNECTIONS))
-            _sync_clients[key] = client
+            session = boto3.Session(**dict(key[1]))
+            client = session.client(service, config=Config(max_pool_connections=_MAX_POOL_CONNECTIONS))
+            if session.get_credentials() is not None:
+                _sync_clients[key] = client
         return client
 
 
@@ -82,12 +89,19 @@ def _clients_of(loop: asyncio.AbstractEventLoop) -> _LoopClients:
         return held
 
 
-async def _open(key: _Key) -> tuple[Any, Any]:
+def _context(key: _Key) -> tuple[Any, Any]:
     import aioboto3
     from aiobotocore.config import AioConfig
 
-    context = aioboto3.Session(**dict(key[1])).client(
-        key[0], config=AioConfig(max_pool_connections=_MAX_POOL_CONNECTIONS))
+    session = aioboto3.Session(**dict(key[1]))
+    return session, session.client(key[0], config=AioConfig(max_pool_connections=_MAX_POOL_CONNECTIONS))
+
+
+async def _open(key: _Key) -> tuple[Any, Any] | None:
+    """An opened client to keep, or None while the process has no credentials."""
+    session, context = _context(key)
+    if await session.get_credentials() is None:
+        return None
     return context, await context.__aenter__()
 
 
@@ -96,6 +110,7 @@ class _SharedAsyncClient:
 
     def __init__(self, key: _Key) -> None:
         self._key = key
+        self._own: Any = None
 
     async def __aenter__(self) -> Any:
         held = _clients_of(asyncio.get_running_loop())
@@ -103,18 +118,24 @@ class _SharedAsyncClient:
         if task is None:
             # First users that arrive together wait for the same client.
             task = held.opening[self._key] = held.loop.create_task(_open(self._key))
-        try:
-            # One caller's cancellation must not take the client from the others.
-            _context, client = await asyncio.shield(task)
-        except BaseException:
-            if task.done() and (task.cancelled() or task.exception() is not None) \
-                    and held.opening.get(self._key) is task:
-                # A failure isn't kept: the next caller tries again.
-                del held.opening[self._key]
-            raise
-        return client
+            task.add_done_callback(lambda done: self._settle(held, done))
+        # One caller's cancellation must not take the client from the others.
+        kept = await asyncio.shield(task)
+        if kept is not None:
+            return kept[1]
+        _session, self._own = _context(self._key)
+        return await self._own.__aenter__()
 
-    async def __aexit__(self, *_exc: Any) -> bool:
+    def _settle(self, held: _LoopClients, done: asyncio.Task) -> None:
+        """Keep only a client that opened with credentials; after anything else the next caller tries again."""
+        if (done.cancelled() or done.exception() is not None or done.result() is None) \
+                and held.opening.get(self._key) is done:
+            del held.opening[self._key]
+
+    async def __aexit__(self, *exc: Any) -> bool:
+        own, self._own = self._own, None
+        if own is not None:
+            await own.__aexit__(*exc)
         return False
 
 
@@ -129,8 +150,9 @@ async def close_shared_async_clients() -> None:
         held = _loops.pop(id(asyncio.get_running_loop()), None)
     for task in list(held.opening.values()) if held is not None else ():
         try:
-            context, _client = await task
-            await context.__aexit__(None, None, None)
+            kept = await task
+            if kept is not None:
+                await kept[0].__aexit__(None, None, None)
         except Exception:
             logger.debug("Closing a shared Amazon client failed", exc_info=True)
 

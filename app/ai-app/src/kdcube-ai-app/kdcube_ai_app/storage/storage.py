@@ -682,7 +682,10 @@ class S3StorageBackend(IStorageBackend):
             try:
                 resp = await s3.get_object(Bucket=self.bucket_name, Key=key)
                 body = resp["Body"]
-                return await body.read()
+                try:
+                    return await body.read()
+                finally:
+                    body.close()
             except Exception as e:
                 _raise_s3_failure(path, e)
 
@@ -693,11 +696,15 @@ class S3StorageBackend(IStorageBackend):
             try:
                 resp = await s3.get_object(Bucket=self.bucket_name, Key=key)
                 body = resp["Body"]
-                while True:
-                    chunk = await body.read(size)
-                    if not chunk:
-                        break
-                    yield chunk
+                try:
+                    while True:
+                        chunk = await body.read(size)
+                        if not chunk:
+                            break
+                        yield chunk
+                finally:
+                    # A download left halfway gives its connection back; the kept client doesn't do it.
+                    body.close()
             except Exception as e:
                 _raise_s3_failure(path, e)
 
