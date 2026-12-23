@@ -88,7 +88,7 @@ from kdcube_ai_app.auth.bundle.login_lane import (
     platform_login_flow,
     public_origin,
 )
-from kdcube_ai_app.auth.bundle.sign_in_throttle import SignInThrottle, default_throttle
+from kdcube_ai_app.auth.bundle.sign_in_throttle import AddressAttempt, SignInThrottle, default_throttle
 from kdcube_ai_app.auth.bundle.turnstile import TOKEN_FIELD, TurnstileRefused, TurnstileVerifier, default_verifier
 from kdcube_ai_app.apps.chat.ingress.sign_in_page import content_security_policy, render_sign_in_page
 from kdcube_ai_app.auth.bundle.sign_in_look import BASE_CSS, SignInLook, brand_html
@@ -386,7 +386,7 @@ def create_platform_session_router(
             apply_cookie(response, start.attempt_cookie)
         return response
 
-    async def _password_result(flow: BrowserSessionFlow, run) -> JSONResponse:
+    async def _password_result(flow: BrowserSessionFlow, run, attempt: AddressAttempt) -> JSONResponse:
         try:
             result = await run()
         except OneTimeStateUnavailable as exc:
@@ -401,6 +401,7 @@ def create_platform_session_router(
         except AuthenticationError:
             logger.error("platform sign-in could not resolve its platform identity", exc_info=True)
             return _error("platform_identity_unavailable", status_code=503)
+        await attempt.give_back()
         if isinstance(result, PasswordStep):
             return _answer({"status": "challenge", "state": result.state, "challenge": result.challenge, "public": dict(result.public)})
         assert isinstance(result, LoginCompleted)
@@ -429,7 +430,8 @@ def create_platform_session_router(
         body = await _json_body(request)
         state = str(body.get("state") or "")
         email = str(body.get("email") or "").strip()
-        if not await limiter().allow_address(address(request)):
+        attempt = await limiter().address_attempt(address(request))
+        if not attempt.allowed:
             # Refused before the attempt is touched: the same state stays usable.
             return _error("try_later", state=state, status_code=429)
         refused = await turnstile_refusal(request, body)
@@ -443,7 +445,7 @@ def create_platform_session_router(
         binding = request.cookies.get(flow.cookies.clear_attempt_cookie().name)
         return await _password_result(flow, lambda: flow.password_sign_in(
             state, email, str(body.get("password") or ""), attempt_binding=binding,
-        ))
+        ), attempt)
 
     @router.post(CHALLENGE_ROUTE, include_in_schema=False)
     async def password_challenge(request: Request) -> Response:
@@ -453,10 +455,11 @@ def create_platform_session_router(
         body = await _json_body(request)
         state = str(body.get("state") or "")
         answers = body.get("answers") if isinstance(body.get("answers"), dict) else {}
-        if not await limiter().allow(address=address(request)):
+        attempt = await limiter().address_attempt(address(request))
+        if not attempt.allowed:
             return _error("try_later", state=state, status_code=429)
         binding = request.cookies.get(flow.cookies.clear_attempt_cookie().name)
-        return await _password_result(flow, lambda: flow.password_answer(state, answers, attempt_binding=binding))
+        return await _password_result(flow, lambda: flow.password_answer(state, answers, attempt_binding=binding), attempt)
 
     @router.post(RESET_ROUTE, include_in_schema=False)
     async def password_reset(request: Request) -> Response:

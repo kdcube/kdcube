@@ -7,7 +7,9 @@ reset steps, per client address and per account.
 The platform session routes skip the gateway's request throttling, so these
 steps count their own attempts. Each key allows ``limit`` attempts in a fixed
 window; past it the step answers ``try_later`` without calling the
-authenticator. Accounts are counted by a hash of the lower-cased email, so the
+authenticator. A step the authenticator accepts gives its own count back to the
+address, so many people who sign in behind one address do not stop each other;
+the account keeps its count. Accounts are counted by a hash of the lower-cased email, so the
 counters never hold an address in clear.
 
 Counters live in Redis when the ingress has one, shared by every replica, and
@@ -65,6 +67,15 @@ class MemoryCounters:
                 self._windows.pop(name, None)
         return count
 
+    async def give_back(self, key: str, window_seconds: int, window: int) -> None:
+        """Take one count off ``key`` in the window it was counted in; nothing when that window is over."""
+        current, count = self._windows.get(key, (window, 0))
+        if current == window and count > 0:
+            self._windows[key] = (window, count - 1)
+
+    def window(self, window_seconds: int) -> int:
+        return int(self._clock()) // max(1, window_seconds)
+
 
 class RedisCounters:
     """Fixed-window counters in Redis (``INCR`` then ``EXPIRE`` on first hit)."""
@@ -80,6 +91,34 @@ class RedisCounters:
         if count == 1:
             await self._client.expire(name, window_seconds + 5)
         return count
+
+    async def give_back(self, key: str, window_seconds: int, window: int) -> None:
+        """Take one count off ``key`` in the window it was counted in; nothing when that window is over."""
+        name = f"{KEY_PREFIX}:{key}:{window}"
+        if int(await self._client.decr(name)) < 0:
+            # The window's counter had run out, and DECR made a new one that would never end.
+            await self._client.delete(name)
+
+    def window(self, window_seconds: int) -> int:
+        return int(self._clock()) // max(1, window_seconds)
+
+
+@dataclass(frozen=True)
+class AddressAttempt:
+    """One counted attempt of a client address."""
+
+    allowed: bool
+    store: Any
+    key: str
+    window_seconds: int
+    window: int
+
+    async def give_back(self) -> None:
+        """The authenticator accepted this step: it no longer counts against the address."""
+        try:
+            await self.store.give_back(self.key, self.window_seconds, self.window)
+        except Exception:  # noqa: BLE001 - the attempt stays counted; an accepted sign-in never fails for it
+            logger.warning("sign-in throttle: an accepted attempt stays counted", exc_info=True)
 
 
 class SignInThrottle:
@@ -114,6 +153,15 @@ class SignInThrottle:
             logger.warning("sign-in throttle: counter failed, counting in this process", exc_info=True)
             count = await self._fallback.hit(f"{kind}:{key}", rule.window_seconds)
         return count > rule.limit
+
+    async def address_attempt(self, address: str) -> "AddressAttempt":
+        """Count one attempt from a client address, to be given back when the authenticator accepts it."""
+        key, rule = f"address:{address or 'unknown'}", self._rules["address"]
+        store = await self._store()
+        # Read before counting: at a window's edge the attempt may stay counted, but no other one is given back.
+        window = store.window(rule.window_seconds)
+        return AddressAttempt(allowed=await self.allow_address(address), store=store, key=key,
+                              window_seconds=rule.window_seconds, window=window)
 
     async def allow(self, *, address: str, email: str = "", reset: bool = False) -> bool:
         """Count one attempt; ``False`` when the address or the account is past its limit."""
@@ -157,4 +205,4 @@ def default_throttle() -> SignInThrottle:
     return _DEFAULT
 
 
-__all__ = ["DEFAULT_RULES", "MemoryCounters", "RedisCounters", "SignInThrottle", "ThrottleRule", "account_key", "default_throttle"]
+__all__ = ["AddressAttempt", "DEFAULT_RULES", "MemoryCounters", "RedisCounters", "SignInThrottle", "ThrottleRule", "account_key", "default_throttle"]
