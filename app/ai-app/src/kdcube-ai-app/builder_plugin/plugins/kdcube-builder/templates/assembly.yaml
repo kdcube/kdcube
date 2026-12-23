@@ -100,9 +100,9 @@ paths:
 
 platform:
   repo: "https://github.com/kdcube/kdcube.git"
-  ref: "2026.12.17.0243"
+  ref: "2026.12.23.0515"
   config:
-    version: "2026.12.17.0243"
+    version: "2026.12.23.0515"
   services:
     ingress:
       service:

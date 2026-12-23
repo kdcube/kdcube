@@ -1,29 +1,63 @@
 platform:
   repo: "kdcube-ai-app"
-  ref: "2026.12.17.0243"
+  ref: "2026.12.23.0515"
   description: |
-    Platform and kdcube-cli 2026.12.17.0243 follow 2026.12.16.1114. The source is
-    exactly 44f757973, the commit the platform was tested on.
+    Platform and kdcube-cli 2026.12.23.0515 follow 2026.12.17.0243. The source is exactly
+    bbea0880, the commit the platform was tested on. 2026.12.20.1345 was published only in
+    part (its py-code-exec image and its GitHub Release are missing); do not use it. This
+    release contains its changes.
 
-    Visitors. The caller's address is read from the right of X-Forwarded-For,
-    by a descriptor hop count (trusted_proxy_hops for ingress and proc), so
-    behind a load balancer each anonymous visitor gets their own rate limit.
-    The all-in-one ingress and proc ports bind to loopback (#600).
+    A deployment runs its database setup once with this release: deleting a conversation
+    needs the new table conv_archive_deletion_objects (#666).
 
-    Data Bus. Retention is a descriptor setting, six hours by default, and so
-    is Redis's snapshot rule (#601).
+    Access checks. The managed access check reads the catalogue once, and only the rows
+    that can answer for the request (#635, #636). Sign-in verifies the access token on
+    every call and keeps no verified user (#633). A Card pass decides a socket's commands
+    without reading the Card each time; deployment bootstrap creates its signing key when
+    it is missing (#652, #654 to #657, #660). Refusals while a Card changes can be tried
+    again (#680), and a refused admission names its reason (#681). An open OAuth consent
+    survives a changed service catalogue (#648). Verified device requests are approved
+    through the consent page (#669). A provider button keeps the account chooser (#676).
 
-    Sites. A sign-in-only site's files are sent with a private cache scope
-    (#602).
+    Data Bus. Redis holds only what is in flight; a result is kept while its caller waits,
+    and idle streams are swept (#653, #658, #659, #665). An exact send reads the Card once,
+    where the socket is (#631); a handler's answer travels once (#638). A handler can admit
+    its message itself and name the operations it decides on (#639, #640, #643, #644).
+    A socket is told when its Card changes (#645). Rooms read a page's authority for every
+    message (#634).
 
-    Public content. An item's film (.mp4, .webm) is served with byte ranges:
-    one range answers 206 with Content-Range, a range past the end answers
-    416, and every asset says Accept-Ranges: bytes (#603).
+    Direct links. The server introduces two members, checks the owner and says stop (#637,
+    #642). An optional address service (STUN) tells a machine its outside address (#641).
 
-    The platform image requirement files consume connection-hub and
-    app-foundation[mcp] from 2026.12.11.1837, below 2027, unchanged since
-    2026.12.16.1114. Installed package versions and immutable image
+    Reliability. Unfinished messages go back to the group on shutdown, and a message
+    cancelled by an app reload runs again (#607, #609). A request during an app reload is
+    answered without a 500 (#618 to #621), and a malformed body gets a 400 (#679). A client
+    that went away is recorded as 499 (#626). A socket's Origin is checked against the
+    gateway when no CORS list is set (#627). An S3 write without metadata works (#671). A
+    host-vault broker that reports its certificates qualifies again (#678).
+
+    Files and conversations. Deleting a conversation deletes its attachments, with a record
+    of each (#666). Any replica can finish a staged upload (#667). An attachment error in a
+    continuation no longer deletes the running turn's files (#668).
+
+    Performance and diagnostics. The first visitors after an app reload do not wait for the
+    widget build (#617), and a page whose app settings changed asks for a new one (#650).
+    Embedding calls stay off the event loop (#677). PostgreSQL pools
+    are bounded, counted and named (#663, #672). New series report ingress sockets,
+    event-loop lag, processor pressure and pool use (#661, #662, #664), and the combined
+    metrics endpoint answers again in Redis mode (#670). Slow requests and app operations
+    are logged by phase (#612, #614), and the scheduler logs each job's time (#673). Fewer
+    Redis writes and copies on the request path (#605, #608, #611, #615, #629, #630).
+
+    Billing. A failing Stripe subscription's period rolls over without starving the sweep,
+    and the sweep goes past a failing row (#622, #623, #625).
+
+    Images. chat-proc installs Chromium once; installed packages keep their test modules
+    (#613, #616). Local compose gives chat-proc its stop window (#610).
+
+    The images install connection-hub 2026.12.23.0445, and app-foundation and
+    service-foundation 2026.12.20.1340. Installed package versions and immutable image
     identities are recorded at publication.
 
 config:
-  version: "2026.12.17.0243"
+  version: "2026.12.23.0515"
