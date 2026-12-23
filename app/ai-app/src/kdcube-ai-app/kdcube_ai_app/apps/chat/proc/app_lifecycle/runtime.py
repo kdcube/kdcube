@@ -233,6 +233,7 @@ class ProcApplicationLifecycle:
             await self._ready_callback(preparation)
 
     async def _build_preparation(self, entry: BundleEntry) -> ApplicationPreparation:
+        configuration_read = True
         try:
             props = await get_bundle_props_from_authority(
                 tenant=self.tenant,
@@ -248,6 +249,7 @@ class ProcApplicationLifecycle:
                 exc_info=True,
             )
             props_hash = "unavailable"
+            configuration_read = False
 
         source_hash = await app_source_fingerprint(bundle_entry_to_spec(entry))
 
@@ -260,6 +262,7 @@ class ProcApplicationLifecycle:
             ),
             readiness=_readiness_mode(entry),
             payload=entry,
+            configuration_read=configuration_read,
         )
 
     async def reconcile(
@@ -288,6 +291,31 @@ class ProcApplicationLifecycle:
                 preparations,
                 force={str(value).strip() for value in (force or ()) if str(value).strip()},
             )
+
+    async def changed_application_ids(self, registry: BundlesRegistry) -> set[str]:
+        """The applications whose source or configuration is not what this process was last asked to prepare.
+
+        One whose configuration can't be read counts as changed."""
+        entries = [
+            entry
+            for application_id, entry in (registry.bundles or {}).items()
+            if application_id != ADMIN_BUNDLE_ID
+        ]
+        built = await asyncio.gather(*(self._build_preparation(entry) for entry in entries))
+        changed: set[str] = set()
+        for preparation in built:
+            snapshot = self.registry.snapshot(
+                tenant=self.tenant,
+                project=self.project,
+                application_id=preparation.application_id,
+            )
+            if (
+                snapshot is None
+                or not preparation.configuration_read
+                or snapshot.desired_generation != preparation.generation
+            ):
+                changed.add(preparation.application_id)
+        return changed
 
     async def retire(self, application_id: str, registry: BundlesRegistry) -> None:
         """Retire one application while retaining all sibling lifecycle tasks."""

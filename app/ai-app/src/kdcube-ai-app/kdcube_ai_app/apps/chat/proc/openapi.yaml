@@ -1582,6 +1582,10 @@ components:
           - type: string
           - type: 'null'
           title: Bundle Id
+        only_changed:
+          type: boolean
+          title: Only Changed
+          default: false
       type: object
       title: BundleReloadAuthorityRequest
     BundleRemoveRequest:

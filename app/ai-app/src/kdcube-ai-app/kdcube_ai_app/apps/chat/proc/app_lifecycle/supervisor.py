@@ -24,6 +24,8 @@ class ApplicationPreparation:
     generation: str
     readiness: ApplicationReadinessMode
     payload: Any
+    # False when the app's configuration couldn't be read: its generation then says nothing about a change.
+    configuration_read: bool = True
 
 
 @dataclass(frozen=True)

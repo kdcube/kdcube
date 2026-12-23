@@ -213,6 +213,12 @@ What is written:
 - each changed `bundles/<id>/descriptor`
 - stale descriptor docs are removed on authoritative replace
 
+A reload of all apps prepares every app again, and each answers "not ready" (503) until it is prepared. With
+`{"only_changed": true}` it prepares only the apps whose source or configuration differs from what the server last
+prepared; the others go on serving. Everything else a reload does stays the same. Two things don't count as a change,
+so name the app (`bundle_id`) or reload all apps for them: a changed secret alone, and a git `ref` that names a branch
+which has moved on (another `ref` is seen).
+
 ### 7.2 Bundle prop updates
 
 These operations update:
