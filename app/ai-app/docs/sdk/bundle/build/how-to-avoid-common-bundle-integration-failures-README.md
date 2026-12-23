@@ -359,6 +359,12 @@ there. The symptom when a layer drops it: the guard log shows
 `authority=delegated_client` and the provider still answers `403` with its
 "agent identity required" code, treating the caller as a plain user.
 
+The one exception is a call to an operation declared with
+`caller_proof="service"`: it carries no surrounding identity at all, because
+the calling app proves itself with its own signature. A target that needs the
+person or the Card must not declare it. See
+[Calls An App Makes As Itself](../../../runtime/cross-app-surface-interoperability-README.md#calls-an-app-makes-as-itself).
+
 **Repeated relay `429` responses can reveal gateway identity ordering.** The
 characteristic log pair is a gateway capacity or rate-limit entry for
 `anonymous`, followed by a managed MCP guard entry that accepts the same
