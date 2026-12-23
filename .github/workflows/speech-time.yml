@@ -1,0 +1,38 @@
+name: Speech time on one core
+
+# How long the published speech program needs for a short recording on one processor core (two hardware threads).
+# Needs no secret and starts no service.
+on:
+  push:
+    branches:
+      - work/speech-time-on-two-cpus
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        model: [large-v3-turbo, large-v3-turbo-q8_0, large-v3-turbo-q5_0, medium-q5_0, small, small-q5_1, base]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch the program, the model and two public recordings
+        run: |
+          python3 -m venv "$RUNNER_TEMP/v"
+          "$RUNNER_TEMP/v/bin/pip" install --quiet kdcube-speech==2026.12.02.0008
+          "$RUNNER_TEMP/v/bin/python" -c "import json, kdcube_speech; print(json.dumps({k: str(v) for k, v in dict(kdcube_speech.paths()).items()}))" | tee paths.json
+          curl -sSfL -o model.bin "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-${{ matrix.model }}.bin"
+          mv model.bin "ggml-${{ matrix.model }}.bin"; ls -l ggml-*
+          curl -sSfL -o jfk.wav https://github.com/ggml-org/whisper.cpp/raw/master/samples/jfk.wav
+          curl -sSfL -A "kdcube-ci" -o gb0.ogg "https://upload.wikimedia.org/wikipedia/commons/2/22/George_W._Bush%27s_weekly_radio_address_%28November_1%2C_2008%29.oga"
+          ffmpeg="$(python3 -c 'import json; print(json.load(open("paths.json"))["ffmpeg"])')"
+          "$ffmpeg" -loglevel error -y -ss 5 -t 28 -i gb0.ogg -ar 16000 -ac 1 -c:a pcm_s16le talk.wav
+          lscpu | grep -E 'Model name|^CPU\(s\)|Thread|MHz'; cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list
+      - name: Measure
+        run: |
+          server="$(python3 -c 'import json; print(json.load(open("paths.json"))["whisper_server"])')"
+          python3 .github/ci/speech_time.py "$server" "ggml-${{ matrix.model }}.bin" jfk.wav talk.wav
