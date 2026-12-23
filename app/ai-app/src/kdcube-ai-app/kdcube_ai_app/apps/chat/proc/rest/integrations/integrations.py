@@ -3221,6 +3221,8 @@ def _evict_changed_bundle(request: Request, spec: BundleSpec, *, kept_serving: S
     """Drop a changed app's code, except of the version that goes on answering."""
     if spec.id in kept_serving:
         return request.app.state.application_lifecycle.evict_unless_serving(spec)
+    from kdcube_ai_app.infra.plugin.bundle_loader import evict_bundle_scope
+
     return evict_bundle_scope(spec, drop_sys_modules=True)
 
 
@@ -3292,7 +3294,6 @@ async def _do_set_bundles(
     )
     from kdcube_ai_app.infra.plugin.bundle_loader import (
         BundleSpec,
-        evict_bundle_scope,
         invalidate_static_bundle_entrypoint_loads,
     )
     from kdcube_ai_app.apps.chat.sdk.runtime.local_sidecars import stop_local_sidecars_for_bundle_ids
@@ -3407,7 +3408,7 @@ async def _do_set_bundles(
     await _invalidate_deployed_widget_manifests(
         tenant=tenant_id,
         project=project_id,
-        bundle_ids=set(changed_bundle_ids) - kept_serving,
+        bundle_ids=[bundle_id for bundle_id in changed_bundle_ids if bundle_id not in kept_serving],
     )
     await _reconcile_local_application_lifecycle(
         request,
@@ -3459,7 +3460,6 @@ async def _do_reload_bundles_from_authority(
     from kdcube_ai_app.infra.plugin.bundle_loader import (
         BundleSpec,
         clear_bundle_loader_caches,
-        evict_bundle_scope,
         invalidate_static_bundle_entrypoint_loads,
     )
     from kdcube_ai_app.apps.chat.sdk.runtime.local_sidecars import stop_local_sidecars_for_bundle_ids
@@ -3696,7 +3696,7 @@ async def _do_reload_bundles_from_authority(
     await _invalidate_deployed_widget_manifests(
         tenant=tenant_id,
         project=project_id,
-        bundle_ids=set(changed_bundle_ids) - kept_serving,
+        bundle_ids=[bundle_id for bundle_id in changed_bundle_ids if bundle_id not in kept_serving],
     )
 
     if tenant_id == settings.TENANT and project_id == settings.PROJECT:

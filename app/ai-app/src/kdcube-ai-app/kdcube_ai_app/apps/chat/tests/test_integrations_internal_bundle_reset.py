@@ -4,6 +4,7 @@ import json
 import os
 from types import SimpleNamespace
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -66,7 +67,10 @@ def test_internal_reload_authority_reapplies_registry(monkeypatch):
         async def publish_authority_discovery_change(self, registry):
             calls["authority_discovery"] = registry
 
-        async def reconcile(self, registry, *, force=None):
+        async def versions_kept_serving(self, registry, bundle_ids):
+            return set()
+
+        async def reconcile(self, registry, *, force=None, keep_serving=()):
             calls["lifecycle"] = (registry, force)
 
     app.state.redis_async = _Redis()
@@ -122,7 +126,10 @@ def test_internal_reload_authority_evicts_requested_bundle_scope(monkeypatch, tm
         async def publish_authority_discovery_change(self, registry):
             calls["authority_discovery"] = registry
 
-        async def reconcile(self, registry, *, force=None):
+        async def versions_kept_serving(self, registry, bundle_ids):
+            return set()
+
+        async def reconcile(self, registry, *, force=None, keep_serving=()):
             calls["lifecycle"] = (registry, force)
 
     async def fake_reload_registry_from_authority(redis, tenant, project):
@@ -531,7 +538,10 @@ def test_internal_bundle_update_targets_changed_app_and_schedules_preparation(mo
             calls["authority_discovery"] = registry
             event_order.append("authority_discovery")
 
-        async def reconcile(self, registry, *, force=None):
+        async def versions_kept_serving(self, registry, bundle_ids):
+            return set()
+
+        async def reconcile(self, registry, *, force=None, keep_serving=()):
             calls["lifecycle"] = (registry, force)
             event_order.append("lifecycle")
 
@@ -621,10 +631,14 @@ def test_internal_bundle_update_targets_changed_app_and_schedules_preparation(mo
     assert event_order.index("authority_discovery") < event_order.index("lifecycle")
 
 
-def _reload_two_apps(monkeypatch, *, changed: set[str], payload: dict, lifecycle: bool = True):
-    """Post one reload to a server that serves two apps; returns the answer and what it did."""
+def _reload_two_apps(monkeypatch, *, changed: set[str], payload: dict, lifecycle: bool = True, serving: str = ""):
+    """Post one reload to a server that serves two apps; returns the answer and what it did.
+
+    ``serving`` names the app whose present version can go on answering.
+    """
     import kdcube_ai_app.infra.plugin.bundle_loader as bundle_loader
     import kdcube_ai_app.infra.plugin.bundle_registry as bundle_registry
+    import kdcube_ai_app.infra.plugin.bundle_snapshot as bundle_snapshot
     import kdcube_ai_app.infra.plugin.bundle_store as bundle_store
 
     seen: dict[str, object] = {"cleared": False, "evicted": [], "discovery": 0, "force": None}
@@ -642,6 +656,9 @@ def _reload_two_apps(monkeypatch, *, changed: set[str], payload: dict, lifecycle
     async def _manifests(*, tenant, project, bundle_ids):
         seen["manifests"] = list(bundle_ids)
 
+    async def _activation(entry, **_):
+        return None, {"mode": "mounted", "path": entry["path"]}
+
     class _Redis:
         async def publish(self, channel, message):
             seen["announced"] = json.loads(message)["changed_bundle_ids"]
@@ -654,8 +671,16 @@ def _reload_two_apps(monkeypatch, *, changed: set[str], payload: dict, lifecycle
         async def changed_application_ids(self, registry):
             return set(changed)
 
-        async def reconcile(self, registry, *, force=None):
-            seen["force"] = set(force)
+        async def versions_kept_serving(self, registry, bundle_ids):
+            return {serving} & set(bundle_ids)
+
+        def evict_unless_serving(self, spec):
+            if spec.path != f"/bundles/old/{serving}":
+                seen["evicted"].append(spec.path)
+            return {}
+
+        async def reconcile(self, registry, *, force=None, keep_serving=()):
+            seen["force"], seen["keep_serving"] = set(force), set(keep_serving)
 
     app = FastAPI()
     mount_integrations_routers(app)
@@ -676,6 +701,7 @@ def _reload_two_apps(monkeypatch, *, changed: set[str], payload: dict, lifecycle
     monkeypatch.setattr(bundle_store, "reload_registry_from_authority", _reload)
     monkeypatch.setattr(bundle_registry, "set_registry_async", _set)
     monkeypatch.setattr(bundle_registry, "get_all", lambda: dict(held))
+    monkeypatch.setattr(bundle_snapshot, "prepare_activation", _activation)
     monkeypatch.setattr(bundle_loader, "clear_bundle_loader_caches", lambda: seen.update(cleared=True))
     monkeypatch.setattr(bundle_loader, "evict_bundle_scope", lambda spec, **kwargs: seen["evicted"].append(spec.path) or {})
     return TestClient(app).post("/internal/bundles/reload-authority", json=payload), seen
@@ -690,6 +716,25 @@ def test_a_reload_of_only_what_changed_leaves_the_other_apps_serving(monkeypatch
     assert seen["evicted"] == ["/bundles/old/two@1-0", "/bundles/new/two@1-0"]
     assert seen["cleared"] is False
     assert seen["discovery"] == 1
+
+
+@pytest.mark.parametrize("payload", [{"only_changed": True}, {"bundle_id": "two@1-0"}], ids=["changed", "named"])
+def test_a_reload_removes_nothing_of_a_version_that_goes_on_answering(monkeypatch, payload):
+    response, seen = _reload_two_apps(monkeypatch, changed={"two@1-0"}, payload=payload, serving="two@1-0")
+
+    assert response.status_code == 200
+    assert response.json()["kept_serving_bundle_ids"] == ["two@1-0"]
+    assert (seen["force"], seen["keep_serving"]) == ({"two@1-0"}, {"two@1-0"})
+    # The new version's code is loaded fresh; the old one's code and its pages stay until the switch.
+    assert seen["evicted"] == ["/bundles/new/two@1-0"]
+    assert seen["manifests"] == []
+
+
+def test_a_reload_of_everything_keeps_no_old_version(monkeypatch):
+    response, seen = _reload_two_apps(monkeypatch, changed=set(), payload={}, serving="two@1-0")
+
+    assert response.json()["kept_serving_bundle_ids"] == []
+    assert seen["cleared"] is True and seen["keep_serving"] == set()
 
 
 def test_a_reload_without_a_change_touches_no_app_and_still_publishes_the_sign_in_providers(monkeypatch):

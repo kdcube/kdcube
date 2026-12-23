@@ -49,6 +49,7 @@ from kdcube_ai_app.infra.plugin.authority_discovery import (
 )
 from kdcube_ai_app.infra.plugin.bundle_loader import (
     BundleSpec,
+    can_load_beside_another_version,
     evict_bundle_scope,
     invalidate_static_bundle_entrypoint_loads,
     load_bundle_for_deprovision_async,
@@ -322,7 +323,8 @@ class ProcApplicationLifecycle:
 
         Ask before anything of an app is evicted, and hand the answer to ``reconcile``. An app is kept when the version
         it serves lies in a folder of its own and the new one comes from another source, or when the change goes back to
-        the version still serving. It is not kept when it runs a sidecar: that process belongs to one version.
+        the version still serving. It is not kept when it runs a sidecar, has its own Python environment or imports its
+        own modules by a plain name: those exist once per app, not once per version.
         """
         from kdcube_ai_app.apps.chat.sdk.runtime.local_sidecars import has_running_local_sidecar
 
@@ -333,6 +335,8 @@ class ProcApplicationLifecycle:
             if entry is None or serving is None or not Path(serving.path).exists():
                 continue
             if has_running_local_sidecar(bundle_id=application_id, tenant=self.tenant, project=self.project):
+                continue
+            if not can_load_beside_another_version(_version_spec(serving)):
                 continue
             if fixed_source_key(entry) == serving.source_key:
                 snapshot = self.registry.snapshot(

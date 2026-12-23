@@ -2437,6 +2437,12 @@ class EnhancedChatRequestProcessor:
                         )
                         if bundle_id in kept_serving:
                             evictions[bundle_id] = lifecycle.evict_unless_serving(spec)
+                            # A version that never became ready is not the one that serves: it goes now.
+                            loaded_path = str((previous_bundles.get(bundle_id) or {}).get("path") or "")
+                            if loaded_path and loaded_path != path:
+                                lifecycle.evict_unless_serving(
+                                    BundleSpec(id=bundle_id, path=loaded_path, module=module, singleton=bool(singleton))
+                                )
                             continue
                         evictions[bundle_id] = evict_bundle_scope(spec, drop_sys_modules=True)
                         invalidate_static_bundle_entrypoint_loads(
@@ -2772,6 +2778,10 @@ class EnhancedChatRequestProcessor:
                                 tenant=tenant,
                                 project=project,
                             )
+                            if self._application_lifecycle is not None:
+                                active_paths = set(active_paths or ()) | {
+                                    str(spec.path) for spec in self._application_lifecycle.serving_specs()
+                                }
                             bundles = current_reg.bundles or {}
                             active_storage_paths = []
                             for _bid, entry in bundles.items():

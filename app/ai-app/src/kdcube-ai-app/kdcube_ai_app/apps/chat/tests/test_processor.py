@@ -652,6 +652,7 @@ async def test_config_listener_secrets_update_invalidates_config_secret_cache(mo
         pytest.param("remove", "removed@1-0", False, id="peer-remove"),
         pytest.param("remove", "removed@1-0", True, id="same-process-remove"),
         pytest.param("replace", "stable@1-0", True, id="same-process-reload"),
+        pytest.param("replace", "stable@1-0", False, id="peer-reload"),
     ],
 )
 async def test_config_listener_does_not_repeat_same_process_bundle_mutation(
@@ -698,6 +699,7 @@ async def test_config_listener_does_not_repeat_same_process_bundle_mutation(
         },
     }
     lifecycle_reconciles = []
+    kept = []
     lifecycle_retires = []
     scheduler_reconciles = []
     scheduler_removes = []
@@ -716,8 +718,15 @@ async def test_config_listener_does_not_repeat_same_process_bundle_mutation(
         return None
 
     class _Lifecycle:
-        async def reconcile(self, registry, *, force=None):
+        async def versions_kept_serving(self, registry, bundle_ids):
+            return {"stable@1-0"} & set(bundle_ids)
+
+        def evict_unless_serving(self, spec):
+            return {}
+
+        async def reconcile(self, registry, *, force=None, keep_serving=()):
             lifecycle_reconciles.append((registry, force))
+            kept.append(set(keep_serving))
 
         async def retire(self, bundle_id, registry):
             lifecycle_retires.append((bundle_id, registry))
@@ -782,16 +791,21 @@ async def test_config_listener_does_not_repeat_same_process_bundle_mutation(
 
     await processor._config_listener_loop()
 
-    assert len(lifecycle_reconciles) == 1
+    # A changed app goes on answering with its present version: nothing of it is removed or stopped here.
+    goes_on = event_op == "replace" and not same_origin
+    # The first is the look at the registry after subscribing.
+    assert kept == ([set(), {changed_bundle_id}] if goes_on else [set()])
+    assert len(lifecycle_reconciles) == len(kept)
     expected_reconciles = 3 if event_op == "replace" else 2
     assert len(scheduler_reconciles) == expected_reconciles
     assert len(data_bus_reconciles) == expected_reconciles
     expected_removed = [changed_bundle_id] if event_op == "remove" else []
-    assert lifecycle_retires == ([] if same_origin else [(changed_bundle_id, current)])
+    removed_here = not same_origin and not goes_on
+    assert lifecycle_retires == ([(changed_bundle_id, current)] if removed_here else [])
     assert scheduler_removes == expected_removed
     assert data_bus_removes == expected_removed
-    assert evictions == ([] if same_origin else [changed_bundle_id])
-    assert targeted_sidecar_stops == ([] if same_origin else [{changed_bundle_id}])
+    assert evictions == ([changed_bundle_id] if removed_here else [])
+    assert targeted_sidecar_stops == ([] if same_origin else [set() if goes_on else {changed_bundle_id}])
 
 
 def test_processor_defaults_to_legacy_lists_scheduler_backend():
