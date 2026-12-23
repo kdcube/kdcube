@@ -27,7 +27,6 @@ import dataclasses
 from datetime import datetime as _datetime, timezone as _timezone
 from dataclasses import dataclass
 from pathlib import Path
-from contextlib import contextmanager
 from typing import Awaitable, Callable, Optional, Tuple, Any, Dict, List, Mapping
 
 from kdcube_ai_app.apps.chat.sdk.application_operations import (
@@ -2089,6 +2088,24 @@ def _raise_if_singleton_base_workflow(target: Any, *, spec: BundleSpec) -> None:
     )
 
 
+def _raise_if_singleton_proves_callers(instance: Any, *, spec: BundleSpec) -> None:
+    """Refuse a shared instance with an operation that is called as the calling app (``caller_proof``).
+
+    Such a call would rebind the instance to nobody while it may still serve the surrounding person's request.
+    """
+    target = type(instance)
+    declared = sorted(
+        name for name in dir(target)
+        if getattr(getattr(getattr(target, name, None), API_METHOD_ATTR, None), "service_proved", False)
+    )
+    if declared:
+        raise ValueError(
+            f"An app kept as one shared instance (singleton) cannot declare caller_proof={CALLER_PROOF_SERVICE!r}: "
+            f"app {spec.id or spec.path!r}, operations {', '.join(declared)}. Set singleton: false, or remove the "
+            "declaration."
+        )
+
+
 # --------------------------------------------------------------------------------------
 # Background work owned by one load of an application
 # --------------------------------------------------------------------------------------
@@ -2375,30 +2392,6 @@ def peek_cached_singleton_for_spec(spec: BundleSpec) -> Optional[Any]:
         return None
     instance, _mod = cached
     return instance
-
-
-@contextmanager
-def keep_shared_instance_contexts():
-    """
-    Put the request context of shared (singleton) instances back when a call between two apps ends.
-
-    Yields ``keep(spec)``, to call before that app is loaded for the call: loading rebinds the shared
-    instance, which may already be serving the surrounding request. An app that is not a singleton gets
-    an instance of its own, so there is nothing to put back.
-    """
-    restores: List[Callable[[], None]] = []
-
-    def keep(spec: BundleSpec) -> None:
-        instance = peek_cached_singleton_for_spec(spec) if spec.singleton else None
-        remember = getattr(instance, "remember_request_context", None)
-        if callable(remember):
-            restores.append(remember())
-
-    try:
-        yield keep
-    finally:
-        for restore in reversed(restores):
-            restore()
 
 
 def static_bundle_entrypoint_load_key(
@@ -3423,6 +3416,7 @@ def get_workflow_instance(
         final_singleton = bool(spec.singleton)
     if final_singleton:
         _raise_if_singleton_base_workflow(instance, spec=spec)
+        _raise_if_singleton_proves_callers(instance, spec=spec)
 
     # Cache interface manifest (once per spec key — path::module)
     if key not in _manifest_cache:

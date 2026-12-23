@@ -238,123 +238,7 @@ async def test_managed_sign_in_a_deployment_sets_is_enforced_and_its_refusal_log
     assert "signed" not in SEEN and "managed sign-in" in caplog.text
 
 
-# ---- an app kept as one shared instance (singleton) ----
-
-@pytest.fixture
-def shared(monkeypatch):
-    """One instance serves every call, rebound at each load as the platform does it."""
-    from kdcube_ai_app.apps.chat.sdk.solutions.chatbot import entrypoint
-
-    monkeypatch.setattr(entrypoint, "get_settings", lambda: SimpleNamespace(TENANT="tenant-a", PROJECT="project-a"))
-    monkeypatch.setattr(entrypoint, "create_kv_cache_from_env", lambda: None)
-    monkeypatch.setattr(entrypoint.BaseEntrypoint, "_rebuild_models_service", lambda self: None)
-    monkeypatch.setattr(entrypoint.BaseEntrypoint, "_apply_configuration_overrides", lambda self: None)
-
-    class _Shared(_App, entrypoint.BaseEntrypoint):
-        def __init__(self):
-            entrypoint.BaseEntrypoint.__init__(self, SimpleNamespace(log_level="INFO"))
-
-        instance_context = property(lambda self: self.comm_context)
-
-        @api(alias="change", route="operations")
-        async def change(self, target="", spawn=False, request=None, **kwargs):
-            before = self.comm_context
-            await super().change(target=target, spawn=spawn)
-            assert self.comm_context is before
-            return {"after": self.comm_context.user.user_id}
-
-        @api(alias="signed_then", route="public", caller_proof="service")
-        async def signed_then(self, target="", spawn=False, request=None, **kwargs):
-            await super().signed_then(target=target, spawn=spawn)
-            self._record("signed_then", request, kwargs)  # what it sees once the call it made is over
-            return {"ok": True}
-
-    app = _Shared()
-    spec = bundle_loader.BundleSpec(id=HUB, path="/tmp/demo", module="entrypoint", singleton=True)
-    monkeypatch.setitem(bundle_loader._singleton_cache, bundle_loader._cache_key(spec), (app, None))
-
-    async def instance(_spec, _config, comm_context=None, redis=None, pg_pool=None):
-        assert _spec.singleton
-        app.rebind_request_context(comm_context=comm_context)
-        return app, None
-
-    async def admitted(**_kwargs):
-        return None
-
-    monkeypatch.setattr(integrations, "get_workflow_instance_async", instance)
-    monkeypatch.setattr(bundle_loader, "get_workflow_instance_async", instance)
-    monkeypatch.setattr(integrations, "authorize_delegated_application_operation_request", admitted)
-    return app
-
-
-@pytest.fixture
-def shared_rest(rest, shared, monkeypatch):
-    async def spec(*_args, **kwargs):
-        return SimpleNamespace(id=kwargs["bundle_id"], path="/tmp/demo", module="entrypoint", singleton=True)
-    monkeypatch.setattr(integrations, "_resolve_bundle_spec_from_runtime", spec)
-    return rest
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("spawn", [False, True], ids=["awaited", "spawned-task"])
-@pytest.mark.parametrize("target", ["signed", "ordinary"])
-async def test_a_shared_app_keeps_its_person_after_a_call_that_comes_back_to_it(shared_rest, target, spawn):
-    answer = await shared_rest("change", route="operations", data={"target": target, "spawn": spawn})
-    assert answer["change"] == {"after": "person-1"}
-    if target == "signed":
-        _nobody(SEEN["signed"])
-    else:
-        assert SEEN["ordinary"].instance.user.user_id == "person-1"
-
-
-@pytest.mark.asyncio
-async def test_a_shared_app_keeps_its_person_when_the_call_fails(shared_rest, shared, monkeypatch):
-    async def failing(**_kwargs):
-        raise RuntimeError("broken")
-    monkeypatch.setattr(shared, "ordinary", failing)
-    before = _context("person-1")
-    shared.rebind_request_context(comm_context=before)
-    with pytest.raises(HTTPException):
-        await shared_rest("ordinary", peer=BOARD)
-    assert shared.comm_context is before
-
-
-@pytest.mark.asyncio
-async def test_a_signed_handler_of_a_shared_app_still_sees_nobody_after_a_call_it_made(shared_rest):
-    await shared_rest("signed_then", data={"target": "ordinary"}, peer=BOARD)
-    assert SEEN["ordinary"].instance.user.user_id == "person-1"
-    _nobody(SEEN["signed_then"])
-
-
-@pytest.mark.asyncio
-async def test_a_shared_app_keeps_its_person_after_an_mcp_call(shared, monkeypatch):
-    """The MCP call between two apps remembers the instance it is about to rebind."""
-    async def inner(*, keep, **_kwargs):
-        keep(bundle_loader.BundleSpec(id=HUB, path="/tmp/demo", module="entrypoint", singleton=True))
-        shared.rebind_request_context(comm_context=_context("other"))
-        return JSONResponse({})
-    monkeypatch.setattr(integrations, "_call_bundle_mcp_inner", inner)
-    before = _context("person-1")
-    shared.rebind_request_context(comm_context=before)
-    request = _request()
-    request.scope = {"type": "http", "headers": []}
-    caller = integrations._build_peer_bundle_mcp_caller(
-        request=request, session=_session(), tenant_id="tenant-a", project_id="project-a", bundle_id=HUB,
-        route="operations", surface_alias="change")
-    await caller(integrations.BundleMCPCall(bundle_id=HUB, endpoint_alias="tools", message={}))
-    assert shared.comm_context is before
-
-
 # ---- the local path: jobs, the Data Bus, and calls made from them ----
-
-def _context(user_id):
-    return ExternalEventPayload(
-        request=ExternalEventRequest(request_id="r-1"),
-        routing=ExternalEventRouting(session_id="session-1", bundle_id=BOARD, socket_id="socket-1"),
-        actor=ExternalEventActor(tenant_id="tenant-a", project_id="project-a"),
-        user=ExternalEventUser(user_type="registered", user_id=user_id, identity_authority=dict(PERSON)),
-    )
-
 
 @pytest.fixture
 def local(monkeypatch):
@@ -383,7 +267,12 @@ def local(monkeypatch):
     monkeypatch.setattr(bundle_loader, "get_workflow_instance_async", instance)
     monkeypatch.setattr(operations, "_session_for_comm_context", session)
     PROPS.clear(), SEEN.clear()
-    source = _context("person-1")
+    source = ExternalEventPayload(
+        request=ExternalEventRequest(request_id="r-1"),
+        routing=ExternalEventRouting(session_id="session-1", bundle_id=BOARD, socket_id="socket-1"),
+        actor=ExternalEventActor(tenant_id="tenant-a", project_id="project-a"),
+        user=ExternalEventUser(user_type="registered", user_id="person-1", identity_authority=dict(PERSON)),
+    )
 
     async def call(operation, **data):
         return await operations._invoke_local_bundle_operation_raw(
@@ -405,28 +294,61 @@ async def test_the_local_path_shows_nobody_either(local):
     assert SEEN["ordinary"].bound.user.user_id == "person-1"  # what it calls in turn keeps the surrounding identity
 
 
+# ---- an app kept as one shared instance (singleton) ----
+
+_SHARED_APP = """
+from kdcube_ai_app.infra.plugin.bundle_loader import api, bundle_entrypoint
+
+@bundle_entrypoint(name="shared", version="1", priority=1)
+class Shared:
+    def __init__(self, *_args, **_kwargs):
+        pass
+
+    @api(alias="ordinary", route="public")
+    async def ordinary(self, **_kwargs):
+        return {"ok": True}
+"""
+_SIGNED = """
+    @api(alias="signed", route="public", caller_proof="service")
+    async def signed(self, **_kwargs):
+        return {"ok": True}
+"""
+
+
 @pytest.mark.asyncio
-async def test_the_local_path_keeps_a_shared_apps_person_too(local, shared, monkeypatch):
-    from kdcube_ai_app.apps.chat.sdk.infra.bundle_operations import BundleNamedServiceCall
+@pytest.mark.parametrize("path", ["rest", "local"])
+@pytest.mark.parametrize("singleton, signed, refused", [(True, True, True), (True, False, False), (False, True, False)],
+                         ids=["shared-and-signed", "shared", "signed"])
+async def test_a_shared_app_that_declares_it_is_refused_when_it_loads(
+        rest, monkeypatch, tmp_path, request, path, singleton, signed, refused):
     from kdcube_ai_app.infra.plugin import bundle_store
 
-    async def spec(_redis, *, tenant, project, bundle_id):
-        return SimpleNamespace(id=bundle_id, path="/tmp/demo", module="entrypoint", singleton=True)
+    load = bundle_loader.get_workflow_instance_async
+    (tmp_path / "entrypoint.py").write_text(_SHARED_APP + (_SIGNED if signed else ""), encoding="utf-8")
+    resolved = SimpleNamespace(id=HUB, path=str(tmp_path), module="entrypoint", singleton=singleton)
+
+    async def spec(*_args, **_kwargs):
+        return resolved
+    local = request.getfixturevalue("local")
     monkeypatch.setattr(bundle_store, "resolve_bundle_spec_from_store", spec)
-    before = _context("person-1")
-    shared.rebind_request_context(comm_context=before)
-    await local("signed_then", target="ordinary")
-    _nobody(SEEN["signed_then"])
-    assert SEEN["ordinary"].instance.user.user_id == "person-1"
-    assert shared.comm_context is before
-    loaded = []
-    monkeypatch.setattr(shared, "named_services", lambda: loaded.append(shared.comm_context), raising=False)
-    with pytest.raises(RuntimeError, match="named-service registry"):  # not a registry; the app was loaded by then
-        await operations.invoke_local_bundle_named_service(
-            BundleNamedServiceCall(bundle_id=HUB, request={}), comm_context=_context("person-1"),
-            redis=None, pg_pool=None)
-    assert loaded and loaded[0] is not before
-    assert shared.comm_context is before
+    monkeypatch.setattr(integrations, "_resolve_bundle_spec_from_runtime", spec)
+    monkeypatch.setattr(integrations, "get_workflow_instance_async", load)
+    monkeypatch.setattr(bundle_loader, "get_workflow_instance_async", load)
+
+    async def admitted(**_kwargs):
+        return None
+    monkeypatch.setattr(integrations, "authorize_delegated_application_operation_request", admitted)
+
+    operation = "signed" if signed else "ordinary"
+    call = (lambda: rest(operation, peer=BOARD)) if path == "rest" else (lambda: local(operation))
+    if not refused:
+        answer = await call()
+        assert (answer[operation] if path == "rest" else answer) == {"ok": True}
+        return
+    for _again in range(2):  # and it is not kept, so the next call is refused too
+        with pytest.raises((HTTPException, ValueError)) as error:
+            await call()
+        assert "singleton" in str(error.value) and "signed" in str(error.value)
 
 
 # ---- the declaration ----
