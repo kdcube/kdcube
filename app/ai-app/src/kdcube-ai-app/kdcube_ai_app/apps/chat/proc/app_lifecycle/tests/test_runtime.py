@@ -273,6 +273,44 @@ async def test_source_edit_creates_a_new_generation_and_reprepares_application(
 
 
 @pytest.mark.asyncio
+async def test_only_an_app_with_another_source_or_configuration_counts_as_changed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    for name in ("one", "two"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "entrypoint.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+    def _two(**second) -> BundlesRegistry:
+        return BundlesRegistry(
+            default_bundle_id="one@1-0",
+            bundles={
+                "one@1-0": BundleEntry(id="one@1-0", path=str(tmp_path / "one"), module="entrypoint"),
+                "two@1-0": BundleEntry(**{"id": "two@1-0", "path": str(tmp_path / "two"), "module": "entrypoint", **second}),
+            },
+        )
+
+    _patch_preparation(monkeypatch)
+    lifecycle = _lifecycle(ApplicationReadinessRegistry())
+    assert await lifecycle.changed_application_ids(_two()) == {"one@1-0", "two@1-0"}  # nothing prepared yet
+
+    await lifecycle.reconcile(_two())
+    await asyncio.wait_for(lifecycle.wait_for_current(), timeout=1)
+    assert await lifecycle.changed_application_ids(_two()) == set()
+
+    assert await lifecycle.changed_application_ids(_two(module="other")) == {"two@1-0"}
+    (tmp_path / "two" / "entrypoint.py").write_text("VALUE = 'changed'\n", encoding="utf-8")
+    assert await lifecycle.changed_application_ids(_two()) == {"two@1-0"}
+
+    async def _other_props(**kwargs):
+        return {"feature": {"enabled": kwargs["bundle_id"] != "one@1-0"}}
+
+    monkeypatch.setattr(runtime, "get_bundle_props_from_authority", _other_props)
+    assert await lifecycle.changed_application_ids(_two()) == {"one@1-0", "two@1-0"}
+    await lifecycle.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_explicit_retry_reprepares_only_the_selected_application(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

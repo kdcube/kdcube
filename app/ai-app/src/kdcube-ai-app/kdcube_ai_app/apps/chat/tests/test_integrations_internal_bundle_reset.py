@@ -619,3 +619,100 @@ def test_internal_bundle_update_targets_changed_app_and_schedules_preparation(mo
     assert event_order.index("durable_save") < event_order.index("authority_discovery")
     assert event_order.index("authority_discovery") < event_order.index("process_registry")
     assert event_order.index("authority_discovery") < event_order.index("lifecycle")
+
+
+def _reload_two_apps(monkeypatch, *, changed: set[str], payload: dict, lifecycle: bool = True):
+    """Post one reload to a server that serves two apps; returns the answer and what it did."""
+    import kdcube_ai_app.infra.plugin.bundle_loader as bundle_loader
+    import kdcube_ai_app.infra.plugin.bundle_registry as bundle_registry
+    import kdcube_ai_app.infra.plugin.bundle_store as bundle_store
+
+    seen: dict[str, object] = {"cleared": False, "evicted": [], "discovery": 0, "force": None}
+    held = {name: {"id": name, "path": f"/bundles/old/{name}", "module": "entrypoint"} for name in ("one@1-0", "two@1-0")}
+
+    async def _reload(redis, tenant, project):
+        return _Registry(
+            default_bundle_id="one@1-0",
+            bundles={name: _Entry({**item, "path": f"/bundles/new/{name}"}) for name, item in held.items()},
+        )
+
+    async def _set(registry, default_bundle_id, **kwargs):
+        held.update(registry)
+
+    async def _manifests(*, tenant, project, bundle_ids):
+        seen["manifests"] = list(bundle_ids)
+
+    class _Redis:
+        async def publish(self, channel, message):
+            seen["announced"] = json.loads(message)["changed_bundle_ids"]
+            return 1
+
+    class _Lifecycle:
+        async def publish_authority_discovery_change(self, registry):
+            seen["discovery"] += 1
+
+        async def changed_application_ids(self, registry):
+            return set(changed)
+
+        async def reconcile(self, registry, *, force=None):
+            seen["force"] = set(force)
+
+    app = FastAPI()
+    mount_integrations_routers(app)
+    app.state.redis_async = _Redis()
+    if lifecycle:
+        app.state.application_lifecycle = _Lifecycle()
+    else:
+        async def _discovery(*args, **kwargs):
+            seen["discovery"] += 1
+
+        monkeypatch.setattr(integrations, "_publish_authority_discovery_change", _discovery)
+    monkeypatch.setattr(
+        integrations, "get_settings",
+        lambda: SimpleNamespace(TENANT="demo-tenant", PROJECT="demo-project", INSTANCE_ID="proc-test"),
+    )
+    monkeypatch.setattr(integrations, "_LOCALHOST", {"testclient"})
+    monkeypatch.setattr(integrations, "_invalidate_deployed_widget_manifests", _manifests)
+    monkeypatch.setattr(bundle_store, "reload_registry_from_authority", _reload)
+    monkeypatch.setattr(bundle_registry, "set_registry_async", _set)
+    monkeypatch.setattr(bundle_registry, "get_all", lambda: dict(held))
+    monkeypatch.setattr(bundle_loader, "clear_bundle_loader_caches", lambda: seen.update(cleared=True))
+    monkeypatch.setattr(bundle_loader, "evict_bundle_scope", lambda spec, **kwargs: seen["evicted"].append(spec.path) or {})
+    return TestClient(app).post("/internal/bundles/reload-authority", json=payload), seen
+
+
+def test_a_reload_of_only_what_changed_leaves_the_other_apps_serving(monkeypatch):
+    response, seen = _reload_two_apps(monkeypatch, changed={"two@1-0"}, payload={"only_changed": True})
+
+    assert response.status_code == 200
+    assert response.json()["changed_bundle_ids"] == ["two@1-0"]
+    assert (seen["force"], seen["announced"], seen["manifests"]) == ({"two@1-0"}, ["two@1-0"], ["two@1-0"])
+    assert seen["evicted"] == ["/bundles/old/two@1-0", "/bundles/new/two@1-0"]
+    assert seen["cleared"] is False
+    assert seen["discovery"] == 1
+
+
+def test_a_reload_without_a_change_touches_no_app_and_still_publishes_the_sign_in_providers(monkeypatch):
+    response, seen = _reload_two_apps(monkeypatch, changed=set(), payload={"only_changed": True})
+
+    assert response.status_code == 200
+    assert response.json()["changed_bundle_ids"] == []
+    assert (seen["force"], seen["announced"], seen["evicted"], seen["cleared"]) == (set(), [], [], False)
+    assert seen["discovery"] == 1
+
+
+def test_a_plain_reload_still_prepares_every_app(monkeypatch):
+    for payload, lifecycle in (({}, True), ({"only_changed": True}, False)):  # the second can't tell what changed
+        response, seen = _reload_two_apps(monkeypatch, changed=set(), payload=payload, lifecycle=lifecycle)
+        assert response.status_code == 200
+        assert response.json()["changed_bundle_ids"] == ["one@1-0", "two@1-0"]
+        assert seen["announced"] == ["one@1-0", "two@1-0"]
+        assert seen["cleared"] is True
+
+
+def test_only_changed_is_refused_for_one_named_app(monkeypatch):
+    response, seen = _reload_two_apps(monkeypatch, changed=set(), payload={"only_changed": True, "bundle_id": "one@1-0"})
+
+    assert response.status_code == 400
+    assert response.json()["detail"]["code"] == "bundle_reload_only_changed_is_for_all"
+    assert seen["discovery"] == 0

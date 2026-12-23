@@ -1659,6 +1659,9 @@ class BundleReloadAuthorityRequest(BaseModel):
     # pinned, and a different pin is refused before anything is evicted.
     commit: Optional[str] = None
     expected_commit: Optional[str] = None
+    # Prepare again only the apps whose source or configuration changed; the
+    # others go on serving. Without it a reload of all apps prepares every app.
+    only_changed: bool = False
 
 
 class BundleRemoveRequest(BaseModel):
@@ -3434,6 +3437,12 @@ async def _do_reload_bundles_from_authority(
             status_code=400,
             detail={"code": "bundle_activation_requires_bundle_id", "message": "An activation at a commit names one bundle."},
         )
+    only_changed = bool(payload and payload.only_changed)
+    if only_changed and requested_bundle_id:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "bundle_reload_only_changed_is_for_all", "message": "A reload of one bundle always prepares it."},
+        )
     redis = _get_app_redis(request)
     authority = describe_authoritative_bundle_store(tenant_id, project_id)
     logger.info(
@@ -3516,22 +3525,31 @@ async def _do_reload_bundles_from_authority(
     )
 
     bundles_dict = {bid: entry.model_dump() for bid, entry in reg.bundles.items()}
+    changed_bundle_ids = (
+        [requested_bundle_id]
+        if requested_bundle_id
+        else sorted(str(bid).strip() for bid in bundles_dict.keys() if str(bid).strip())
+    )
+    if only_changed:
+        lifecycle = getattr(request.app.state, "application_lifecycle", None)
+        if lifecycle is not None and tenant_id == settings.TENANT and project_id == settings.PROJECT:
+            changed_bundle_ids = sorted(await lifecycle.changed_application_ids(reg))
+        else:
+            # This process can't tell what changed, so nothing is left out.
+            only_changed = False
     eviction_result: dict[str, int] | None = None
     if tenant_id == settings.TENANT and project_id == settings.PROJECT:
         # The path this process loaded last time may differ from the
         # descriptor path (a snapshot), and eviction is keyed by path.
-        previously_loaded = dict(get_registry_entries().get(requested_bundle_id) or {}) if requested_bundle_id else {}
+        registry_before = get_registry_entries()
+        previously_loaded = dict(registry_before.get(requested_bundle_id) or {}) if requested_bundle_id else {}
         await set_registry_async(
             bundles_dict,
             reg.default_bundle_id,
             resolve_git=False,
             source="admin.reload-authority",
         )
-        target_bundle_ids = (
-            {requested_bundle_id}
-            if requested_bundle_id
-            else {str(bid).strip() for bid in bundles_dict.keys() if str(bid).strip()}
-        )
+        target_bundle_ids = set(changed_bundle_ids)
         stopped_sidecars = stop_local_sidecars_for_bundle_ids(
             bundle_ids=target_bundle_ids,
             tenant=tenant_id,
@@ -3590,6 +3608,33 @@ async def _do_reload_bundles_from_authority(
                 os.getpid(),
                 eviction_result,
             )
+        elif only_changed:
+            for changed_id in changed_bundle_ids:
+                # Eviction is keyed by path: drop what was loaded and what the descriptor names now.
+                for entry in (registry_before.get(changed_id), get_registry_entries().get(changed_id)):
+                    if entry and str(entry.get("path") or "").strip():
+                        evict_bundle_scope(
+                            BundleSpec(
+                                id=changed_id,
+                                path=entry.get("path"),
+                                module=entry.get("module"),
+                                singleton=bool(entry.get("singleton")),
+                            ),
+                            drop_sys_modules=True,
+                        )
+                invalidate_static_bundle_entrypoint_loads(
+                    bundle_id=changed_id,
+                    tenant=tenant_id,
+                    project=project_id,
+                )
+            logger.info(
+                "[bundle.reload] only changed bundles evicted: tenant=%s project=%s changed=%s of=%s pid=%s",
+                tenant_id,
+                project_id,
+                changed_bundle_ids,
+                len(bundles_dict),
+                os.getpid(),
+            )
         else:
             clear_bundle_loader_caches()
             logger.info(
@@ -3598,12 +3643,6 @@ async def _do_reload_bundles_from_authority(
                 project_id,
                 os.getpid(),
             )
-
-    changed_bundle_ids = (
-        [requested_bundle_id]
-        if requested_bundle_id
-        else sorted(str(bid).strip() for bid in bundles_dict.keys() if str(bid).strip())
-    )
 
     await _invalidate_deployed_widget_manifests(
         tenant=tenant_id,
