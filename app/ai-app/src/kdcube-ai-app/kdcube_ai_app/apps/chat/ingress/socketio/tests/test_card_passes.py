@@ -365,6 +365,32 @@ async def test_a_closed_socket_is_not_asked_again(monkeypatch, keys, card_reads)
     assert asked == [before] and passes._renewals == {}
 
 
+@pytest.mark.parametrize("way", ["command", "change"])
+async def test_a_socket_that_closes_while_its_renewal_is_planned_is_asked_once_at_most(
+        monkeypatch, keys, card_reads, way):
+    """A command, or a change, waits for the keys before it plans the renewal. The socket closes in that wait."""
+    sio = _Sio()
+    passes = _passes(sio, keys)
+    await _connect(passes, sio, "socket-1")
+    asked = _in_a_change(monkeypatch, None)
+    session = {**sio.sessions["socket-1"], SESSION_PASS: "an ended pass"}
+
+    async def closed_meanwhile():
+        passes.disconnected("socket-1")
+        return keys
+
+    monkeypatch.setattr(passes, "_keys", closed_meanwhile)
+    if way == "command":
+        await passes.pass_for_command("socket-1", socket_session=session, data_bus_scope=_scope())
+    else:
+        await passes.apply(SCOPE, ChangeBatch((AuthorityChange(card=CARD),)))
+    planned = list(passes._renewals.values())
+    assert planned, "the renewal was planned for the closed socket"
+    await asyncio.gather(*planned)
+    await asyncio.sleep(0.02)
+    assert asked == [1] and passes._renewals == {}
+
+
 async def test_a_read_that_fails_is_asked_again(monkeypatch, keys, card_reads):
     sio = _Sio()
     passes = _passes(sio, keys)

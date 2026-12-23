@@ -355,7 +355,8 @@ class CardPasses:
                 issued = None
             if self._renewals.get(sid) is task:
                 del self._renewals[sid]
-                if issued is None:
+                # Planned while the socket closed, a try ends here: ``disconnected`` has already run and cancels nothing.
+                if issued is None and self._held(sid):
                     if attempt == len(UPDATING_RETRY_DELAYS):
                         LOGGER.warning("[card_passes] still no pass sid=%s after %s tries; asking every %.0f s",
                                        sid, attempt, STILL_UPDATING_RETRY_SECONDS)
