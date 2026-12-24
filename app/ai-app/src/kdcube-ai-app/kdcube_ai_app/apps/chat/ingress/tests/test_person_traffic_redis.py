@@ -1,0 +1,300 @@
+# SPDX-License-Identifier: MIT
+
+"""What is sent to each person is added up by the hour, and an application may limit the pages a person keeps open. It never
+refuses by mistake: without an entry, or without Redis, the page opens."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import uuid
+from types import SimpleNamespace
+
+import pytest
+import socketio
+from fastapi import HTTPException
+
+from kdcube_ai_app.apps.chat.ingress import person_traffic as module
+from kdcube_ai_app.apps.chat.ingress.person_traffic import ALLOWED, SENT, PageRefused, PersonTraffic
+from kdcube_ai_app.apps.chat.ingress.sse import chat as sse_chat
+from kdcube_ai_app.auth.sessions import UserSession, UserType
+
+pytestmark = [pytest.mark.asyncio, pytest.mark.skipif(
+    os.environ.get("CONNECTION_HUB_TEST_DISPOSABLE_REDIS") != "1" or not os.environ.get("REDIS_URL"),
+    reason="needs a disposable Redis: CONNECTION_HUB_TEST_DISPOSABLE_REDIS=1 and REDIS_URL",
+)]
+
+
+class _World:
+    def __init__(self, redis):
+        self.redis, self.tenant, self.now = redis, f"t{uuid.uuid4().hex[:10]}", [1_800_000_000.0]
+        self.a, self.b = self.process(), self.process()
+
+    def process(self):
+        return PersonTraffic(self.redis, clock=lambda: self.now[0])
+
+    async def allow(self, person="ann", **entry):
+        await self.redis.hset(ALLOWED.format(tenant=self.tenant, project="p"), person, json.dumps(entry))
+
+    async def open(self, page, traffic=None, person="ann"):
+        return await (traffic or self.a).open_page(self.tenant, "p", person, page)
+
+    async def refused(self, page, traffic=None):
+        with pytest.raises(PageRefused) as exc:
+            await self.open(page, traffic)
+        return exc.value
+
+    async def sent(self):
+        key = SENT.format(tenant=self.tenant, project="p", hour=int(self.now[0]) // 3600 * 3600)
+        return {one.decode(): int(size) for one, size in (await self.redis.hgetall(key)).items()}
+
+
+@pytest.fixture
+async def world():
+    import redis.asyncio as redis_asyncio
+
+    redis = redis_asyncio.from_url(os.environ["REDIS_URL"])
+    await redis.delete(module.PROCESSES)
+    yield _World(redis)
+    await redis.aclose()
+
+
+async def test_two_processes_add_up_and_write_once_a_minute(world):
+    for traffic, size in ((world.a, 5), (world.a, 7), (world.b, 100)):
+        traffic.sent(world.tenant, "p", "ann", size)
+    world.a.sent(world.tenant, "p", "bob", 1)
+    world.a.sent(world.tenant, "p", None, 1000)
+    assert await world.sent() == {}
+    await asyncio.gather(world.a.flush(), world.b.flush())
+    assert await world.sent() == {"ann": 112, "bob": 1}
+    await world.a.flush()
+    assert await world.sent() == {"ann": 112, "bob": 1}
+    key = SENT.format(tenant=world.tenant, project="p", hour=1_800_000_000)
+    assert 0 < await world.redis.ttl(key) <= module.KEEP_SECONDS
+
+
+async def test_what_redis_did_not_take_is_written_later_into_its_own_hour(world):
+    class Away:
+        def pipeline(self, **_):
+            raise ConnectionError("away")
+
+    world.a.sent(world.tenant, "p", "ann", 5)
+    world.a.redis = Away()
+    await world.a.flush()
+    world.a.sent(world.tenant, "p", "ann", 6)
+    world.a.redis = world.redis
+    world.now[0] += 3600
+    await world.a.flush()
+    assert await world.sent() == {}
+    world.now[0] -= 3600
+    assert await world.sent() == {"ann": 11}
+
+
+async def test_a_page_more_than_allowed_is_refused_and_a_returning_one_keeps_its_place(world):
+    await world.allow(pages=2)
+    first, _ = await world.open("one"), await world.open("two", world.b)
+    assert (await world.refused("three")).code == "too_many_pages"
+    again = await world.open("one", world.b)       # reconnected elsewhere before its old stream was seen to end
+    await first()
+    await world.refused("three")
+    await again()
+    assert await world.open("three") is not None
+    assert await world.open("x", person="bob") is None, "nobody limited Bob"
+
+
+async def test_a_page_that_returns_to_the_same_process_is_not_freed_by_its_old_stream(world):
+    await world.allow(pages=1)
+    old, new = await world.open("one"), await world.open("one")
+    await old()
+    await world.refused("two")
+    await new()
+    await new()
+    assert await world.open("two") is not None
+
+
+async def test_two_pages_at_once_never_take_the_last_place_twice(world):
+    await world.allow(pages=3)
+    opened = await asyncio.gather(*(world.open(f"p{n}", (world.a, world.b)[n % 2]) for n in range(12)), return_exceptions=True)
+    assert sum(callable(one) for one in opened) == 3 and sum(isinstance(one, PageRefused) for one in opened) == 9
+
+
+async def test_the_pages_of_a_dead_process_are_free_after_its_silence_and_a_living_one_keeps_them(world):
+    await world.allow(pages=1)
+    await world.open("one")
+    for _ in range(10):
+        world.now[0] += module.FLUSH_SECONDS
+        await world.a.flush()                      # alive, though it sent nothing
+    await world.refused("two", world.b)
+    world.now[0] += module.GONE_AFTER + 1          # dead
+    assert await world.open("two", world.b) is not None
+
+
+async def test_a_process_that_stops_frees_its_pages_at_once_and_writes_the_rest(world):
+    await world.allow(pages=1)
+    await world.open("one")
+    world.a.sent(world.tenant, "p", "ann", 9)
+    await world.a.stop()
+    assert await world.open("two", world.b) is not None and await world.sent() == {"ann": 9}
+
+
+async def test_the_refusal_says_the_applications_words(world):
+    await world.allow(pages=1, code="app_code", message="Said by the app.")
+    await world.open("one")
+    assert (await world.refused("two")).detail() == {"error": "Said by the app.", "code": "app_code"}
+
+
+@pytest.mark.parametrize("entry", ["", "no json", "[]", '{"pages": 0}', '{"pages": "2"}', '{"pages": true}'])
+async def test_an_entry_that_cannot_be_read_refuses_nobody(world, entry):
+    await world.redis.hset(ALLOWED.format(tenant=world.tenant, project="p"), "ann", entry)
+    assert await world.open("one") is None
+
+
+async def test_without_redis_every_page_opens(world):
+    class Away:
+        def __getattr__(self, _name):
+            async def fail(*_args, **_kwargs):
+                raise ConnectionError("away")
+            return fail
+
+    world.a.redis = Away()
+    assert await world.open("one") is None
+
+
+async def test_every_packet_of_a_known_socket_counts_and_pings_and_strangers_do_not(world):
+    server = socketio.AsyncServer(async_mode="asgi")
+    out = []
+
+    class Socket:
+        closed, connected, upgraded = False, True, True
+
+        async def send(self, packet):
+            out.append(packet.data)
+
+    world.a.watch(server.eio)
+    for engine_sid in ("e1", "e2"):
+        server.eio.sockets[engine_sid] = Socket()
+        sid = await server.manager.connect(engine_sid, "/")
+        if engine_sid == "e1":
+            world.a.connected(sid, engine_sid, world.tenant, "p", "ann")
+            known = sid
+    await server.emit("hello", {"text": "grüße"}, to=known)
+    await server.emit("hello", b"\x00" * 100, to=known)
+    size = sum(len(one) if isinstance(one, bytes) else len(one.encode()) for one in out)
+    assert size > 130 and len(out) == 3
+    await server.emit("hello", "all")
+    await world.a.flush()
+    assert await world.sent() == {"ann": size + len('2["hello","all"]')}
+    world.a.disconnected(known)
+    await server.emit("hello", "all")
+    await world.a.flush()
+    assert (await world.sent())["ann"] == size + len('2["hello","all"]') and world.a._sockets == {}
+
+
+# ---------- /sse/stream, through the route's own endpoint ----------
+
+
+ANN = UserSession(session_id="s", user_type=UserType.REGISTERED, fingerprint="f", user_id="ann")
+
+
+class _Hub:
+    chat_comm = SimpleNamespace()
+
+    def __init__(self):
+        self.clients, self.full = [], False
+
+    async def register(self, client):
+        if self.full:
+            raise sse_chat.SSECapacityError("full")
+        self.clients.append(client)
+
+    async def unregister(self, client):
+        self.clients.remove(client)
+
+
+@pytest.fixture
+def route(world, monkeypatch):
+    async def same(*, session, **_):
+        return session
+
+    monkeypatch.setattr(sse_chat, "require_auth", lambda *requirements: (lambda: None))
+    monkeypatch.setattr(sse_chat, "build_sse_request_context", lambda *args, **kwargs: None)
+    monkeypatch.setattr(sse_chat, "upgrade_session_from_tokens", same)
+    hub, state = _Hub(), SimpleNamespace(person_traffic=world.a, chat_comm=None)
+    state.sse_hub = hub
+    router = sse_chat.create_sse_router(app=SimpleNamespace(state=state), gateway_adapter=None, chat_queue_manager=None,
+                                        instance_id="i", redis_url="redis://127.0.0.1:1/0")
+    endpoint = next(one.endpoint for one in router.routes if one.path == "/stream")
+
+    async def connected():
+        return False
+
+    async def open_(page):
+        return await endpoint(request=SimpleNamespace(is_disconnected=connected), stream_id=page, session=ANN,
+                              tenant=world.tenant, project="p")
+    return SimpleNamespace(open=open_, hub=hub, state=state)
+
+
+async def _serve(answer, got, *, gone):
+    async def receive():
+        await gone.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        got.append(message.get("body") or b"")
+    await answer({"type": "http", "asgi": {"spec_version": "2.0"}}, receive, send)
+
+
+async def test_the_stream_counts_what_it_sends_and_frees_its_place_when_the_page_goes(world, route):
+    await world.allow(pages=1)
+    got, gone = [], asyncio.Event()
+    serving = asyncio.create_task(_serve(await route.open("one"), got, gone=gone))
+    async with asyncio.timeout(5):
+        while not route.hub.clients:
+            await asyncio.sleep(0.01)
+        route.hub.clients[0].queue.put_nowait("event: x\ndata: grüße\n\n")
+        while len(got) < 3:
+            await asyncio.sleep(0.01)
+    with pytest.raises(HTTPException) as exc:
+        await route.open("two")
+    assert exc.value.status_code == 429 and exc.value.detail["code"] == "too_many_pages" and len(route.hub.clients) == 1
+    gone.set()
+    await asyncio.wait_for(serving, 5)
+    await asyncio.sleep(0.05)
+    assert route.hub.clients == []
+    await world.a.flush()
+    assert await world.sent() == {"ann": len(b"".join(got))} and "grüße".encode() in b"".join(got)
+    assert (await route.open("two")).status_code == 200
+
+
+async def test_a_full_server_and_an_answer_never_begun_give_the_place_back(world, route):
+    await world.allow(pages=1)
+    route.hub.full = True
+    with pytest.raises(HTTPException) as exc:
+        await route.open("one")
+    assert exc.value.status_code == 429
+    route.hub.full, gone = False, asyncio.Event()
+    gone.set()
+    serving = asyncio.create_task(_serve(await route.open("two"), [], gone=gone))
+    await asyncio.sleep(0)
+    serving.cancel()                               # gone before the first frame
+    await asyncio.gather(serving, return_exceptions=True)
+    await asyncio.sleep(0.05)
+    assert (await route.open("three")).status_code == 200
+
+
+async def test_switched_off_the_stream_is_as_before(world, route):
+    route.state.person_traffic = None
+    await world.allow(pages=1)
+    assert [(await route.open(page)).status_code for page in ("one", "two", "three")] == [200] * 3
+
+
+@pytest.mark.parametrize(("value", "on"), [(True, True), (False, False), (None, False), ("on", False), (1, False)])
+async def test_the_setting_is_on_only_for_an_exact_true(value, on):
+    from kdcube_ai_app.infra.gateway import config as gateway
+
+    read = gateway._config_from_dict({"limits": {"ingress": {"max_sse_connections_per_instance": 7, "person_traffic": value}}},
+                                     component_override="ingress")
+    assert (read.limits.person_traffic, read.limits.max_sse_connections_per_instance) == (on, 7)
+    kept = gateway._config_from_dict(read.to_dict(), component_override="ingress")
+    assert kept.limits.person_traffic is on

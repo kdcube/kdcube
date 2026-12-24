@@ -640,6 +640,12 @@ class SocketIOChatHandler:
             # track sid → session_id and ensure Redis subscription
             self._sid_to_session_id[sid] = session.session_id
             self._sid_to_tenant_project[sid] = {"tenant": tenant, "project": project}
+            traffic = getattr(self.app.state, "person_traffic", None)
+            if traffic is not None and session.user_type.value != "anonymous":
+                # A delegated Card's socket counts for the person who granted the Card.
+                granted = data_bus_scope.get("grantor_user_id") if isinstance(data_bus_scope, Mapping) else None
+                traffic.connected(sid, self.sio.manager.eio_sid_from_sid(sid, "/"), tenant or get_settings().TENANT,
+                                  project or get_settings().PROJECT, granted or session.user_id)
             await self._comm.acquire_session_channel(
                 session.session_id,
                 callback=self._on_pubsub_message,
@@ -746,10 +752,15 @@ class SocketIOChatHandler:
                     )
             self._sid_to_session_id.pop(sid, None)
             self._sid_to_tenant_project.pop(sid, None)
+            if getattr(self.app.state, "person_traffic", None) is not None:
+                self.app.state.person_traffic.disconnected(sid)
             return False
 
     async def _handle_disconnect(self, sid):
         logger.info("Chat client disconnected: %s", sid)
+        traffic = getattr(getattr(self.app, "state", None), "person_traffic", None)
+        if traffic is not None:
+            traffic.disconnected(sid)
         if getattr(self, "_rooms", None) is not None:
             await self._rooms.disconnect_owner_clients(sid)
         if getattr(self, "_links", None) is not None:
