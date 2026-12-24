@@ -96,7 +96,7 @@ def hub(monkeypatch):
         return HeldCard(card=authority, effective=authority)
 
     state = SimpleNamespace(
-        names=names, receipts={}, decisions=[], claims=Claims(), context={"authorize_params": {}, "succession": dict(names)},
+        names=names, client=client, receipts={}, decisions=[], claims=Claims(), context={"authorize_params": {}, "succession": dict(names)},
         cards={"card-new": card("card-new", "project-one"), "card-old": card("card-old", "project-two")}, card=card,
         lose_reply=False, identity={"ok": True, "access_id": "card-given", "existing": False})
 
@@ -182,6 +182,40 @@ def test_the_new_card_holds_what_the_old_one_holds_now(hub):
     assert given["resource_operations"] == {RESOURCE: ["records.list"]} and given["account_scope"] == {}
     assert given["invocation_policies"] == {RESOURCE: {"records.list": "always"}}
     assert given["expected_card_revision"] == 0
+
+
+def test_a_limit_and_the_old_card_both_hold(hub, monkeypatch):
+    """An approval given within a limit stays inside it when the new Card is also held to the predecessor's."""
+    tools = tuple(SimpleNamespace(name=name, grants=("records:read",))
+                  for name in ("records.list", "records.write", "records.read"))
+    config = SimpleNamespace(resource_config=lambda _: SimpleNamespace(tools=tools, grants=("records:read",)))
+    client = hub.client
+
+    async def parse(_request, **_):
+        return SimpleNamespace(client=client, scopes=["work:profile:worker"], resource=RESOURCE), config, None
+
+    monkeypatch.setattr(routes, "_request_from_consent_draft", parse)
+    monkeypatch.setattr(routes, "requested_card_selection", lambda *_, **__: {
+        "resource_grants": {RESOURCE: ["records:read"]},
+        "resource_operations": {RESOURCE: ["records.list", "records.write", "records.read"]},
+        "named_service_operations": {}})
+    hub.cards["card-old"] = hub.card("card-old", "project-two", operations=("records.list", "records.write"))
+
+    def within(*operations):
+        return {"resource_operations": {RESOURCE: list(operations)}, "resource_grants": {RESOURCE: ["records:read"]},
+                "named_service_operations": {}}
+
+    # Outside the limit altogether: refused before the predecessor is taken, so it stays free for the next decision.
+    assert hub.approve(within=within("records.other")) == (409, {"error": "board_launch_nothing_within_approval"})
+    # Inside the limit, but nothing the predecessor holds.
+    assert hub.approve(within=within("records.read")) == (403, {"error": "card_succession_nothing_to_give"})
+    assert hub.claims.rows == {} and hub.decisions == []
+
+    # The old Card alone would give list and write, the limit alone list and read.
+    assert hub.approve(within=within("records.list", "records.read"))[0] == 200
+    [given] = hub.decisions
+    assert given["resource_operations"] == {RESOURCE: ["records.list"]}
+    assert given["invocation_policies"] == {RESOURCE: {"records.list": "always"}}
 
 
 @pytest.mark.parametrize("gone", ["card-new", "card-old"])

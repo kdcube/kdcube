@@ -225,6 +225,9 @@ class LimitsSettings:
     max_sse_connections_per_instance: Optional[int] = None
     max_integrations_ops_concurrency: Optional[int] = None
     max_queue_size: Optional[int] = None
+    # Count the bytes sent to each person and keep to the open pages an application allows them
+    # (apps/chat/ingress/person_traffic.py). Read when the ingress starts; only an exact true switches it on.
+    person_traffic: bool = False
 
 
 @dataclass
@@ -1092,7 +1095,8 @@ def _config_from_dict(data: Dict[str, Any], *, component_override: Optional[str]
             limits_kwargs[key] = int(limits_kwargs[key])
         except Exception:
             limits_kwargs[key] = None
-    limits = LimitsSettings(**limits_kwargs)
+    limits = LimitsSettings(
+        **limits_kwargs, person_traffic=isinstance(limits_payload, dict) and limits_payload.get("person_traffic") is True)
     data_bus_payload = _select_component_payload(data.get("data_bus", {}) or {}) or {}
     publish_limits_payload = {}
     if isinstance(data_bus_payload, dict):

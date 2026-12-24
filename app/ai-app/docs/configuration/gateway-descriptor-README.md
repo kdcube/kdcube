@@ -548,6 +548,7 @@ Supported fields:
 | Path | Type | Meaning | Runtime consumer |
 |---|---|---|---|
 | `max_sse_connections_per_instance` | integer | ingress SSE connection cap per instance | [chat.py](../../src/kdcube-ai-app/kdcube_ai_app/apps/chat/ingress/sse/chat.py) |
+| `person_traffic` | `true` | ingress: count the bytes sent to each person and keep to the open pages an application allows them; off otherwise, read at start | [person_traffic.py](../../src/kdcube-ai-app/kdcube_ai_app/apps/chat/ingress/person_traffic.py) |
 | `max_integrations_ops_concurrency` | integer | proc integrations concurrency cap | [integrations.py](../../src/kdcube-ai-app/kdcube_ai_app/apps/chat/proc/rest/integrations/integrations.py) |
 | `max_queue_size` | integer | absolute queue-size ceiling checked by backpressure Lua admission | [backpressure.py](../../src/kdcube-ai-app/kdcube_ai_app/infra/gateway/backpressure.py) |
 
@@ -560,6 +561,19 @@ Validation rules:
 
 - these values must be `>= 0` when set
 - `max_queue_size = 0` or unset means no explicit hard queue cap
+
+**`person_traffic: true`** (ingress) lets applications know and limit what the platform holds for them:
+
+- **Bytes sent to each person,** by their event streams and sockets, are added to the Redis hash
+  `kdcube:sent-bytes:{tenant}:{project}:{hour}` (user id to bytes; the hour as Unix seconds; kept 48 hours), once a minute for
+  each ingress process. Keepalives alone write nothing: they wait until something real is sent, 64 KB are reached or a
+  connection of the person ends; a process that dies loses at most that much for each person, and its last minute. A delegated Card's socket counts for the person who granted the Card. The bytes are counted before the
+  web server packs them.
+- **The pages a person may keep open** are what an application writes into the hash `kdcube:person-pages:{tenant}:{project}`,
+  user id to JSON: `{"pages": 20, "code": "...", "message": "..."}`. A further event stream is then answered with 429 and that
+  code and message; a page that comes back under its `stream_id` keeps its place. Sockets are never refused. A browser's
+  `EventSource` hides the answer, so the page asks the same address once with `fetch` to read it.
+- **Nobody is refused** without an entry, with one that can't be read, or while Redis is away.
 
 ### `redis`
 
