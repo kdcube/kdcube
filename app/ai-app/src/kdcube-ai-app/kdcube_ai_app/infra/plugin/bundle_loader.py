@@ -3534,6 +3534,58 @@ def evicted_generation_not_ready(
     )
 
 
+async def load_saved_bundle_props(instance: Any, *, tenant: Optional[str], project: Optional[str], reason: str) -> None:
+    """Load an app's saved settings into an instance that will run a job, a scheduled method or a bus handler.
+
+    A new instance holds only the app's built-in defaults. An app without ``refresh_bundle_props`` keeps what it has.
+    A failure reaches the caller, which decides whether its work can run without the saved settings.
+    """
+    refresh = getattr(instance, "refresh_bundle_props", None)
+    if not callable(refresh):
+        return
+    kwargs: Dict[str, Any] = {"state": {"tenant": tenant, "project": project}}
+    try:
+        params = inspect.signature(refresh).parameters
+    except (TypeError, ValueError):
+        params = {}
+    accepts_kwargs = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
+    if accepts_kwargs or "notify" in params:
+        kwargs["notify"] = False
+    if accepts_kwargs or "reason" in params:
+        kwargs["reason"] = reason
+    result = refresh(**kwargs)
+    if inspect.isawaitable(result):
+        await result
+
+
+async def run_background_job(
+        workflow: Any,
+        *,
+        bundle_id: str,
+        tenant: Optional[str],
+        project: Optional[str],
+        params: Dict[str, Any],
+) -> Any:
+    """Run an app's ``@on_job`` handler with the app's saved settings.
+
+    When the settings cannot be loaded, the job fails before its handler runs. A handler on defaults could finish the
+    work wrongly, and a finished job is not delivered again.
+    """
+    manifest = discover_bundle_interface_manifest(workflow, bundle_id=bundle_id)
+    if manifest.on_job is None:
+        raise RuntimeError(f"Bundle {bundle_id!r} does not implement @on_job")
+    fn = getattr(workflow, manifest.on_job.method_name)
+    if not inspect.iscoroutinefunction(fn):
+        raise RuntimeError(f"Bundle {bundle_id!r} @on_job handler must be async")
+    try:
+        await load_saved_bundle_props(workflow, tenant=tenant, project=project, reason="background_job")
+    except Exception as exc:
+        raise RuntimeError(
+            f"Bundle {bundle_id!r}: the saved settings could not be loaded, so its background job did not run"
+        ) from exc
+    return await fn(**params)
+
+
 async def get_workflow_instance_async(
         spec: BundleSpec,
         config: Any,
