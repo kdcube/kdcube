@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from connection_hub.delegated_credentials.card_succession import HeldCard
+from connection_hub.delegated_credentials.card_succession import HeldCard, SucceedingCard
 from connection_hub.delegated_credentials.cards.model import CardAuthority, ControlCardBinding, NamedServiceSelection
 from connection_hub.delegated_credentials.oauth.clients import PublicClient
 from connection_hub.delegated_credentials.oauth.device import DeviceUserCodeResult
@@ -59,17 +59,18 @@ class Claims:
     """The rows of the database (its own test is in the package): one predecessor, one decision."""
 
     def __init__(self):
-        self.rows, self.given_to, self.lapsed = {}, [], set()
+        self.rows, self.given_to, self.lapsed, self.succeeding = {}, [], set(), {}
 
     async def held_by(self, *, predecessor_access_id):
         return self.rows.get(predecessor_access_id, ("", ""))[1]
 
-    async def claim(self, *, predecessor_access_id, proof_access_id, receipt, instead_of=""):
+    async def claim(self, *, predecessor_access_id, proof_access_id, receipt, instead_of="", succeeding=None):
         held = self.rows.get(predecessor_access_id)
         free = held is None or held == (proof_access_id, receipt) or (
             held[1] == instead_of and instead_of in self.lapsed)
         if free:
             self.rows[predecessor_access_id] = (proof_access_id, receipt)
+            self.succeeding[receipt] = succeeding
         return free
 
     async def given(self, *, predecessor_access_id, receipt):
@@ -97,11 +98,16 @@ def hub(monkeypatch):
     state = SimpleNamespace(
         names=names, receipts={}, decisions=[], claims=Claims(), context={"authorize_params": {}, "succession": dict(names)},
         cards={"card-new": card("card-new", "project-one"), "card-old": card("card-old", "project-two")}, card=card,
-        lose_reply=False)
+        lose_reply=False, identity={"ok": True, "access_id": "card-given", "existing": False})
 
     async def held_card(*, grantor_subject, access_id):
         assert grantor_subject == "owner"
         return state.cards.get(access_id)
+
+    async def identity(*, grantor_subject, client_id, entry_resource, client_metadata):
+        assert (grantor_subject, client_id, entry_resource) == ("owner", "board-client", RESOURCE)
+        assert client_metadata == client.snapshot()
+        return state.identity
 
     async def catalog(_request):
         return "catalog-7"
@@ -129,7 +135,8 @@ def hub(monkeypatch):
     monkeypatch.setattr(routes, "get_device_grant_store", lambda _: SimpleNamespace(
         approval_receipt=receipt, read_user_code=looked_up))
     monkeypatch.setattr(routes, "get_grant_store", lambda _: SimpleNamespace(create_consent_draft=draft))
-    monkeypatch.setattr(routes, "get_automation_access", lambda _: SimpleNamespace(held_card=held_card))
+    monkeypatch.setattr(routes, "get_automation_access", lambda _: SimpleNamespace(
+        held_card=held_card, resolve_oauth_card_identity=identity))
     monkeypatch.setattr(routes, "_active_catalog_version_for_consent", catalog)
     monkeypatch.setattr(routes, "_request_from_consent_draft", parse)
     monkeypatch.setattr(routes, "resolve_declared_resource", lambda _, resource: (resource, True))
@@ -149,6 +156,22 @@ def hub(monkeypatch):
         return answer.status_code, json.loads(answer.body)
     state.approve, state.launch = approve, launch
     return state
+
+
+def test_the_record_names_the_new_card_and_what_was_permitted(hub):
+    assert hub.approve()[0] == 200
+    [given] = hub.claims.succeeding.values()
+    assert given == SucceedingCard(
+        access_id="card-given", project_ref="project-two", owner_subject="owner", machine="studio", runtime="codex",
+        account_fingerprint=hub.launch["account_fingerprint"])
+
+
+@pytest.mark.parametrize("identity", [
+    {"ok": True, "access_id": "card-given", "existing": True}, {"ok": False, "error": "card_identity_collision"}])
+def test_only_a_new_card_is_given(hub, identity):
+    hub.identity = identity
+    assert hub.approve() == (403, {"error": "card_succession_new_card_required"})
+    assert hub.claims.rows == {} and hub.decisions == []
 
 
 def test_the_new_card_holds_what_the_old_one_holds_now(hub):

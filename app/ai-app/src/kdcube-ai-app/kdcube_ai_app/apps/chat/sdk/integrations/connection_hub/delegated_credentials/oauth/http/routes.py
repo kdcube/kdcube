@@ -2743,7 +2743,8 @@ async def approve_board_launch_device(
     if _succession:
         narrowed = await _succeeding_selection(
             request, store, subject=subject, project_ref=project_ref, machine=machine, resource=expected_resource,
-            runtime_session_id=runtime_session_id, proposal=proposal, receipt=receipt, **_succession)
+            runtime_session_id=runtime_session_id, proposal=proposal, receipt=receipt, runtime=runtime,
+            account_fingerprint=account_fingerprint, client=req.client, entry_resource=req.resource, **_succession)
         if isinstance(narrowed, Response):
             return narrowed
         selection = narrowed
@@ -2780,10 +2781,13 @@ async def approve_succeeding_device(
 
 
 async def _succeeding_selection(
-    request: Request, store: Any, *, names: Mapping[str, str], claims: Any, subject: str, receipt: str, **fields: Any,
+    request: Request, store: Any, *, names: Mapping[str, str], claims: Any, subject: str, receipt: str, runtime: str,
+    account_fingerprint: str, client: Any, entry_resource: str, **fields: Any,
 ) -> dict[str, Any] | Response:
     """What the new Card may hold, with the predecessor taken for this decision; else the refusal."""
-    from connection_hub.delegated_credentials.card_succession import CardSuccessionRefused, succeeding_selection
+    from connection_hub.delegated_credentials.card_succession import (
+        CardSuccessionRefused, SucceedingCard, succeeding_selection,
+    )
 
     service = get_automation_access(request)
 
@@ -2792,6 +2796,13 @@ async def _succeeding_selection(
 
     try:
         selection = await succeeding_selection(read_held, owner_subject=subject, **names, **fields)
+        # The new Card by its id, as the consent decision below resolves it: the record names it for the step that
+        # binds it in this project.
+        identity = await service.resolve_oauth_card_identity(
+            grantor_subject=subject, client_id=client.client_id, entry_resource=entry_resource,
+            client_metadata=client.snapshot())
+        if identity.get("ok") is not True or identity.get("existing") or not identity.get("access_id"):
+            raise CardSuccessionRefused("card_succession_new_card_required")
     except CardSuccessionRefused as exc:
         return JSONResponse(status_code=403, content={"error": str(exc)})
     except Exception:  # noqa: BLE001 - a Card, its Control or a policy that can't be read is no ground for a new Card
@@ -2805,6 +2816,9 @@ async def _succeeding_selection(
         await claims.given(predecessor_access_id=predecessor, receipt=earlier)
     if given or not await claims.claim(
         predecessor_access_id=predecessor, proof_access_id=names["proof_access_id"], receipt=receipt, instead_of=earlier,
+        succeeding=SucceedingCard(
+            access_id=str(identity["access_id"]), project_ref=fields["project_ref"], owner_subject=subject,
+            machine=fields["machine"], runtime=runtime, account_fingerprint=account_fingerprint),
     ):
         return JSONResponse(status_code=409, content={"error": "card_succession_already_used"})
     return selection
