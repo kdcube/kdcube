@@ -113,6 +113,7 @@ async def validate_prepared_application_manifest(
     tenant: str,
     project: str,
     logger: logging.Logger,
+    evict: Callable[[BundleSpec], dict[str, int]] = evict_bundle_scope,
 ) -> None:
     """Prove that this process can discover each configured static UI surface."""
     props = await get_bundle_props_from_authority(
@@ -126,7 +127,7 @@ async def validate_prepared_application_manifest(
     missing_widgets = sorted(set(expected_widgets) - set(discovered_widgets))
 
     if missing_widgets:
-        evicted = evict_bundle_scope(spec, drop_sys_modules=True)
+        evicted = evict(spec)
         logger.warning(
             "Application manifest mismatch; evicted local caches and retrying discovery: "
             "application=%s expected_widgets=%s discovered_widgets=%s evicted=%s",
@@ -318,6 +319,8 @@ class ProcApplicationLifecycle:
         self,
         registry: BundlesRegistry,
         application_ids: Iterable[str],
+        *,
+        settings_only: bool = False,
     ) -> set[str]:
         """The apps among these whose present version goes on answering while the new one is prepared.
 
@@ -325,6 +328,9 @@ class ProcApplicationLifecycle:
         it serves lies in a folder of its own and the new one comes from another source, or when the change goes back to
         the version still serving. It is not kept when it runs a sidecar, has its own Python environment or imports its
         own modules by a plain name: those exist once per app, not once per version.
+
+        ``settings_only`` says that nobody asked for a fresh load. An app whose source is the one it serves then keeps
+        its code and goes on answering, with the settings as they are now: each call reads them.
         """
         from kdcube_ai_app.apps.chat.sdk.runtime.local_sidecars import has_running_local_sidecar
 
@@ -333,6 +339,9 @@ class ProcApplicationLifecycle:
             entry = (registry.bundles or {}).get(application_id)
             serving = self.serving_version(application_id)
             if entry is None or serving is None or not Path(serving.path).exists():
+                continue
+            if settings_only and fixed_source_key(entry) == serving.source_key:
+                kept.add(application_id)
                 continue
             if has_running_local_sidecar(bundle_id=application_id, tenant=self.tenant, project=self.project):
                 continue
@@ -411,7 +420,7 @@ class ProcApplicationLifecycle:
             preparations = {item.application_id: item for item in built}
             forced = {str(value).strip() for value in (force or ()) if str(value).strip()}
             kept = {str(value).strip() for value in (keep_serving or ())}
-            kept |= await self.versions_kept_serving(registry, set(self._served) - forced)
+            kept |= await self.versions_kept_serving(registry, set(self._served) - forced, settings_only=True)
             for application_id in forced - kept:
                 self._release_served_version(application_id)
             await self.supervisor.reconcile(preparations, force=forced, keep_serving=kept)
@@ -692,6 +701,7 @@ class ProcApplicationLifecycle:
             tenant=self.tenant,
             project=self.project,
             logger=self.logger,
+            evict=self.evict_unless_serving,
         )
         effective_props_transform = None
         if resolved_entry.id == CONNECTION_HUB_BUNDLE_ID:

@@ -67,7 +67,7 @@ def test_internal_reload_authority_reapplies_registry(monkeypatch):
         async def publish_authority_discovery_change(self, registry):
             calls["authority_discovery"] = registry
 
-        async def versions_kept_serving(self, registry, bundle_ids):
+        async def versions_kept_serving(self, registry, bundle_ids, **_):
             return set()
 
         async def reconcile(self, registry, *, force=None, keep_serving=()):
@@ -126,7 +126,7 @@ def test_internal_reload_authority_evicts_requested_bundle_scope(monkeypatch, tm
         async def publish_authority_discovery_change(self, registry):
             calls["authority_discovery"] = registry
 
-        async def versions_kept_serving(self, registry, bundle_ids):
+        async def versions_kept_serving(self, registry, bundle_ids, **_):
             return set()
 
         async def reconcile(self, registry, *, force=None, keep_serving=()):
@@ -538,7 +538,7 @@ def test_internal_bundle_update_targets_changed_app_and_schedules_preparation(mo
             calls["authority_discovery"] = registry
             event_order.append("authority_discovery")
 
-        async def versions_kept_serving(self, registry, bundle_ids):
+        async def versions_kept_serving(self, registry, bundle_ids, **_):
             return set()
 
         async def reconcile(self, registry, *, force=None, keep_serving=()):
@@ -671,7 +671,7 @@ def _reload_two_apps(monkeypatch, *, changed: set[str], payload: dict, lifecycle
         async def changed_application_ids(self, registry):
             return set(changed)
 
-        async def versions_kept_serving(self, registry, bundle_ids):
+        async def versions_kept_serving(self, registry, bundle_ids, **_):
             return {serving} & set(bundle_ids)
 
         def evict_unless_serving(self, spec):

@@ -30,6 +30,7 @@ from kdcube_ai_app.infra.plugin.bundle_store import BundleEntry, BundlesRegistry
 
 APP = "app@1-0"
 T, P = "tenant-a", "project-a"
+CHECK_PAGES = runtime.validate_prepared_application_manifest
 WHERE = {"tenant": T, "project": P, "application_id": APP}
 
 ENTRYPOINT = '''
@@ -58,11 +59,12 @@ class World:
         )
         self.gates: dict[str, asyncio.Event] = {}
         self.broken: set[str] = set()
+        self.settings: dict = {}
         self.registry = BundlesRegistry()
         monkeypatch.setattr(app_readiness, "application_readiness_registry", self.readiness)
 
         async def props(**_):
-            return {}
+            return dict(self.settings)
 
         async def resolve(_application_id, payload, **_):
             return payload
@@ -112,6 +114,12 @@ class World:
         self.lifecycle.evict_unless_serving(self.spec(version))
         await self.lifecycle.reconcile(self.registry, force={APP}, keep_serving=kept)
         return kept
+
+    async def change_settings(self, *, told: bool = True, **settings) -> None:
+        """Told, as the message about new settings does it; not told, as the next look at the registry finds them."""
+        self.settings = settings
+        kept = await self.lifecycle.versions_kept_serving(self.registry, {APP}, settings_only=True) if told else ()
+        await self.lifecycle.reconcile(self.registry, force={APP} if told else (), keep_serving=kept)
 
     async def settled(self) -> None:
         await asyncio.wait_for(self.lifecycle.wait_for_current(), timeout=5)
@@ -422,4 +430,99 @@ async def test_the_bus_and_the_jobs_stay_on_the_old_version_and_then_move(world,
     assert await reconciled() == ["v1", "v2"]
     assert await reconciled() == ["v1", "v2"]
     await manager.shutdown()
+    await world.lifecycle.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("told", [True, False], ids=["told", "written-by-hand"])
+@pytest.mark.parametrize("shared", ["nothing", "own-python-environment", "sidecar"])
+async def test_new_settings_alone_leave_the_app_answering_with_its_loaded_code(world, monkeypatch, tmp_path, told, shared):
+    """Also for an app whose versions can't run side by side: here there is only one."""
+    await world.reload("v1")
+    await world.settled()
+    if shared == "own-python-environment":
+        (tmp_path / "venvs" / APP).mkdir(parents=True)
+    elif shared == "sidecar":
+        monkeypatch.setattr(local_sidecars, "has_running_local_sidecar", lambda **_: True)
+    await world.call()
+    code = bundle_loader._module_cache[bundle_loader.cache_key_for_spec(world.spec("v1"))]
+    before = world.snapshot().desired_generation
+
+    world.gates["v1"] = asyncio.Event()
+    await world.change_settings(told=told, colour="blue")
+    for _ in range(5):
+        await asyncio.sleep(0)
+        assert await world.call() == "v1"
+    assert world.snapshot().ready is False and world.snapshot().available is True
+
+    world.gates["v1"].set()
+    await world.settled()
+    seen = world.snapshot()
+    assert seen.ready is True and before != seen.desired_generation == seen.serving_generation
+    assert bundle_loader._module_cache[bundle_loader.cache_key_for_spec(world.spec("v1"))] is code
+    assert await world.call() == "v1"
+    await world.lifecycle.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_new_settings_together_with_a_new_version(world):
+    await world.reload("v1")
+    await world.settled()
+    world.gates["v2"] = asyncio.Event()
+    world.settings = {"colour": "blue"}
+    assert await world.reload("v2") == {APP}
+    assert await world.call() == "v1"
+    world.gates["v2"].set()
+    await world.settled()
+    assert await world.call() == "v2" and world.snapshot().ready is True
+    await world.lifecycle.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("told", [True, False], ids=["told", "written-by-hand"])
+async def test_new_settings_while_another_version_is_prepared(world, told):
+    await world.reload("v1")
+    await world.settled()
+    world.gates["v2"] = asyncio.Event()
+    await world.reload("v2")
+    await asyncio.sleep(0)
+    await world.change_settings(told=told, colour="blue")
+    await asyncio.sleep(0)
+    assert await world.call() == "v1"
+    world.gates["v2"].set()
+    await world.settled()
+    assert await world.call() == "v2" and world.snapshot().ready is True
+    await world.lifecycle.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_settings_the_app_cannot_be_prepared_with_leave_it_available_and_say_so(world):
+    await world.reload("v1")
+    await world.settled()
+    world.broken.add("v1")
+    await world.change_settings(colour="unknown")
+    await asyncio.sleep(0.05)
+    assert await world.call() == "v1"
+    assert world.snapshot().ready is False and "can't start" in (world.snapshot().error_message or "")
+
+    world.broken.clear()
+    await world.change_settings(colour="blue")
+    await world.settled()
+    assert await world.call() == "v1" and world.snapshot().ready is True
+    await world.lifecycle.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_page_the_settings_name_and_the_app_lacks_does_not_cost_it_its_loaded_code(world, monkeypatch):
+    """The check looks again after dropping the code. The code that answers stays."""
+    await world.reload("v1")
+    await world.settled()
+    await world.call()
+    key = bundle_loader.cache_key_for_spec(world.spec("v1"))
+    code = bundle_loader._module_cache[key]
+    monkeypatch.setattr(runtime, "validate_prepared_application_manifest", CHECK_PAGES)
+    await world.change_settings(ui={"widgets": {"missing": {}}})
+    await asyncio.sleep(0.05)
+    assert "missing" in (world.snapshot().error_message or "")
+    assert bundle_loader._module_cache[key] is code and await world.call() == "v1"
     await world.lifecycle.shutdown()
