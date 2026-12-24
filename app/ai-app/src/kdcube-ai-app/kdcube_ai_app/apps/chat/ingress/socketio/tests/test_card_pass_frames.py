@@ -141,7 +141,10 @@ async def test_a_failed_renewal_and_a_pass_that_no_longer_fits_are_told(monkeypa
 
     monkeypatch.setattr(passes_module, "resolve_live_grant_composition", broken)
     passes._renew_later("socket-1", keys=keys, data_bus_scope=sio.sessions["socket-1"]["data_bus_scope"], delay=0.0)
-    await _renewals_done(passes)
+    first = passes._renewals["socket-1"]
+    await first
+    assert passes._renewals["socket-1"] is not first, "the next try is planned"
+    passes.disconnected("socket-1")
     assert [kind for kind, *_ in _told(sio)] == [PASS_FRAME, PASS_WITHDRAWN_FRAME]
     assert SESSION_PASS not in sio.sessions["socket-1"]
 
