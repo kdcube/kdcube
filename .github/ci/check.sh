@@ -54,6 +54,12 @@ BACKEND_SUITES=(
   kdcube_ai_app/apps/chat/sdk/integrations/connection_hub/tests
 )
 
+# The sign-in tests import the running services' modules, which read the settings and set up logging once per
+# process. Suites above count on doing that themselves, so these get a process of their own.
+SIGN_IN_SUITES=(
+  kdcube_ai_app/auth/tests
+)
+
 backend() {
   cd "$SDK"
   PYTHONPATH="$SDK${PYTHONPATH:+:$PYTHONPATH}" python - <<'PYORIGINS'
@@ -69,6 +75,7 @@ print("App Foundation:", app_foundation.__file__)
 print("Connection Hub:", connection_hub.__file__)
 PYORIGINS
   PYTHONPATH="$SDK${PYTHONPATH:+:$PYTHONPATH}" python -m pytest -q -p no:cacheprovider "${BACKEND_SUITES[@]}"
+  PYTHONPATH="$SDK${PYTHONPATH:+:$PYTHONPATH}" python -m pytest -q -p no:cacheprovider "${SIGN_IN_SUITES[@]}"
 }
 
 frontend() {
