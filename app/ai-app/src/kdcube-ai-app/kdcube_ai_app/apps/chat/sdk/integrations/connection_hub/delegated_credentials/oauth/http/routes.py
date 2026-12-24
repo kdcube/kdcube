@@ -1215,6 +1215,9 @@ async def register_client(request: Request) -> Response:
     return JSONResponse(status_code=201, content=content)
 
 
+_SUCCESSION_FORM = ("proof_access_id", "succeeds_access_id", "proof_client_id", "proof_refresh_token")
+
+
 @router.post("/oauth/device_authorization", include_in_schema=False)
 @_normalize_grant_store_unavailable
 async def device_authorization(request: Request) -> Response:
@@ -1291,6 +1294,22 @@ async def device_authorization(request: Request) -> Response:
                 "continuity proof from the requesting machine",
             )
         continuity_proven_access_id = requested_access_id
+    succession: dict[str, str] = {}
+    if any(form.get(name) for name in _SUCCESSION_FORM):
+        # A running agent asks for the Card with which it takes over from another agent of the same person. It proves
+        # the Card it runs with by that Card's refresh token, and both Cards' names become part of this request.
+        proof_access_id, predecessor_access_id, proof_client_id, proof_token = (
+            str(form.get(name) or "") for name in _SUCCESSION_FORM)
+        if requested_access_id or not all((proof_access_id, predecessor_access_id, proof_client_id, proof_token)) or any(
+            len(value) > 256 or not value.isprintable() for value in (proof_access_id, predecessor_access_id, proof_client_id)
+        ):
+            return device_oauth_error("invalid_request", "the succession names two Cards and proves the first")
+        grants = get_grant_store(request)
+        if not (await grants.card_continuity_proven(
+                    refresh_token=proof_token, client_id=proof_client_id, access_id=proof_access_id)
+                and await grants.card_credentials_live(proof_access_id)):
+            return device_oauth_error("card_succession_proof_required", "the Card this agent runs with isn't proven")
+        succession = {"proof_access_id": proof_access_id, "predecessor_access_id": predecessor_access_id}
     authorize_params = {
         "client_id": client_id,
         # Device authorization never redirects here. Keeping the registered
@@ -1341,6 +1360,7 @@ async def device_authorization(request: Request) -> Response:
             # without proven continuity may create a new Card, never resolve
             # to an existing one; consent enforces it.
             "continuity_proven_access_id": continuity_proven_access_id,
+            **({"succession": succession} if succession else {}),
         },
     )
     return JSONResponse(
@@ -2682,6 +2702,7 @@ async def approve_board_launch_device(
     actor_principal: str,
     grant_version: str,
     within: Mapping[str, Any] | None = None,
+    _succession: Mapping[str, Any] | None = None,
 ) -> Response:
     """Apply the standard worker profile to an exact machine-verified Board device request.
 
@@ -2698,17 +2719,20 @@ async def approve_board_launch_device(
     store = get_device_grant_store(request)
     basis = json.dumps([
         board_bundle, subject, project_ref, run_request_id, machine, runtime, runtime_session_id,
-        account_fingerprint, user_code,
+        account_fingerprint, user_code, *(_succession["names"].values() if _succession else ()),
     ], separators=(",", ":"))
     receipt = hashlib.sha256(basis.encode("utf-8")).hexdigest()
     decision = {"actor_principal": actor_principal, "grant_version": grant_version}
 
-    def approved(original: Mapping[str, str], *, replayed: bool) -> Response:
+    async def approved(original: Mapping[str, str], *, replayed: bool) -> Response:
+        if _succession:
+            await _succession["claims"].given(
+                predecessor_access_id=_succession["names"]["predecessor_access_id"], receipt=receipt)
         return JSONResponse({"ok": True, "state": "approved", "replayed": replayed, "approval": dict(original)})
 
     original = await store.approval_receipt(receipt)
     if original is not None:
-        return approved(original, replayed=True)
+        return await approved(original, replayed=True)
     if catalog_version != await _active_catalog_version_for_consent(request):
         return JSONResponse(status_code=409, content={"error": "consent_catalog_changed"})
     found = await store.read_user_code(user_code, attempt_key=f"board-launch:{subject}")
@@ -2718,12 +2742,14 @@ async def approve_board_launch_device(
         # A concurrent approval can consume the user-code index after our first receipt read.
         original = await store.approval_receipt(receipt)
         if original is not None:
-            return approved(original, replayed=True)
+            return await approved(original, replayed=True)
         return JSONResponse(status_code=409, content={"error": "oauth_device_decision_unavailable"})
 
     context = found.request.get("context")
     if not isinstance(context, Mapping) or not isinstance(context.get("authorize_params"), Mapping):
         return _consent_draft_error("invalid")
+    if dict(context.get("succession") or {}) != dict(_succession["names"] if _succession else {}):
+        return JSONResponse(status_code=409, content={"error": "card_succession_mismatch"})
     draft = _device_draft(found, user_code)
     binding = draft["device_authorization"]
     if any(binding.get(key) for key in ("requested_access_id", "expected_card_revision", "continuity_proven_access_id")):
@@ -2759,6 +2785,21 @@ async def approve_board_launch_device(
         if proposal is None:
             return JSONResponse(status_code=409, content={"error": "board_launch_nothing_within_approval"})
         operations = dict(proposal["resource_operations"])
+    selection: Mapping[str, Any] = {
+        "resource_grants": proposal["resource_grants"],
+        "resource_operations": operations,
+        "named_service_operations": proposal["named_service_operations"],
+        "account_scope": {},
+        "invocation_policies": {expected_resource: dict.fromkeys(operations[expected_resource], "always")},
+    }
+    if _succession:
+        narrowed = await _succeeding_selection(
+            request, store, subject=subject, project_ref=project_ref, machine=machine, resource=expected_resource,
+            runtime_session_id=runtime_session_id, proposal=proposal, receipt=receipt, runtime=runtime,
+            account_fingerprint=account_fingerprint, client=req.client, entry_resource=req.resource, **_succession)
+        if isinstance(narrowed, Response):
+            return narrowed
+        selection = narrowed
     grant_store = get_grant_store(request)
     draft_id = await grant_store.create_consent_draft(subject, context=draft)
     response = await _apply_consent_decision(
@@ -2766,20 +2807,73 @@ async def approve_board_launch_device(
         {
             "draft_id": draft_id, "decision": "approve", "expected_card_revision": 0,
             "expected_catalog_version": catalog_version,
-            "resource_grants": proposal["resource_grants"],
-            "resource_operations": operations,
-            "named_service_operations": proposal["named_service_operations"],
-            "account_scope": {},
-            "invocation_policies": {expected_resource: dict.fromkeys(operations[expected_resource], "always")},
+            **selection,
         },
         device_receipt=(receipt, decision),
     )
     if response.status_code == 200:
-        return approved(decision, replayed=False)
+        return await approved(decision, replayed=False)
     original = await store.approval_receipt(receipt)
     if original is not None:
-        return approved(original, replayed=True)
+        return await approved(original, replayed=True)
     return response
+
+
+async def approve_succeeding_device(
+    request: Request, *, proof_access_id: str, predecessor_access_id: str, claims: Any, **launch: Any,
+) -> Response:
+    """Give a running agent the Card with which it takes over from another agent of the same person in one project.
+
+    As ``approve_board_launch_device``, with three differences: the device request must name these same two Cards, the new
+    Card is no wider than the predecessor's at this moment, and one predecessor is the ground for one new Card only
+    (``claims``, kept in the database). The caller has asked the person's permission for this act by its own name.
+    """
+    names = {"proof_access_id": proof_access_id, "predecessor_access_id": predecessor_access_id}
+    return await approve_board_launch_device(request, **launch, _succession={"names": names, "claims": claims})
+
+
+async def _succeeding_selection(
+    request: Request, store: Any, *, names: Mapping[str, str], claims: Any, subject: str, receipt: str, runtime: str,
+    account_fingerprint: str, client: Any, entry_resource: str, **fields: Any,
+) -> dict[str, Any] | Response:
+    """What the new Card may hold, with the predecessor taken for this decision; else the refusal."""
+    from connection_hub.delegated_credentials.card_succession import (
+        CardSuccessionRefused, SucceedingCard, succeeding_selection,
+    )
+
+    service = get_automation_access(request)
+
+    async def read_held(access_id: str) -> Any:
+        return await service.held_card(grantor_subject=subject, access_id=access_id)
+
+    try:
+        selection = await succeeding_selection(read_held, owner_subject=subject, **names, **fields)
+        # The new Card by its id, as the consent decision below resolves it: the record names it for the step that
+        # binds it in this project.
+        identity = await service.resolve_oauth_card_identity(
+            grantor_subject=subject, client_id=client.client_id, entry_resource=entry_resource,
+            client_metadata=client.snapshot())
+        if identity.get("ok") is not True or identity.get("existing") or not identity.get("access_id"):
+            raise CardSuccessionRefused("card_succession_new_card_required")
+    except CardSuccessionRefused as exc:
+        return JSONResponse(status_code=403, content={"error": str(exc)})
+    except Exception:  # noqa: BLE001 - a Card, its Control or a policy that can't be read is no ground for a new Card
+        LOGGER.warning("[connection-hub.oauth] card succession unreadable", exc_info=True)
+        return JSONResponse(status_code=503, content={"error": "card_succession_unavailable"})
+    predecessor = names["predecessor_access_id"]
+    earlier = await claims.held_by(predecessor_access_id=predecessor)
+    given = bool(earlier) and earlier != receipt and await store.approval_receipt(earlier) is not None
+    if given:
+        # Its reply was lost before it was written down. The approval's own record ends after a while, so it is now.
+        await claims.given(predecessor_access_id=predecessor, receipt=earlier)
+    if given or not await claims.claim(
+        predecessor_access_id=predecessor, proof_access_id=names["proof_access_id"], receipt=receipt, instead_of=earlier,
+        succeeding=SucceedingCard(
+            access_id=str(identity["access_id"]), project_ref=fields["project_ref"], owner_subject=subject,
+            machine=fields["machine"], runtime=runtime, account_fingerprint=account_fingerprint),
+    ):
+        return JSONResponse(status_code=409, content={"error": "card_succession_already_used"})
+    return selection
 
 
 @router.post("/oauth/authorize/consent", include_in_schema=False)
