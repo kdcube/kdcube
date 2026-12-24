@@ -499,6 +499,42 @@ the Turnstile widget. Leave the field empty in shared, staging, and production
 descriptors unless that environment is intentionally using Cloudflare's test
 credentials.
 
+### `auth.sign_in_limits`
+
+`auth.sign_in_limits` sets how many tries the platform's own password sign-in
+allows before it answers `try_later` (429). The block is optional; these are the
+defaults:
+
+```yaml
+auth:
+  sign_in_limits:
+    address: { limit: 300, window_seconds: 600 }
+    name: { limit: 10, window_seconds: 600 }
+    code: { limit: 5, window_seconds: 600 }
+    account: { limit: 10, window_seconds: 900 }
+    reset_address: { limit: 30, window_seconds: 600 }
+    reset: { limit: 5, window_seconds: 3600 }
+```
+
+| Key | Counts |
+|---|---|
+| `address` | Tries from one client address. An accepted sign-in is not counted, so a class or an office behind one address only counts its mistakes. |
+| `name` | Tries on one name from one address. An accepted sign-in is not counted. It stops guessing at one name while the address stays open for the others. |
+| `code` | Codes of the second step for one started sign-in. An accepted code is not counted. A new sign-in begins at zero and needs the password again, which counts on the account. |
+| `account` | Tries on one account from everywhere, accepted ones too. |
+| `reset_address` | Password reset requests and confirmations from one client address. Each request sends a mail, so this limit stays low. |
+| `reset` | Password reset requests and confirmations of one account. |
+
+A window is fixed: it begins anew every `window_seconds`. A missing number keeps
+its default. A number that is not a positive whole number keeps it too, and
+ingress logs a warning; no value switches a limit off. When an address reaches
+its limit, ingress logs one line in that window (`an address reached its limit`),
+without the address and without a name.
+
+The higher the address limit, the more passwords one address can try over many
+accounts. The limits of the name, the code and the account bound the tries on
+one account, whatever the address limit is.
+
 ### `auth.turnstile`
 
 `auth.turnstile` puts Cloudflare Turnstile in front of the platform's password
