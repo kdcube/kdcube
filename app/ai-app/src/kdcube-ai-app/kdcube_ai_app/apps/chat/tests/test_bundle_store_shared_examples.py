@@ -41,6 +41,9 @@ def test_ensure_example_bundle_shared_keeps_old_version_when_source_changes(monk
     monkeypatch.setattr(bundle_store, "_shared_example_timestamp_suffix", lambda _now=None: "20260522024112003")
     monkeypatch.setenv("PLATFORM_REF", "2026.3.21.410")
 
+    # The source tree is looked at again only after this many seconds.
+    monkeypatch.setattr(bundle_store, "EXAMPLE_SHARE_RECHECK_SECONDS", 0.0)
+
     first = bundle_store._ensure_example_bundle_shared(src)
     _write_example_bundle(src, marker="v2")
     second = bundle_store._ensure_example_bundle_shared(src)

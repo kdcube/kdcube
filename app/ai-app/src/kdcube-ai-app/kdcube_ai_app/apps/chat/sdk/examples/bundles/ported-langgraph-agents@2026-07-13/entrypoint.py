@@ -1006,8 +1006,8 @@ class LGPortedAgentsBundle(BaseEntrypointWithEconomics):
         # This (user, conversation)'s opt-outs from the capabilities widget —
         # the WHOLE deny map in ONE store read (tools, MCP servers, namespaces),
         # resolved BEFORE the build so it narrows what the agent gets (admin
-        # ceiling ∩ user-enabled). Fails open to {} (everything the admin allows
-        # stays in force).
+        # ceiling ∩ user-enabled). Fails closed: when the Card can't be read,
+        # everything the person could select is off.
         disabled = await resolve_turn_selection_disabled(self, state, agent_id)
         disabled_tools = disabled_category(disabled, DISABLED_TOOLS)
 
