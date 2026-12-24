@@ -47,6 +47,7 @@ def _affected_rows(status: str) -> int:
 
 #: What an unfinished removal still has to clear, on the mark of the removed person.
 PENDING_IDENTITIES = "pending_identities"
+REQUESTED_BY = "requested_by"
 #: Key of the mark for one ended identity, beside the marks of the accounts. An
 #: identity can end while an account that carries its name goes on.
 ENDED_IDENTITY_PREFIX = "ended:"
@@ -104,11 +105,20 @@ class BundleUserRemoval:
 def _removed_record(
     subject: str,
     identities: Sequence[RemovedIdentity] = (),
+    requested_by: str = "",
 ) -> dict[str, Any]:
     record: dict[str, Any] = {"sub": subject, "disabled": True}
-    if identities:
+    if identities or requested_by:
         record[PENDING_IDENTITIES] = [row.as_record() for row in identities]
+        record[REQUESTED_BY] = requested_by
     return record
+
+
+@dataclass(frozen=True)
+class OpenRemoval:
+    subject: str
+    requested_by: str
+    identities: tuple[RemovedIdentity, ...]
 
 
 def _merged_identities(
@@ -126,7 +136,8 @@ def _merged_identities(
             row = replace(
                 row,
                 account=row.account or earlier.account,
-                delete_upstream=row.delete_upstream or earlier.delete_upstream,
+                # Once deleted, it stays deleted when the removal is repeated.
+                delete_upstream=earlier.delete_upstream,
             )
         merged[key] = row
     return tuple(merged.values())
@@ -214,7 +225,14 @@ class BundleSessionStore(Protocol):
         sub: str,
         *,
         identities: Sequence[RemovedIdentity] = (),
+        requested_by: str = "",
     ) -> BundleUserRemoval: ...
+
+    async def open_removals(self, *, limit: int = 100) -> list[OpenRemoval]: ...
+
+    async def is_removal_open(self, sub: str) -> bool: ...
+
+    async def upstream_deleted(self, sub: str, identity_subject: str) -> None: ...
 
     async def finish_removal(self, sub: str) -> None: ...
 
@@ -884,6 +902,7 @@ class PostgresBundleSessionStore:
         sub: str,
         *,
         identities: Sequence[RemovedIdentity] = (),
+        requested_by: str = "",
     ) -> BundleUserRemoval:
         """Block a person for good and erase what the rows hold about them.
 
@@ -900,7 +919,7 @@ class PostgresBundleSessionStore:
         async with self._pool.acquire() as connection:
             async with connection.transaction():
                 removal = await self._erase_user(
-                    connection, subject, mark=True, identities=identities
+                    connection, subject, mark=True, identities=identities, requested_by=requested_by
                 )
                 for account in sorted({row.account for row in identities} - {"", subject}):
                     await self._erase_user(connection, account)
@@ -940,6 +959,7 @@ class PostgresBundleSessionStore:
         *,
         mark: bool = False,
         identities: Sequence[RemovedIdentity] = (),
+        requested_by: str = "",
     ) -> BundleUserRemoval | None:
         """Inside the caller's transaction. ``None``: nobody there, and no ``mark`` asked for."""
 
@@ -970,10 +990,9 @@ class PostgresBundleSessionStore:
         current = dict(row) if row is not None else {}
         if str(current.get("state") or "") != "active" and not mark:
             return None
-        left = _merged_identities(
-            _json_object(current.get("record")).get(PENDING_IDENTITIES),
-            identities,
-        )
+        earlier = _json_object(current.get("record"))
+        left = _merged_identities(earlier.get(PENDING_IDENTITIES), identities)
+        requested_by = requested_by or str(earlier.get(REQUESTED_BY) or "")
         # A repeated removal keeps the time of the first one: a sign-in begun
         # between the two is already a new person's.
         marked = await connection.fetchrow(
@@ -990,7 +1009,7 @@ class PostgresBundleSessionStore:
             RETURNING floor(extract(epoch FROM updated_at))::bigint AS removed_at
             """,
             subject,
-            _json_text(_removed_record(subject, left)),
+            _json_text(_removed_record(subject, left, requested_by)),
         )
         await connection.execute(
             f"""
@@ -1014,6 +1033,74 @@ class PostgresBundleSessionStore:
             removed_at=int((dict(marked) if marked is not None else {}).get("removed_at") or 0),
             identities=left,
         )
+
+    async def open_removals(self, *, limit: int = 100) -> list[OpenRemoval]:
+        async with self._pool.acquire() as connection:
+            rows = await connection.fetch(
+                f"""
+                SELECT subject, record
+                FROM {self.schema}.{TABLE_USERS}
+                WHERE state = 'deleted' AND record ? '{PENDING_IDENTITIES}'
+                ORDER BY updated_at
+                LIMIT $1
+                """,
+                limit,
+            )
+        found = []
+        for row in rows:
+            record = _json_object(dict(row).get("record"))
+            found.append(OpenRemoval(
+                subject=str(dict(row).get("subject") or ""),
+                requested_by=str(record.get(REQUESTED_BY) or ""),
+                identities=_merged_identities(record.get(PENDING_IDENTITIES), ()),
+            ))
+        return found
+
+    async def is_removal_open(self, sub: str) -> bool:
+        async with self._pool.acquire() as connection:
+            row = await connection.fetchrow(
+                f"""
+                SELECT 1 AS found
+                FROM {self.schema}.{TABLE_USERS}
+                WHERE subject = $1 AND state = 'deleted' AND record ? '{PENDING_IDENTITIES}'
+                """,
+                str(sub or "").strip(),
+            )
+        return row is not None
+
+    async def upstream_deleted(self, sub: str, identity_subject: str) -> None:
+        """One identity's user is gone at its provider: a repeat goes on with the next."""
+
+        subject = str(sub or "").strip()
+        async with self._pool.acquire() as connection:
+            async with connection.transaction():
+                row = await connection.fetchrow(
+                    f"""
+                    SELECT record
+                    FROM {self.schema}.{TABLE_USERS}
+                    WHERE subject = $1 AND state = 'deleted'
+                    FOR UPDATE
+                    """,
+                    subject,
+                )
+                record = _json_object(dict(row).get("record")) if row is not None else {}
+                if PENDING_IDENTITIES not in record:
+                    return
+                left = [
+                    replace(identity, delete_upstream=False)
+                    if identity.subject == identity_subject
+                    else identity
+                    for identity in _merged_identities(record[PENDING_IDENTITIES], ())
+                ]
+                await connection.execute(
+                    f"""
+                    UPDATE {self.schema}.{TABLE_USERS}
+                    SET record = ($2::text)::jsonb, revision = revision + 1
+                    WHERE subject = $1
+                    """,
+                    subject,
+                    _json_text(_removed_record(subject, left, str(record.get(REQUESTED_BY) or ""))),
+                )
 
     async def finish_removal(self, sub: str) -> None:
         """Nothing is left to clear: the mark keeps the subject and the time."""

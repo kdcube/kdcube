@@ -40,6 +40,11 @@ CREATE INDEX IF NOT EXISTS kdcube_bundle_session_users_provider_idx
     ON {schema}.{TABLE_USERS} ((record->>'provider'), (record->>'provider_subject'))
     WHERE state = 'active';
 
+-- The removals that are still open, the oldest first; empty most of the time.
+CREATE INDEX IF NOT EXISTS kdcube_bundle_session_users_open_removal_idx
+    ON {schema}.{TABLE_USERS} (updated_at)
+    WHERE state = 'deleted' AND record ? 'pending_identities';
+
 CREATE TABLE IF NOT EXISTS {schema}.{TABLE_SESSIONS} (
     session_id          TEXT PRIMARY KEY,
     subject             TEXT NOT NULL

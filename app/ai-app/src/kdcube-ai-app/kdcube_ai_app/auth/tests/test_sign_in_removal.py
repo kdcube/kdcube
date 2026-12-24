@@ -8,6 +8,7 @@ The stores are real PostgreSQL; the Cognito user pool is always a stand-in.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import os
@@ -22,17 +23,18 @@ from connection_hub.server_side_login.model import LoginAttempt, SessionPolicy, 
 
 from kdcube_ai_app.apps.chat.sdk.infra.auth_context import AuthContext, bind_auth_context
 from kdcube_ai_app.apps.chat.sdk.runtime.comm_ctx import bind_current_bundle_id
-from kdcube_ai_app.auth.bundle import sign_in_removal
+from kdcube_ai_app.auth.bundle import sign_in_removal, sign_in_removal_worker
 from kdcube_ai_app.auth.bundle.login_lane import PlatformSessionBackend
 from kdcube_ai_app.auth.bundle.platform_principal import PlatformPrincipalResolver, PlatformSignInRemoved
 from kdcube_ai_app.auth.bundle.session_schema import TABLE_ISSUANCES, TABLE_SESSIONS, TABLE_USERS
-from kdcube_ai_app.auth.bundle.session_store import PostgresBundleSessionStore
+from kdcube_ai_app.auth.bundle.session_store import PostgresBundleSessionStore, RemovedIdentity
 from kdcube_ai_app.auth.bundle.sessions import BundleSessionAuthority, BundleSessionInvalid
 from kdcube_ai_app.auth.bundle.sign_in_removal import (
     SignInRemovalIncomplete,
     SignInRemovalRefused,
     remove_sign_in,
 )
+from kdcube_ai_app.auth.bundle.sign_in_removal_worker import Allowance, SignInRemovalWorker, max_per_hour
 from kdcube_ai_app.auth.implementations.cognito import CognitoUser
 from kdcube_ai_app.auth.implementations.cognito_user_removal import CognitoUserRemover
 from kdcube_ai_app.auth.platform_session_schema import TABLE_PLATFORM_SESSIONS
@@ -61,8 +63,12 @@ class _Pool:
         return found
 
 
-def _settings(apps=(APP,)):
-    return SimpleNamespace(plain=lambda key, default=None: {"apps": list(apps)} if key == "auth.sign_in_removal" else default)
+def _settings(apps=(APP,), **more):
+    value = {"apps": list(apps), "max_per_hour_per_process": 3600, **more}
+    return SimpleNamespace(
+        TENANT="t", PROJECT="p",
+        plain=lambda key, default=None: value if key == "auth.sign_in_removal" else default,
+    )
 
 
 def _identity(subject: str = "sub-1", provider: str = "cognito", issuer: str = ISSUER) -> VerifiedIdentity:
@@ -98,11 +104,24 @@ class _World:
             await self.platform.erase_user(user_id)
 
         monkeypatch.setattr(sign_in_removal, "_settings", _settings)
-        monkeypatch.setattr(sign_in_removal, "_cognito_remover", lambda _config: self.cognito)
+        monkeypatch.setattr(sign_in_removal_worker, "_cognito_remover", lambda _config: self.cognito)
+        monkeypatch.setattr(sign_in_removal, "WAIT_SECONDS", 0)
+        monkeypatch.setattr(sign_in_removal, "_say_open", self._heard)
+        self.now = 0.0
+        self.ingress: SignInRemovalWorker | None = self.new_ingress()
         monkeypatch.setattr(sign_in_removal, "bundle_login_config", lambda _settings: self.config)
         monkeypatch.setattr(sign_in_removal, "get_bundle_session_authority", lambda: self.authority)
         monkeypatch.setattr(sign_in_removal, "platform_principal_resolver", lambda *_a, **_k: self.resolver)
         monkeypatch.setattr(sign_in_removal, "_erase_platform_sessions", erase)
+
+    def new_ingress(self, **settings) -> SignInRemovalWorker:
+        return SignInRemovalWorker(_settings(**settings), self.authority._redis, clock=lambda: self.now)
+
+    async def _heard(self, _settings) -> None:
+        if self.ingress is not None:
+            self.now += 3600  # every allowance is full again
+            self.ingress.look()
+            await self.ingress.work()
 
     async def sign_in(self, identity: VerifiedIdentity | None = None, *, started_at: int | None = None):
         now = int(time.time())
@@ -186,7 +205,7 @@ async def test_only_the_subject_and_the_time_stay(world):
     assert json.loads(platform["record"]) == {"user_id": "cognito:sub-1"}
     assert platform["state"] == "revoked" and platform["fingerprint"] is None
     assert world.cognito.calls == ["sub-1"] and not world.cognito.users
-    assert result.upstream_deleted == 1
+    assert result.finished
     assert world.edges.list_edges(relationship="") == []
     with pytest.raises(BundleSessionInvalid):
         await world.authority.validate_token(session.token)
@@ -269,10 +288,10 @@ async def test_a_provider_with_a_lasting_subject_gives_a_new_person_each_time(wo
 async def test_a_stopped_removal_leaves_the_person_blocked_and_can_be_repeated(world, caplog):
     session = await world.sign_in()
     world.cognito.fail = True
-    caplog.set_level("INFO", logger=sign_in_removal.__name__)
+    for module in (sign_in_removal, sign_in_removal_worker):
+        caplog.set_level("INFO", logger=module.__name__)
 
-    with pytest.raises(SignInRemovalIncomplete) as stopped:
-        await world.remove()
+    assert not (await world.remove()).finished
 
     with pytest.raises(BundleSessionInvalid):
         await world.authority.validate_token(session.token)
@@ -282,16 +301,17 @@ async def test_a_stopped_removal_leaves_the_person_blocked_and_can_be_repeated(w
 
     world.cognito.fail = False
     done = await world.remove()
-    assert done.upstream_deleted == 1 and done.removed_at == first
+    assert done.finished and done.removed_at == first and not world.cognito.users
     [user] = await world.rows(TABLE_USERS, "subject", "cognito:sub-1")
     assert json.loads(user["record"]) == {"sub": "cognito:sub-1", "disabled": True}
     # Once more: already gone counts as done.
     again = await world.remove()
-    assert again.upstream_deleted == 0 and again.removed_at == first
+    assert again.finished and again.removed_at == first
 
-    lines = [record.getMessage() for record in caplog.records if record.name == sign_in_removal.__name__]
-    assert len(lines) == 3 and "removed for good" in lines[1]
-    assert not any(word in str(stopped.value) + "".join(lines) for word in (*PERSONAL, "sub-1"))
+    lines = [record.getMessage() for record in caplog.records if "sign_in_removal" in record.name]
+    assert any("cause=ConnectionError" in line for line in lines)
+    assert sum("removed for good" in line for line in lines) == 2
+    assert not any(word in "".join(lines) for word in (*PERSONAL, "sub-1"))
 
 
 @pytest.mark.asyncio
@@ -310,7 +330,7 @@ async def test_a_removal_that_stops_before_the_links_are_gone_still_blocks(world
     with pytest.raises(PlatformSignInRemoved):
         await world.resolver.map_token_user(CognitoUser(sub="sub-1", username="a", issuer=ISSUER), provider="cognito")
 
-    assert (await world.remove()).upstream_deleted == 1
+    assert (await world.remove()).finished and not world.cognito.users
     assert world.edges.list_edges(relationship="") == []
 
 
@@ -375,7 +395,7 @@ async def test_an_account_with_the_older_kind_of_id_does_not_come_back(world):
     )
     assert (await world.sign_in()).subject == "sub-1"
 
-    assert (await world.remove("sub-1")).upstream_deleted == 1
+    assert (await world.remove("sub-1")).finished and world.cognito.calls == ["sub-1"]
 
     await _all_refused(world, _identity())
     assert (await world.sign_in(_identity("sub-2"))).subject == "cognito:sub-2"
@@ -398,7 +418,7 @@ async def test_no_linked_identity_comes_back_with_an_old_sign_in(world):
         await world.resolver._publish(await world.resolver._cache(), moved)
     world.cognito.users.add("sub-2")
 
-    assert (await world.remove()).upstream_deleted == 2
+    assert (await world.remove()).finished and world.cognito.calls == ["sub-1", "sub-2"]
 
     await _all_refused(world, _identity(), _identity("sub-2"), google)
     # A later sign-up through Google works, and is not the earlier Google account either.
@@ -453,9 +473,164 @@ async def test_a_lock_that_ran_out_leaves_no_serving_copy(world, monkeypatch, st
         await world.resolver.map_token_user(_token("sub-1"), provider="cognito")
 
 
-def test_the_attempt_store_tells_when_the_sign_in_began():
-    import asyncio
+@pytest.mark.asyncio
+async def test_ingress_finishes_what_the_other_service_left_open(world, monkeypatch):
+    """Stopped after the mark and before the message: ingress finds it when it starts."""
+    await world.sign_in()
+    world.ingress = None
+    with monkeypatch.context() as patch:
+        patch.setattr(world.edges, "remove_edge", lambda **_kwargs: {"ok": False})
+        with pytest.raises(SignInRemovalIncomplete):
+            await world.remove()
+    assert world.cognito.users and world.edges.list_edges(relationship="")
 
+    assert await world.new_ingress().work() is None
+
+    assert not world.cognito.users and world.edges.list_edges(relationship="") == []
+    [user] = await world.rows(TABLE_USERS, "subject", "cognito:sub-1")
+    assert json.loads(user["record"]) == {"sub": "cognito:sub-1", "disabled": True}
+
+
+@pytest.mark.asyncio
+async def test_ingress_tries_again_by_itself_with_longer_pauses(world):
+    await world.sign_in()
+    world.ingress = None
+    await world.remove()
+    world.cognito.fail, ingress = True, world.new_ingress()
+
+    for pause in (60, 300, 900, 3600, 3600):
+        assert await ingress.work() == pause
+        calls = len(world.cognito.calls)
+        world.now += pause - 1
+        assert await ingress.work() == 1 and len(world.cognito.calls) == calls
+        world.now += 1
+    # Asked again: no need to wait out the hour.
+    await ingress.work()
+    world.now += 60
+    world.cognito.fail = False
+    ingress.look()
+    assert await ingress.work() is None and not world.cognito.users
+
+
+@pytest.mark.asyncio
+async def test_the_limit_holds_back_says_so_once_and_loses_nothing(world, caplog):
+    world.ingress = None
+    for subject in ("sub-1", "sub-2", "sub-3"):
+        world.cognito.users.add(subject)
+        await world.sign_in(_identity(subject))
+        await world.remove(f"cognito:{subject}")
+    ingress = world.new_ingress(max_per_hour_per_process=5)
+
+    assert await ingress.work() == pytest.approx(720)  # one at the start, one more after 12 minutes
+    await ingress.work()
+    assert len(world.cognito.calls) == 1
+    alarms = [record.getMessage() for record in caplog.records if "ALARM" in record.getMessage()]
+    assert len(alarms) == 1 and "2 waiting" in alarms[0]
+    with pytest.raises(PlatformSignInRemoved):
+        await world.sign_in(_identity("sub-3"))
+    world.now += 1440
+    assert await ingress.work() is None and not world.cognito.users
+
+
+@pytest.mark.asyncio
+async def test_a_person_with_two_cognito_users_gets_through_the_limit(world):
+    await world.sign_in()
+    world.edges.upsert_edge(
+        from_authority_id=ISSUER, from_provider="cognito", from_subject="sub-2", to_user_id="cognito:sub-1",
+    )
+    world.cognito.users.add("sub-2")
+    world.ingress = None
+    await world.remove()
+    ingress = world.new_ingress(max_per_hour_per_process=5)
+
+    assert await ingress.work() == pytest.approx(720)
+    assert world.cognito.users == {"sub-2"}
+    world.now += 720
+    assert await ingress.work() is None and world.cognito.calls == ["sub-1", "sub-2"]
+
+
+@pytest.mark.asyncio
+async def test_ingress_leaves_a_mark_of_an_app_that_may_not_ask(world, caplog):
+    await world.sign_in()
+    world.ingress = None
+    await world.remove()
+
+    assert await world.new_ingress(apps=("other@1-0",)).work() is None
+
+    assert world.cognito.calls == []
+    assert any("may not ask" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_ingress_deletes_nothing_of_another_pool(world):
+    world.ingress = None
+    await world.store.remove_user(
+        "cognito:sub-9", requested_by=APP,
+        identities=[RemovedIdentity("https://other.example/pool", "cognito", "sub-9", delete_upstream=True)],
+    )
+
+    await world.new_ingress().work()
+
+    assert world.cognito.calls == []
+
+
+@pytest.mark.asyncio
+async def test_two_processes_at_once_delete_once(world):
+    await world.sign_in()
+    world.ingress = None
+    await world.remove()
+
+    pauses = await asyncio.gather(world.new_ingress().work(), world.new_ingress().work())
+
+    assert world.cognito.calls == ["sub-1"] and None in pauses
+    world.now += 300
+    assert await world.new_ingress().work() is None
+
+
+@pytest.mark.asyncio
+async def test_ingress_waits_without_a_clock_and_wakes_when_told(world):
+    ingress = world.new_ingress()
+    running = asyncio.create_task(ingress.run())
+    try:
+        await asyncio.sleep(0.05)
+        await world.sign_in()
+        world.ingress = None
+        await world.remove()
+        assert world.cognito.users
+        world.now += 60
+        ingress.look()
+        for _ in range(100):
+            if not world.cognito.users:
+                break
+            await asyncio.sleep(0.02)
+        assert not world.cognito.users
+    finally:
+        running.cancel()
+
+
+def test_the_allowance_starts_with_one_and_fills_up_to_an_hours_worth():
+    now = [0.0]
+    allowance = Allowance(5, lambda: now[0])
+    assert allowance.take() and not allowance.take()
+    now[0] += 720
+    assert allowance.take() and not allowance.take()
+    now[0] += 36000
+    assert [allowance.take() for _ in range(6)] == [True] * 5 + [False]
+
+
+@pytest.mark.parametrize("given, expected", [(None, 5), (2, 2), (0, 0), (-1, 0), ("9", 0), (True, 0)])
+def test_the_limit_setting(given, expected):
+    assert max_per_hour(_settings(max_per_hour_per_process=given)) == expected
+    if not expected:
+        assert Allowance(expected, lambda: 0.0).wait_seconds() is None
+
+
+def test_ingress_does_nothing_until_an_app_is_named():
+    assert not SignInRemovalWorker.wanted(_settings(apps=()))
+    assert SignInRemovalWorker.wanted(_settings())
+
+
+def test_the_attempt_store_tells_when_the_sign_in_began():
     from kdcube_ai_app.auth.bundle.login_lane import SIGN_IN_STARTED_AT, RedisLoginAttemptStore
 
     class _Store:
