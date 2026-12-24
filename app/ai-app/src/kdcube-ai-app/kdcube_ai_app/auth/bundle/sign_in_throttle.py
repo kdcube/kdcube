@@ -9,8 +9,11 @@ steps count their own attempts. Each key allows ``limit`` attempts in a fixed
 window; past it the step answers ``try_later`` without calling the
 authenticator. A step the authenticator accepts gives its own count back to the
 address, so many people who sign in behind one address do not stop each other;
-the account keeps its count. Accounts are counted by a hash of the lower-cased email, so the
-counters never hold an address in clear.
+the account keeps its count. An attempt refused for its address asked the
+authenticator nothing and is not counted: people who press the button at the same
+moment and try again would otherwise keep the address closed for themselves.
+Accounts are counted by a hash of the lower-cased email, so the counters never
+hold an address in clear.
 
 Counters live in Redis when the ingress has one, shared by every replica, and
 fall back to this process's memory when Redis is not reachable: a sign-in is
@@ -114,11 +117,11 @@ class AddressAttempt:
     window: int
 
     async def give_back(self) -> None:
-        """The authenticator accepted this step: it no longer counts against the address."""
+        """The authenticator accepted this step, or was never asked: it does not count against the address."""
         try:
             await self.store.give_back(self.key, self.window_seconds, self.window)
-        except Exception:  # noqa: BLE001 - the attempt stays counted; an accepted sign-in never fails for it
-            logger.warning("sign-in throttle: an accepted attempt stays counted", exc_info=True)
+        except Exception:  # noqa: BLE001 - the attempt stays counted; a sign-in never fails for it
+            logger.warning("sign-in throttle: an attempt stays counted", exc_info=True)
 
 
 class SignInThrottle:
@@ -144,15 +147,23 @@ class SignInThrottle:
                 self._factory = None
         return self._counters or self._fallback
 
-    async def _over(self, kind: str, key: str) -> bool:
+    async def _over(self, kind: str, key: str, *, count_refused: bool = True) -> bool:
         rule = self._rules[kind]
         store = await self._store()
+        window = store.window(rule.window_seconds)
         try:
             count = await store.hit(f"{kind}:{key}", rule.window_seconds)
         except Exception:  # noqa: BLE001 - a counter that cannot be read never refuses a sign-in
             logger.warning("sign-in throttle: counter failed, counting in this process", exc_info=True)
-            count = await self._fallback.hit(f"{kind}:{key}", rule.window_seconds)
-        return count > rule.limit
+            store = self._fallback
+            window = store.window(rule.window_seconds)
+            count = await store.hit(f"{kind}:{key}", rule.window_seconds)
+        if count <= rule.limit:
+            return False
+        if not count_refused:
+            await AddressAttempt(allowed=False, store=store, key=f"{kind}:{key}", window_seconds=rule.window_seconds,
+                                 window=window).give_back()
+        return True
 
     async def address_attempt(self, address: str) -> "AddressAttempt":
         """Count one attempt from a client address, to be given back when the authenticator accepts it."""
@@ -172,7 +183,7 @@ class SignInThrottle:
 
     async def allow_address(self, address: str) -> bool:
         """Count one attempt from a client address; ``False`` past its limit."""
-        return not await self._over("address", address or "unknown")
+        return not await self._over("address", address or "unknown", count_refused=False)
 
     async def allow_account(self, email: str, *, reset: bool = False) -> bool:
         """Count one attempt on an account (or one reset); ``False`` past its limit.

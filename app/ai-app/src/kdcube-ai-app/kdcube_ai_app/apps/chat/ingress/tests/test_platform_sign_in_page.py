@@ -10,10 +10,12 @@ answers the same for an unknown email."""
 
 from __future__ import annotations
 
+import asyncio
 import re
 from http.cookies import SimpleCookie
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -241,6 +243,72 @@ def test_accepted_sign_ins_give_back_no_refused_try_of_their_address_and_none_of
 
     client, cognito = _harness(rules={"account": ThrottleRule(limit=2, window_seconds=900)})
     assert [sign_in("own@example.test", TOKENS).status_code for _ in range(3)] == [200, 200, 429]
+
+
+@pytest.mark.asyncio
+async def test_a_class_that_signs_in_at_the_same_moment_gets_in_and_guessing_stays_stopped():
+    """100 people behind one address press the button together. Those refused count nothing, so they get in when they
+    try again; a wrong password counts as before, however often a refused one is repeated."""
+    client, cognito = _harness()   # the limits people have: 30 tries for an address in 10 minutes
+    asked, answered = [], asyncio.Event()
+
+    async def cognito_answers(_operation, payload):
+        asked.append(payload["AuthParameters"]["USERNAME"])
+        await answered.wait()
+        if payload["AuthParameters"]["PASSWORD"] != "right":
+            raise CognitoError("NotAuthorizedException", "Incorrect username or password.")
+        return TOKENS
+
+    cognito.call = cognito_answers
+
+    async def press(name, password="right"):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=client.app, client=("203.0.113.7", 1)),
+                                     base_url=ORIGIN) as browser:
+            page = await browser.get("/api/platform/session/sign-in", params={"next": "/"})
+            state = re.search(r'"state": "([^"]+)"', page.text).group(1)
+            answer = await browser.post("/api/platform/session/password", headers={"origin": ORIGIN},
+                                        json={"state": state, "email": f"{name}@example.test", "password": password})
+            return answer.json().get("reason") or answer.json()["status"]
+
+    async def all_press(names, password="right"):
+        answered.clear()
+        pressed = [asyncio.create_task(press(name, password)) for name in names]
+        while sum(task.done() for task in pressed) + len(asked) < len(names):
+            await asyncio.sleep(0)   # everybody was refused, or waits for Cognito
+        answered.set()
+        asked.clear()
+        return dict(zip(names, await asyncio.gather(*pressed)))
+
+    left, rounds = [f"pupil-{n}" for n in range(100)], []
+    while left and len(rounds) < 10:
+        said = await all_press(left)
+        assert set(said.values()) <= {"signed_in", "try_later"}
+        left = [name for name in left if said[name] == "try_later"]
+        rounds.append(len(said) - len(left))
+    assert (left, rounds) == ([], [30, 30, 30, 10])
+
+    said = await all_press([f"guess-{n}" for n in range(100)], "wrong")
+    assert sorted(said.values()) == ["credentials_rejected"] * 30 + ["try_later"] * 70
+    assert set((await all_press([f"guess-{n}" for n in range(100, 200)], "wrong")).values()) == {"try_later"}
+    assert await press("pupil-1") == "try_later"   # 30 wrong ones close the address, as before
+
+
+@pytest.mark.asyncio
+async def test_a_refused_try_is_taken_off_the_counter_that_counted_it():
+    class NoRedis:
+        async def hit(self, _key, _seconds):
+            raise ConnectionError
+
+        def window(self, _seconds):
+            return 0
+
+        async def give_back(self, *_args):
+            raise AssertionError("it counted nothing")
+
+    memory = MemoryCounters(clock=lambda: 1000.0)
+    throttle = SignInThrottle(NoRedis(), rules={"address": ThrottleRule(limit=2, window_seconds=600)}, fallback=memory)
+    assert [await throttle.allow_address("203.0.113.7") for _ in range(5)] == [True, True, False, False, False]
+    assert memory._windows == {"address:203.0.113.7": (1, 2)}
 
 
 @pytest.mark.asyncio
