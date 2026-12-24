@@ -74,6 +74,7 @@ from connection_hub.server_side_login.next_url import safe_next_target
 
 from kdcube_ai_app.auth.client_address import forwarded_client_address
 from kdcube_ai_app.auth.AuthManager import AuthenticationError
+from kdcube_ai_app.auth.bundle.platform_principal import PlatformSignInRemoved
 from kdcube_ai_app.auth.bundle.login_lane import (
     CALLBACK_ROUTE,
     CHALLENGE_ROUTE,
@@ -401,6 +402,9 @@ def create_platform_session_router(
             return _error(exc.reason)
         except LoginRejected as exc:
             return _error(exc.reason)
+        except PlatformSignInRemoved:
+            logger.info("platform sign-in step refused: account_deleted")
+            return _error("account_deleted", status_code=403)
         except AuthenticationError:
             logger.error("platform sign-in could not resolve its platform identity", exc_info=True)
             return _error("platform_identity_unavailable", status_code=503)
@@ -548,6 +552,14 @@ def create_platform_session_router(
         except LoginRejected as exc:
             logger.warning("platform session sign-in rejected by the authenticator: %s %s", exc.reason, exc.detail)
             return _failure_page(exc.reason, "The identity provider did not confirm the sign-in.", retry_url=LOGIN_ROUTE)
+        except PlatformSignInRemoved:
+            logger.info("platform session sign-in refused: account_deleted")
+            return _failure_page(
+                "account_deleted",
+                "This account was deleted. To use the service again, sign up as a new user.",
+                retry_url=LOGIN_ROUTE,
+                status_code=403,
+            )
         except AuthenticationError:
             logger.error("platform session sign-in could not resolve its platform identity", exc_info=True)
             return _failure_page(

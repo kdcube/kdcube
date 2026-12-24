@@ -1346,12 +1346,58 @@ Account deletion
   v
 await authority.delete_user(sub)
   |
-  +-- invalidate active sessions
-  +-- remove user record
+  +-- end every session
+  +-- erase what the rows hold about the person; keep the subject and the time
   |
   v
-Existing browser cookies no longer authenticate
+Existing browser cookies no longer authenticate, and this subject never registers again
 ```
+
+`delete_user` ends only the platform's own record. To delete an account, use the
+operation below.
+
+### Remove A Sign-In For Good
+
+```python
+from kdcube_ai_app.auth.bundle.sign_in_removal import remove_sign_in
+
+result = await remove_sign_in(platform_user_id)
+```
+
+One operation for every app and every kind of sign-in. **It cannot be undone.**
+
+| Step | What happens |
+|---|---|
+| 1. Block | The person gets a lasting mark, every session ends, their identity links go, and the user, session, issuance and platform-session rows keep only the subject and times (a session row also its own id and the fingerprint of the dead token). |
+| 2. Cognito user | In this deployment's pool: disabled, signed out everywhere, then deleted. A user in another trusted pool is left and counted in `upstream_elsewhere`. |
+
+- **When it stops** it raises `SignInRemovalIncomplete`. After step 1 the person stays
+  blocked. Call it again: it finishes the rest, and what is already gone counts as done.
+- **An old sign-in never brings the person back**, neither one that was half finished nor a
+  Cognito token that has not run out.
+- **A new sign-up is a new person** with a new platform user id, so nothing kept under the
+  old id reaches them. Cognito gives a new subject itself. A provider whose subject never
+  changes (Google, Telegram) gives the old one again, so the platform adds the time of the
+  removal: `google:123~1798100000`. The sign-in must have begun after the removal.
+- **Who may ask:** only an app the settings name, from its own code on the server. Nobody
+  by default. A request an agent makes for a person is refused, and there is no HTTP route.
+  Whether this person may be removed is for the app to settle.
+
+```yaml
+auth:
+  sign_in_removal:
+    apps: []        # app ids; empty: nobody may remove a sign-in
+```
+
+- **It needs** the server-side login lane and the PostgreSQL session authority; otherwise it
+  refuses with `sign_in_removal_not_supported` and changes nothing.
+- **AWS rights** of the service that runs the app, on the pool only: `ListUsers`,
+  `AdminGetUser`, `AdminDisableUser`, `AdminUserGlobalSignOut`, `AdminDeleteUser`.
+- **Not touched:** what other parts hold under the user id (conversations, files, spending,
+  Connection Hub's Cards).
+- **Server cost:** only per removed person, plus one indexed read at the first sign-in of an
+  identity and at each sign-in through an app's own Google or Telegram login. Nothing per
+  agent, per user or per minute.
 
 ## Lifecycle API Summary
 
@@ -1379,7 +1425,8 @@ cookies stop working.
 await authority.delete_user("google:123")
 ```
 
-Delete invalidates sessions and removes the platform user record.
+Delete ends the sessions and empties the platform user record. The subject can never
+register again. See [Remove A Sign-In For Good](#remove-a-sign-in-for-good).
 
 ## Request-Time Session Validation
 
@@ -1479,7 +1526,7 @@ updates; Redis projection writes are best effort and recover by read-through.
 | `register_user(...)` | Upserts the current user record for one canonical `sub`. Parallel updates converge on the last written profile for that subject. |
 | `logout(...)` | Deletes one session record by token/session id. Repeated logout calls are safe. |
 | `invalidate_user(...)` | Bumps the user version and removes known active session records for the subject. |
-| `delete_user(...)` | Runs invalidation and then removes the user record. |
+| `delete_user(...)` | Ends the sessions and empties the user record in one transaction; the row stays as a mark. A `register_user(...)` that arrives later is refused. |
 
 Validation checks the token signature, active session record, token hash,
 current user version, and current user record. A stale cookie cannot authenticate

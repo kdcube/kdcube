@@ -16,7 +16,7 @@ import asyncio
 import logging
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any, Awaitable, Callable, Mapping, TypeVar
 
 from connection_hub.hub.edge_cache import (
     ConnectionEdgeRuntimeCache,
@@ -31,9 +31,24 @@ from connection_hub.hub.edges import (
 from connection_hub.server_side_login.model import VerifiedIdentity
 
 from kdcube_ai_app.auth.AuthManager import AuthenticationError, User
-from kdcube_ai_app.auth.bundle.sessions import BundleSessionAuthority, BundleSessionError
+from kdcube_ai_app.auth.bundle.sessions import (
+    BundleSessionAuthority,
+    BundleSessionError,
+    BundleSessionUserRemoved,
+)
 
 logger = logging.getLogger(__name__)
+
+
+_T = TypeVar("_T")
+
+#: Providers that give every new sign-up a new subject. A removed subject of
+#: theirs can only be an old sign-in, so it never becomes a new person.
+SUBJECT_PER_SIGN_UP = frozenset({"cognito"})
+
+
+class PlatformSignInRemoved(AuthenticationError):
+    """The person's sign-in was removed for good."""
 
 
 def _str(value: Any) -> str:
@@ -164,6 +179,64 @@ class PlatformPrincipalResolver:
             return ""
         return _str(user.sub)
 
+    async def _living(
+        self,
+        user_id: str,
+        *,
+        provider: str,
+        started_at: int | None,
+    ) -> str:
+        """``user_id``, or the new person behind it when the old one was removed."""
+
+        try:
+            return await self._authority.subject_for_sign_in(
+                user_id,
+                started_at=None if provider in SUBJECT_PER_SIGN_UP else started_at,
+            )
+        except BundleSessionUserRemoved as exc:
+            raise PlatformSignInRemoved("This account was deleted") from exc
+
+    async def forget(
+        self,
+        user_id: str,
+        mark: Callable[[list[dict[str, Any]]], Awaitable[_T]],
+    ) -> _T:
+        """Remove every identity edge to a person, around ``mark``.
+
+        ``mark`` gets the edges and blocks the person for good. The serving
+        copies go before it and the durable edges after it, all under the lock
+        that resolving takes: wherever this stops, the next sign-in either finds
+        the person untouched or finds the mark.
+        """
+
+        target = _str(user_id)
+        cache = await self._cache()
+        async with self._resolution_lock(cache):
+            edges = await asyncio.to_thread(
+                self._edge_store.list_edges,
+                target_user_id=target,
+                relationship="",
+            )
+            for edge in edges:
+                actor = edge_actor(edge)
+                await cache.remove(
+                    authority_id=_str(actor.get("authority_id")),
+                    subject=_str(actor.get("subject")),
+                )
+            marked = await mark(edges)
+            for edge in edges:
+                actor = edge_actor(edge)
+                removed = await asyncio.to_thread(
+                    self._edge_store.remove_edge,
+                    from_authority_id=_str(actor.get("authority_id")),
+                    from_provider=_str(actor.get("provider")),
+                    from_subject=_str(actor.get("subject")),
+                    target_user_id=target,
+                )
+                if not removed.get("ok"):
+                    raise ConnectionEdgeStoreError("an identity edge could not be removed")
+            return marked
+
     async def _publish(self, cache: ConnectionEdgeRuntimeCache, edge: Mapping[str, Any]) -> PlatformPrincipalResolution:
         try:
             payload = await cache.publish_edge(edge)
@@ -175,7 +248,17 @@ class PlatformPrincipalResolver:
             edge_id=_str(payload.get("edge_id")),
         )
 
-    async def resolve(self, identity: VerifiedIdentity) -> PlatformPrincipalResolution:
+    async def resolve(
+        self,
+        identity: VerifiedIdentity,
+        *,
+        started_at: int | None = None,
+    ) -> PlatformPrincipalResolution:
+        """The person behind a verified identity.
+
+        ``started_at`` is when this sign-in began. It decides only for somebody
+        whose sign-in was removed: whether this is a new sign-up or an old one.
+        """
         provider = _str(identity.provider).lower()
         subject = _str(identity.subject)
         authority_id = identity_authority(
@@ -218,6 +301,9 @@ class PlatformPrincipalResolver:
                 )
                 if edge is not None:
                     target_user_id = _str(edge_target(edge).get("user_id"))
+                    # An edge outlives its person only when a removal stopped
+                    # halfway: refused until that removal is repeated.
+                    await self._living(target_user_id, provider=provider, started_at=None)
                     # Migrate provider-scoped legacy edges to the verified
                     # issuer realm while preserving their chosen principal.
                     if _str(edge_actor(edge).get("authority_id")) != authority_id:
@@ -244,7 +330,11 @@ class PlatformPrincipalResolver:
                     return await self._publish(cache, edge)
 
                 legacy_user_id = await self._legacy_user_id(identity)
-                target_user_id = legacy_user_id or canonical
+                target_user_id = await self._living(
+                    legacy_user_id or canonical,
+                    provider=provider,
+                    started_at=started_at,
+                )
                 edge = await asyncio.to_thread(
                     self._edge_store.upsert_edge,
                     from_authority_id=authority_id,
@@ -309,6 +399,7 @@ class PlatformPrincipalResolver:
 __all__ = [
     "PlatformPrincipalResolution",
     "PlatformPrincipalResolver",
+    "PlatformSignInRemoved",
     "canonical_platform_user_id",
     "identity_authority",
 ]

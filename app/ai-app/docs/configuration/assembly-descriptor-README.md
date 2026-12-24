@@ -478,6 +478,12 @@ stay. A larger value keeps finished messages for reading old traffic and costs
 Redis memory for each of them. See the [Data Bus](../service/comm/data-bus-README.md)
 retention section.
 
+### `auth.sign_in_removal`
+
+`auth.sign_in_removal.apps` lists the apps that may remove a person's sign-in for good.
+Empty or missing: nobody may. See
+[Remove A Sign-In For Good](../service/auth/server-side-login-and-platform-session-README.md#remove-a-sign-in-for-good).
+
 ### `auth.turnstile_development_token`
 
 `auth.turnstile_development_token` is an optional installer-facing setting for

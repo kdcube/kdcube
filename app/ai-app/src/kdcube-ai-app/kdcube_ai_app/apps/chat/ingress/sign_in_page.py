@@ -202,6 +202,7 @@ __BRAND__<h1 id="heading">__TITLE__</h1>
   };
   var REASONS = {
     credentials_rejected: 'The email or password is not right.',
+    account_deleted: 'This account was deleted. To use the service again, sign up as a new user.',
     credentials_missing: 'Enter your email and password.',
     code_rejected: 'That code is not right. Try again.',
     code_expired: 'That code has expired. Ask for a new one.',

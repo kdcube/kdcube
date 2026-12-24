@@ -5,13 +5,14 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any, Mapping, Protocol
+from typing import Any, Mapping, Protocol, Sequence
 
 from kdcube_ai_app.auth.bundle.session_issuance_store import (
     PostgresSessionIssuanceStore,
     SessionIssuanceReservation,
 )
 from kdcube_ai_app.auth.bundle.session_schema import (
+    TABLE_ISSUANCES,
     TABLE_SESSIONS,
     TABLE_USERS,
     bundle_session_schema,
@@ -42,6 +43,43 @@ def _affected_rows(status: str) -> int:
         return int(str(status).rsplit(" ", 1)[-1])
     except (TypeError, ValueError):
         return 0
+
+
+#: Upstream users a removal still has to delete, on the mark of a removed person.
+PENDING_UPSTREAM = "pending_upstream"
+
+
+class BundleUserRemoved(Exception):
+    """The subject belongs to a person whose sign-in was removed for good."""
+
+
+@dataclass(frozen=True)
+class BundleUserRemoval:
+    removed_at: int
+    pending: tuple[dict[str, str], ...] = ()
+
+
+def _removed_record(
+    subject: str,
+    pending: Sequence[Mapping[str, str]],
+) -> dict[str, Any]:
+    record: dict[str, Any] = {"sub": subject, "disabled": True}
+    if pending:
+        record[PENDING_UPSTREAM] = [dict(row) for row in pending]
+    return record
+
+
+def _merged_pending(*sources: Any) -> tuple[dict[str, str], ...]:
+    merged: dict[tuple[str, str], dict[str, str]] = {}
+    for rows in sources:
+        for row in rows or ():
+            if not isinstance(row, Mapping):
+                continue
+            issuer = str(row.get("issuer") or "").strip()
+            subject = str(row.get("subject") or "").strip()
+            if issuer and subject:
+                merged[(issuer, subject)] = {"issuer": issuer, "subject": subject}
+    return tuple(merged.values())
 
 
 @dataclass(frozen=True)
@@ -120,6 +158,17 @@ class BundleSessionStore(Protocol):
     async def invalidate_user(self, sub: str) -> int: ...
 
     async def delete_user(self, sub: str) -> bool: ...
+
+    async def remove_user(
+        self,
+        sub: str,
+        *,
+        pending: Sequence[Mapping[str, str]] = (),
+    ) -> BundleUserRemoval: ...
+
+    async def finish_removal(self, sub: str) -> None: ...
+
+    async def get_removed_at(self, sub: str) -> int | None: ...
 
 
 class PostgresBundleSessionStore:
@@ -429,12 +478,12 @@ class PostgresBundleSessionStore:
                     subject,
                 )
                 row_value = dict(row) if row else {}
+                if str(row_value.get("state") or "") == "deleted":
+                    # A sign-in that was under way when the person was removed
+                    # must not bring them back.
+                    raise BundleUserRemoved("bundle session user was removed")
                 existing_record = _json_object(row_value.get("record"))
-                existing = (
-                    initial
-                    if str(row_value.get("state") or "") == "deleted"
-                    else existing_record or initial
-                )
+                existing = existing_record or initial
                 merged = dict(existing)
                 merged.update(dict(updates))
                 merged["sub"] = subject
@@ -771,47 +820,145 @@ class PostgresBundleSessionStore:
         return _affected_rows(status)
 
     async def delete_user(self, sub: str) -> bool:
+        """Erase an existing person; ``False`` when there is none to erase."""
+
+        return (await self._erase_user(sub, pending=(), keep_mark=False))[1]
+
+    async def remove_user(
+        self,
+        sub: str,
+        *,
+        pending: Sequence[Mapping[str, str]] = (),
+    ) -> BundleUserRemoval:
+        """Block a person for good and erase what the rows hold about them.
+
+        The row stays as a mark: the subject, and the time in ``updated_at``.
+        It is written even for a subject that was never registered, so a first
+        sign-in that is still under way finds it. ``pending`` names the
+        upstream users that are still to be deleted; it stays on the mark until
+        ``finish_removal``, so that a removal that stopped can be repeated.
+        """
+
+        removal, _erased = await self._erase_user(sub, pending=pending, keep_mark=True)
+        if removal is None:
+            raise ValueError("bundle session user sub is required")
+        return removal
+
+    async def _erase_user(
+        self,
+        sub: str,
+        *,
+        pending: Sequence[Mapping[str, str]],
+        keep_mark: bool,
+    ) -> tuple[BundleUserRemoval | None, bool]:
         subject = str(sub or "").strip()
         if not subject:
-            return False
+            return None, False
         async with self._pool.acquire() as connection:
             async with connection.transaction():
-                user = await connection.fetchrow(
+                if keep_mark:
+                    await connection.execute(
+                        f"""
+                        INSERT INTO {self.schema}.{TABLE_USERS} (
+                            subject, tenant, project, record, state, disabled
+                        ) VALUES ($1, $2, $3, ($4::text)::jsonb, 'deleted', TRUE)
+                        ON CONFLICT (subject) DO NOTHING
+                        """,
+                        subject,
+                        self.tenant,
+                        self.project,
+                        _json_text(_removed_record(subject, ())),
+                    )
+                # The person's row is locked before their sessions, as in every
+                # other authority write.
+                row = await connection.fetchrow(
                     f"""
-                    SELECT subject
+                    SELECT record, state
                     FROM {self.schema}.{TABLE_USERS}
-                    WHERE subject = $1 AND state = 'active'
+                    WHERE subject = $1
                     FOR UPDATE
                     """,
                     subject,
                 )
-                if user is None:
-                    return False
-                await connection.execute(
+                current = dict(row) if row is not None else {}
+                was_active = str(current.get("state") or "") == "active"
+                if not was_active and not keep_mark:
+                    return None, False
+                left = _merged_pending(
+                    _json_object(current.get("record")).get(PENDING_UPSTREAM),
+                    pending,
+                )
+                # A repeated removal keeps the time of the first one: a sign-in
+                # begun between the two is already a new person's.
+                marked = await connection.fetchrow(
                     f"""
                     UPDATE {self.schema}.{TABLE_USERS}
                     SET state = 'deleted',
                         disabled = TRUE,
                         session_version = session_version + 1,
                         revision = revision + 1,
-                        record = record || jsonb_build_object(
-                            'disabled', TRUE,
-                            'updated_at', floor(extract(epoch FROM now()))::bigint
-                        ),
-                        updated_at = now()
-                    WHERE subject = $1 AND state = 'active'
+                        record = ($2::text)::jsonb,
+                        created_at = CASE WHEN state = 'active'
+                                          THEN now() ELSE updated_at END,
+                        updated_at = CASE WHEN state = 'active'
+                                          THEN now() ELSE updated_at END
+                    WHERE subject = $1
+                    RETURNING floor(extract(epoch FROM updated_at))::bigint
+                              AS removed_at
                     """,
                     subject,
+                    _json_text(_removed_record(subject, left)),
                 )
                 await connection.execute(
                     f"""
                     UPDATE {self.schema}.{TABLE_SESSIONS}
                     SET state = 'revoked',
                         revision = revision + 1,
-                        revoked_at = now(),
+                        record = jsonb_build_object('sub', subject),
+                        revoked_at = COALESCE(revoked_at, now()),
                         updated_at = now()
-                    WHERE subject = $1 AND state = 'active'
+                    WHERE subject = $1
                     """,
                     subject,
                 )
-        return True
+                # A reservation holds the same profile. Without its row it
+                # cannot be activated, and reserving again meets the mark.
+                await connection.execute(
+                    f"DELETE FROM {self.schema}.{TABLE_ISSUANCES} WHERE subject = $1",
+                    subject,
+                )
+        removed_at = int((dict(marked) if marked is not None else {}).get("removed_at") or 0)
+        return BundleUserRemoval(removed_at=removed_at, pending=left), was_active
+
+    async def finish_removal(self, sub: str) -> None:
+        """Nothing upstream is left: the mark keeps the subject and the time."""
+
+        subject = str(sub or "").strip()
+        async with self._pool.acquire() as connection:
+            await connection.execute(
+                f"""
+                UPDATE {self.schema}.{TABLE_USERS}
+                SET record = ($2::text)::jsonb,
+                    revision = revision + 1
+                WHERE subject = $1 AND state = 'deleted'
+                """,
+                subject,
+                _json_text(_removed_record(subject, ())),
+            )
+
+    async def get_removed_at(self, sub: str) -> int | None:
+        """When this person was removed; ``None`` for anybody else."""
+
+        subject = str(sub or "").strip()
+        if not subject:
+            return None
+        async with self._pool.acquire() as connection:
+            row = await connection.fetchrow(
+                f"""
+                SELECT floor(extract(epoch FROM updated_at))::bigint AS removed_at
+                FROM {self.schema}.{TABLE_USERS}
+                WHERE subject = $1 AND state = 'deleted'
+                """,
+                subject,
+            )
+        return int(dict(row).get("removed_at") or 0) if row is not None else None

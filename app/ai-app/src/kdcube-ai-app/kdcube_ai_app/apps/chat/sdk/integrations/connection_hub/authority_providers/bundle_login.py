@@ -21,7 +21,7 @@ from kdcube_ai_app.apps.chat.sdk.config import get_secret, get_settings
 from kdcube_ai_app.apps.chat.sdk.integrations.google import oidc as google_oidc
 from kdcube_ai_app.apps.chat.sdk.integrations.telegram import widget_auth as telegram_widget_auth
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.authority_registry_client import AuthorityRegistryClient
-from kdcube_ai_app.auth.bundle import get_bundle_session_authority
+from kdcube_ai_app.auth.bundle import BundleSessionUserRemoved, get_bundle_session_authority
 
 log = logging.getLogger("kdcube.connection_hub.authority_provider.bundle_login")
 
@@ -441,6 +441,19 @@ async def google_login_client_config(
     }
 
 
+async def _subject_for_sign_in(sub: str, *, started_at: Any) -> str:
+    """The person this verified identity is now: somebody whose sign-in was
+    removed comes back as a new person, and only with a newer sign-in."""
+    try:
+        began = int(started_at)
+    except (TypeError, ValueError):
+        began = None
+    try:
+        return await get_bundle_session_authority().subject_for_sign_in(sub, started_at=began)
+    except BundleSessionUserRemoved as exc:
+        raise HTTPException(status_code=403, detail="account_deleted") from exc
+
+
 async def issue_telegram_session(
     entrypoint: Any,
     *,
@@ -482,7 +495,10 @@ async def issue_telegram_session(
 
     username = _str(identity.telegram_username) or f"telegram_{provider_subject}"
     name = _str(identity.user.get("first_name")) or _str(identity.user.get("last_name")) or username
-    sub = f"{provider}:{provider_subject}"
+    sub = await _subject_for_sign_in(
+        f"{provider}:{provider_subject}",
+        started_at=_dict(identity.init_data).get("auth_date"),
+    )
     roles, permissions, role_binding_source = resolve_platform_grants(
         authority_cfg=authority_cfg,
         provider_cfg=provider_cfg,
@@ -585,7 +601,10 @@ async def issue_google_session(
     authority_id = _str(registry_provider.get("authority_id"))
     provider_id = _str(registry_provider.get("provider_id"))
     ttl_seconds = _required_positive_int(issuer_cfg, "ttl_seconds")
-    sub = f"{provider}:{provider_subject}"
+    sub = await _subject_for_sign_in(
+        f"{provider}:{provider_subject}",
+        started_at=claims.get("iat"),
+    )
     username = email or f"google_{provider_subject}"
     name = _str(claims.get("name")) or email or username
     roles, permissions, role_binding_source = resolve_platform_grants(
