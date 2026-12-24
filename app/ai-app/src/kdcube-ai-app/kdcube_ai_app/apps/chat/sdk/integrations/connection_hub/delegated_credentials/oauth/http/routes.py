@@ -2623,6 +2623,48 @@ async def prepare_board_launch_profile(
     return {"ok": True, "catalog_version": version, "permissions": grants}
 
 
+def _selection_within(
+    proposal: Mapping[str, Any], within: Any, *, config: OAuthDelegatedClientConfig, resource: str,
+) -> dict[str, Any] | None:
+    """The part of a profile's proposal that lies inside ``within``, a selection of the same three parts.
+
+    Nothing outside the limit is added, an operation stays only when every grant it needs lies inside too, and a grant
+    only when an operation that stays needs it. ``None`` for a limit that cannot be read or that leaves no operation:
+    an unreadable limit is never the same as no limit.
+    """
+    def names(part: str, key: str) -> set[str] | None:
+        rows = within.get(part) if isinstance(within, Mapping) else None
+        chosen = rows.get(key) if isinstance(rows, Mapping) else None
+        if not isinstance(chosen, (list, tuple)) or any(not isinstance(item, str) or not item for item in chosen):
+            return None
+        return set(chosen)
+
+    allowed, granted = names("resource_operations", resource), names("resource_grants", resource)
+    services = within.get("named_service_operations") if isinstance(within, Mapping) else None
+    definition = config.resource_config(resource)
+    if allowed is None or granted is None or not isinstance(services, Mapping) or definition is None:
+        return None
+    needs = {tool.name: set(tool.grants or definition.grants) for tool in definition.tools}
+    operations = [name for name in proposal["resource_operations"].get(resource) or ()
+                  if name in allowed and name in needs and needs[name] <= granted]
+    if not operations:
+        return None
+    needed = set().union(*(needs[name] for name in operations))
+    held = services.get(resource) or {}
+    if not isinstance(held, Mapping) or any(not isinstance(items, (list, tuple)) for items in held.values()):
+        return None
+    named: dict[str, dict[str, list[str]]] = {}
+    for namespace, items in (proposal["named_service_operations"].get(resource) or {}).items():
+        kept = [item for item in items if item in (held.get(namespace) or ())]
+        if kept:
+            named.setdefault(resource, {})[namespace] = kept
+    return {
+        "resource_grants": {resource: [item for item in proposal["resource_grants"].get(resource) or () if item in needed]},
+        "resource_operations": {resource: operations},
+        "named_service_operations": named,
+    }
+
+
 async def approve_board_launch_device(
     request: Request,
     *,
@@ -2639,8 +2681,13 @@ async def approve_board_launch_device(
     catalog_version: str,
     actor_principal: str,
     grant_version: str,
+    within: Mapping[str, Any] | None = None,
 ) -> Response:
     """Apply the standard worker profile to an exact machine-verified Board device request.
+
+    ``within`` is the most the new Card may hold: ``resource_operations``, ``resource_grants`` and
+    ``named_service_operations`` as a selection. A right of the profile outside it is left out. ``None``: the whole
+    profile of the active catalog.
 
     Called by Connection Hub after verifying the Board peer and the grantor's
     bounded approval. All fields are from the persisted Run and device prompt.
@@ -2707,6 +2754,11 @@ async def approve_board_launch_device(
     operations = dict(proposal["resource_operations"])
     if set(operations) != {expected_resource} or not operations[expected_resource]:
         return JSONResponse(status_code=409, content={"error": "board_launch_worker_profile_unavailable"})
+    if within is not None:
+        proposal = _selection_within(proposal, within, config=cfg, resource=expected_resource)
+        if proposal is None:
+            return JSONResponse(status_code=409, content={"error": "board_launch_nothing_within_approval"})
+        operations = dict(proposal["resource_operations"])
     grant_store = get_grant_store(request)
     draft_id = await grant_store.create_consent_draft(subject, context=draft)
     response = await _apply_consent_decision(

@@ -1180,3 +1180,154 @@ def test_board_device_decision_binds_the_run_metadata_and_uses_shared_consent(mo
         assert decisions[0]["invocation_policies"] == {RESOURCE: {"records.list": "always"}}
 
     asyncio.run(scenario())
+
+
+def _profile_config(*, operations=("records.list", "records.read"), row_grants=("records:read", "records:write")):
+    from connection_hub.delegated_credentials.oauth.config import oauth_delegated_config_from_connections
+
+    return oauth_delegated_config_from_connections({"delegated_credentials": {"oauth": {
+        "enabled": True,
+        "capabilities": [{"grant": "records:read", "label": "Read"}, {"grant": "records:write", "label": "Write"}],
+        "resources": [{
+            "resource": RESOURCE, "label": "Records", "grants": list(row_grants),
+            "tools": {
+                "records.list": {"label": "List", "grants": ["records:read"]},
+                "records.read": {"label": "Read", "grants": ["records:read"]},
+                "records.delete": {"label": "Delete", "grants": ["records:read"]},
+                "records.write": {"label": "Write", "grants": ["records:write"]},
+                "records.any": {"label": "Any"},
+            },
+            "authorization_profiles": {"worker": {"scope": "work:profile:worker", "label": "Worker",
+                                                  "operations": list(operations)}},
+        }],
+    }}})
+
+
+def _narrowed(config, operations, grants, **parts):
+    proposal = oauth_routes.requested_card_selection(
+        ["work:profile:worker"], config=config, resource=RESOURCE, full_catalog=False)
+    within = {"resource_operations": {RESOURCE: operations}, "resource_grants": {RESOURCE: grants},
+              "named_service_operations": {}, **parts}
+    return oauth_routes._selection_within(proposal, within, config=config, resource=RESOURCE)
+
+
+def test_a_limit_leaves_out_what_the_profile_gained_and_adds_nothing():
+    config = _profile_config(operations=("records.list", "records.read", "records.delete", "records.write"))
+    assert _narrowed(config, ["records.list", "records.read", "records.gone"], ["records:read", "other:grant"]) == {
+        "resource_operations": {RESOURCE: ["records.list", "records.read"]},
+        "resource_grants": {RESOURCE: ["records:read"]}, "named_service_operations": {},
+    }
+    # The operation lies inside, a grant it needs does not: it is left out, never given without its grant.
+    assert _narrowed(config, ["records.list", "records.write"], ["records:read"])["resource_operations"] == {
+        RESOURCE: ["records.list"]}
+    # An operation that names no grants of its own needs the row's.
+    wide = _profile_config(operations=("records.list", "records.any"))
+    assert _narrowed(wide, ["records.list", "records.any"], ["records:read"])["resource_operations"] == {
+        RESOURCE: ["records.list"]}
+
+
+def test_a_limit_that_holds_the_whole_profile_changes_nothing():
+    config = _profile_config()
+    proposal = oauth_routes.requested_card_selection(
+        ["work:profile:worker"], config=config, resource=RESOURCE, full_catalog=False)
+    assert _narrowed(config, ["records.list", "records.read"], ["records:read"]) == {
+        key: proposal[key] for key in ("resource_grants", "resource_operations", "named_service_operations")}
+
+
+@pytest.mark.parametrize("within", [
+    {}, [], "all", {"resource_operations": {}, "resource_grants": {}, "named_service_operations": {}},
+    {"resource_operations": {RESOURCE: "records.list"}, "resource_grants": {RESOURCE: ["records:read"]},
+     "named_service_operations": {}},
+    {"resource_operations": {RESOURCE: ["records.list"]}, "resource_grants": {RESOURCE: ["records:read"]}},
+    {"resource_operations": {RESOURCE: ["records.write"]}, "resource_grants": {RESOURCE: ["records:write"]},
+     "named_service_operations": {}},
+])
+def test_a_limit_that_cannot_be_read_or_leaves_nothing_is_no_free_pass(within):
+    config = _profile_config()
+    proposal = oauth_routes.requested_card_selection(
+        ["work:profile:worker"], config=config, resource=RESOURCE, full_catalog=False)
+    assert oauth_routes._selection_within(proposal, within, config=config, resource=RESOURCE) is None
+
+
+def test_a_limit_narrows_named_services_one_by_one():
+    config = _profile_config()
+    proposal = {"resource_operations": {RESOURCE: ["records.list"]}, "resource_grants": {RESOURCE: ["records:read"]},
+                "named_service_operations": {RESOURCE: {"notes": ["read", "write"], "files": ["read"]}}}
+    within = {"resource_operations": {RESOURCE: ["records.list"]}, "resource_grants": {RESOURCE: ["records:read"]},
+              "named_service_operations": {RESOURCE: {"notes": ["read"]}}}
+    kept = oauth_routes._selection_within(proposal, within, config=config, resource=RESOURCE)
+    assert kept["named_service_operations"] == {RESOURCE: {"notes": ["read"]}}
+
+
+@pytest.mark.asyncio
+async def test_a_launch_approval_applies_only_what_lies_within_its_limit(monkeypatch):
+    import hashlib
+    from types import SimpleNamespace
+
+    from connection_hub.delegated_credentials.oauth.clients import PublicClient
+
+    client = PublicClient(
+        client_id="board-client", redirect_uris=("http://127.0.0.1/callback",),
+        client_metadata={
+            "kdcube_app_id": "host-app@1-0", "kdcube_machine_id": "studio", "kdcube_agent_provider": "codex",
+            "kdcube_agent_session_id": "native-one", "kdcube_authorization_profile": "worker",
+            "kdcube_agent_account": {"email": "worker@example.test"},
+        },
+    )
+    req = SimpleNamespace(client=client, scopes=["work:profile:worker"], resource=RESOURCE)
+    config = _profile_config(operations=("records.list", "records.read", "records.delete"))
+    decisions, receipts = [], {}
+
+    async def catalog(_request):
+        return "catalog-7"
+
+    async def parse(_request, **_):
+        return req, config, None
+
+    async def looked_up(code, *, attempt_key):
+        return DeviceUserCodeResult(status="found", device_digest="d" * 64, user_digest="u" * 64,
+                                    request={"client_id": "board-client", "context": {"authorize_params": {}}})
+
+    async def receipt(key):
+        return receipts.get(key)
+
+    async def draft(subject, *, context):
+        return "owner-draft"
+
+    async def decide(_request, owner, payload, *, device_receipt):
+        decisions.append(payload)
+        receipts[device_receipt[0]] = device_receipt[1]
+        return JSONResponse({"ok": True})
+
+    monkeypatch.setattr(oauth_routes, "get_device_grant_store", lambda _: SimpleNamespace(
+        approval_receipt=receipt, read_user_code=looked_up))
+    monkeypatch.setattr(oauth_routes, "get_grant_store", lambda _: SimpleNamespace(create_consent_draft=draft))
+    monkeypatch.setattr(oauth_routes, "_active_catalog_version_for_consent", catalog)
+    monkeypatch.setattr(oauth_routes, "_request_from_consent_draft", parse)
+    monkeypatch.setattr(oauth_routes, "_apply_consent_decision", decide)
+    request = {
+        "owner": {"user_id": "owner"}, "board_bundle": "host-app@1-0", "resource": RESOURCE,
+        "project_ref": "work:project:p", "run_request_id": "run", "machine": "studio", "runtime": "codex",
+        "runtime_session_id": "native-one", "user_code": "BCDF-GHJK", "catalog_version": "catalog-7",
+        "actor_principal": "card:lead", "grant_version": "grant-1",
+        "account_fingerprint": hashlib.sha256(b"worker@example.test").hexdigest(),
+    }
+    within = {"resource_operations": {RESOURCE: ["records.list", "records.read"]},
+              "resource_grants": {RESOURCE: ["records:read"]}, "named_service_operations": {}}
+
+    for refused in ({}, {**within, "resource_operations": {RESOURCE: ["records.write"]}}):
+        answer = await oauth_routes.approve_board_launch_device(object(), **request, within=refused)
+        assert answer.status_code == 409
+        assert json.loads(answer.body) == {"error": "board_launch_nothing_within_approval"}
+    moved = await oauth_routes.approve_board_launch_device(
+        object(), **{**request, "catalog_version": "catalog-6"}, within=within)
+    assert moved.status_code == 409 and decisions == []
+
+    first = await oauth_routes.approve_board_launch_device(object(), **request, within=within)
+    # A repeated call answers with the first decision, also without the limit: no second and no wider Card.
+    again = await oauth_routes.approve_board_launch_device(object(), **request)
+    assert json.loads(first.body)["replayed"] is False and json.loads(again.body)["replayed"] is True
+    assert len(decisions) == 1
+    assert decisions[0]["resource_operations"] == {RESOURCE: ["records.list", "records.read"]}
+    assert decisions[0]["resource_grants"] == {RESOURCE: ["records:read"]}
+    assert decisions[0]["invocation_policies"] == {RESOURCE: {"records.list": "always", "records.read": "always"}}
