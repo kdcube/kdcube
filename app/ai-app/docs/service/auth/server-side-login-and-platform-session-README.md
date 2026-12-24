@@ -669,7 +669,8 @@ steps (the attempt, the password, challenge and reset steps, the throttle and
 the session). The platform then carries no look for it.
 
 - **Where the login route sends the browser:** `issuer.sign_in.page_url`, a
-  path on this origin, for example an app's public sign-in operation. With
+  path on this origin, for example an app's public sign-in operation or its
+  [short path](../../sdk/solutions/sites/application-sites-README.md#short-paths-for-the-apps-public-pages). With
   `issuer.login_page: own` the login route redirects there instead of to
   `/api/platform/session/sign-in`, keeping `next` (added with `&` when the path
   already has a query). This covers the links the server sends to a signed-out

@@ -10,6 +10,16 @@ from typing import Any, Iterable, Mapping, Optional, Sequence
 _ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 # An MCP endpoint alias as the public MCP route takes it: one path segment.
 _MCP_ENDPOINT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+# A site's short path: one plain, lower-case segment. No dot, so it can never be a file name or
+# one of the platform's own dotted addresses.
+_SHORT_PATH_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+_OPERATION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+# First segments the web server keeps for the platform (deployment/**/nginx*.conf). A request for
+# them never reaches a site, so a short path of that name would be silently dead.
+_PLATFORM_SEGMENTS = frozenset({"admin", "api", "auth", "cb", "health", "profile", "sites", "sse"})
+# The web server takes every address that begins with one of these, whatever follows.
+_PLATFORM_PREFIXES = ("monitoring",)
+_DEFAULT_ROUTE_PREFIX = "/platform"
 SITE_AUTH_PUBLIC = "public"
 SITE_AUTH_PLATFORM_SESSION = "platform_session"
 _SITE_AUTH_MODES = frozenset({SITE_AUTH_PUBLIC, SITE_AUTH_PLATFORM_SESSION})
@@ -53,6 +63,12 @@ class ApplicationSite:
     # the app's public MCP endpoint alias a client connects to. Empty means the
     # site is not discoverable.
     discovery_mcp_endpoint: str = ""
+    # Short paths of the site: (name, alias of a public operation of the same application).
+    paths: tuple[tuple[str, str], ...] = ()
+
+    def operation_for(self, path: str) -> str:
+        """The public operation a site path names, or "" when it is no short path. Exact match only."""
+        return next((operation for name, operation in self.paths if name == path), "")
 
     def to_dict(self) -> dict[str, Any]:
         value = {
@@ -69,6 +85,8 @@ class ApplicationSite:
         # Likewise omitted when off, so catalogs without discovery keep their revision.
         if self.discovery_mcp_endpoint:
             value["discovery"] = {"mcp_endpoint": self.discovery_mcp_endpoint}
+        if self.paths:
+            value["paths"] = dict(self.paths)
         return value
 
     @classmethod
@@ -93,6 +111,7 @@ class ApplicationSite:
             ),
             auth_mode=_site_auth_mode(value.get("auth")),
             discovery_mcp_endpoint=_site_discovery_mcp_endpoint(value.get("discovery")),
+            paths=_site_paths(value.get("paths")),
         )
 
 
@@ -198,6 +217,42 @@ def _site_discovery_mcp_endpoint(value: Any) -> str:
     return endpoint
 
 
+def _site_paths(value: Any) -> tuple[tuple[str, str], ...]:
+    """The short paths a site declares under ``paths``: ``{name: public operation alias}``."""
+    if value is None:
+        return ()
+    if not isinstance(value, Mapping):
+        raise SiteRegistryError(
+            "application site paths must be a mapping of a short name to a public operation alias"
+        )
+    paths: dict[str, str] = {}
+    for name, operation in value.items():
+        if not isinstance(name, str) or not _SHORT_PATH_RE.fullmatch(name):
+            raise SiteRegistryError(
+                "application site paths: a name is one segment of lower-case letters, digits, "
+                f"'-' or '_': {name!r}"
+            )
+        if name in _PLATFORM_SEGMENTS or name.startswith(_PLATFORM_PREFIXES):
+            raise SiteRegistryError(f"application site paths: {name!r} is an address of the platform")
+        if not isinstance(operation, str) or not _OPERATION_RE.fullmatch(operation):
+            raise SiteRegistryError(
+                f"application site paths: {name!r} must name one public operation alias: {operation!r}"
+            )
+        paths[name] = operation
+    return tuple(sorted(paths.items()))
+
+
+def _refuse_paths_at_the_control_plane(sites: Iterable[ApplicationSite], route_prefix: Any) -> None:
+    mount = str(route_prefix or "").strip() or _DEFAULT_ROUTE_PREFIX
+    segment = mount.strip("/").split("/", 1)[0]
+    for site in sites:
+        if segment and site.operation_for(segment):
+            raise SiteRegistryError(
+                f"application site {site.alias!r}: the short path {segment!r} is the mount of the "
+                "control plane (proxy.route_prefix)"
+            )
+
+
 def _normalize_host(value: Any) -> str:
     host = str(value or "").strip().lower().rstrip(".")
     if not host:
@@ -280,6 +335,7 @@ def application_site_from_props(
         ),
         auth_mode=_site_auth_mode(site.get("auth")),
         discovery_mcp_endpoint=_site_discovery_mcp_endpoint(site.get("discovery")),
+        paths=_site_paths(site.get("paths")),
     )
 
 
@@ -399,6 +455,7 @@ def build_application_site_catalog(
         )
         if site is not None:
             sites.append(site)
+    _refuse_paths_at_the_control_plane(sites, route_prefix)
     return compile_application_site_catalog(
         tenant=tenant,
         project=project,
