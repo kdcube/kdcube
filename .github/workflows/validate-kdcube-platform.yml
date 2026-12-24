@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - "app/ai-app/src/kdcube-ai-app/**"
+      - "app/ai-app/deployment/docker/all_in_one_kdcube/Dockerfile_Secrets"
+      - "app/ai-app/deployment/docker/all_in_one_kdcube/secrets/**"
       - "app/ai-app/ui/chat-web-app/**"
       - ".github/ci/check.sh"
       - "Makefile"
@@ -14,6 +16,8 @@ on:
       - main
     paths:
       - "app/ai-app/src/kdcube-ai-app/**"
+      - "app/ai-app/deployment/docker/all_in_one_kdcube/Dockerfile_Secrets"
+      - "app/ai-app/deployment/docker/all_in_one_kdcube/secrets/**"
       - "app/ai-app/ui/chat-web-app/**"
       - ".github/ci/check.sh"
       - "Makefile"
