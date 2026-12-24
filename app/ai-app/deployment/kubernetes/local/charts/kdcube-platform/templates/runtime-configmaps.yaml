@@ -257,6 +257,15 @@ data:
         proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_buffering off;
+        # Pack the stream: about a third of the bytes. Each event still leaves at once, because
+        # buffering is off; the small window keeps an open stream near 55 KiB more memory.
+        gzip on;
+        gzip_vary on;
+        gzip_proxied any;
+        gzip_types text/event-stream;
+        gzip_comp_level 1;
+        gzip_window 8k;
+        gzip_hash 16k;
         proxy_request_buffering off;
         proxy_read_timeout 600s;
         proxy_send_timeout 600s;
