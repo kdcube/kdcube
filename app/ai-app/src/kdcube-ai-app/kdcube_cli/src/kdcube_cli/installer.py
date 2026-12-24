@@ -2212,8 +2212,7 @@ def ensure_assembly_template(target_path: Path, ai_app_root: Path) -> bool:
     src = ai_app_root / "deployment/assembly.yaml"
     if not src.exists():
         return False
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(src, target_path)
+    copy_descriptor_file(src, target_path)
     return True
 
 
@@ -2225,8 +2224,7 @@ def stage_assembly_descriptor(
 ) -> bool:
     if source_path and source_path.exists():
         if target_path.resolve() != source_path.resolve():
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source_path, target_path)
+            copy_descriptor_file(source_path, target_path)
         return True
     return ensure_assembly_template(target_path, ai_app_root)
 
@@ -2263,8 +2261,7 @@ def ensure_bundles_template(target_path: Path, ai_app_root: Path) -> bool:
     src = ai_app_root / "deployment/bundles.yaml"
     if not src.exists():
         return False
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(src, target_path)
+    copy_descriptor_file(src, target_path)
     return True
 
 
@@ -2276,8 +2273,7 @@ def stage_bundles_descriptor(
 ) -> bool:
     if source_path and source_path.exists():
         if target_path.resolve() != source_path.resolve():
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source_path, target_path)
+            copy_descriptor_file(source_path, target_path)
         return True
     return ensure_bundles_template(target_path, ai_app_root)
 
@@ -2349,7 +2345,7 @@ def parameterize_default_bundle_descriptors(
             continue
         for placeholder, value in replacements.items():
             text = text.replace(placeholder, value)
-        path.write_text(text, encoding="utf-8")
+        write_descriptor_text(path, text)
         for match in _PLACEHOLDER_RE.findall(text):
             if match not in _RUNTIME_RESOLVED_PLACEHOLDERS:
                 remaining.add(match)
@@ -2385,8 +2381,7 @@ def ensure_gateway_template(target_path: Path, ai_app_root: Path) -> None:
     src = ai_app_root / "deployment/gateway.yaml"
     if not src.exists():
         raise FileNotFoundError(f"Missing gateway template: {src}")
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(src, target_path)
+    copy_descriptor_file(src, target_path)
 
 
 def stage_gateway_descriptor(
@@ -2397,8 +2392,7 @@ def stage_gateway_descriptor(
 ) -> None:
     if source_path and source_path.exists():
         if target_path.resolve() != source_path.resolve():
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source_path, target_path)
+            copy_descriptor_file(source_path, target_path)
         return
     ensure_gateway_template(target_path, ai_app_root)
 
@@ -2409,8 +2403,7 @@ def ensure_economics_template(target_path: Path, ai_app_root: Path) -> bool:
     src = ai_app_root / "deployment/economics.yaml"
     if not src.exists():
         return False
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(src, target_path)
+    copy_descriptor_file(src, target_path)
     return True
 
 
@@ -2422,8 +2415,7 @@ def stage_economics_descriptor(
 ) -> bool:
     if source_path and source_path.exists():
         if target_path.resolve() != source_path.resolve():
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source_path, target_path)
+            copy_descriptor_file(source_path, target_path)
         return True
     return ensure_economics_template(target_path, ai_app_root)
 

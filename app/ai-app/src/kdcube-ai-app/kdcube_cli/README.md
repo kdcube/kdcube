@@ -730,6 +730,12 @@ reloaded and removed IDs are retired. Removed IDs follow inventory retirement;
 they do not run `on_app_deprovision(...)`. Each operation targets only its
 changed ID; unchanged bundles keep running.
 
+The command line exchanges a settings file in one step, so a running KDCube
+reads the old file or the new one, never a part. The file keeps its rights and
+its owner. Only where the user may write the file but not exchange it is it
+written in place. The secrets container mounts `assembly.yaml` alone and reads
+it when it starts: restart it after a change to its `secrets` section.
+
 Apps own their delegated catalog additions under `config.delegated_catalog`.
 After loading or reloading an app, run `kdcube bundle catalog check --workdir
 <runtime-workdir>`. The command compares complete descriptor authority with the
