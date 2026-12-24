@@ -1,8 +1,8 @@
 name: Whole backend test tree
 
 # Every backend test file of the platform, each in a process of its own, at one commit or at two. The checks of a pull
-# request run a fixed list of files; this runs all of them. Started by hand. It needs no secret and starts no service,
-# so what needs PostgreSQL, Redis or Docker is skipped.
+# request run a fixed list of files; this runs all of them. Started by hand. It needs no secret. PostgreSQL and Redis
+# are started for the tests and thrown away; what needs a built image, a browser or a cloud account is skipped.
 on:
   workflow_dispatch:
     inputs:
@@ -71,6 +71,7 @@ jobs:
           python -m pip freeze | grep -iE '^(connection-hub|app-foundation|service-foundation|kdcube|pytest|mcp)'
       - name: Run the test files
         env:
+          TEST_SERVICES: "1"
           SHARE: ${{ matrix.share }}
           OUT: ${{ runner.temp }}/${{ matrix.side }}-${{ matrix.share }}.json
         run: |
