@@ -4166,6 +4166,7 @@ def _index_html_response(
         *,
         extra_headers: Optional[Mapping[str, str]] = None,
         cache_scope: str = "public",
+        status_code: int = 200,
 ) -> Response:
     """Serve a (base-href-injected) index.html with an ETag so the browser can
     revalidate cheaply (a 304 with no body) instead of re-downloading the entry
@@ -4173,6 +4174,11 @@ def _index_html_response(
     immutable-cached; only this small entry needs revalidation, and its ETag
     changes when the build changes (the referenced asset hashes change with it)."""
     import hashlib
+    if status_code != 200:
+        # Not the page that was asked for: nothing a browser may confirm with a 304 later.
+        cache_control = "no-cache" if cache_scope == "public" else "private, no-cache"
+        return HTMLResponse(content=content, status_code=status_code,
+                            headers={"Cache-Control": cache_control, **dict(extra_headers or {})})
     etag = '"' + hashlib.sha256(content.encode("utf-8")).hexdigest()[:32] + '"'
     cache_control = "no-cache" if cache_scope == "public" else "private, no-cache"
     headers = {"ETag": etag, "Cache-Control": cache_control}
@@ -4244,9 +4250,15 @@ async def serve_static_asset(
     if target.is_dir():
         target = target / "index.html"
 
-    # Missing file → SPA fallback (client-side routing)
+    status_code = 200
     if not target.exists():
-        target = ui_root / "index.html"
+        not_found_page = ui_root / "404.html"
+        if html_context is not None and not_found_page.is_file():
+            # A site that brings a 404.html is made of separate pages: an address that names no file is not found
+            target, status_code = not_found_page, 404
+        else:
+            # Missing file → SPA fallback (client-side routing)
+            target = ui_root / "index.html"
         if not target.exists():
             raise HTTPException(status_code=404, detail="Not found")
 
@@ -4259,7 +4271,7 @@ async def serve_static_asset(
         content = _inject_kdcube_resize_reporter(content, base_href=resolved_base)
         if html_context is not None:
             content = _inject_application_site_context(content, html_context)
-        return _index_html_response(content, request, cache_scope=cache_scope)
+        return _index_html_response(content, request, cache_scope=cache_scope, status_code=status_code)
 
     rel_parts = target.relative_to(ui_root).parts
     if len(rel_parts) == 1:
@@ -4353,7 +4365,8 @@ def _application_site_path(path: str) -> str:
     """The part of the address after the site root, as the page sees it.
 
     A site is one page application: a sub-path that names no file is served
-    the site's index.html and the page routes on it. The sub-path arrives in
+    the site's index.html and the page routes on it (a site that brings a
+    404.html is served that page instead). The sub-path arrives in
     the injected site context, so the page reads it from there instead of
     parsing its own location against the public base. Root and the index
     document are the empty path.
@@ -4361,6 +4374,19 @@ def _application_site_path(path: str) -> str:
 
     value = str(path or "").strip("/")
     return "" if value in ("", "index.html") else value
+
+
+def _redirect_to_site_host(target_host: str, path: str, request: Request) -> Response:
+    """Sends a redirect host's request to the site's own host, with its path and query.
+
+    The address leaves the scheme out, so the browser keeps the one it used: proc sees the proxy's, not the
+    viewer's. Not stored anywhere: a shared cache that ignores the host would send the site's own visitors in a circle.
+    """
+    location = f"//{target_host}/{quote(path, safe='/')}"
+    query = request.scope.get("query_string") or b""   # as sent: request.url reads a decoded ? in the path as a query
+    if query:
+        location += f"?{query.decode('latin-1')}"
+    return RedirectResponse(url=location, status_code=301, headers={"Cache-Control": "no-store"})
 
 
 async def _serve_application_site(
@@ -4379,13 +4405,17 @@ async def _serve_application_site(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     try:
         catalog = await _application_site_catalog(request)
-        site = catalog.resolve(alias=site_alias, host=host)
+        redirect_host = catalog.redirect_target(host)
+        site = None if redirect_host else catalog.resolve(alias=site_alias, host=host)
     except SiteRegistryError as exc:
         logger.error("Invalid application site registry: %s", exc)
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("Failed to resolve application site")
         raise HTTPException(status_code=503, detail="Application site registry is unavailable") from exc
+
+    if redirect_host:
+        return _redirect_to_site_host(redirect_host, "" if root_request else path, request)
 
     if site is None:
         if not site_alias and root_request:

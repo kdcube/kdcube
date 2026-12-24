@@ -42,6 +42,7 @@ is not interpreted by the CLI.
 | `auth.mode` | Browser authentication owner: `public` (default) or `platform_session`. A signed-out document request for a `platform_session` site enters the configured sign-in lane before the shell loads. |
 | `default` | Optional root fallback. At most one enabled site may be default. |
 | `hosts` | Optional exact hosts or `*.example.com` patterns used before the default. |
+| `redirect_hosts` | Optional. Further hosts that serve nothing and send every request to the first of `hosts` ([below](#one-address-for-the-site-redirect_hosts)). Without it nothing changes. |
 | `discovery.mcp_endpoint` | Optional. The alias of the app's public MCP endpoint that a client given only the site's address should connect to. Declaring it opts the site into the discovery route (below); without it the site is not discoverable. One path segment (letters, digits, `.`, `_`, `-`). |
 | `paths` | Optional. Short paths for the app's own public pages, `<name>: <public operation alias>` ([below](#short-paths-for-the-apps-public-pages)). Without it nothing changes. |
 
@@ -163,6 +164,7 @@ control-plane mount.
 
 | Request | Catalog outcome | Result |
 | --- | --- | --- |
+| `/` or `/{clean-path}` | the host is one of a site's `redirect_hosts` | `301` to the same path and query at the first of that site's `hosts`, before any sign-in check. |
 | `/` | host match | Serve the matched site's `index.html` with base `/`. |
 | `/` | no host match, one default | Serve the default site's `index.html` with base `/`. |
 | `/` | no resolved site | Redirect to `<proxy.route_prefix>/chat`. |
@@ -171,6 +173,7 @@ control-plane mount.
 | `/sites/{alias}` | known alias | Serve that site's `index.html` with base `/sites/{alias}/`. |
 | `/sites/{alias}/{path}` | known alias | Serve file/directory index/SPA fallback for that site. |
 | `/{name}` or `/sites/{alias}/{name}` | the site declares `name` under `paths` | Answer what the named public operation answers at its full address, before any sign-in check. |
+| a site address that names no file or directory index | the site's files include `404.html` | Serve that page with `404` instead of the SPA fallback. |
 | any `platform_session` site document | signed-out browser | Redirect to the configured sign-in lane with the complete path and query in `next`. |
 | any `platform_session` site non-document request | signed-out caller | Return `401`; site bytes are not served. |
 | any `platform_session` site request | verified platform user | Continue normal site serving; app operations still enforce their own authorization. |
@@ -223,6 +226,69 @@ then answer what `.../public/greeting_page?x=1` answers.
   `issuer.sign_in.page_url` first,** then `paths`. An earlier version serves the
   short path as an ordinary site page. On a `platform_session` site that page
   asks for a sign-in, and the browser goes in a circle: nobody can sign in.
+
+## A Site Of Separate Pages: `404.html`
+
+A site is served as a one-page application: an address that names no file gets
+the site's `index.html` with `200`, and the page routes on it. For a site made
+of separate pages that is wrong, because a search engine then finds the home
+page under every address.
+
+A site that brings a `404.html` beside its `index.html` is a site of separate
+pages. There, an address that names no file gets that page with status `404`:
+
+```text
+/about.html      -> about.html, 200
+/guide/          -> guide/index.html, 200
+/nothing-here    -> 404.html, 404
+/assets/old.js   -> 404.html, 404
+```
+
+- **There is no setting.** The file decides, and a site without it keeps the
+  one-page fallback.
+- **Don't add the file to a one-page application:** its deep links name no file
+  and would answer `404`.
+- **Only sites.** The same main view at `/api/integrations/static/...` and
+  `.../public/static/...` keeps the one-page fallback.
+- **The page gets the site's base and context** like every page of the site. It
+  is revalidated at each use, without an `ETag`.
+
+## One Address For The Site: `redirect_hosts`
+
+Several `hosts` serve the same pages, so a search engine sees the site twice.
+`redirect_hosts` names the hosts that should only lead to it:
+
+```yaml
+site:
+  enabled: true
+  alias: workspace
+  hosts:
+    - example.com              # the first one is where redirect hosts lead
+  redirect_hosts:
+    - www.example.com
+```
+
+`https://www.example.com/guide/?x=1` then answers `301` to
+`//example.com/guide/?x=1`.
+
+- **The target is always the first of `hosts`,** never a value from the
+  request. The scheme is left out, so the browser keeps the one it used.
+- **Exact names or `*.example.com` patterns,** as in `hosts`. The first of
+  `hosts` must be an exact name.
+- **Refused:** a redirect host that is also in `hosts`, that another site names
+  in either list, or that falls under a pattern of either. Like every invalid
+  site setting, a refused one keeps the last valid catalog in use.
+- **Every address of the host-selected site is redirected,** short paths
+  included, before any sign-in check. `/sites/{alias}` doesn't depend on the
+  host and is served as before.
+- **`Cache-Control: no-store`,** so a shared cache that ignores the host can't
+  send visitors of the site itself in a circle.
+- **Going forward: only after every proc process runs a version that knows
+  `redirect_hosts`.** An earlier version can't read a catalog with it and
+  publishes its own without it. **Going back to an earlier version:** move the
+  names back to `hosts` first, or they fall to the default site.
+- **The redirect host still has to reach the platform:** its DNS name, its
+  certificate and the edge stay as for any other host.
 
 ## Discovery: `/sites/{alias}/.well-known/application`
 
