@@ -146,15 +146,27 @@ async def test_a_page_another_process_has_exchanged_is_served(world, pages) -> N
 
 @pytest.mark.asyncio
 async def test_the_new_page_after_the_switch(world, pages) -> None:  # noqa: F811
-    """Ready again, the page must belong to the prepared version, and other settings ask for a preparation as before."""
+    """Ready again, the page must belong to the prepared version."""
     await _announce_v2(world, "being prepared")
     world.gates["v2"].set()
     await world.settled()
     assert (await pages.visit())[0] == 503
     await pages.built("v2")
     assert await pages.visit() == (200, "v2")
-    pages.settings = {**STATIC, "n": 3}
-    assert (await pages.visit())[0] == 503 and len(pages.asked) == 1
+
+
+@pytest.mark.asyncio
+async def test_settings_written_by_hand_cost_no_page_visit_and_count_at_once(world, pages) -> None:  # noqa: F811
+    """The first visit already goes by them, and asks for the preparation."""
+    pages.settings = {**STATIC, "n": 2}
+    assert await pages.visit() == (200, "v1") and len(pages.asked) == 1
+    pages.settings = {**STATIC, "enabled": {"widget": {"w": False}}}
+    assert (await pages.visit())[0] == 404 and len(pages.asked) == 2
+    # Also while the app is prepared with them, and not one more preparation is asked for.
+    world.gates["v1"] = asyncio.Event()
+    await world.lifecycle.reconcile(world.registry)
+    assert world.snapshot().ready is False
+    assert (await pages.visit())[0] == 404 and len(pages.asked) == 2
 
 
 @pytest.mark.asyncio
@@ -208,18 +220,6 @@ async def test_new_settings_nobody_announced_keep_the_present_version(world, pag
     world.gates["v2"].set()
     await world.settled()
     assert await world.call() == "v2"
-
-
-@pytest.mark.asyncio
-async def test_new_settings_alone_are_prepared_as_before(world, pages) -> None:  # noqa: F811
-    """No other version is on its way: the app isn't admitted until it is prepared with them."""
-    pages.settings = {**STATIC, "n": 2}
-    world.gates["v1"] = asyncio.Event()
-    await world.lifecycle.reconcile(world.registry)
-    assert not world.snapshot().available
-    world.gates["v1"].set()
-    await world.settled()
-    assert await world.call() == "v1"
 
 
 @pytest.mark.asyncio

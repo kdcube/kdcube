@@ -2997,12 +2997,12 @@ class EnhancedChatRequestProcessor:
                             try:
                                 current = await store_load(self.redis, tenant, project)
                                 if self._application_lifecycle is not None:
-                                    # The settings of a version being prepared don't end the one that serves.
+                                    # New settings don't end the version that serves: its calls read them at once.
                                     await self._application_lifecycle.reconcile(
                                         current,
                                         force={bundle_id},
                                         keep_serving=await self._application_lifecycle.versions_kept_serving(
-                                            current, {bundle_id}
+                                            current, {bundle_id}, settings_only=True
                                         ),
                                     )
                             except Exception:
