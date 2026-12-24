@@ -2897,13 +2897,10 @@ def _export_platform_descriptor_file(
 
     data = installer_mod.load_release_descriptor_soft(source)
     if not data or not _denormalize_exported_assembly_descriptor(data):
-        shutil.copyfile(source, target)
+        copy_descriptor_file(source, target)
         return 0, 0
 
-    target.write_text(
-        yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
-        encoding="utf-8",
-    )
+    write_descriptor_text(target, yaml.safe_dump(data, sort_keys=False, allow_unicode=True))
     return 0, 0
 
 
@@ -2921,10 +2918,7 @@ def _apply_platform_descriptor_file(
     current_secrets = current.get("secrets") if isinstance(current, dict) else None
     if isinstance(current_secrets, dict):
         incoming["secrets"] = current_secrets
-    target.write_text(
-        yaml.safe_dump(incoming, sort_keys=False, allow_unicode=True),
-        encoding="utf-8",
-    )
+    write_descriptor_text(target, yaml.safe_dump(incoming, sort_keys=False, allow_unicode=True))
 
 
 def _configured_secrets_provider(config_dir: Path) -> str:
