@@ -579,7 +579,7 @@ Supported fields:
 | Path | Type | Meaning |
 |---|---|---|
 | `rate_limit_key_ttl` | integer | rate-limit counter TTL |
-| `session_ttl` | integer | session cache TTL |
+| `session_ttl` | integer | session cache TTL; a session without a signed-in person lasts one hour after its last use, or `session_ttl` when that is shorter |
 | `analytics_ttl` | integer | analytics TTL |
 | `circuit_breaker_stats_ttl` | integer | circuit-breaker stats TTL |
 | `heartbeat_ttl` | integer | process heartbeat TTL |
