@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from kdcube_ai_app.apps.chat.sdk.runtime.harness.workspace import artifact_outdir_for
 from kdcube_ai_app.apps.chat.sdk.runtime.run_ctx import OUTDIR_CV, WORKDIR_CV
 from kdcube_ai_app.apps.chat.sdk.tools.rendering_tools import RenderingTools
 
@@ -133,7 +134,7 @@ async def test_write_png():
     result = await _run_write_png(request)
     assert result.get("ok") is True, result
 
-    out_path = outdir / request["path"]
+    out_path = artifact_outdir_for(outdir) / request["path"]  # generated files live under <out>/workdir
     assert out_path.exists(), f"PNG not created: {out_path}"
     size_bytes = out_path.stat().st_size
     print(f"write_png output: {out_path} ({size_bytes} bytes)")
@@ -143,7 +144,7 @@ if __name__ == "__main__":
     outdir = _prepare_dirs()
     request = _load_request()
     result = asyncio.run(_run_write_png(request))
-    out_path = outdir / request["path"]
+    out_path = artifact_outdir_for(outdir) / request["path"]  # generated files live under <out>/workdir
     print(result)
     print(f"Output: {out_path}")
     print(f"Exists: {out_path.exists()}")
