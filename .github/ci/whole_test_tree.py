@@ -94,8 +94,8 @@ class Services:
                                  *os.environ.get("TEST_REDIS_NAMES", "").split()], url),
                 **dict.fromkeys(["KDCUBE_TEST_POSTGRES_DSN", *os.environ.get("TEST_POSTGRES_NAMES", "").split()], dsn)})
         finally:
+            self.lanes.put(lane)  # first, or a PostgreSQL that is gone would leave the other files waiting for a Redis
             self.sql(f"DROP DATABASE IF EXISTS {database} WITH (FORCE)")
-            self.lanes.put(lane)
 
 
 def run_file(path, services=None):
