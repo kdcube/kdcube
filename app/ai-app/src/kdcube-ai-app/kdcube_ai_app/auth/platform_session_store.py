@@ -131,6 +131,8 @@ class PlatformSessionStore(Protocol):
 
     async def get_session_by_user_id(self, user_id: str) -> dict[str, Any] | None: ...
 
+    async def erase_user(self, user_id: str) -> list[tuple[str, str]]: ...
+
 
 class PostgresPlatformSessionStore:
     """Transactional authority for active platform sessions."""
@@ -443,6 +445,35 @@ class PostgresPlatformSessionStore:
                     max(1, int(ttl_seconds)),
                 )
         return str(status) != "UPDATE 0"
+
+    async def erase_user(self, user_id: str) -> list[tuple[str, str]]:
+        """End a removed person's sessions and empty every row they left.
+
+        Returns the session id and authority key of each row, for the copies.
+        """
+
+        subject = str(user_id or "").strip()
+        if not subject:
+            return []
+        async with self._pool.acquire() as connection:
+            rows = await connection.fetch(
+                f"""
+                UPDATE {self.schema}.{TABLE_PLATFORM_SESSIONS}
+                SET state = CASE WHEN state = 'active' THEN 'revoked' ELSE state END,
+                    fingerprint = NULL,
+                    record = jsonb_build_object('user_id', user_id),
+                    revision = revision + 1,
+                    revoked_at = COALESCE(revoked_at, now()),
+                    updated_at = now()
+                WHERE user_id = $1
+                RETURNING session_id, authority_key
+                """,
+                subject,
+            )
+        return [
+            (str(dict(row)["session_id"]), str(dict(row)["authority_key"]))
+            for row in rows
+        ]
 
     async def get_session_state_by_id(
         self,

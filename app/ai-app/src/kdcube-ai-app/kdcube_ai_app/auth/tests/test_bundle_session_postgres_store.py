@@ -20,6 +20,7 @@ from kdcube_ai_app.auth.bundle.session_schema import (
 from kdcube_ai_app.auth.bundle.session_store import (
     BundleSessionLoginState,
     BundleSessionValidationState,
+    BundleUserRemoved,
     PostgresBundleSessionStore,
 )
 
@@ -173,41 +174,17 @@ async def test_register_user_does_not_write_or_advance_an_unchanged_record() -> 
 
 
 @pytest.mark.asyncio
-async def test_register_user_does_not_revive_deleted_profile_fields() -> None:
-    connection = _Connection(
-        rows=[
-            {
-                "state": "deleted",
-                "record": {
-                    "sub": "user-1",
-                    "email": "deleted@example.test",
-                    "roles": ["admin"],
-                    "permissions": ["records:delete"],
-                    "metadata": {"privileged": True},
-                    "created_at": 10,
-                    "updated_at": 15,
-                    "disabled": True,
-                },
-            }
-        ]
-    )
+async def test_register_user_refuses_a_removed_person_and_writes_nothing() -> None:
+    connection = _Connection(rows=[{"state": "deleted", "record": {"sub": "user-1"}}])
 
-    record = await _store(connection).register_user(
-        sub="user-1",
-        updates={"disabled": False},
-        now=20,
-    )
+    with pytest.raises(BundleUserRemoved):
+        await _store(connection).register_user(
+            sub="user-1",
+            updates={"disabled": False},
+            now=20,
+        )
 
-    assert record == {
-        "sub": "user-1",
-        "roles": [],
-        "permissions": [],
-        "metadata": {},
-        "disabled": False,
-        "created_at": 20,
-        "updated_at": 20,
-    }
-    assert "revision = revision + 1" in connection.calls[2][1]
+    assert not any("UPDATE" in sql.split() for _kind, sql, _args, _depth in connection.calls if "FOR UPDATE" not in sql)
 
 
 @pytest.mark.asyncio

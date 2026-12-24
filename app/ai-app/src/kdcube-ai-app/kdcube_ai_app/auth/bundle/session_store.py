@@ -4,14 +4,15 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
-from typing import Any, Mapping, Protocol
+from dataclasses import dataclass, replace
+from typing import Any, Mapping, Protocol, Sequence
 
 from kdcube_ai_app.auth.bundle.session_issuance_store import (
     PostgresSessionIssuanceStore,
     SessionIssuanceReservation,
 )
 from kdcube_ai_app.auth.bundle.session_schema import (
+    TABLE_ISSUANCES,
     TABLE_SESSIONS,
     TABLE_USERS,
     bundle_session_schema,
@@ -42,6 +43,93 @@ def _affected_rows(status: str) -> int:
         return int(str(status).rsplit(" ", 1)[-1])
     except (TypeError, ValueError):
         return 0
+
+
+#: What an unfinished removal still has to clear, on the mark of the removed person.
+PENDING_IDENTITIES = "pending_identities"
+#: Key of the mark for one ended identity, beside the marks of the accounts. An
+#: identity can end while an account that carries its name goes on.
+ENDED_IDENTITY_PREFIX = "ended:"
+
+
+class BundleUserRemoved(Exception):
+    """The subject belongs to a person whose sign-in was removed for good."""
+
+
+@dataclass(frozen=True)
+class RemovedIdentity:
+    """One way a removed person signed in."""
+
+    authority_id: str
+    provider: str
+    subject: str
+    #: An account of its own this identity had before it was linked, to erase too.
+    account: str = ""
+    #: The identity's user is to be deleted at its provider.
+    delete_upstream: bool = False
+    #: It was linked until now: its mark gets the time of this removal.
+    linked: bool = False
+
+    @property
+    def name(self) -> str:
+        return f"{self.provider}:{self.subject}"
+
+    def as_record(self) -> dict[str, Any]:
+        return {
+            "authority_id": self.authority_id,
+            "provider": self.provider,
+            "subject": self.subject,
+            "account": self.account,
+            "delete_upstream": self.delete_upstream,
+        }
+
+    @classmethod
+    def from_record(cls, row: Mapping[str, Any]) -> "RemovedIdentity":
+        return cls(
+            authority_id=str(row.get("authority_id") or ""),
+            provider=str(row.get("provider") or ""),
+            subject=str(row.get("subject") or ""),
+            account=str(row.get("account") or ""),
+            delete_upstream=row.get("delete_upstream") is True,
+        )
+
+
+@dataclass(frozen=True)
+class BundleUserRemoval:
+    removed_at: int
+    #: Every identity this removal ends, those of an earlier stopped call included.
+    identities: tuple[RemovedIdentity, ...] = ()
+
+
+def _removed_record(
+    subject: str,
+    identities: Sequence[RemovedIdentity] = (),
+) -> dict[str, Any]:
+    record: dict[str, Any] = {"sub": subject, "disabled": True}
+    if identities:
+        record[PENDING_IDENTITIES] = [row.as_record() for row in identities]
+    return record
+
+
+def _merged_identities(
+    kept: Any,
+    given: Sequence[RemovedIdentity],
+) -> tuple[RemovedIdentity, ...]:
+    merged: dict[tuple[str, str, str], RemovedIdentity] = {}
+    for row in (
+        *(RemovedIdentity.from_record(row) for row in kept or () if isinstance(row, Mapping)),
+        *given,
+    ):
+        key = (row.authority_id, row.provider, row.subject)
+        earlier = merged.get(key)
+        if earlier is not None:
+            row = replace(
+                row,
+                account=row.account or earlier.account,
+                delete_upstream=row.delete_upstream or earlier.delete_upstream,
+            )
+        merged[key] = row
+    return tuple(merged.values())
 
 
 @dataclass(frozen=True)
@@ -120,6 +208,17 @@ class BundleSessionStore(Protocol):
     async def invalidate_user(self, sub: str) -> int: ...
 
     async def delete_user(self, sub: str) -> bool: ...
+
+    async def remove_user(
+        self,
+        sub: str,
+        *,
+        identities: Sequence[RemovedIdentity] = (),
+    ) -> BundleUserRemoval: ...
+
+    async def finish_removal(self, sub: str) -> None: ...
+
+    async def get_removed_at(self, sub: str, *, identity: bool = False) -> int | None: ...
 
 
 class PostgresBundleSessionStore:
@@ -429,12 +528,12 @@ class PostgresBundleSessionStore:
                     subject,
                 )
                 row_value = dict(row) if row else {}
+                if str(row_value.get("state") or "") == "deleted":
+                    # A sign-in that was under way when the person was removed
+                    # must not bring them back.
+                    raise BundleUserRemoved("bundle session user was removed")
                 existing_record = _json_object(row_value.get("record"))
-                existing = (
-                    initial
-                    if str(row_value.get("state") or "") == "deleted"
-                    else existing_record or initial
-                )
+                existing = existing_record or initial
                 merged = dict(existing)
                 merged.update(dict(updates))
                 merged["sub"] = subject
@@ -771,47 +870,185 @@ class PostgresBundleSessionStore:
         return _affected_rows(status)
 
     async def delete_user(self, sub: str) -> bool:
+        """Erase an existing person; ``False`` when there is none to erase."""
+
         subject = str(sub or "").strip()
         if not subject:
             return False
         async with self._pool.acquire() as connection:
             async with connection.transaction():
-                user = await connection.fetchrow(
-                    f"""
-                    SELECT subject
-                    FROM {self.schema}.{TABLE_USERS}
-                    WHERE subject = $1 AND state = 'active'
-                    FOR UPDATE
-                    """,
-                    subject,
+                return await self._erase_user(connection, subject) is not None
+
+    async def remove_user(
+        self,
+        sub: str,
+        *,
+        identities: Sequence[RemovedIdentity] = (),
+    ) -> BundleUserRemoval:
+        """Block a person for good and erase what the rows hold about them.
+
+        One transaction marks the person and every identity they signed in with.
+        A mark holds the subject, and the time in ``updated_at``. It is written
+        even for a subject that was never registered, so a first sign-in that is
+        still under way finds it. The identities stay on the person's mark until
+        ``finish_removal``, so that a removal that stopped can be repeated.
+        """
+
+        subject = str(sub or "").strip()
+        if not subject:
+            raise ValueError("bundle session user sub is required")
+        async with self._pool.acquire() as connection:
+            async with connection.transaction():
+                removal = await self._erase_user(
+                    connection, subject, mark=True, identities=identities
                 )
-                if user is None:
-                    return False
-                await connection.execute(
-                    f"""
-                    UPDATE {self.schema}.{TABLE_USERS}
-                    SET state = 'deleted',
-                        disabled = TRUE,
-                        session_version = session_version + 1,
-                        revision = revision + 1,
-                        record = record || jsonb_build_object(
-                            'disabled', TRUE,
-                            'updated_at', floor(extract(epoch FROM now()))::bigint
-                        ),
-                        updated_at = now()
-                    WHERE subject = $1 AND state = 'active'
-                    """,
-                    subject,
-                )
-                await connection.execute(
-                    f"""
-                    UPDATE {self.schema}.{TABLE_SESSIONS}
-                    SET state = 'revoked',
-                        revision = revision + 1,
-                        revoked_at = now(),
-                        updated_at = now()
-                    WHERE subject = $1 AND state = 'active'
-                    """,
-                    subject,
-                )
-        return True
+                for account in sorted({row.account for row in identities} - {"", subject}):
+                    await self._erase_user(connection, account)
+                for row in sorted(identities, key=lambda row: row.name):
+                    if row.name == subject:
+                        continue  # the person's own mark says it
+                    await self._end_identity(connection, row)
+        assert removal is not None
+        return removal
+
+    async def _end_identity(self, connection: Any, identity: RemovedIdentity) -> None:
+        # Only an identity that was linked until now gets a new time. Otherwise a
+        # repeated removal would move somebody who has signed up again meanwhile.
+        key = ENDED_IDENTITY_PREFIX + identity.name
+        conflict = (
+            "DO UPDATE SET updated_at = now(), revision = kdcube_user.revision + 1"
+            if identity.linked
+            else "DO NOTHING"
+        )
+        await connection.execute(
+            f"""
+            INSERT INTO {self.schema}.{TABLE_USERS} AS kdcube_user (
+                subject, tenant, project, record, state, disabled
+            ) VALUES ($1, $2, $3, ($4::text)::jsonb, 'deleted', TRUE)
+            ON CONFLICT (subject) {conflict}
+            """,
+            key,
+            self.tenant,
+            self.project,
+            _json_text(_removed_record(key)),
+        )
+
+    async def _erase_user(
+        self,
+        connection: Any,
+        subject: str,
+        *,
+        mark: bool = False,
+        identities: Sequence[RemovedIdentity] = (),
+    ) -> BundleUserRemoval | None:
+        """Inside the caller's transaction. ``None``: nobody there, and no ``mark`` asked for."""
+
+        if mark:
+            await connection.execute(
+                f"""
+                INSERT INTO {self.schema}.{TABLE_USERS} (
+                    subject, tenant, project, record, state, disabled
+                ) VALUES ($1, $2, $3, ($4::text)::jsonb, 'deleted', TRUE)
+                ON CONFLICT (subject) DO NOTHING
+                """,
+                subject,
+                self.tenant,
+                self.project,
+                _json_text(_removed_record(subject)),
+            )
+        # The person's row is locked before their sessions, as in every other
+        # authority write.
+        row = await connection.fetchrow(
+            f"""
+            SELECT record, state
+            FROM {self.schema}.{TABLE_USERS}
+            WHERE subject = $1
+            FOR UPDATE
+            """,
+            subject,
+        )
+        current = dict(row) if row is not None else {}
+        if str(current.get("state") or "") != "active" and not mark:
+            return None
+        left = _merged_identities(
+            _json_object(current.get("record")).get(PENDING_IDENTITIES),
+            identities,
+        )
+        # A repeated removal keeps the time of the first one: a sign-in begun
+        # between the two is already a new person's.
+        marked = await connection.fetchrow(
+            f"""
+            UPDATE {self.schema}.{TABLE_USERS}
+            SET state = 'deleted',
+                disabled = TRUE,
+                session_version = session_version + 1,
+                revision = revision + 1,
+                record = ($2::text)::jsonb,
+                created_at = CASE WHEN state = 'active' THEN now() ELSE updated_at END,
+                updated_at = CASE WHEN state = 'active' THEN now() ELSE updated_at END
+            WHERE subject = $1
+            RETURNING floor(extract(epoch FROM updated_at))::bigint AS removed_at
+            """,
+            subject,
+            _json_text(_removed_record(subject, left)),
+        )
+        await connection.execute(
+            f"""
+            UPDATE {self.schema}.{TABLE_SESSIONS}
+            SET state = 'revoked',
+                revision = revision + 1,
+                record = jsonb_build_object('sub', subject),
+                revoked_at = COALESCE(revoked_at, now()),
+                updated_at = now()
+            WHERE subject = $1
+            """,
+            subject,
+        )
+        # A reservation holds the same profile. Without its row it cannot be
+        # activated, and reserving again meets the mark.
+        await connection.execute(
+            f"DELETE FROM {self.schema}.{TABLE_ISSUANCES} WHERE subject = $1",
+            subject,
+        )
+        return BundleUserRemoval(
+            removed_at=int((dict(marked) if marked is not None else {}).get("removed_at") or 0),
+            identities=left,
+        )
+
+    async def finish_removal(self, sub: str) -> None:
+        """Nothing is left to clear: the mark keeps the subject and the time."""
+
+        subject = str(sub or "").strip()
+        async with self._pool.acquire() as connection:
+            await connection.execute(
+                f"""
+                UPDATE {self.schema}.{TABLE_USERS}
+                SET record = ($2::text)::jsonb,
+                    revision = revision + 1
+                WHERE subject = $1 AND state = 'deleted'
+                """,
+                subject,
+                _json_text(_removed_record(subject)),
+            )
+
+    async def get_removed_at(self, sub: str, *, identity: bool = False) -> int | None:
+        """When this account was removed; ``None`` for a living or unknown one.
+
+        With ``identity``, also when the identity of that name ended; the later counts.
+        """
+
+        subject = str(sub or "").strip()
+        if not subject:
+            return None
+        names = [subject, ENDED_IDENTITY_PREFIX + subject] if identity else [subject]
+        async with self._pool.acquire() as connection:
+            row = await connection.fetchrow(
+                f"""
+                SELECT floor(extract(epoch FROM max(updated_at)))::bigint AS removed_at
+                FROM {self.schema}.{TABLE_USERS}
+                WHERE subject = ANY($1::text[]) AND state = 'deleted'
+                """,
+                names,
+            )
+        value = dict(row).get("removed_at") if row is not None else None
+        return int(value) if value is not None else None

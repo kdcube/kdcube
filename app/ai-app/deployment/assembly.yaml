@@ -28,6 +28,8 @@ auth:
     site_key: ""                             # the widget's public site key
     action: ""                               # optional: the action the sign-in page sets; checked when set
     allowed_hostnames: []                    # optional: hostnames the token must come from
+  sign_in_removal:
+    apps: []                                 # apps that may remove a person's sign-in for good; empty: nobody
 
   authenticators:
     connection_hub:

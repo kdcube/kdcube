@@ -57,6 +57,7 @@ from kdcube_ai_app.auth.bundle.sessions import (
     BundleSessionAuthority,
     BundleSessionError,
     BundleSessionInvalid,
+    BundleSessionUserRemoved,
     get_bundle_session_authority,
 )
 from kdcube_ai_app.infra.redis.one_time_state import (
@@ -67,6 +68,7 @@ from kdcube_ai_app.infra.redis.one_time_state import (
 from kdcube_ai_app.auth.bundle.platform_principal import (
     PlatformPrincipalResolution,
     PlatformPrincipalResolver,
+    PlatformSignInRemoved,
     canonical_platform_user_id,
 )
 from kdcube_ai_app.apps.utils.public_origin import trusted_public_origin
@@ -94,7 +96,10 @@ BUNDLE_LOGIN_TYPES = {"bundle"}
 OIDC_AUTHENTICATOR_TYPES = {"cognito", "multi_cognito", "multi-cognito", "cognito_id_token", "oidc"}
 
 GrantsResolver = Callable[[VerifiedIdentity, str], tuple[list[str], list[str], str]]
-PrincipalResolver = Callable[[VerifiedIdentity], Awaitable[PlatformPrincipalResolution]]
+#: ``resolve(identity, started_at=...)``: the person, given when the sign-in began.
+PrincipalResolver = Callable[..., Awaitable[PlatformPrincipalResolution]]
+#: The attempt's start, carried in its metadata from the attempt store to the backend.
+SIGN_IN_STARTED_AT = "sign_in_started_at"
 
 
 def _same_origin_path(value: str) -> bool:
@@ -133,7 +138,12 @@ def _platform_subject(identity: VerifiedIdentity) -> str:
     )
 
 
-async def _default_principal_resolver(identity: VerifiedIdentity) -> PlatformPrincipalResolution:
+async def _default_principal_resolver(
+    identity: VerifiedIdentity,
+    *,
+    started_at: int | None = None,
+) -> PlatformPrincipalResolution:
+    del started_at
     return PlatformPrincipalResolution(
         user_id=_platform_subject(identity),
         source="canonical_verified_identity",
@@ -172,12 +182,14 @@ class PlatformSessionBackend:
         metadata: Mapping[str, Any] | None = None,
     ) -> IssuedSession:
         now = int(time.time())
-        principal = await self._principal_resolver(identity)
+        facts = dict(metadata or {})
+        started_at = _int(facts.pop(SIGN_IN_STARTED_AT, None), 0) or None
+        principal = await self._principal_resolver(identity, started_at=started_at)
         sub = principal.user_id
         email = identity.email.lower()
         username = email or f"{identity.provider}_{identity.subject}"
         roles, permissions, binding_source = self._grants(identity, sub)
-        grant = await self._authority.login_or_register(
+        login = self._authority.login_or_register(
             sub=sub,
             username=username,
             email=email or None,
@@ -191,7 +203,7 @@ class PlatformSessionBackend:
                 "role_binding_source": binding_source,
                 "principal_resolution_source": principal.source,
                 "principal_edge_id": principal.edge_id,
-                **{k: v for k, v in dict(metadata or {}).items() if isinstance(v, (str, int, float, bool))},
+                **{k: v for k, v in facts.items() if isinstance(v, (str, int, float, bool))},
                 # The provider's verdict on the email, recorded only when it
                 # gave one: an absent claim stays absent, so the session
                 # reads it as unknown rather than as "not verified".
@@ -204,6 +216,10 @@ class PlatformSessionBackend:
             ttl_seconds=self._policy.max_ttl_seconds,
             idle_ttl_seconds=max(1, int(expires_at) - now),
         )
+        try:
+            grant = await login
+        except BundleSessionUserRemoved as exc:
+            raise PlatformSignInRemoved("This account was deleted") from exc
         claims = dict(grant.claims or {})
         return IssuedSession(
             token=grant.token,
@@ -344,7 +360,10 @@ class RedisLoginAttemptStore:
             created_at=int(data.get("created_at") or 0),
             expires_at=int(data.get("expires_at") or 0),
             upstream=_str(data.get("upstream")),
-            metadata=_dict(data.get("metadata")),
+            metadata={
+                **_dict(data.get("metadata")),
+                SIGN_IN_STARTED_AT: int(data.get("created_at") or 0),
+            },
         )
 
 

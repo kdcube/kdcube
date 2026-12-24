@@ -704,6 +704,24 @@ class SessionManager:
             # If schema changed or stored data is partial/corrupt
             return None
 
+    async def erase_user(self, user_id: str) -> int:
+        """End and empty the platform sessions of a removed person."""
+        user_id_value = str(user_id or "").strip()
+        if not user_id_value:
+            return 0
+        if self.authority_store is not None:
+            return len(await self.authority_store.erase_user(user_id_value))
+        await self.init_redis()
+        erased = 0
+        for kind in ("registered", "paid", "external"):
+            session_key = f"{self.SESSION_PREFIX}:{kind}:{user_id_value}"
+            record = self._loads_json(await self.redis.get(session_key))
+            session_id = str((record or {}).get("session_id") or "")
+            if session_id:
+                await self.redis.delete(f"{self.SESSION_INDEX_PREFIX}:{session_id}")
+            erased += int(await self.redis.delete(session_key) or 0)
+        return erased
+
     async def get_session_by_user_id(self, user_id: str) -> Optional[UserSession]:
         """Retrieve the active platform session currently stored for a user id.
 

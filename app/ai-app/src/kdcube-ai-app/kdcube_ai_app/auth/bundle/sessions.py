@@ -24,7 +24,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Awaitable, Callable, Iterable, Mapping, Optional
 
 from kdcube_ai_app.auth.AuthManager import AuthManager, AuthenticationError, User, email_verified_claim
-from kdcube_ai_app.auth.bundle.session_store import BundleSessionStore
+from kdcube_ai_app.auth.bundle.session_store import BundleSessionStore, BundleUserRemoved
 from kdcube_ai_app.auth.bundle.session_issuance import BoundIssuance, IssuanceContext
 from kdcube_ai_app.auth.bundle.session_bound_issuer import IssuanceSecretCustody
 from kdcube_ai_app.auth.bundle.session_planned_issuance import PreparedSessionSnapshot, TerminalIssuanceReceipt
@@ -52,6 +52,10 @@ class BundleSessionError(ValueError):
 
 class BundleSessionInvalid(BundleSessionError):
     """The session token or backing session record is invalid."""
+
+
+class BundleSessionUserRemoved(BundleSessionInvalid):
+    """The person's sign-in was removed for good; this subject never signs in again."""
 
 
 class BundleSessionExpired(BundleSessionInvalid):
@@ -428,11 +432,16 @@ class BundleSessionAuthority:
                 updates["permissions"] = _as_list(permissions)
             if metadata is not None:
                 updates["metadata"] = dict(metadata)
-            record = await authority_store.register_user(
-                sub=sub_value,
-                updates=updates,
-                now=int(time.time()),
-            )
+            try:
+                record = await authority_store.register_user(
+                    sub=sub_value,
+                    updates=updates,
+                    now=int(time.time()),
+                )
+            except BundleUserRemoved as exc:
+                raise BundleSessionUserRemoved(
+                    "bundle session user was removed"
+                ) from exc
             user = BundleSessionUser.from_mapping(record)
             logger.info(
                 "Bundle session user registered sub=%s provider=%s roles=%s",
@@ -511,6 +520,37 @@ class BundleSessionAuthority:
             return BundleSessionUser.from_mapping(data) if data else None
         data = await self._get_json(self._user_key(sub_value))
         return BundleSessionUser.from_mapping(data) if data else None
+
+    async def is_removed(self, sub: str) -> bool:
+        """Whether this account's sign-in was removed for good."""
+        store = self._active_authority_store()
+        return store is not None and await store.get_removed_at(sub) is not None
+
+    async def subject_for_sign_in(
+        self,
+        sub: str,
+        *,
+        started_at: int | None,
+    ) -> str:
+        """The subject a verified sign-in belongs to, after any removal.
+
+        Some providers know a person by the same subject for ever, so somebody
+        who was removed and signs up again arrives with the old one. They are a
+        new person: their subject is the old one with the time of the removal,
+        and nothing that belongs to the old subject reaches them. A sign-in that
+        began before the removal, or whose beginning is unknown, is refused.
+        """
+        base = str(sub or "").strip()
+        current = base
+        store = self._active_authority_store()
+        if store is None:
+            return current
+        while (removed_at := await store.get_removed_at(current, identity=True)) is not None:
+            following = f"{base}~{removed_at}"
+            if started_at is None or int(started_at) <= removed_at or following == current:
+                raise BundleSessionUserRemoved("bundle session user was removed")
+            current = following
+        return current
 
     async def login(
         self,

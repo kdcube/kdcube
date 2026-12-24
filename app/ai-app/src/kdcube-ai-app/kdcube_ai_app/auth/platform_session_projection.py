@@ -292,6 +292,12 @@ class ProjectedPlatformSessionStore:
         await self._projection.write(state)
         return dict(state.record)
 
+    async def erase_user(self, user_id: str) -> list[tuple[str, str]]:
+        erased = await self._authority.erase_user(user_id)
+        for session_id, authority_key in erased:
+            await self._projection.delete(session_id, authority_key=authority_key)
+        return erased
+
 
 __all__ = [
     "PlatformSessionFenceStore",
