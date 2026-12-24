@@ -67,7 +67,7 @@ class Claims:
     async def claim(self, *, predecessor_access_id, proof_access_id, receipt, instead_of=""):
         held = self.rows.get(predecessor_access_id)
         free = held is None or held == (proof_access_id, receipt) or (
-            held == (proof_access_id, instead_of) and instead_of in self.lapsed)
+            held[1] == instead_of and instead_of in self.lapsed)
         if free:
             self.rows[predecessor_access_id] = (proof_access_id, receipt)
         return free
