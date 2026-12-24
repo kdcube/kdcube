@@ -57,6 +57,7 @@ graph TD
   | The call | Counts on |
   |---|---|
   | its bearer belongs to a live Card that allows it | the Card (`card:<access_id>`), with the limits of its person's role |
+  | the same, and the Card's person has no registered role (`external`) | `card:<access_id>:external`, with the limits of `external`: its other channels count it as registered |
   | the live Card doesn't allow what was asked | a second budget of the Card (`card:<access_id>:role-unknown`), with the limits of `registered` |
   | a renewal whose Card is live | that second budget, so a busy Card still gets its renewal |
   | the first exchange of a code | the visitor |

@@ -68,7 +68,8 @@ async def count_on_card(request: Request, access_id: str = "", user_type: UserTy
     Without a Card it is the visitor's. ``user_type`` says whose limits hold for the Card's budget. A renewal and a
     refused call end before that is known: they have a budget of their own beside the Card's, with the limits of a
     registered person, who stands behind every Card. On the Card's own counter a smaller limit would refuse a busy
-    agent its renewal.
+    agent its renewal. For the same reason a Card with less than a registered person's role (``external``) has a budget
+    of its own here: its other channels count it as registered, on the Card's counter.
     """
 
     call = _uncounted(request)
@@ -77,7 +78,11 @@ async def count_on_card(request: Request, access_id: str = "", user_type: UserTy
     access_id = str(access_id or _card_found_by_the_guard(request)).strip()
     session = call.session
     if access_id:
-        subject = f"card:{access_id}" if user_type else f"card:{access_id}:role-unknown"
+        subject = f"card:{access_id}"
+        if user_type is None:
+            subject += ":role-unknown"
+        elif user_type in (UserType.ANONYMOUS, UserType.EXTERNAL):
+            subject += ":external"
         session = dataclasses.replace(session, user_type=user_type or UserType.REGISTERED, rate_limit_subject=subject)
     await _count(request, call, session)
 

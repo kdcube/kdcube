@@ -91,7 +91,7 @@ def server(monkeypatch):
         bearer = request.headers.get("authorization", "").removeprefix("Bearer ")
         if bearer.startswith("card-"):
             request.state.delegated_credential = {"grant_record": {"registry_access_id": bearer}}
-            await count_on_card(request, user_type=UserType.REGISTERED)
+            await count_on_card(request, user_type=UserType.EXTERNAL if "external" in bearer else UserType.REGISTERED)
             return {"ok": True}
         await count_on_card(request)
         return JSONResponse({"error": "invalid_token"}, status_code=401)
@@ -126,6 +126,12 @@ def test_many_cards_behind_one_address_dont_refuse_each_other(server):
     assert (refused.status_code, refused.headers["retry-after"]) == (429, "37")
     assert refused.headers["cache-control"] == "no-store"
     assert _call(server, "card-d").status_code == 200
+
+
+def test_a_card_without_a_registered_role_isnt_refused_for_its_calls_elsewhere(server):
+    server.counted["card:card-external"] = 60  # its other channels count it as registered, with a larger limit
+    assert _call(server, "card-external").status_code == 200
+    assert server.counted == {"card:card-external": 60, "card:card-external:external": 1}
 
 
 def test_made_up_credentials_use_up_the_visitors_budget_and_nobody_elses(server):
