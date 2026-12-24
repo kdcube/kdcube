@@ -126,9 +126,15 @@ async def _identities(
     user_id: str,
     user: Any | None,
     edges: list[dict[str, Any]],
+    removed_at: int | None,
     marked: Iterable[RemovedIdentity] = (),
 ) -> list[RemovedIdentity]:
-    """Every identity of the person: the linked ones, and those their record and id name."""
+    """Every identity of the person: the linked ones, and those their record and id name.
+
+    ``removed_at`` is set when this removal is repeated. The first call wrote down
+    the former accounts. Looking for them again would find whoever has signed up
+    under the old name since, so only an identity still linked is looked at.
+    """
     linked = {key for key in map(_identity, edges) if key[1] and key[2]}
     named = set()
     if user is not None:
@@ -142,7 +148,13 @@ async def _identities(
             authority_id=authority_id,
             provider=provider,
             subject=subject,
-            account=await resolver.former_account(provider=provider, subject=subject, linked_to=user_id),
+            account=(
+                await resolver.former_account(
+                    provider=provider, subject=subject, linked_to=user_id, removed_at=removed_at,
+                )
+                if removed_at is None or (authority_id, provider, subject) in linked
+                else ""
+            ),
             delete_upstream=(
                 config.authenticator_kind == "cognito" and provider == "cognito" and authority_id in own_realms(config)
             ),
@@ -196,9 +208,10 @@ class RemovalParts:
 
         async def mark(edges: list[dict[str, Any]]) -> BundleUserRemoval:
             user = await self.authority.get_user(user_id)
+            removed_at = await self.store.get_removed_at(user_id)
             return await self.store.remove_user(
                 user_id,
-                identities=await _identities(self.config, self.resolver, user_id, user, edges, marked),
+                identities=await _identities(self.config, self.resolver, user_id, user, edges, removed_at, marked),
                 requested_by=app,
             )
 

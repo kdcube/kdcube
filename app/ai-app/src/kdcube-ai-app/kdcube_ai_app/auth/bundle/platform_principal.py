@@ -201,10 +201,18 @@ class PlatformPrincipalResolver:
             self._edge_store.list_edges, target_user_id=user_id, relationship=""
         )
 
-    async def former_account(self, *, provider: str, subject: str, linked_to: str) -> str:
+    async def former_account(
+        self,
+        *,
+        provider: str,
+        subject: str,
+        linked_to: str,
+        removed_at: int | None = None,
+    ) -> str:
         """An account of its own that a linked identity left behind, or empty.
 
-        Empty too while another identity still signs in to that account.
+        Empty too while another identity still signs in to that account, and for
+        an account that began after ``linked_to`` was removed: a new person's.
         """
 
         name = canonical_platform_user_id(provider=provider, subject=subject)
@@ -213,6 +221,9 @@ class PlatformPrincipalResolver:
         raw = await self._legacy_user_id(
             VerifiedIdentity(provider=provider, subject=subject)
         )
+        _, _, began = own.partition("~")
+        if removed_at is not None and began.isdigit() and int(began) >= removed_at:
+            own = ""
         for account in (raw, own):
             if account and account != linked_to and await self._authority.get_user(account):
                 return "" if await self._edges_to(account) else account

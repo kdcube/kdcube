@@ -482,7 +482,8 @@ retention section.
 
 `auth.sign_in_removal.apps` lists the apps that may remove a person's sign-in for good.
 Empty or missing: nobody may. `max_per_hour_per_process` (default 5) limits how many Cognito
-users one `chat-ingress` process deletes per hour. See
+users one `chat-ingress` process deletes per hour. Before an app of somebody else is installed
+where an app is named here, look again at what stays possible. See
 [Remove A Sign-In For Good](../service/auth/server-side-login-and-platform-session-README.md#remove-a-sign-in-for-good).
 
 ### `auth.turnstile_development_token`

@@ -1387,6 +1387,8 @@ One operation for every app and every kind of sign-in. **It cannot be undone.**
 - **What stays possible:** all apps share one process and one database, so `chat-ingress`
   can't know for certain which app wrote a mark. Hostile code in an installed app could block
   people and choose whom to delete, up to the limit. It can't search or change the user pool.
+  **Before an app of somebody else is installed on a runtime where a caller is named, look at
+  this again.**
 - **An old sign-in never brings the person back**, neither one that was half finished nor a
   Cognito token that has not run out.
 - **A linked identity that had an account of its own before:** that account is erased too,
