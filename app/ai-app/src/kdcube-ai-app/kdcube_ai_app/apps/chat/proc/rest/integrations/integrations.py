@@ -5372,6 +5372,11 @@ async def _try_serve_deployed_static_widget_app(
                 bundle_id=bundle_id,
                 props_fingerprint=live_props_fingerprint,
             )
+            if application_readiness_registry.serving_version(
+                tenant=tenant_id, project=project_id, application_id=bundle_id
+            ) is not None:
+                # The version that serves answers, and decides who may see the page by the settings of now.
+                return _DEPLOYED_STATIC_WIDGET_MISS
             raise _deployed_widget_unavailable(
                 bundle_id=bundle_id,
                 widget_alias=widget_alias,
