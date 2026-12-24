@@ -894,6 +894,79 @@ def test_background_job_chat_task_carries_accounting_context(_patch_processor_de
     assert envelope["metadata"]["turn_id"] == "turn_exec_1"
 
 
+def _job_task(processor, *, user_id):
+    """A claimed job as the processor starts it."""
+    claim = BackgroundJobClaim(
+        stream_key="jobs:registered",
+        stream_id="1-0",
+        consumer_name="proc-test",
+        fields={},
+        job=BackgroundJob(
+            job_id="job_exec_1",
+            work_kind="news.generation.scheduled",
+            tenant="demo-tenant",
+            project="demo-project",
+            queue_label="registered",
+            bundle_id="bundle.demo",
+            user_id=user_id,
+            payload={"channel": "news"},
+        ),
+    )
+    return processor._background_job_to_chat_task(claim)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["done", "failed", "interrupted"])
+@pytest.mark.parametrize("user_id", [None, "user-123"])
+async def test_only_a_job_that_runs_for_a_person_leaves_a_conversation_state(
+    monkeypatch, _patch_processor_dependencies, caplog, outcome, user_id
+):
+    """A job nobody stands behind has no conversation: its state would be a file and a refused row."""
+
+    class _Conversations(_NoopConversationCtx):
+        async def set_conversation_state(self, **kwargs):
+            answer = await super().set_conversation_state(**kwargs)
+            if not kwargs.get("user_id"):
+                raise ValueError("null value in column user_id")
+            return answer
+
+    async def _handler(_payload):
+        if outcome == "failed":
+            raise RuntimeError("the job's own fault")
+        return {}
+
+    conversations, relay = _Conversations(), _NoopRelay()
+    processor = _build_processor(_MinimalRedis(), handler=_handler, conversation_ctx=conversations, relay=relay)
+    task = _job_task(processor, user_id=user_id)
+    if outcome == "interrupted":
+        await processor._mark_task_interrupted(task, reason="lost worker")
+        assert _patch_processor_dependencies.error_calls[-1]["data"]["error_type"] == "turn_interrupted"
+    else:
+        processor._current_load = 1
+        await processor._process_task(task)
+
+    wanted = [] if user_id is None else ["idle" if outcome == "done" else "error"]
+    assert [call["new_state"] for call in conversations.calls] == wanted
+    assert [call["kwargs"]["state"] for call in relay.conv_status_calls] == wanted
+    assert "null value in column" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["done", "failed"])
+async def test_a_chat_turn_goes_from_in_progress_to_idle_or_error(_patch_processor_dependencies, outcome):
+    async def _handler(_payload):
+        if outcome == "failed":
+            raise RuntimeError("the turn's own fault")
+        return {}
+
+    conversations = _NoopConversationCtx()
+    processor = _build_processor(_MinimalRedis(), handler=_handler, conversation_ctx=conversations)
+    processor._current_load = 1
+    await processor._process_task(_build_task_payload("chat-task"))
+    assert [call["new_state"] for call in conversations.calls] == [
+        "in_progress", "idle" if outcome == "done" else "error"]
+
+
 @pytest.mark.asyncio
 async def test_background_job_claim_uses_queue_label(_patch_processor_dependencies):
     redis = _MinimalRedis()
