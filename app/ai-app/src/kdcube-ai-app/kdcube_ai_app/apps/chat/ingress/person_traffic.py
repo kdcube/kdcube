@@ -5,6 +5,9 @@ Two things an application can't see, because the platform holds the connections:
 - **Bytes sent.** Every frame of a person's event streams and every packet of their sockets is added up in this process
   and written once a minute into one hash per hour, ``kdcube:sent-bytes:{tenant}:{project}:{hour}``: user id to bytes, kept
   48 hours. A delegated Card's socket counts for the person who granted the Card. Counted before the web server packs it.
+  One sum for each person, added to the hour in which it is written. **Keepalives alone write nothing:** they wait in the
+  sum until something real is sent, until it reaches :data:`QUIET_BYTES`, or until a connection of the person ends. A process
+  that dies loses at most that much for each person, and what the last minute held.
 - **Open pages.** An application may write, for a person, how many event streams they may have open into
   ``kdcube:person-pages:{tenant}:{project}`` (:data:`ALLOWED`): user id to a JSON object with ``pages`` (a whole number from 1)
   and, in the application's own words, ``code`` and ``message``. A person without an entry is refused nothing. A browser's
@@ -16,9 +19,9 @@ page is refused: a page that comes back under its ``stream_id`` keeps its place,
 **A process that dies frees its pages.** A page's place names the process that holds it, and each process says once a
 minute that it is alive; a place whose process has been silent for :data:`GONE_AFTER` counts no more.
 
-**Cost:** one package per process and minute, with one entry for each person something was sent to, so also for whoever keeps a
-page open (a keepalive every few seconds). For a stream that opens one read, and one step more, as at its end, only for a
-person whose pages are limited.
+**Cost:** one package per process and minute, with one entry for each person something real was sent to in it; nothing for
+whoever only keeps a page open. For a stream that opens one read, and one step more, as at its end, only for a person whose
+pages are limited.
 """
 
 from __future__ import annotations
@@ -40,6 +43,7 @@ KEEP_SECONDS = 48 * 3600
 PAGES_KEEP_SECONDS = 7 * 24 * 3600   # a list nobody touched for so long is forgotten, and refuses nobody
 FLUSH_SECONDS = 60
 GONE_AFTER = 3 * FLUSH_SECONDS + 10
+QUIET_BYTES = 64 * 1024              # keepalives add up to this much in about four hours
 PEOPLE_MAX = 100_000                 # people held in memory while Redis is away; beyond it nobody new is counted
 
 # KEYS: the person's pages, the processes. ARGV: page, process, how many, now, silent since, keep. One step, so two pages
@@ -80,7 +84,8 @@ class PersonTraffic:
     def __init__(self, redis: Any, *, process: str = "", clock: Callable[[], float] = time.time) -> None:
         self.redis, self.clock = redis, clock
         self.process = process or uuid.uuid4().hex   # new at each start: a restarted process holds no old page
-        self._sent: dict[tuple[str, str, int], dict[str, int]] = {}
+        self._sent: dict[tuple[str, str, str], int] = {}     # tenant, project, person: bytes not written yet
+        self._due: set[tuple[str, str, str]] = set()         # whose sum the next minute writes
         self._sockets: dict[str, tuple[str, str, str]] = {}
         self._engine_sid: dict[str, str] = {}
         self._pages: dict[tuple[str, str], int] = {}  # the places this process holds, and by how many streams
@@ -89,14 +94,22 @@ class PersonTraffic:
 
     # ---- bytes ---------------------------------------------------------------------------------------------------
 
-    def sent(self, tenant: Any, project: Any, person: Any, size: int) -> None:
+    def sent(self, tenant: Any, project: Any, person: Any, size: int, *, keepalive: bool = False) -> None:
         """Add up in memory; never raises and never waits."""
         if not person or size <= 0:
             return
-        hour = int(self.clock()) // 3600 * 3600
-        people = self._sent.setdefault((str(tenant or ""), str(project or ""), hour), {})
-        if str(person) in people or len(people) < PEOPLE_MAX:
-            people[str(person)] = people.get(str(person), 0) + size
+        who = (str(tenant or ""), str(project or ""), str(person))
+        if who not in self._sent and len(self._sent) >= PEOPLE_MAX:
+            return
+        self._sent[who] = self._sent.get(who, 0) + size
+        if not keepalive or self._sent[who] >= QUIET_BYTES:
+            self._due.add(who)
+
+    def ended(self, tenant: Any, project: Any, person: Any) -> None:
+        """A connection of this person ended: the next minute writes what is left."""
+        who = (str(tenant or ""), str(project or ""), str(person))
+        if who in self._sent:
+            self._due.add(who)
 
     def watch(self, engine: Any) -> None:
         """Count every packet the socket server sends to a socket whose person is known (:meth:`connected`)."""
@@ -116,33 +129,32 @@ class PersonTraffic:
             self._sockets[str(engine_sid)] = (str(tenant or ""), str(project or ""), str(person))
 
     def disconnected(self, sid: str) -> None:
-        self._sockets.pop(self._engine_sid.pop(sid, ""), None)
+        who = self._sockets.pop(self._engine_sid.pop(sid, ""), None)
+        if who is not None:
+            self.ended(*who)
 
     async def flush(self) -> None:
         """Write what was sent since the last time. What can't be written stays for the next minute."""
         await self._give_back()
-        now, sent, self._sent = self.clock(), self._sent, {}
+        now, due, self._due = self.clock(), self._due, set()
+        sent = {who: self._sent.pop(who) for who in due}
         if not sent and not self._pages:
             return
+        hour = int(now) // 3600 * 3600
         try:
             async with self.redis.pipeline(transaction=True) as pipe:
-                for (tenant, project, hour), people in sent.items():
-                    key = SENT.format(tenant=tenant, project=project, hour=hour)
-                    for person, size in people.items():
-                        pipe.hincrby(key, person, size)
-                    pipe.expire(key, KEEP_SECONDS)
+                for (tenant, project, person), size in sent.items():
+                    pipe.hincrby(SENT.format(tenant=tenant, project=project, hour=hour), person, size)
+                for tenant, project in {who[:2] for who in sent}:
+                    pipe.expire(SENT.format(tenant=tenant, project=project, hour=hour), KEEP_SECONDS)
                 if self._pages:
                     pipe.zadd(PROCESSES, {self.process: now})
                     pipe.zremrangebyscore(PROCESSES, "-inf", now - KEEP_SECONDS)
                 await pipe.execute()
         except Exception as exc:  # noqa: BLE001 - serving goes on
             logger.warning("[person-traffic] outcome=not_written error=%s", type(exc).__name__)
-            for (tenant, project, hour), people in sent.items():
-                if now - hour < KEEP_SECONDS:
-                    held = self._sent.setdefault((tenant, project, hour), {})
-                    for person, size in people.items():
-                        if person in held or len(held) < PEOPLE_MAX:
-                            held[person] = held.get(person, 0) + size
+            for who, size in sent.items():
+                self.sent(*who, size)
 
     # ---- open pages ------------------------------------------------------------------------------------------------
 
@@ -225,6 +237,7 @@ class PersonTraffic:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         self._pages.clear()
+        self._due.update(self._sent)
         await self.flush()
         try:
             await self.redis.zrem(PROCESSES, self.process)

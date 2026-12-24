@@ -566,7 +566,8 @@ Validation rules:
 
 - **Bytes sent to each person,** by their event streams and sockets, are added to the Redis hash
   `kdcube:sent-bytes:{tenant}:{project}:{hour}` (user id to bytes; the hour as Unix seconds; kept 48 hours), once a minute for
-  each ingress process. A delegated Card's socket counts for the person who granted the Card. The bytes are counted before the
+  each ingress process. Keepalives alone write nothing: they wait until something real is sent, 64 KB are reached or a
+  connection of the person ends; a process that dies loses at most that much for each person, and its last minute. A delegated Card's socket counts for the person who granted the Card. The bytes are counted before the
   web server packs them.
 - **The pages a person may keep open** are what an application writes into the hash `kdcube:person-pages:{tenant}:{project}`,
   user id to JSON: `{"pages": 20, "code": "...", "message": "..."}`. A further event stream is then answered with 429 and that

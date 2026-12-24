@@ -74,7 +74,7 @@ async def test_two_processes_add_up_and_write_once_a_minute(world):
     assert 0 < await world.redis.ttl(key) <= module.KEEP_SECONDS
 
 
-async def test_what_redis_did_not_take_is_written_later_into_its_own_hour(world):
+async def test_what_redis_did_not_take_is_written_later_into_the_hour_of_writing(world):
     class Away:
         def pipeline(self, **_):
             raise ConnectionError("away")
@@ -86,9 +86,41 @@ async def test_what_redis_did_not_take_is_written_later_into_its_own_hour(world)
     world.a.redis = world.redis
     world.now[0] += 3600
     await world.a.flush()
-    assert await world.sent() == {}
-    world.now[0] -= 3600
     assert await world.sent() == {"ann": 11}
+    world.now[0] -= 3600
+    assert await world.sent() == {}
+
+
+async def test_people_who_only_keep_a_page_open_cost_no_write(world):
+    class Counting:
+        def __init__(self, redis):
+            self.redis, self.packages = redis, 0
+
+        def pipeline(self, **kwargs):
+            self.packages += 1
+            return self.redis.pipeline(**kwargs)
+
+    world.a.redis = counting = Counting(world.redis)
+    people = [f"p{n}" for n in range(200)]
+    for _ in range(10):                           # ten minutes, a keepalive every three seconds
+        for person in people:
+            for _ in range(20):
+                world.a.sent(world.tenant, "p", person, 14, keepalive=True)
+        world.now[0] += module.FLUSH_SECONDS
+        await world.a.flush()
+    assert counting.packages == 0 and await world.sent() == {}
+    world.a.sent(world.tenant, "p", "p0", 1000)    # something real takes its keepalives along
+    world.a.ended(world.tenant, "p", "p1")          # and so does the end of a connection
+    world.now[0] += 3600
+    await world.a.flush()
+    assert counting.packages == 1 and await world.sent() == {"p0": 1000 + 2800, "p1": 2800}
+    for _ in range(module.QUIET_BYTES // 14 + 1):   # or enough of them, over any number of hours
+        world.a.sent(world.tenant, "p", "p1", 14, keepalive=True)
+    await world.a.flush()
+    assert (await world.sent())["p1"] > 2800 + module.QUIET_BYTES
+    world.a.redis = world.redis
+    await world.a.stop()
+    assert len(await world.sent()) == 200 and world.a._sent == {}
 
 
 async def test_a_page_more_than_allowed_is_refused_and_a_returning_one_keeps_its_place(world):
@@ -319,6 +351,25 @@ async def test_the_stream_counts_what_it_sends_and_frees_its_place_when_the_page
     await world.a.flush()
     assert await world.sent() == {"ann": len(b"".join(got))} and "grüße".encode() in b"".join(got)
     assert (await route.open("two")).status_code == 200
+
+
+async def test_a_quiet_stream_writes_its_keepalives_when_it_ends(world, route, monkeypatch):
+    monkeypatch.setattr(sse_chat, "KEEPALIVE_SECONDS", 0.02)
+    got, gone = [], asyncio.Event()
+    serving = asyncio.create_task(_serve(await route.open("one"), got, gone=gone))
+    async with asyncio.timeout(5):
+        while len(got) < 4:
+            await asyncio.sleep(0.01)
+        await world.a.flush()                     # the greeting is something real
+        first, seen = await world.sent(), len(got)
+        while len(got) < seen + 3:
+            await asyncio.sleep(0.01)
+        await world.a.flush()
+        assert first and await world.sent() == first
+        gone.set()
+        await serving
+    await world.a.flush()
+    assert await world.sent() == {"ann": len(b"".join(got))} and got[-2] == sse_chat.KEEPALIVE.encode()
 
 
 async def test_a_full_server_and_an_answer_never_begun_give_the_place_back(world, route):

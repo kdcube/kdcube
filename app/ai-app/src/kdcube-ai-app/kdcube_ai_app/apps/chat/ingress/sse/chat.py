@@ -48,6 +48,7 @@ from kdcube_ai_app.apps.chat.sdk.protocol import external_event_attachment_paylo
 logger = logging.getLogger(__name__)
 
 KEEPALIVE_SECONDS = 3
+KEEPALIVE = ": keepalive\n\n"
 
 def _sse_frame(event: str, data: Dict[str, Any], *, event_id: Optional[str] = None) -> str:
     payload = json.dumps(data, ensure_ascii=False)
@@ -825,7 +826,7 @@ def create_sse_router(
                             logger.info(f"[sse_stream] Timeout during shutdown; closing SSE for session={session.session_id} stream_id={stream_id}")
                             break
                         # No frames in this window → send keepalive
-                        yield ": keepalive\n\n"
+                        yield KEEPALIVE
 
             except asyncio.CancelledError:
                 # Uvicorn/gunicorn is cancelling us as part of shutdown
@@ -837,10 +838,14 @@ def create_sse_router(
                 logger.info(f"[sse_stream] Cleaned up: for session={session.session_id} stream_id={stream_id}")
 
         async def counted():
-            async with contextlib.aclosing(gen()) as frames:
-                async for frame in frames:
-                    traffic.sent(tenant, project, person, len(frame) if frame.isascii() else len(frame.encode("utf-8")))
-                    yield frame
+            try:
+                async with contextlib.aclosing(gen()) as frames:
+                    async for frame in frames:
+                        traffic.sent(tenant, project, person, len(frame) if frame.isascii() else len(frame.encode("utf-8")),
+                                     keepalive=frame is KEEPALIVE)
+                        yield frame
+            finally:
+                traffic.ended(tenant, project, person)
 
         return _PageStream(
             gen() if traffic is None else counted(),
