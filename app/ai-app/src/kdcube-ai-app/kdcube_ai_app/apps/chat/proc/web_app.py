@@ -19,6 +19,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv, find_dotenv
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import JSONResponse
 from starlette.datastructures import MutableHeaders
 
@@ -103,6 +104,9 @@ from kdcube_ai_app.apps.chat.sdk.infra.economics.policy import EconomicsLimitExc
 from kdcube_ai_app.apps.chat.sdk.runtime.local_sidecars import shutdown_all_local_sidecars
 from kdcube_ai_app.apps.chat.proc.app_lifecycle import ProcApplicationLifecycle
 from kdcube_ai_app.apps.chat.proc.rest.integrations import mount_integrations_routers
+from kdcube_ai_app.apps.chat.proc.rest.integrations.application_site_readiness import (
+    browser_wait_response,
+)
 from kdcube_ai_app.infra.plugin.bundle_store import (
     load_registry as load_bundle_runtime_registry,
     resolve_bundle_spec_from_store,
@@ -823,12 +827,22 @@ async def application_not_ready_handler(
     request: Request,
     exc: ApplicationNotReadyError,
 ):
-    del request
+    page = browser_wait_response(request, exc.public_payload)
+    if page is not None:
+        page.headers.update(_proc_debug_headers())
+        return page
     return JSONResponse(
         status_code=503,
         content=exc.public_payload,
         headers={"Retry-After": "2", **_proc_debug_headers()},
     )
+
+
+@app.exception_handler(HTTPException)
+async def http_error_handler(request: Request, exc: HTTPException):
+    """A route may say itself that its app is not ready (a widget's outdated build): the same page for a person."""
+    page = browser_wait_response(request, exc.detail) if exc.status_code == 503 else None
+    return page if page is not None else await http_exception_handler(request, exc)
 
 
 def _proc_debug_headers() -> dict[str, str]:
@@ -984,6 +998,10 @@ async def _serve_asset_route(request: Request, asset_route: AssetRoute, gateway_
             max_in_flight=gateway_config.asset_routes.max_in_flight_per_process,
         )
     except ApplicationNotReadyError as exc:
+        page = browser_wait_response(request, exc.public_payload)
+        if page is not None:
+            page.headers.update(_proc_debug_headers())
+            return page
         return JSONResponse(
             status_code=503,
             content=exc.public_payload,
