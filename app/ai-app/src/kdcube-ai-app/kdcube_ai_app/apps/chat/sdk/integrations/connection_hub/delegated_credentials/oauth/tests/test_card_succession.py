@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: MIT
-# Copyright (c) 2026 Elena Viter
 
 """A running agent takes over from another agent of the same person: the Card it gets, and that it gets it once."""
 
