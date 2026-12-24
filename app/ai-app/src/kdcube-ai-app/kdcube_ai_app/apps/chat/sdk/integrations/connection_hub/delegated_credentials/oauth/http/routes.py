@@ -25,6 +25,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
+from kdcube_ai_app.apps.middleware.count_after_proof import count_on_card, count_on_visitor
 from connection_hub.delegated_credentials.oauth.clients import (
     CLIENT_REGISTRATION_PRE_REGISTERED,
     client_from_record,
@@ -3724,6 +3725,15 @@ async def _issue_tokens(
 async def token(request: Request) -> Response:
     form = await request.form()
     grant_type = (form.get("grant_type") or "").strip()
+    if grant_type != "refresh_token":
+        await count_on_visitor(request)  # nothing here names a Card before its code is used up
+    response = await _token(request, form, grant_type)
+    if int(getattr(response, "status_code", 500)) >= 400:
+        await count_on_visitor(request)  # a renewal refused before its Card was found
+    return response
+
+
+async def _token(request: Request, form: Any, grant_type: str) -> Response:
     if grant_type == "authorization_code":
         from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.oauth.http.original_code import (
             original_authorization_code_response,
@@ -3990,6 +4000,7 @@ async def token(request: Request) -> Response:
                     str(rec.get("client_id") or ""),
                     "delegated consent was revoked",
                 )
+            await count_on_card(request, access_id=card_pointer)
             refresh_card_kind = card.card_kind
             refresh_resource = refresh_resource or str(
                 getattr(card, "entry_resource", "") or ""

@@ -36,6 +36,7 @@ from kdcube_ai_app.apps.chat.ingress.resolvers import (
     auth_without_pressure,
     get_user_session_dependency,
 )
+from kdcube_ai_app.apps.middleware.count_after_proof import count_on_card, count_on_visitor
 from kdcube_ai_app.apps.middleware.gateway import STATE_SESSION, STATE_STREAM_ID, extract_stream_id
 from kdcube_ai_app.apps.middleware.request_trace import (
     STATE_RECEIVED_MONOTONIC,
@@ -6239,6 +6240,7 @@ async def _call_bundle_mcp_inner(
                 auth=endpoint_spec.auth,
             )
         if denial is not None:
+            await count_on_card(request)  # the visitor's, when the guard found no live Card
             return denial
         _apply_delegated_mcp_runtime_projection(
             request=request,
@@ -6247,6 +6249,9 @@ async def _call_bundle_mcp_inner(
             bundle_id=spec_resolved.id,
             endpoint_alias=endpoint_alias,
         )
+        await count_on_card(request, user_type=resolved_session.user_type)
+    else:
+        await count_on_visitor(request)
 
     await _apply_rest_bundle_props_to_workflow(workflow=workflow, props=_props)
 

@@ -300,6 +300,11 @@ Runtime consumers:
 
 `rate_limits` defines per-role throttling policy.
 
+A budget belongs to one session, or to one live delegated Card. `anonymous` is
+therefore the limit of all visitors behind one network address with the same
+program together. Agents and other programs that call with a Card don't use it
+up: each Card has its own budget ([how calls are counted](../service/gateway-README.md#rate-limit-vs-backpressure-scope-important)).
+
 Supported per-role fields:
 
 | Path | Type | Meaning |

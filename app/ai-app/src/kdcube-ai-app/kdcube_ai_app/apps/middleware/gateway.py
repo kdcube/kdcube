@@ -22,7 +22,8 @@ from kdcube_ai_app.auth.sessions import UserType, UserSession, RequestContext
 from kdcube_ai_app.auth.AuthManager import RequirementBase, AuthenticationError, AuthorizationError, RequireUser, \
     RequireRoles
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
-from kdcube_ai_app.apps.middleware.gateway_policy import RATE_BUDGET_DEFAULT
+from kdcube_ai_app.apps.middleware.count_after_proof import leave_uncounted
+from kdcube_ai_app.apps.middleware.gateway_policy import RATE_BUDGET_AFTER_PROOF, RATE_BUDGET_DEFAULT
 from kdcube_ai_app.apps.middleware.token_extract import (
     resolve_auth_from_headers,
     resolve_auth_from_headers_and_cookies,
@@ -33,6 +34,7 @@ from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.request_auth import
 )
 import logging
 import os
+from contextlib import contextmanager
 
 
 def _refusal(status_code: int, detail, headers: Optional[Dict[str, str]] = None) -> HTTPException:
@@ -70,6 +72,35 @@ def _log_refusal(status_code: int, error: Exception, request: Request) -> None:
         user_type,
         getattr(session, "session_id", None),
     )
+
+
+@contextmanager
+def _refusals(request: Request):
+    """Turn what the gateway raises into the HTTP answer."""
+    try:
+        yield
+    except AuthenticationError as e:
+        raise _refusal(401, e.message)
+    except AuthorizationError as e:
+        raise _refusal(403, e.message)
+    except RateLimitError as e:
+        _log_refusal(429, e, request)
+        raise _refusal(
+            status_code=429,
+            detail={"detail": e.message},
+            headers={"Retry-After": str(e.retry_after)},
+        )
+    except BackpressureError as e:
+        _log_refusal(503, e, request)
+        raise _refusal(
+            status_code=503,
+            detail={"detail": e.message},
+            headers={"Retry-After": str(e.retry_after)},
+        )
+    except GatewayError as e:
+        headers = {"Retry-After": str(e.retry_after)} if e.retry_after else None
+        raise _refusal(e.code, e.message, headers)
+
 
 logger = logging.getLogger(__name__)
 
@@ -300,7 +331,7 @@ class FastAPIGatewayAdapter:
         context = self._extract_context(request, header_only_auth=header_only_auth)
         endpoint = request.url.path
 
-        try:
+        with _refusals(request):
             session = await self.request_auth_resolver.resolve_session(
                 request,
                 context,
@@ -308,6 +339,8 @@ class FastAPIGatewayAdapter:
                     connection_hub if connection_hub is not None else not header_only_auth
                 ),
             )
+            if rate_budget == RATE_BUDGET_AFTER_PROOF and session.user_type != UserType.ANONYMOUS:
+                rate_budget = RATE_BUDGET_DEFAULT  # the caller is known already
             session = await self.gateway.process_request(
                 context,
                 requirements,
@@ -319,30 +352,10 @@ class FastAPIGatewayAdapter:
                 rate_budget=rate_budget,
             )
             await self._enforce_user_session_ownership(request, session)
+            if rate_budget == RATE_BUDGET_AFTER_PROOF and not (bypass_throttling or bypass_gate):
+                leave_uncounted(request, gateway=self.gateway, session=session, context=context, endpoint=endpoint,
+                                refuse=_refusals)
             return session
-
-
-        except AuthenticationError as e:
-            raise _refusal(401, e.message)
-        except AuthorizationError as e:
-            raise _refusal(403, e.message)
-        except RateLimitError as e:
-            _log_refusal(429, e, request)
-            raise _refusal(
-                status_code=429,
-                detail={"detail": e.message},
-                headers={"Retry-After": str(e.retry_after)},
-            )
-        except BackpressureError as e:
-            _log_refusal(503, e, request)
-            raise _refusal(
-                status_code=503,
-                detail={"detail": e.message},
-                headers={"Retry-After": str(e.retry_after)},
-            )
-        except GatewayError as e:
-            headers = {"Retry-After": str(e.retry_after)} if e.retry_after else None
-            raise _refusal(e.code, e.message, headers)
 
     def require_admin(self, *requirements: RequirementBase):
         """Create FastAPI dependency that enforces requirements with throttling bypass"""
