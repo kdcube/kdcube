@@ -17,6 +17,7 @@ from kdcube_ai_app.auth.bundle.session_store import (
     BundleSessionValidationFence,
     BundleSessionValidationState,
     BundleUserRemoval,
+    OpenRemoval,
     RemovedIdentity,
 )
 from kdcube_ai_app.auth.bundle.session_issuance_store import SessionIssuanceReservation
@@ -331,11 +332,23 @@ class ProjectedBundleSessionStore:
         sub: str,
         *,
         identities: Sequence[RemovedIdentity] = (),
+        requested_by: str = "",
     ) -> BundleUserRemoval:
-        removal = await self._authority.remove_user(sub, identities=identities)
+        removal = await self._authority.remove_user(
+            sub, identities=identities, requested_by=requested_by
+        )
         for account in {sub, *(row.account for row in removal.identities)} - {""}:
             await self._projection.delete_user(account)
         return removal
+
+    async def open_removals(self, *, limit: int = 100) -> list[OpenRemoval]:
+        return await self._authority.open_removals(limit=limit)
+
+    async def is_removal_open(self, sub: str) -> bool:
+        return await self._authority.is_removal_open(sub)
+
+    async def upstream_deleted(self, sub: str, identity_subject: str) -> None:
+        await self._authority.upstream_deleted(sub, identity_subject)
 
     async def finish_removal(self, sub: str) -> None:
         await self._authority.finish_removal(sub)

@@ -1368,11 +1368,27 @@ One operation for every app and every kind of sign-in. **It cannot be undone.**
 
 | Step | What happens |
 |---|---|
-| 1. Block | The person and every identity they signed in with get a lasting mark, every session ends, the identity links go, and the user, session, issuance and platform-session rows keep only the subject and times (a session row also its own id and the fingerprint of the dead token). |
-| 2. Cognito user | In this deployment's pool: disabled, signed out everywhere, then deleted. A user in another trusted pool is left and counted in `upstream_elsewhere`; it can't sign in here any more. |
+| 1. Block, in the service that runs the apps | The person and every identity they signed in with get a lasting mark, every session ends, the identity links go, and the user, session, issuance and platform-session rows keep only the subject and times (a session row also its own id and the fingerprint of the dead token). |
+| 2. Cognito user, in `chat-ingress` | In this deployment's pool: disabled, signed out everywhere, then deleted. A user in another trusted pool is left and counted in `upstream_elsewhere`; it can't sign in here any more. |
 
-- **When it stops** it raises `SignInRemovalIncomplete`. After step 1 the person stays
-  blocked. Call it again: it finishes the rest, and what is already gone counts as done.
+- **Why two services:** apps run in `chat-proc`, so it has no AWS right to delete a user. It
+  leaves an open mark in the users table, and a message without personal data on the
+  platform-settings channel says that there is one. `chat-ingress` checks the setting again,
+  and deletes only the exact subjects on the mark.
+- **What the call returns:** it waits up to 10 seconds. `finished=False` means that the person
+  is blocked and the deletion follows by itself. Call it again to see how it stands.
+- **When it stops** it raises `SignInRemovalIncomplete`. Call it again: what is already gone
+  counts as done. `chat-ingress` also finishes open marks by itself: at its start, after a
+  lost Redis connection, and after a failure in 1, 5, 15 and then every 60 minutes.
+- **The limit:** `max_per_hour_per_process`. A process may delete one user at its start, then
+  one more every 12 minutes (with 5 per hour), up to five in a row. Multiply it by the number
+  of `chat-ingress` processes. When it is reached, the log has a line with `ALARM`, and the
+  rest stays blocked and waits.
+- **What stays possible:** all apps share one process and one database, so `chat-ingress`
+  can't know for certain which app wrote a mark. Hostile code in an installed app could block
+  people and choose whom to delete, up to the limit. It can't search or change the user pool.
+  **Before an app of somebody else is installed on a runtime where a caller is named, look at
+  this again.**
 - **An old sign-in never brings the person back**, neither one that was half finished nor a
   Cognito token that has not run out.
 - **A linked identity that had an account of its own before:** that account is erased too,
@@ -1388,13 +1404,15 @@ One operation for every app and every kind of sign-in. **It cannot be undone.**
 ```yaml
 auth:
   sign_in_removal:
-    apps: []        # app ids; empty: nobody may remove a sign-in
+    apps: []                        # app ids; empty: nobody may remove a sign-in
+    max_per_hour_per_process: 5     # Cognito users one chat-ingress process deletes per hour
 ```
 
 - **It needs** the server-side login lane and the PostgreSQL session authority; otherwise it
   refuses with `sign_in_removal_not_supported` and changes nothing.
-- **AWS rights** of the service that runs the app, on the pool only: `ListUsers`,
-  `AdminGetUser`, `AdminDisableUser`, `AdminUserGlobalSignOut`, `AdminDeleteUser`.
+- **AWS rights** of `chat-ingress`, on the pool only: `ListUsers`, `AdminGetUser`,
+  `AdminDisableUser`, `AdminUserGlobalSignOut`, `AdminDeleteUser`.
+- **A change of these settings** counts from the next start of the services.
 - **Not touched:** what other parts hold under the user id (conversations, files, spending,
   Connection Hub's Cards).
 - **Server cost:** only per removed person, plus one indexed read at the first sign-in of an

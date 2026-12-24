@@ -104,6 +104,8 @@ from kdcube_ai_app.apps.chat.ingress.resolvers import (
 from kdcube_ai_app.infra.metrics.rolling_stats import record_metric
 from kdcube_ai_app.infra.namespaces import REDIS
 from kdcube_ai_app.infra.platform_settings.updates import PlatformSettingsUpdateListener
+from kdcube_ai_app.auth.bundle.sign_in_removal import SECTION as SIGN_IN_REMOVAL_SECTION
+from kdcube_ai_app.auth.bundle.sign_in_removal_worker import SignInRemovalWorker
 from kdcube_ai_app.auth.bundle.turnstile_switch import SECTION as TURNSTILE_SWITCH_SECTION, turnstile_switch
 from kdcube_ai_app.infra.secrets.projections import apply_bundle_secret_update, bundle_secret_update_channel
 from kdcube_ai_app.infra.availability.shutdown_diagnostics import (
@@ -273,6 +275,10 @@ async def lifespan(app: FastAPI):
     except Exception:
         logger.exception("Failed to initialize shared Redis pools")
         raise
+    # Deletes the Cognito user of a removed person; off until the settings name an app that may ask.
+    app.state.sign_in_removals = (
+        SignInRemovalWorker(settings, app.state.redis_async) if SignInRemovalWorker.wanted(settings) else None
+    )
     app.state.platform_settings_stop = asyncio.Event()
     app.state.platform_settings_listener = PlatformSettingsUpdateListener(
         app.state.redis_async,
@@ -281,6 +287,7 @@ async def lifespan(app: FastAPI):
         handlers={
             "auth": PlatformAuthSettingsHandler(get_auth_manager()),
             TURNSTILE_SWITCH_SECTION: turnstile_switch().handler(app.state.redis_async),
+            SIGN_IN_REMOVAL_SECTION: app.state.sign_in_removals and app.state.sign_in_removals.look,
         },
         stop_event=app.state.platform_settings_stop,
         # Operator 2026-10-09: every process that caches secrets hears bundles.secrets.update; ingress
@@ -320,6 +327,10 @@ async def lifespan(app: FastAPI):
         settings=settings,
         redis=app.state.redis_async,
     )
+    if app.state.sign_in_removals is not None:
+        app.state.sign_in_removals_task = asyncio.create_task(
+            app.state.sign_in_removals.run(), name="sign-in-removals",
+        )
     try:
         from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.authentication_surface import (
             maybe_install_connection_hub_authentication_surface,
@@ -537,6 +548,8 @@ async def lifespan(app: FastAPI):
             app.state.gateway_config_task.cancel()
     except Exception:
         pass
+    if hasattr(app.state, "sign_in_removals_task"):
+        app.state.sign_in_removals_task.cancel()
     if hasattr(app.state, "platform_settings_stop"):
         app.state.platform_settings_stop.set()
     if hasattr(app.state, "platform_settings_task"):
