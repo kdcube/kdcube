@@ -33,13 +33,15 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Mapping, Protocol
+from typing import Any, Mapping
 
 from kdcube_ai_app.auth.bundle.login_lane import (
     BundleLoginConfig,
     bundle_login_config,
     platform_principal_resolver,
 )
+from kdcube_ai_app.auth.bundle.platform_principal import PlatformPrincipalResolver
+from kdcube_ai_app.auth.bundle.session_store import BundleUserRemoval, RemovedIdentity
 from kdcube_ai_app.auth.bundle.sessions import get_bundle_session_authority
 from kdcube_ai_app.auth.implementations.cognito_user_removal import CognitoUserRemover
 
@@ -69,12 +71,14 @@ class SignInRemoval:
     upstream_elsewhere: int = 0
 
 
-class UpstreamUserRemover(Protocol):
-    async def remove(self, subject: str) -> bool: ...
-
-
 def _str(value: Any) -> str:
     return str(value or "").strip()
+
+
+def _settings() -> Any:
+    from kdcube_ai_app.apps.chat.sdk.config import get_settings
+
+    return get_settings()
 
 
 def allowed_apps(settings: Any) -> frozenset[str]:
@@ -99,32 +103,50 @@ def _require_caller(settings: Any) -> str:
     return app
 
 
-def _cognito_subjects(
+def _identity(edge: Mapping[str, Any]) -> tuple[str, str, str]:
+    actor = edge.get("from") or {}
+    return _str(actor.get("authority_id")), _str(actor.get("provider")).lower(), _str(actor.get("subject"))
+
+
+async def _identities(
     config: BundleLoginConfig,
+    resolver: PlatformPrincipalResolver,
     user_id: str,
     user: Any | None,
     edges: list[dict[str, Any]],
-) -> tuple[list[dict[str, str]], int]:
-    """The person's users in this deployment's pool, and how many are elsewhere."""
-    subjects: set[str] = set()
-    elsewhere = 0
+) -> list[RemovedIdentity]:
+    """Every identity of the person: the linked ones, and those their record and id name."""
+    linked = {key for key in map(_identity, edges) if key[1] and key[2]}
+    named = set()
+    if user is not None:
+        named.add((_str(user.provider).lower(), _str(user.provider_subject)))
     provider, _, subject = user_id.partition(":")
-    if provider == "cognito" and subject:
-        subjects.add(subject)
-    if user is not None and _str(user.provider).lower() == "cognito" and _str(user.provider_subject):
-        subjects.add(_str(user.provider_subject))
-    for edge in edges:
-        actor = edge.get("from") or {}
-        if _str(actor.get("provider")).lower() != "cognito":
-            continue
-        if _str(actor.get("authority_id")) in {config.issuer_url, "cognito"}:
-            subjects.add(_str(actor.get("subject")))
-        else:
-            elsewhere += 1
-            subjects.discard(_str(actor.get("subject")))
+    named.add((provider.lower(), subject.partition("~")[0]))
+    known = {key[1:] for key in linked}
+    own = {(config.issuer_url, *key) for key in named if all(key) and key not in known}
+    ours = {config.issuer_url, "cognito"}
     return [
-        {"issuer": config.issuer_url, "subject": value} for value in sorted(subjects) if value
-    ], elsewhere
+        RemovedIdentity(
+            authority_id=authority_id,
+            provider=provider,
+            subject=subject,
+            account=await resolver.former_account(provider=provider, subject=subject, linked_to=user_id),
+            delete_upstream=(
+                config.authenticator_kind == "cognito" and provider == "cognito" and authority_id in ours
+            ),
+            linked=(authority_id, provider, subject) in linked,
+        )
+        for authority_id, provider, subject in sorted(linked | own)
+    ]
+
+
+def _cognito_remover(config: BundleLoginConfig) -> CognitoUserRemover | None:
+    if config.authenticator_kind != "cognito":
+        return None
+    try:
+        return CognitoUserRemover(region=config.region, user_pool_id=config.user_pool_id)
+    except ValueError as exc:
+        raise SignInRemovalRefused("sign_in_removal_pool_unknown") from exc
 
 
 async def _erase_platform_sessions(settings: Any, user_id: str) -> None:
@@ -135,15 +157,8 @@ async def _erase_platform_sessions(settings: Any, user_id: str) -> None:
     ).erase_user(user_id)
 
 
-async def remove_sign_in(
-    user_id: str,
-    *,
-    settings: Any | None = None,
-    remover: UpstreamUserRemover | None = None,
-) -> SignInRemoval:
-    from kdcube_ai_app.apps.chat.sdk.config import get_settings
-
-    settings = settings or get_settings()
+async def remove_sign_in(user_id: str) -> SignInRemoval:
+    settings = _settings()
     app = _require_caller(settings)
     target = _str(user_id)
     if not target or target == "anonymous":
@@ -155,36 +170,29 @@ async def remove_sign_in(
         # Without the platform's own durable sessions nothing could keep an old
         # sign-in out, so the person would not be blocked.
         raise SignInRemovalRefused("sign_in_removal_not_supported")
-    if remover is None and config.authenticator_kind == "cognito":
-        try:
-            remover = CognitoUserRemover(region=config.region, user_pool_id=config.user_pool_id)
-        except ValueError as exc:
-            raise SignInRemovalRefused("sign_in_removal_pool_unknown") from exc
-
-    elsewhere = 0
-
-    async def mark(edges: list[dict[str, Any]]):
-        nonlocal elsewhere
-        upstream: list[dict[str, str]] = []
-        if config.authenticator_kind == "cognito":
-            upstream, elsewhere = _cognito_subjects(
-                config, target, await authority.get_user(target), edges,
-            )
-        return await store.remove_user(target, pending=upstream)
-
+    remover = _cognito_remover(config)
     resolver = platform_principal_resolver(config, settings=settings, authority=authority)
+
+    async def mark(edges: list[dict[str, Any]]) -> BundleUserRemoval:
+        user = await authority.get_user(target)
+        return await store.remove_user(
+            target, identities=await _identities(config, resolver, target, user, edges),
+        )
+
     deleted = 0
     try:
         removal = await resolver.forget(target, mark)
-        await _erase_platform_sessions(settings, target)
-        for row in removal.pending:
-            if remover is None or row["issuer"] != config.issuer_url:
-                raise RuntimeError("the pending Cognito user is not in the configured pool")
-            deleted += int(await remover.remove(row["subject"]))
+        accounts = sorted({target, *(row.account for row in removal.identities)} - {""})
+        for account in accounts:
+            await _erase_platform_sessions(settings, account)
+        for subject in sorted({row.subject for row in removal.identities if row.delete_upstream}):
+            if remover is None:
+                raise RuntimeError("the deployment no longer signs in with Cognito")
+            deleted += int(await remover.remove(subject))
         # A request that was already past sign-in may have written its session again.
-        await _erase_platform_sessions(settings, target)
-        if removal.pending:
-            await store.finish_removal(target)
+        for account in accounts:
+            await _erase_platform_sessions(settings, account)
+        await store.finish_removal(target)
     except Exception as exc:
         # The cause's text may name the person: only its kind goes any further.
         response = getattr(exc, "response", None)
@@ -194,7 +202,9 @@ async def remove_sign_in(
         raise SignInRemovalIncomplete(f"sign_in_removal_incomplete: {cause}") from None
     logger.info("Sign-in removed for good app=%s upstream_deleted=%s", app, deleted)
     return SignInRemoval(
-        removed_at=removal.removed_at, upstream_deleted=deleted, upstream_elsewhere=elsewhere,
+        removed_at=removal.removed_at, upstream_deleted=deleted, upstream_elsewhere=len({
+            row.subject for row in removal.identities if row.provider == "cognito" and not row.delete_upstream
+        }),
     )
 
 

@@ -521,6 +521,11 @@ class BundleSessionAuthority:
         data = await self._get_json(self._user_key(sub_value))
         return BundleSessionUser.from_mapping(data) if data else None
 
+    async def is_removed(self, sub: str) -> bool:
+        """Whether this account's sign-in was removed for good."""
+        store = self._active_authority_store()
+        return store is not None and await store.get_removed_at(sub) is not None
+
     async def subject_for_sign_in(
         self,
         sub: str,
@@ -540,7 +545,7 @@ class BundleSessionAuthority:
         store = self._active_authority_store()
         if store is None:
             return current
-        while (removed_at := await store.get_removed_at(current)) is not None:
+        while (removed_at := await store.get_removed_at(current, identity=True)) is not None:
             following = f"{base}~{removed_at}"
             if started_at is None or int(started_at) <= removed_at or following == current:
                 raise BundleSessionUserRemoved("bundle session user was removed")

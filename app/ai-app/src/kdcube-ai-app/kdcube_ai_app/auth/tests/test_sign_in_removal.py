@@ -8,6 +8,7 @@ The stores are real PostgreSQL; the Cognito user pool is always a stand-in.
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import time
@@ -96,6 +97,8 @@ class _World:
         async def erase(_settings, user_id):
             await self.platform.erase_user(user_id)
 
+        monkeypatch.setattr(sign_in_removal, "_settings", _settings)
+        monkeypatch.setattr(sign_in_removal, "_cognito_remover", lambda _config: self.cognito)
         monkeypatch.setattr(sign_in_removal, "bundle_login_config", lambda _settings: self.config)
         monkeypatch.setattr(sign_in_removal, "get_bundle_session_authority", lambda: self.authority)
         monkeypatch.setattr(sign_in_removal, "platform_principal_resolver", lambda *_a, **_k: self.resolver)
@@ -110,7 +113,7 @@ class _World:
 
     async def remove(self, user_id: str = "cognito:sub-1"):
         with bind_current_bundle_id(APP):
-            return await remove_sign_in(user_id, settings=_settings(), remover=self.cognito)
+            return await remove_sign_in(user_id)
 
     async def rows(self, table: str, column: str, value: str) -> list[dict]:
         async with self.pg.acquire() as connection:
@@ -331,17 +334,123 @@ async def test_a_cognito_user_of_another_pool_is_left_and_counted(world):
 async def test_nobody_may_ask_unless_the_settings_name_the_app(monkeypatch, app, apps):
     monkeypatch.setattr(sign_in_removal, "get_bundle_session_authority", lambda: pytest.fail("nothing may be touched"))
     settings = SimpleNamespace(plain=lambda _key, default=None: {"apps": apps} if apps else None)
+    monkeypatch.setattr(sign_in_removal, "_settings", lambda: settings)
     with bind_current_bundle_id(app), pytest.raises(SignInRemovalRefused, match="not_allowed"):
-        await remove_sign_in("cognito:sub-1", settings=settings)
+        await remove_sign_in("cognito:sub-1")
 
 
 @pytest.mark.asyncio
 async def test_an_agents_request_is_refused_even_in_a_named_app(monkeypatch):
     monkeypatch.setattr(sign_in_removal, "get_bundle_session_authority", lambda: pytest.fail("nothing may be touched"))
+    monkeypatch.setattr(sign_in_removal, "_settings", _settings)
     agent = AuthContext.from_mapping({"user_id": "u", "identity_authority": {"client_id": "agent"}})
     with bind_current_bundle_id(APP), bind_auth_context(agent):
         with pytest.raises(SignInRemovalRefused, match="not_for_agents"):
-            await remove_sign_in("cognito:sub-1", settings=_settings())
+            await remove_sign_in("cognito:sub-1")
+
+
+def test_an_app_cannot_bring_its_own_settings():
+    assert list(inspect.signature(remove_sign_in).parameters) == ["user_id"]
+
+
+def _token(subject: str) -> CognitoUser:
+    return CognitoUser(sub=subject, username="a", issuer=ISSUER)
+
+
+async def _all_refused(world: _World, *identities: VerifiedIdentity) -> None:
+    for identity in identities:
+        with pytest.raises(PlatformSignInRemoved):
+            await world.sign_in(identity, started_at=int(time.time()) - 60)
+        if identity.provider == "cognito":
+            with pytest.raises(PlatformSignInRemoved):
+                await world.resolver.map_token_user(_token(identity.subject), provider="cognito")
+    after = await world.everything()
+    assert not any(value in after for value in PERSONAL)
+
+
+@pytest.mark.asyncio
+async def test_an_account_with_the_older_kind_of_id_does_not_come_back(world):
+    await world.authority.register_user(
+        sub="sub-1", email=PERSONAL[0], provider="cognito", provider_subject="sub-1",
+    )
+    assert (await world.sign_in()).subject == "sub-1"
+
+    assert (await world.remove("sub-1")).upstream_deleted == 1
+
+    await _all_refused(world, _identity())
+    assert (await world.sign_in(_identity("sub-2"))).subject == "cognito:sub-2"
+
+
+@pytest.mark.asyncio
+async def test_no_linked_identity_comes_back_with_an_old_sign_in(world):
+    google = _identity("g-1", provider="google", issuer="https://accounts.google.com")
+    # Both had an account of their own before they were linked.
+    for identity in (_identity("sub-2"), google):
+        await world.sign_in(identity)
+    old = await world.sign_in()
+    for edge in world.edges.list_edges(relationship=""):
+        actor = edge["from"]
+        if actor["subject"] == "sub-1":
+            continue
+        source = {f"from_{key}": actor[key] for key in ("authority_id", "provider", "subject")}
+        world.edges.remove_edge(**source)
+        moved = world.edges.upsert_edge(**source, to_user_id=old.subject)
+        await world.resolver._publish(await world.resolver._cache(), moved)
+    world.cognito.users.add("sub-2")
+
+    assert (await world.remove()).upstream_deleted == 2
+
+    await _all_refused(world, _identity(), _identity("sub-2"), google)
+    # A later sign-up through Google works, and is not the earlier Google account either.
+    again = await world.sign_in(google, started_at=int(time.time()) + 1)
+    assert again.subject.startswith("google:g-1~")
+
+
+@pytest.mark.asyncio
+async def test_an_account_somebody_else_still_signs_in_to_goes_on(world):
+    await world.sign_in(_identity("sub-2"))
+    await world.sign_in()
+    source = {"from_authority_id": ISSUER, "from_provider": "cognito", "from_subject": "sub-2"}
+    world.edges.remove_edge(**source)
+    world.edges.upsert_edge(**source, to_user_id="cognito:sub-1")
+    telegram = _identity("42", provider="telegram", issuer="telegram")
+    world.edges.upsert_edge(
+        from_authority_id="telegram", from_provider="telegram", from_subject="42", to_user_id="cognito:sub-2",
+    )
+
+    await world.remove()
+
+    assert (await world.sign_in(telegram)).subject == "cognito:sub-2"
+    with pytest.raises(PlatformSignInRemoved):
+        await world.resolver.map_token_user(_token("sub-2"), provider="cognito")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stopped", [False, True])
+async def test_a_lock_that_ran_out_leaves_no_serving_copy(world, monkeypatch, stopped):
+    await world.sign_in()
+    remove_user = world.store.remove_user
+    redis = await world.authority._redis_client()
+
+    async def held_up(*args, **kwargs):
+        # The lock runs out before the mark is written, and another request serves the link again.
+        await redis.delete((await world.resolver._cache()).mutation_lock_key())
+        assert await world.resolver.map_token_user(_token("sub-1"), provider="cognito")
+        return await remove_user(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(world.store, "remove_user", held_up)
+        if stopped:
+            patch.setattr(world.edges, "remove_edge", lambda **_kwargs: {"ok": False})
+            with pytest.raises(SignInRemovalIncomplete):
+                await world.remove()
+        else:
+            await world.remove()
+    if stopped:
+        await world.remove()
+
+    with pytest.raises(PlatformSignInRemoved):
+        await world.resolver.map_token_user(_token("sub-1"), provider="cognito")
 
 
 def test_the_attempt_store_tells_when_the_sign_in_began():

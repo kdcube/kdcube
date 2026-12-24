@@ -1368,13 +1368,15 @@ One operation for every app and every kind of sign-in. **It cannot be undone.**
 
 | Step | What happens |
 |---|---|
-| 1. Block | The person gets a lasting mark, every session ends, their identity links go, and the user, session, issuance and platform-session rows keep only the subject and times (a session row also its own id and the fingerprint of the dead token). |
-| 2. Cognito user | In this deployment's pool: disabled, signed out everywhere, then deleted. A user in another trusted pool is left and counted in `upstream_elsewhere`. |
+| 1. Block | The person and every identity they signed in with get a lasting mark, every session ends, the identity links go, and the user, session, issuance and platform-session rows keep only the subject and times (a session row also its own id and the fingerprint of the dead token). |
+| 2. Cognito user | In this deployment's pool: disabled, signed out everywhere, then deleted. A user in another trusted pool is left and counted in `upstream_elsewhere`; it can't sign in here any more. |
 
 - **When it stops** it raises `SignInRemovalIncomplete`. After step 1 the person stays
   blocked. Call it again: it finishes the rest, and what is already gone counts as done.
 - **An old sign-in never brings the person back**, neither one that was half finished nor a
   Cognito token that has not run out.
+- **A linked identity that had an account of its own before:** that account is erased too,
+  unless another identity still signs in to it. The ended identity doesn't get it back.
 - **A new sign-up is a new person** with a new platform user id, so nothing kept under the
   old id reaches them. Cognito gives a new subject itself. A provider whose subject never
   changes (Google, Telegram) gives the old one again, so the platform adds the time of the
@@ -1396,7 +1398,7 @@ auth:
 - **Not touched:** what other parts hold under the user id (conversations, files, spending,
   Connection Hub's Cards).
 - **Server cost:** only per removed person, plus one indexed read at the first sign-in of an
-  identity and at each sign-in through an app's own Google or Telegram login. Nothing per
+  identity and at every sign-in through an app's own Google or Telegram login. Nothing per
   agent, per user or per minute.
 
 ## Lifecycle API Summary
