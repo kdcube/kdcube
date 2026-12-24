@@ -407,7 +407,7 @@ def prune_snapshots(
     """Remove a bundle's old snapshots and abandoned stages. Returns what went.
 
     ``in_use`` holds paths some process runs. They stay, and so do the ``newest`` ones, by when they were last exported
-    or wanted.
+    or wanted. One that is wanted again between the look and its removal stays too.
     """
 
     root = snapshots_root(bundle_id, managed_root)
@@ -420,9 +420,14 @@ def prune_snapshots(
     used = {pathlib.Path(path).resolve() for path in in_use if path}
     old = [entry for entry in exported[newest:] if entry.resolve() not in used]
     old += [entry for entry in stages if time.time() - found[entry] > ABANDONED_STAGE_SECONDS]
+    removed = []
     for entry in old:
-        shutil.rmtree(entry, ignore_errors=True)
-    return sorted(entry.name for entry in old)
+        commit = entry.name.lstrip(".").partition(".tmp-")[0]
+        with _bundle_lock(bundle_id=bundle_id, git_ref=f"snapshot-{commit}", bundles_root=root.parent):
+            if entry.is_dir() and entry.stat().st_mtime == found[entry]:
+                shutil.rmtree(entry, ignore_errors=True)
+                removed.append(entry.name)
+    return sorted(removed)
 
 
 def activation_block(entry: Dict[str, Any]) -> Dict[str, Any]:

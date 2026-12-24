@@ -306,8 +306,8 @@ class ProcApplicationLifecycle:
     async def _prune(self, application_id: str) -> None:
         await asyncio.sleep(REPLACED_VERSION_GRACE_SECONDS)
         try:
-            # Every process notes in Redis which folders its calls ran in the last hour.
-            in_use = await get_active_paths(self.redis, tenant=self.tenant, project=self.project)
+            # Every process notes in Redis which folders its calls ran in the last hour. Unread, nothing goes.
+            in_use = await get_active_paths(self.redis, tenant=self.tenant, project=self.project, strict=True)
             in_use |= {spec.path for spec in self.serving_specs()}
             removed = await asyncio.to_thread(prune_snapshots, application_id, in_use)
         except Exception:

@@ -9,6 +9,7 @@ expectation is refused before anything is evicted.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import pathlib
@@ -241,6 +242,26 @@ async def test_prune_keeps_the_newest_and_those_in_use(repository, tmp_path):
     assert snap.prune_snapshots(BUNDLE_ID, managed_root=managed, newest=1) == [commit_b]
     assert sorted(p.name for p in root.iterdir()) == sorted([stage.name, commit_a])
     assert snap.prune_snapshots("another@1-0", managed_root=managed) == []
+
+
+async def test_a_snapshot_wanted_again_while_the_old_ones_are_removed_stays(repository, tmp_path, monkeypatch):
+    repo, bundle, commit_a, commit_b = repository
+    managed = tmp_path / "managed"
+    made = [await snap.materialize_snapshot(bundle_id=BUNDLE_ID, mounted_path=bundle, commit=commit, managed_root=managed)
+            for commit in (commit_a, commit_b)]
+    os.utime(made[0].path, (1000, 1000))
+    take = snap._bundle_lock
+
+    @contextlib.contextmanager
+    def another_process_was_faster(**which):
+        assert which["git_ref"] == f"snapshot-{commit_a}"  # the lock its export and its reuse take
+        os.utime(made[0].path)
+        with take(**which):
+            yield
+
+    monkeypatch.setattr(snap, "_bundle_lock", another_process_was_faster)
+    assert snap.prune_snapshots(BUNDLE_ID, managed_root=managed, newest=1) == []
+    assert made[0].path.is_dir()
 
 
 async def test_a_git_backed_entry_refuses_an_activation_commit(repository):

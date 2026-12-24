@@ -338,12 +338,16 @@ async def test_old_exported_versions_go_a_while_after_the_new_one_answers(world,
     exports = tmp_path / "managed" / APP / "snapshots"
     exports.mkdir(parents=True)
     world.folder = exports
-    ran_lately = {str(exports / "v2")}
 
-    async def active(*_, **__):
-        return set(ran_lately)
+    class Redis:
+        answers = False
 
-    monkeypatch.setattr(runtime, "get_active_paths", active)
+        async def zrangebyscore(self, *_):
+            if not self.answers:
+                raise ConnectionError("Redis is away")
+            return [str(exports / "v2").encode()]
+
+    world.lifecycle.redis = Redis()
     monkeypatch.setattr(runtime, "prune_snapshots", partial(runtime.prune_snapshots, managed_root=tmp_path / "managed"))
     for age, version in enumerate(("v1", "v2", "v3", "v4", "v5")):
         await world.reload(version, git=False, commit=version)
@@ -354,6 +358,11 @@ async def test_old_exported_versions_go_a_while_after_the_new_one_answers(world,
     monkeypatch.setattr(runtime, "REPLACED_VERSION_GRACE_SECONDS", 0)
     await world.reload("v5", git=False, commit="v5")
     await world.settled()
+    await asyncio.gather(*world.lifecycle._pruning.values())
+    assert len(list(exports.iterdir())) == 5  # nobody can say what the other processes run
+
+    world.lifecycle.redis.answers = True
+    world.lifecycle._prune_later(APP)
     await asyncio.gather(*world.lifecycle._pruning.values())
     assert {p.name for p in exports.iterdir()} == {"v2", "v4", "v5"}
     assert await world.call() == "v5"
