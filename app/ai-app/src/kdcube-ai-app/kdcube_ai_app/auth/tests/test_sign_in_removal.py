@@ -453,6 +453,62 @@ async def test_a_lock_that_ran_out_leaves_no_serving_copy(world, monkeypatch, st
         await world.resolver.map_token_user(_token("sub-1"), provider="cognito")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["google:g-1", "telegram:42"])
+async def test_repeating_a_finished_removal_leaves_the_new_person_alone(world, monkeypatch, name):
+    """Through an app's own Google or Telegram login, which writes no identity link."""
+    from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.authority_providers import bundle_login
+
+    monkeypatch.setattr(bundle_login, "get_bundle_session_authority", lambda: world.authority)
+    provider, _, subject = name.partition(":")
+
+    async def app_login(started_at: int):
+        sub = await bundle_login._subject_for_sign_in(name, started_at=started_at)
+        return await world.authority.login_or_register(
+            sub=sub, email=PERSONAL[0], provider=provider, provider_subject=subject,
+        )
+
+    old = await app_login(int(time.time()))
+    assert old.user.sub == name
+    await world.remove(name)
+    async with world.pg.acquire() as connection:  # that was a while ago
+        await connection.execute(
+            f"UPDATE {world.store.schema}.{TABLE_USERS} SET updated_at = updated_at - interval '100 seconds'"
+        )
+    first = await world.remove(name)
+    new = await app_login(first.removed_at + 1)
+    assert new.user.sub == f"{name}~{first.removed_at}"
+
+    for _ in range(2):
+        assert (await world.remove(name)).removed_at == first.removed_at
+
+    assert (await world.authority.validate_token(new.token)).user.sub == new.user.sub
+    assert (await app_login(first.removed_at + 2)).user.sub == new.user.sub
+    # The new person can be removed too, and comes back as a third one.
+    second = await world.remove(new.user.sub)
+    with pytest.raises(BundleSessionInvalid):
+        await world.authority.validate_token(new.token)
+    assert second.removed_at > first.removed_at
+    third = await app_login(second.removed_at + 1)
+    assert third.user.sub == f"{name}~{second.removed_at}"
+
+
+@pytest.mark.asyncio
+async def test_a_repeat_with_a_link_left_does_not_reach_a_new_account_either(world):
+    """The first call stopped before the links were gone, and the identity signed up anew."""
+    google = {"from_authority_id": "https://accounts.google.com", "from_provider": "google", "from_subject": "g-1"}
+    old = await world.sign_in()
+    world.edges.upsert_edge(**google, to_user_id=old.subject)
+    removed = await world.remove()
+    new = f"google:g-1~{removed.removed_at}"
+    await world.authority.login_or_register(sub=new, provider="google", provider_subject="g-1")
+    world.edges.upsert_edge(**google, to_user_id=old.subject)
+
+    await world.remove()
+
+    assert (await world.authority.get_user(new)) is not None
+
+
 def test_the_attempt_store_tells_when_the_sign_in_began():
     import asyncio
 
