@@ -348,12 +348,13 @@ An HTTP door returns `503` with `Retry-After` and:
 }
 ```
 
-A person whose browser opens such an address with `GET`, at the top level or in
-a frame, gets a page instead, with the same `503` and `Retry-After`: the app is
+A person whose browser opens such an address with `GET` at the top level gets a
+page instead, with the same `503` and `Retry-After`: the app is
 getting ready, and the page loads the address again by itself. It tries 8 times
 within 103 seconds (after 1.5, 3, 6 and 12 seconds, then every 20), then waits
 for **Try now**. A `failed` or removed app is not tried again. Every other
-request gets the JSON above. An application site has the same page; it asks in
+request gets the JSON above, a frame's too: the page around it may read it and
+show its own notice. An application site has the same page; it asks in
 the background first and loads when the site answers.
 
 `pending` is normalized to `preparing` for callers. The public diagnosis does

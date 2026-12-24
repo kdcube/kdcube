@@ -23,13 +23,16 @@ from kdcube_ai_app.infra.plugin.app_readiness import (
 
 BROWSER = {"accept": "text/html,application/xhtml+xml,*/*;q=0.8", "sec-fetch-mode": "navigate"}
 TOP = {**BROWSER, "sec-fetch-dest": "document"}
-FRAME = {**BROWSER, "sec-fetch-dest": "iframe"}
 PROGRAMS = [
     ("GET", {}),
     ("GET", {"accept": "*/*"}),
     ("GET", {"accept": "application/json"}),
     ("GET", {"accept": "text/html", "sec-fetch-mode": "cors", "sec-fetch-dest": "empty"}),
     ("POST", TOP),
+    # The page around a frame may read the JSON and show its own notice; without the mark it could be a frame.
+    ("GET", {**BROWSER, "sec-fetch-dest": "iframe"}),
+    ("GET", {**BROWSER, "sec-fetch-dest": "frame"}),
+    ("GET", {"accept": BROWSER["accept"]}),
 ]
 
 
@@ -57,9 +60,8 @@ def _stale_widget() -> HTTPException:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("headers", [TOP, FRAME], ids=["top", "frame"])
-async def test_a_person_sees_the_waiting_page(headers):
-    request = _request("GET", headers)
+async def test_a_person_sees_the_waiting_page():
+    request = _request("GET", TOP)
     for response in (
         await web_app.application_not_ready_handler(request, _not_ready()),
         await web_app.http_error_handler(request, _stale_widget()),

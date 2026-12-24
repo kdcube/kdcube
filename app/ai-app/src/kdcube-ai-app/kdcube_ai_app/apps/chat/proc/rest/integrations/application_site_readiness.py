@@ -12,9 +12,8 @@ from fastapi import Request
 from fastapi.responses import HTMLResponse
 
 from kdcube_ai_app.apps.chat.proc.rest.integrations.browser_navigation_auth import (
-    is_browser_html_navigation,
+    is_top_level_html_navigation,
 )
-
 from kdcube_ai_app.infra.plugin.app_readiness import (
     ApplicationLifecycleState,
     ApplicationReadinessSnapshot,
@@ -43,7 +42,9 @@ def application_site_wait_response(
 def browser_wait_response(request: Request, payload: object) -> HTMLResponse | None:
     """The waiting page for a person whose browser opens any address of an app that is not ready.
 
-    ``None`` for a program, and for a request that sends something: they get the JSON answer. The page loads
+    ``None`` for a program, and for a request that sends something: they get the JSON answer. So does a frame:
+    the page around it may read the JSON and show its own notice. A browser that does not say where the page
+    goes gets the JSON too, because it could be a frame. The page loads
     the address again itself instead of asking first in the background, because the address can be good for one
     use (a sign-in's return) or need a sign-in, which only a page load is sent to.
     """
@@ -51,7 +52,8 @@ def browser_wait_response(request: Request, payload: object) -> HTMLResponse | N
         request.method != "GET"
         or not isinstance(payload, Mapping)
         or payload.get("type") not in {"application_not_ready", "application_deprovisioning"}
-        or not is_browser_html_navigation(request)
+        or request.headers.get("sec-fetch-dest", "").strip().lower() != "document"
+        or not is_top_level_html_navigation(request)
     ):
         return None
     return _wait_page(state=str(payload.get("state") or ""), load_directly=True)
