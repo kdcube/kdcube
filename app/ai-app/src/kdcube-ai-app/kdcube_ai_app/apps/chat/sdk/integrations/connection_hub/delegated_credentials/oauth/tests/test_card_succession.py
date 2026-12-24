@@ -198,7 +198,9 @@ def test_a_card_whose_reply_was_lost_still_counts(hub):
     with pytest.raises(RuntimeError):
         hub.approve()
     hub.lose_reply, hub.claims.lapsed = False, {receipt for _, receipt in hub.claims.rows.values()}
+    [(_, first)] = hub.claims.rows.values()
     assert hub.approve(user_code="KLMN-PQRS") == (409, {"error": "card_succession_already_used"})
+    assert hub.claims.given_to == [first], "written down when it is found: the approval's own record ends after a while"
     assert hub.approve()[1]["replayed"] is True and len(hub.decisions) == 1
 
 

@@ -2799,8 +2799,11 @@ async def _succeeding_selection(
         return JSONResponse(status_code=503, content={"error": "card_succession_unavailable"})
     predecessor = names["predecessor_access_id"]
     earlier = await claims.held_by(predecessor_access_id=predecessor)
-    # An earlier decision that gave its Card counts, also when its reply was lost before it was written down.
-    if (earlier and earlier != receipt and await store.approval_receipt(earlier) is not None) or not await claims.claim(
+    given = bool(earlier) and earlier != receipt and await store.approval_receipt(earlier) is not None
+    if given:
+        # Its reply was lost before it was written down. The approval's own record ends after a while, so it is now.
+        await claims.given(predecessor_access_id=predecessor, receipt=earlier)
+    if given or not await claims.claim(
         predecessor_access_id=predecessor, proof_access_id=names["proof_access_id"], receipt=receipt, instead_of=earlier,
     ):
         return JSONResponse(status_code=409, content={"error": "card_succession_already_used"})
