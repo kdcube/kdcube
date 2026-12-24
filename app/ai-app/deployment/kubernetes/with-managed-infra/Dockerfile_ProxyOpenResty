@@ -1,4 +1,4 @@
-FROM openresty/openresty:alpine
+FROM openresty/openresty:alpine@sha256:8994aa2aaab5f52fe4de69264af620b4b5da47dfd418e862bbcd931e11a60e83
 
 # Build inputs are relative to the build context. The assembly descriptor owns
 # the route prefix used by both the frontend and this proxy configuration.
