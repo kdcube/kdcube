@@ -62,7 +62,8 @@ from kdcube_ai_app.infra.plugin.bundle_registry import (
     resolve_git_bundle_entry_async,
     upsert_bundles_async,
 )
-from kdcube_ai_app.infra.plugin.bundle_snapshot import bundle_source_identity, fixed_source_key
+from kdcube_ai_app.infra.plugin.bundle_refs import get_active_paths
+from kdcube_ai_app.infra.plugin.bundle_snapshot import bundle_source_identity, fixed_source_key, prune_snapshots
 from kdcube_ai_app.infra.plugin.bundle_store import (
     BundleEntry,
     BundlesRegistry,
@@ -222,6 +223,7 @@ class ProcApplicationLifecycle:
         # Versions that were replaced and wait for their code to be dropped, by app and folder.
         self._replaced: dict[tuple[str, str], tuple[BundleSpec, asyncio.TimerHandle]] = {}
         self._served: dict[str, ServingVersion] = {}
+        self._pruning: dict[str, asyncio.Task[None]] = {}
         self._ready_callback: Callable[[ApplicationPreparation], Awaitable[None]] | None = None
         self._authority_discovery_lock = asyncio.Lock()
         self._authority_discovery_registry_revision = 0
@@ -257,6 +259,7 @@ class ProcApplicationLifecycle:
         finally:
             if replaced is not None:
                 self._drop_later(replaced)
+            self._prune_later(preparation.application_id)
 
     def serving_version(self, application_id: str) -> ServingVersion | None:
         return self.registry.serving_version(
@@ -290,6 +293,28 @@ class ProcApplicationLifecycle:
         self._drop_replaced(*key)
         timer = asyncio.get_running_loop().call_later(REPLACED_VERSION_GRACE_SECONDS, self._drop_replaced, *key)
         self._replaced[key] = (spec, timer)
+
+    def _prune_later(self, application_id: str) -> None:
+        """An app that loads a commit of its folder leaves one exported folder per commit: remove the old ones."""
+        serving = self.serving_version(application_id)
+        if serving is None or serving.source_key[0] != "commit":
+            return
+        if (before := self._pruning.get(application_id)) is not None:
+            before.cancel()
+        self._pruning[application_id] = asyncio.create_task(self._prune(application_id))
+
+    async def _prune(self, application_id: str) -> None:
+        await asyncio.sleep(REPLACED_VERSION_GRACE_SECONDS)
+        try:
+            # Every process notes in Redis which folders its calls ran in the last hour.
+            in_use = await get_active_paths(self.redis, tenant=self.tenant, project=self.project)
+            in_use |= {spec.path for spec in self.serving_specs()}
+            removed = await asyncio.to_thread(prune_snapshots, application_id, in_use)
+        except Exception:
+            self.logger.warning("Old exported versions stay: application=%s", application_id, exc_info=True)
+            return
+        if removed:
+            self.logger.info("Old exported versions removed: application=%s commits=%s", application_id, removed)
 
     def _drop_replaced(self, application_id: str, path: str | None = None) -> None:
         """Drop the code of an app's replaced versions, or of the one in ``path``. Never of the one it serves."""
@@ -795,5 +820,7 @@ class ProcApplicationLifecycle:
         for _spec, timer in self._replaced.values():
             timer.cancel()
         self._replaced.clear()
+        for task in self._pruning.values():
+            task.cancel()
         await cancel_bundle_background_tasks(tenant=self.tenant, project=self.project)
         await self.supervisor.shutdown()

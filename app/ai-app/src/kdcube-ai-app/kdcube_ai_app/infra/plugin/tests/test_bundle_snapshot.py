@@ -10,8 +10,10 @@ expectation is refused before anything is evicted.
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import subprocess
+import time
 
 import pytest
 
@@ -217,16 +219,28 @@ async def test_a_snapshot_is_reused_when_intact_and_rebuilt_when_a_file_was_alte
     assert snap.verify_snapshot_files(rebuilt.path, SUBDIR, await snap._expected_blobs(repo, commit_a, SUBDIR)) == []
 
 
-async def test_prune_keeps_the_named_snapshots(repository, tmp_path):
+async def test_prune_keeps_the_newest_and_those_in_use(repository, tmp_path):
     repo, bundle, commit_a, commit_b = repository
     managed = tmp_path / "managed"
+    made = {}
+    for commit in (commit_a, commit_b):
+        made[commit] = await snap.materialize_snapshot(
+            bundle_id=BUNDLE_ID, mounted_path=bundle, commit=commit, managed_root=managed)
+    root = managed / BUNDLE_ID / snap.SNAPSHOTS_DIR
+    stage, abandoned = root / ".one.tmp-1", root / ".two.tmp-2"
+    stage.mkdir()
+    abandoned.mkdir()
+    long_ago = time.time() - snap.ABANDONED_STAGE_SECONDS - 60
+    for folder in (abandoned, made[commit_a].path):
+        os.utime(folder, (long_ago, long_ago))
+
+    assert snap.prune_snapshots(BUNDLE_ID, managed_root=managed) == [abandoned.name]
+    assert snap.prune_snapshots(BUNDLE_ID, [str(made[commit_a].path)], managed, newest=1) == []
+    # Wanted again, it is the newest one.
     await snap.materialize_snapshot(bundle_id=BUNDLE_ID, mounted_path=bundle, commit=commit_a, managed_root=managed)
-    await snap.materialize_snapshot(bundle_id=BUNDLE_ID, mounted_path=bundle, commit=commit_b, managed_root=managed)
-
-    removed = snap.prune_snapshots(BUNDLE_ID, keep=(commit_b,), managed_root=managed)
-
-    assert removed == [commit_a]
-    assert sorted(p.name for p in (managed / BUNDLE_ID / snap.SNAPSHOTS_DIR).iterdir()) == [commit_b]
+    assert snap.prune_snapshots(BUNDLE_ID, managed_root=managed, newest=1) == [commit_b]
+    assert sorted(p.name for p in root.iterdir()) == sorted([stage.name, commit_a])
+    assert snap.prune_snapshots("another@1-0", managed_root=managed) == []
 
 
 async def test_a_git_backed_entry_refuses_an_activation_commit(repository):
