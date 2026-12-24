@@ -981,6 +981,10 @@ is exported from the repository's object store into the managed bundles root
 against the commit's trees, and the process imports that directory. The
 mounted tree is not read for the import and is not written.
 
+A minute after an app's new version answers, its old exported folders are
+removed. The two newest stay, and so does every folder a process has run in
+the last hour (`bundle_ref_ttl_seconds`).
+
 Two ways to name it:
 
 ```bash

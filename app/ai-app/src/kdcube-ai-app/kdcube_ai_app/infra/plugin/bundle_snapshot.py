@@ -25,9 +25,10 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, Iterable, Mapping, Optional
 
 from kdcube_ai_app.infra.plugin.git_bundle import (
     _bundle_lock,
@@ -39,9 +40,11 @@ from kdcube_ai_app.infra.service_hub.inventory import AgentLogger
 SNAPSHOT_MARKER = ".kdcube-snapshot.json"
 SNAPSHOT_MARKER_SCHEMA = 1
 SNAPSHOTS_DIR = "snapshots"
-# Snapshots kept per bundle after a successful activation: the current one and
-# the previous one, so a rollback has something to point at.
+# Snapshots kept per bundle beside those in use: the current one and the
+# previous one, so a rollback has something to point at.
 SNAPSHOTS_KEPT = 2
+# An export takes seconds. A stage this old was left by a process that ended.
+ABANDONED_STAGE_SECONDS = 3600.0
 
 
 class BundleSnapshotError(ValueError):
@@ -358,6 +361,7 @@ async def materialize_snapshot(
     with _bundle_lock(bundle_id=bundle_id, git_ref=f"snapshot-{sha}", bundles_root=root.parent):
         existing = read_snapshot(final)
         if existing is not None and existing.tree == tree and not verify_snapshot_files(final, subdir, expected):
+            os.utime(final)  # wanted now, so it counts as new for prune_snapshots
             log.log(f"[bundle.snapshot] reuse bundle={bundle_id} commit={sha} path={final}", level="INFO")
             return existing
         if final.exists():
@@ -397,19 +401,33 @@ async def materialize_snapshot(
     return snapshot
 
 
-def prune_snapshots(bundle_id: str, keep: tuple[str, ...], managed_root: Optional[pathlib.Path] = None) -> list[str]:
-    """Remove snapshot directories not named in ``keep`` and any abandoned stage. Returns what went."""
+def prune_snapshots(
+    bundle_id: str, in_use: Iterable[str] = (), managed_root: Optional[pathlib.Path] = None, *, newest: int = SNAPSHOTS_KEPT
+) -> list[str]:
+    """Remove a bundle's old snapshots and abandoned stages. Returns what went.
+
+    ``in_use`` holds paths some process runs. They stay, and so do the ``newest`` ones, by when they were last exported
+    or wanted. One that is wanted again between the look and its removal stays too.
+    """
 
     root = snapshots_root(bundle_id, managed_root)
-    if not root.is_dir():
+    try:
+        found = {entry: entry.stat().st_mtime for entry in root.iterdir() if entry.is_dir() and not entry.is_symlink()}
+    except FileNotFoundError:  # none was ever made, or another process removes the same ones
         return []
-    removed: list[str] = []
-    for entry in sorted(root.iterdir()):
-        if entry.name in keep or not entry.is_dir() or entry.is_symlink():
-            continue
-        shutil.rmtree(entry, ignore_errors=True)
-        removed.append(entry.name)
-    return removed
+    stages = {entry for entry in found if entry.name.startswith(".")}
+    exported = sorted(found.keys() - stages, key=lambda entry: found[entry], reverse=True)
+    used = {pathlib.Path(path).resolve() for path in in_use if path}
+    old = [entry for entry in exported[newest:] if entry.resolve() not in used]
+    old += [entry for entry in stages if time.time() - found[entry] > ABANDONED_STAGE_SECONDS]
+    removed = []
+    for entry in old:
+        commit = entry.name.lstrip(".").partition(".tmp-")[0]
+        with _bundle_lock(bundle_id=bundle_id, git_ref=f"snapshot-{commit}", bundles_root=root.parent):
+            if entry.is_dir() and entry.stat().st_mtime == found[entry]:
+                shutil.rmtree(entry, ignore_errors=True)
+                removed.append(entry.name)
+    return sorted(removed)
 
 
 def activation_block(entry: Dict[str, Any]) -> Dict[str, Any]:
