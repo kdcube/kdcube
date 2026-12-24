@@ -117,6 +117,7 @@ from kdcube_ai_app.apps.chat.sdk.config import get_settings
 from kdcube_ai_app.infra.service_hub.inventory import ConfigRequest
 
 from kdcube_ai_app.apps.chat.ingress.socketio.chat import create_socketio_chat_handler
+from kdcube_ai_app.apps.chat.ingress.person_traffic import PersonTraffic
 from kdcube_ai_app.apps.chat.ingress.sse.chat import create_sse_router, SSEHub
 
 logger = logging.getLogger(__name__)
@@ -394,6 +395,14 @@ async def lifespan(app: FastAPI):
         logger.exception("Failed to setup Socket.IO chat handler: %s", e)
         app.state.socketio_handler = None
 
+    # What is sent to each person, and the pages they may keep open; off unless limits.ingress.person_traffic is true.
+    app.state.person_traffic = None
+    if get_gateway_config().limits.person_traffic and getattr(app.state, "redis_async", None) is not None:
+        app.state.person_traffic = PersonTraffic(app.state.redis_async)
+        if app.state.socketio_handler is not None:
+            app.state.person_traffic.watch(app.state.socketio_handler.sio.eio)
+        app.state.person_traffic.start()
+
     app.state.sse_hub = SSEHub(
         app.state.chat_comm,
         redis=getattr(app.state, "redis_async", None),
@@ -538,6 +547,8 @@ async def lifespan(app: FastAPI):
         await _safe_shutdown_step("socketio_handler.stop", app.state.socketio_handler.stop(), timeout=5.0)
     if hasattr(app.state, "sse_hub"):
         await _safe_shutdown_step("sse_hub.stop", app.state.sse_hub.stop(), timeout=5.0)
+    if getattr(app.state, "person_traffic", None) is not None:
+        await _safe_shutdown_step("person_traffic.stop", app.state.person_traffic.stop(), timeout=5.0)
     if hasattr(app.state, 'heartbeat_manager'):
         await _safe_shutdown_step("heartbeat_manager.stop_heartbeat", app.state.heartbeat_manager.stop_heartbeat(), timeout=5.0)
     if hasattr(app.state, 'processor'):
