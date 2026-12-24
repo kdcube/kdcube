@@ -1828,6 +1828,11 @@ async def test_call_bundle_mcp_inner_enforces_auth_from_code_defaults(monkeypatc
         return JSONResponse({"error": "authorization_required"}, status_code=401)
 
     monkeypatch.setattr(integrations, "_load_bundle_workflow", _load_bundle_workflow)
+
+    async def _count_on_card(_request, **kwargs):
+        captured["counted"] = kwargs
+
+    monkeypatch.setattr(integrations, "count_on_card", _count_on_card)
     monkeypatch.setattr(
         integrations,
         "authorize_delegated_mcp_request",
@@ -1853,6 +1858,7 @@ async def test_call_bundle_mcp_inner_enforces_auth_from_code_defaults(monkeypatc
     )
 
     assert response.status_code == 401
+    assert captured["counted"] == {}  # a refused call is counted too: on the Card the guard found, or on the visitor
     assert captured["auth"] == _ManagedDefaultsWorkflow.bundle_props_defaults[
         "surfaces"
     ]["as_provider"]["mcp"]["worker_stream"]["auth"]

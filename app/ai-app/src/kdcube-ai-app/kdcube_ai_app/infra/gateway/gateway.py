@@ -190,6 +190,9 @@ class RequestGateway:
         ``rate_budget="asset"`` counts the request on the registered build files' own finite budget
         (``RateLimiter.check_and_record_asset``) instead of the subject's main budget. That budget is
         never skipped: no throttling bypass and no admin exemption applies to it.
+
+        ``rate_budget="after_proof"`` counts nothing here: the caller presents a credential that only the
+        called address can prove, and is counted there by ``count_request``.
         """
         asset_budget = rate_budget == "asset"
         if asset_budget:
@@ -203,7 +206,6 @@ class RequestGateway:
 
         # Get circuit breakers
         auth_circuit = self.circuit_manager.get_circuit_breaker("authentication")
-        rate_limit_circuit = self.circuit_manager.get_circuit_breaker("rate_limiter")
         backpressure_circuit = self.circuit_manager.get_circuit_breaker("backpressure")
 
         session = None
@@ -248,23 +250,11 @@ class RequestGateway:
 
             # Step 4: Rate Limiting (skip when policy bypasses throttling; the asset budget is never skipped)
             if asset_budget or (
-                not bypass_throttling and not (is_admin_endpoint and session.user_type == UserType.PRIVILEGED)
+                rate_budget != "after_proof"
+                and not bypass_throttling
+                and not (is_admin_endpoint and session.user_type == UserType.PRIVILEGED)
             ):
-                try:
-                    await rate_limit_circuit.check_request_allowed(session)
-                    if asset_budget:
-                        await self.rate_limiter.check_and_record_asset(session, context, endpoint)
-                    else:
-                        await self.rate_limiter.check_and_record(session, context, endpoint)
-                    await rate_limit_circuit.record_success()
-
-                except (RateLimitError, CircuitBreakerError) as e:
-                    # if isinstance(e, RateLimitError):
-                    #     await rate_limit_circuit.record_failure("rate_limit_exceeded")
-                    raise
-                except Exception as e:
-                    await rate_limit_circuit.record_failure("rate_limit_error")
-                    raise
+                await self.count_request(session, context, endpoint, asset_budget=asset_budget)
 
             # Step 5: Backpressure (skip for privileged on admin endpoints)
             if (asset_budget or not (is_admin_endpoint and session.user_type == UserType.PRIVILEGED)) \
@@ -292,6 +282,23 @@ class RequestGateway:
                 await self.circuit_manager.record_circuit_breaker_event(
                     e.circuit_name, session, context, endpoint, e.retry_after
                 )
+            raise
+
+    async def count_request(self, session: UserSession, context: RequestContext, endpoint: str,
+                            *, asset_budget: bool = False) -> None:
+        """Count one request on the budget of ``session``, or refuse it."""
+        circuit = self.circuit_manager.get_circuit_breaker("rate_limiter")
+        try:
+            await circuit.check_request_allowed(session)
+            if asset_budget:
+                await self.rate_limiter.check_and_record_asset(session, context, endpoint)
+            else:
+                await self.rate_limiter.check_and_record(session, context, endpoint)
+            await circuit.record_success()
+        except (RateLimitError, CircuitBreakerError):
+            raise
+        except Exception:
+            await circuit.record_failure("rate_limit_error")
             raise
 
     async def get_throttling_stats(self) -> Dict[str, Any]:

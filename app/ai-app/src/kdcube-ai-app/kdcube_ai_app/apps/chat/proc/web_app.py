@@ -44,6 +44,7 @@ if not _IN_CONTAINER:
 os.environ.setdefault("INSTANCE_ID", f"proc-{uuid.uuid4().hex[:8]}")
 
 from kdcube_ai_app.apps.utils.cors import configure_cors
+from kdcube_ai_app.apps.middleware.count_after_proof import count_if_not_counted
 from kdcube_ai_app.apps.middleware.request_trace import RequestTraceMiddleware, shared_cacheable
 from kdcube_ai_app.apps.utils.request_trace import update_trace
 from kdcube_ai_app.apps.middleware.gateway import (
@@ -919,7 +920,10 @@ async def gateway_middleware(request: Request, call_next):
         setattr(request.state, STATE_FLAG, True)
         setattr(request.state, STATE_AUTH_MODE, "headers_only" if mcp_route else "default")
 
-        response = await call_next(request)
+        try:
+            response = await call_next(request)
+        finally:
+            await count_if_not_counted(request)
         if shared_cacheable(response.headers.raw):
             # A shared cache may store this response and replay it to anyone (a public site or public
             # widget file): no header about this caller, its session or this process goes on it.

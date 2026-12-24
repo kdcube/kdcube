@@ -47,6 +47,26 @@ graph TD
 - For that Card session, `identity_authority.economics_user_id` keeps role
   resolution and baseline subscription attached to the linked grantor. The
   Card owns the request counter; the grantor owns the economics tier.
+- **Calls that prove their caller only at the called address** are counted
+  there, once, and not before by the gateway: an app's MCP address called with
+  a bearer (`.../public/mcp/<alias>`, `.../mcp/<alias>`), and the token address
+  of the delegated credentials (`.../public/oauth/token`). Counted before the
+  proof, everybody behind one network address with the same program would share
+  one visitor's budget.
+
+  | The call | Counts on |
+  |---|---|
+  | its bearer belongs to a live Card that allows it | the Card (`card:<access_id>`), with the limits of its person's role |
+  | the same, and the Card's person has no registered role (`external`) | `card:<access_id>:external`, with the limits of `external`: its other channels count it as registered |
+  | the live Card doesn't allow what was asked | a second budget of the Card (`card:<access_id>:role-unknown`), with the limits of `registered` |
+  | a renewal whose Card is live | that second budget, so a busy Card still gets its renewal |
+  | the first exchange of a code | the visitor |
+  | a made-up, ended or missing credential | the visitor |
+
+  A made-up credential never touches a Card's budget. Its check runs before
+  the visitor's budget refuses it: whether it is made up is known only then.
+  The code is `apps/middleware/count_after_proof.py`. An address that forgets
+  to count leaves the call with the visitor.
 - **Backpressure is per tenant/project** (global queue + healthy processor capacity).
 
 ```mermaid
