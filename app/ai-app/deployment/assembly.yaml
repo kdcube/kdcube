@@ -31,6 +31,13 @@ auth:
   sign_in_removal:
     apps: []                                 # apps that may remove a person's sign-in for good; empty: nobody
     max_per_hour_per_process: 5              # Cognito users one chat-ingress process deletes per hour
+  # sign_in_limits:                          # optional: wrong tries on the platform's own sign-in page; these are the defaults
+  #   address: { limit: 300, window_seconds: 600 }   # everybody behind one address
+  #   name: { limit: 10, window_seconds: 600 }       # one name from one address
+  #   code: { limit: 5, window_seconds: 600 }        # codes of the second step, for each started sign-in
+  #   account: { limit: 10, window_seconds: 900 }    # one account from everywhere
+  #   reset_address: { limit: 30, window_seconds: 600 }  # password resets from one address
+  #   reset: { limit: 5, window_seconds: 3600 }      # password resets of one account
 
   authenticators:
     connection_hub:
