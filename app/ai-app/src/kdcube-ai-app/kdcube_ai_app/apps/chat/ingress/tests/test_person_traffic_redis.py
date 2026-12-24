@@ -161,6 +161,60 @@ async def test_without_redis_every_page_opens(world):
     assert await world.open("one") is None
 
 
+class _Flaky:
+    """Redis whose next script fails: before it runs, or after it ran and only the answer is lost."""
+
+    def __init__(self, redis, *, ran, error=ConnectionError):
+        self.redis, self.ran, self.error = redis, ran, error
+
+    async def eval(self, *args):
+        error, self.error = self.error, None
+        if error is None:
+            return await self.redis.eval(*args)
+        if self.ran:
+            await self.redis.eval(*args)
+        raise error("away")
+
+    def __getattr__(self, name):
+        return getattr(self.redis, name)
+
+
+@pytest.mark.parametrize("ran", [False, True])
+async def test_a_place_that_could_not_be_given_back_is_given_back_with_the_next_minute(world, ran):
+    await world.allow(pages=1)
+    close = await world.open("one")
+    world.a.redis = _Flaky(world.redis, ran=ran)
+    await close()
+    if not ran:
+        await world.refused("two", world.b)
+    await world.a.flush()
+    assert await world.open("two", world.b) is not None and world.a._owed == set()
+
+
+@pytest.mark.parametrize("error", [ConnectionError, asyncio.CancelledError])
+async def test_a_place_taken_without_an_answer_is_given_back(world, error):
+    await world.allow(pages=1)
+    world.a.redis = _Flaky(world.redis, ran=True, error=error)
+    if error is asyncio.CancelledError:
+        with pytest.raises(asyncio.CancelledError):
+            await world.open("one")
+    else:
+        assert await world.open("one") is None, "it opens all the same"
+    await world.refused("two", world.b)
+    await world.a.flush()
+    assert await world.open("two", world.b) is not None
+
+
+async def test_a_page_open_again_is_not_freed_by_what_was_owed(world):
+    await world.allow(pages=1)
+    close = await world.open("one")
+    world.a.redis = _Flaky(world.redis, ran=False)
+    await close()
+    await world.open("one")
+    await world.a.flush()
+    await world.refused("two", world.b)
+
+
 async def test_every_packet_of_a_known_socket_counts_and_pings_and_strangers_do_not(world):
     server = socketio.AsyncServer(async_mode="asgi")
     out = []
@@ -281,6 +335,22 @@ async def test_a_full_server_and_an_answer_never_begun_give_the_place_back(world
     await asyncio.gather(serving, return_exceptions=True)
     await asyncio.sleep(0.05)
     assert (await route.open("three")).status_code == 200
+
+
+async def test_a_registration_that_is_cancelled_gives_the_place_back(world, route):
+    await world.allow(pages=1)
+
+    async def never(_client):
+        await asyncio.Event().wait()
+
+    register, route.hub.register = route.hub.register, never
+    opening = asyncio.create_task(route.open("one"))
+    await asyncio.sleep(0.1)
+    opening.cancel()
+    await asyncio.gather(opening, return_exceptions=True)
+    await asyncio.sleep(0.05)
+    route.hub.register = register
+    assert (await route.open("two")).status_code == 200
 
 
 async def test_switched_off_the_stream_is_as_before(world, route):

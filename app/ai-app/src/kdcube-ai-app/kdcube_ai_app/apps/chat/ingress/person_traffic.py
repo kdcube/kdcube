@@ -16,8 +16,9 @@ page is refused: a page that comes back under its ``stream_id`` keeps its place,
 **A process that dies frees its pages.** A page's place names the process that holds it, and each process says once a
 minute that it is alive; a place whose process has been silent for :data:`GONE_AFTER` counts no more.
 
-**Cost:** one round trip per process and minute while something was sent, whatever the number of people; for a stream that
-opens one read, and one step more, as at its end, only for a person whose pages are limited. Nothing per person and time.
+**Cost:** one package per process and minute, with one entry for each person something was sent to, so also for whoever keeps a
+page open (a keepalive every few seconds). For a stream that opens one read, and one step more, as at its end, only for a
+person whose pages are limited.
 """
 
 from __future__ import annotations
@@ -83,6 +84,7 @@ class PersonTraffic:
         self._sockets: dict[str, tuple[str, str, str]] = {}
         self._engine_sid: dict[str, str] = {}
         self._pages: dict[tuple[str, str], int] = {}  # the places this process holds, and by how many streams
+        self._owed: set[tuple[str, str]] = set()      # places to give back that Redis hasn't confirmed; each flush asks again
         self._task: asyncio.Task[None] | None = None
 
     # ---- bytes ---------------------------------------------------------------------------------------------------
@@ -118,6 +120,7 @@ class PersonTraffic:
 
     async def flush(self) -> None:
         """Write what was sent since the last time. What can't be written stays for the next minute."""
+        await self._give_back()
         now, sent, self._sent = self.clock(), self._sent, {}
         if not sent and not self._pages:
             return
@@ -158,10 +161,15 @@ class PersonTraffic:
             return None
         page, now = str(page or uuid.uuid4().hex), self.clock()
         key = PAGES.format(tenant=tenant or "", project=project or "", person=person)
+        self._owed.discard((key, page))
         try:
             taken = await self.redis.eval(_OPEN, 2, key, PROCESSES, page, self.process, allowed, now, now - GONE_AFTER,
                                           PAGES_KEEP_SECONDS)
-        except Exception as exc:  # noqa: BLE001
+        except asyncio.CancelledError:
+            self._owe(key, page)
+            raise
+        except Exception as exc:  # noqa: BLE001 - it may have been taken all the same
+            self._owe(key, page)
             logger.warning("[person-traffic] outcome=pages_unread error=%s", type(exc).__name__)
             return None
         if not int(taken):
@@ -176,12 +184,28 @@ class PersonTraffic:
                 return
             if self._pages.pop((key, page), None) is None:
                 return
-            try:
-                await self.redis.eval(_CLOSE, 1, key, page, self.process)
-            except Exception as exc:  # noqa: BLE001 - it frees itself when this process ends
-                logger.warning("[person-traffic] outcome=page_not_freed error=%s", type(exc).__name__)
+            self._owe(key, page)
+            await self._give_back((key, page))
 
         return close
+
+    def _owe(self, key: str, page: str) -> None:
+        if (key, page) not in self._pages:
+            self._owed.add((key, page))
+
+    async def _give_back(self, *places: tuple[str, str]) -> None:
+        """Free these places, or all that are owed. What Redis doesn't confirm stays owed; a page open here again is kept."""
+        for key, page in places or tuple(self._owed):
+            if (key, page) in self._pages:
+                self._owed.discard((key, page))
+                continue
+            try:
+                await self.redis.eval(_CLOSE, 1, key, page, self.process)
+            except Exception as exc:  # noqa: BLE001 - the next minute asks again
+                logger.warning("[person-traffic] outcome=pages_not_freed_yet count=%s error=%s", len(self._owed),
+                               type(exc).__name__)
+                return
+            self._owed.discard((key, page))
 
     # ---- the process -------------------------------------------------------------------------------------------------
 
