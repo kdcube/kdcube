@@ -189,7 +189,7 @@ def test_consent_pending_drops_raise_one_demand_per_connection(monkeypatch) -> N
     assert block["agent_client_id"] == "kdcube-agent:my-app@1-0:press"
     assert block["claims"] == ["press:read"]
     assert block["resource"] == "*/mcp/press*"
-    assert block["grant"]["operation"] == "delegated_agent_grant_create"
+    assert block["agent_card_consent"] is True and "grant" not in block
 
 
 def test_operational_drops_raise_no_demand(monkeypatch) -> None:
