@@ -718,7 +718,7 @@ async def test_config_listener_does_not_repeat_same_process_bundle_mutation(
         return None
 
     class _Lifecycle:
-        async def versions_kept_serving(self, registry, bundle_ids):
+        async def versions_kept_serving(self, registry, bundle_ids, **_):
             return {"stable@1-0"} & set(bundle_ids)
 
         def evict_unless_serving(self, spec):

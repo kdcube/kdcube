@@ -160,6 +160,28 @@ async def test_a_write_that_published_nothing_makes_the_page_ask_for_a_new_prepa
 
 
 @pytest.mark.asyncio
+async def test_the_version_that_serves_answers_the_page_and_a_new_preparation_is_asked_for_once(
+    monkeypatch, tmp_path: Path
+) -> None:
+    # A miss sends the page to that version, which decides by the live properties who may see it.
+    redis = SharedRedis()
+    await _deployed_with(monkeypatch, tmp_path, redis=redis, deployed_props={"revision": 1}, live_props={"revision": 2})
+    asked: list[dict] = []
+    monkeypatch.setattr(
+        integrations,
+        "application_readiness_registry",
+        SimpleNamespace(serving_version=lambda **where: asked.append(where) or object()),
+    )
+    for _ in range(3):
+        assert await integrations._try_serve_deployed_static_widget_app(
+            tenant=TENANT, project=PROJECT, bundle_id=APP, widget_alias="stats", widget_path="index.html",
+            request=_request(), session=SimpleNamespace(roles=[]), application_generation=GENERATION,
+        ) is integrations._DEPLOYED_STATIC_WIDGET_MISS
+    assert asked[0] == {"tenant": TENANT, "project": PROJECT, "application_id": APP}
+    assert len(redis.published) == 1
+
+
+@pytest.mark.asyncio
 async def test_many_page_loads_on_many_processes_ask_once_per_app_and_properties(
     monkeypatch, tmp_path: Path
 ) -> None:
