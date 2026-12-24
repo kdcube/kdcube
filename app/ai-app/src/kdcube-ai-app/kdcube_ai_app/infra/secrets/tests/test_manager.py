@@ -4,6 +4,8 @@ from types import SimpleNamespace
 
 import kdcube_ai_app.infra.secrets.manager as secrets_manager_module
 import pytest
+import pytest_asyncio
+from kdcube_ai_app.infra.redis import client as redis_client
 from kdcube_ai_app.infra.secrets import (
     AwsSecretsManagerSecretsManager,
     InMemorySecretsManager,
@@ -18,6 +20,13 @@ from kdcube_ai_app.infra.secrets import (
     get_secrets_manager,
     reset_secrets_manager_cache,
 )
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _own_redis_clients():
+    """The process keeps one Redis client, tied to the event loop that made it. Each test here has its own loop."""
+    yield
+    await redis_client.close_all_redis_clients()
 
 
 class _FakeHttpResponse:
