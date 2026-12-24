@@ -6,9 +6,14 @@ from __future__ import annotations
 import html
 import json
 import uuid
+from collections.abc import Mapping
 
+from fastapi import Request
 from fastapi.responses import HTMLResponse
 
+from kdcube_ai_app.apps.chat.proc.rest.integrations.browser_navigation_auth import (
+    is_top_level_html_navigation,
+)
 from kdcube_ai_app.infra.plugin.app_readiness import (
     ApplicationLifecycleState,
     ApplicationReadinessSnapshot,
@@ -18,6 +23,12 @@ from kdcube_ai_app.infra.plugin.app_readiness import (
 _RETRY_INITIAL_MS = 1500
 _RETRY_MAX_MS = 20000
 _RETRY_MAX_ATTEMPTS = 8
+_PREPARING_STATES = frozenset({
+    ApplicationLifecycleState.PENDING.value,
+    ApplicationLifecycleState.PREPARING.value,
+    ApplicationLifecycleState.RETRYING.value,
+    "widget_artifact_stale",
+})
 
 
 def application_site_wait_response(
@@ -25,12 +36,32 @@ def application_site_wait_response(
     snapshot: ApplicationReadinessSnapshot,
 ) -> HTMLResponse:
     """Translate application readiness into a bounded browser wait state."""
-    auto_retry = snapshot.state in {
-        ApplicationLifecycleState.PENDING,
-        ApplicationLifecycleState.PREPARING,
-        ApplicationLifecycleState.RETRYING,
-    }
-    recovering = snapshot.state is ApplicationLifecycleState.RETRYING
+    return _wait_page(state=snapshot.state.value, load_directly=False)
+
+
+def browser_wait_response(request: Request, payload: object) -> HTMLResponse | None:
+    """The waiting page for a person whose browser opens any address of an app that is not ready.
+
+    ``None`` for a program, and for a request that sends something: they get the JSON answer. So does a frame:
+    the page around it may read the JSON and show its own notice. A browser that does not say where the page
+    goes gets the JSON too, because it could be a frame. The page loads
+    the address again itself instead of asking first in the background, because the address can be good for one
+    use (a sign-in's return) or need a sign-in, which only a page load is sent to.
+    """
+    if (
+        request.method != "GET"
+        or not isinstance(payload, Mapping)
+        or payload.get("type") not in {"application_not_ready", "application_deprovisioning"}
+        or request.headers.get("sec-fetch-dest", "").strip().lower() != "document"
+        or not is_top_level_html_navigation(request)
+    ):
+        return None
+    return _wait_page(state=str(payload.get("state") or ""), load_directly=True)
+
+
+def _wait_page(*, state: str, load_directly: bool) -> HTMLResponse:
+    auto_retry = state in _PREPARING_STATES
+    recovering = state == ApplicationLifecycleState.RETRYING.value
     title = "This site is recovering" if recovering else "This site is getting ready"
     detail = (
         "The application is restarting. This page will continue when it is ready."
@@ -45,6 +76,7 @@ def application_site_wait_response(
         {
             "autoRetry": auto_retry,
             "initialDelayMs": _RETRY_INITIAL_MS,
+            "loadDirectly": load_directly,
             "maxAttempts": _RETRY_MAX_ATTEMPTS,
             "maxDelayMs": _RETRY_MAX_MS,
         },
@@ -98,6 +130,18 @@ def application_site_wait_response(
       }}
 
       let attempt = 0;
+      const key = "kdcube-wait:" + window.location.pathname;
+      if (config.loadDirectly) {{
+        // Every try is a page load, so the tab keeps the count. A wait that ended long ago does not count.
+        try {{
+          const last = JSON.parse(window.sessionStorage.getItem(key) || "null");
+          if (last && Date.now() - last.at < 3 * config.maxDelayMs) attempt = last.attempt;
+          window.sessionStorage.setItem(key, JSON.stringify({{ attempt, at: Date.now() }}));
+        }} catch (error) {{
+          status.textContent = "Use Try now to check again.";
+          return;
+        }}
+      }}
       const stop = (message) => {{ status.textContent = message; }};
       const schedule = () => {{
         if (attempt >= config.maxAttempts) {{
@@ -118,6 +162,11 @@ def application_site_wait_response(
           window.clearInterval(countdown);
           attempt += 1;
           status.textContent = "Checking now...";
+          if (config.loadDirectly) {{
+            window.sessionStorage.setItem(key, JSON.stringify({{ attempt, at: Date.now() }}));
+            reload();
+            return;
+          }}
           try {{
             const response = await window.fetch(window.location.href, {{
               cache: "no-store",
@@ -125,7 +174,7 @@ def application_site_wait_response(
               headers: {{ "Accept": "text/html" }},
             }});
             if (response.ok) {{
-              window.location.replace(window.location.href);
+              reload();
               return;
             }}
             if (response.headers.get("X-KDCube-Site-Retryable") === "false") {{
@@ -155,7 +204,7 @@ def application_site_wait_response(
             ),
             "Referrer-Policy": "no-referrer",
             "Retry-After": "2",
-            "X-KDCube-Application-State": snapshot.state.value,
+            "X-KDCube-Application-State": state,
             "X-KDCube-Site-Retryable": str(auto_retry).lower(),
             "X-Content-Type-Options": "nosniff",
         },

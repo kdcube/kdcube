@@ -524,7 +524,8 @@ async def test_site_route_translates_readiness_json_into_browser_wait_page(monke
     assert '"maxAttempts":8' in body
     assert "window.location.reload()" in body
     assert "window.fetch(window.location.href" in body
-    assert "window.location.replace(window.location.href)" in body
+    # Not ``location.replace``: with a "#section" in the address it only jumps inside the waiting page.
+    assert "window.location.replace" not in body
     assert "window.location.href" in body
     assert "application_not_ready" not in body
 
