@@ -4393,6 +4393,23 @@ async def _serve_application_site(
             raise HTTPException(status_code=404, detail="Application site path not found")
         raise HTTPException(status_code=404, detail=f"Application site '{site_alias}' not found")
 
+    operation = site.operation_for(path)
+    if operation:
+        # A short path of the site: the same call as the operation's full public address, on the
+        # same request, so its own visibility, limits and query apply. Before the site's sign-in
+        # check, because the operation is public at its full address too, and may be the sign-in page.
+        return await _call_bundle_op_limited(
+            tenant=catalog.tenant,
+            project=catalog.project,
+            bundle_id=site.application_id,
+            payload=BundleSuggestionsRequest(),
+            uploaded_files=[],
+            request=request,
+            operation=operation,
+            route="public",
+            session=_build_public_api_request_session(request),
+        )
+
     public_base = f"/sites/{site.alias}/" if site_alias else "/"
     if site.auth_mode == SITE_AUTH_PLATFORM_SESSION:
         # Return to the public address, not the proxied one proc sees. The
