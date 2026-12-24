@@ -130,7 +130,10 @@ async def get_active_paths(
     tenant: Optional[str] = None,
     project: Optional[str] = None,
     ttl_seconds: Optional[int] = None,
+    strict: bool = False,
 ) -> Set[str]:
+    """The folders some process ran lately. ``strict`` raises when Redis can't say, instead of naming only this
+    process's own."""
     ttl = _ttl_seconds() if ttl_seconds is None else int(ttl_seconds)
     now = time.time()
     active = set(get_local_active_paths(ttl_seconds=ttl))
@@ -148,5 +151,6 @@ async def get_active_paths(
                 items = [i.decode("utf-8") for i in items]
             active.update([i for i in items if isinstance(i, str) and i])
     except Exception:
-        pass
+        if strict:
+            raise
     return active

@@ -9,7 +9,9 @@ app answered 503 for all that time.
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -95,7 +97,7 @@ class World:
     def spec(self, version: str) -> BundleSpec:
         return BundleSpec(id=APP, path=str(self.folder / version), module="entrypoint", singleton=False)
 
-    def announce(self, version: str, *, git: bool = True, readiness: str = "required") -> None:
+    def announce(self, version: str, *, git: bool = True, commit: str = "", readiness: str = "required") -> None:
         """What a reload reads from the descriptor."""
         path = self.folder / version
         if not path.exists():
@@ -104,6 +106,8 @@ class World:
             for name in ("answers", "late"):
                 (path / f"{name}.py").write_text(f"VERSION = {version!r}\n", encoding="utf-8")
         source = {"repo": "https://example.com/apps.git", "ref": version} if git else {}
+        if commit:
+            source = {"activation": {"commit": commit}}
         self.registry = BundlesRegistry(default_bundle_id=APP, bundles={APP: BundleEntry(
             id=APP, path=str(path), module="entrypoint", service={"readiness": readiness}, **source)})
 
@@ -325,6 +329,43 @@ async def test_a_call_that_began_in_the_old_version_ends_in_it(world, monkeypatc
     await asyncio.sleep(0.15)
     assert bundle_loader.cache_key_for_spec(old) not in bundle_loader._module_cache
     assert await world.call() == "v2"
+    await world.lifecycle.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_old_exported_versions_go_a_while_after_the_new_one_answers(world, monkeypatch, tmp_path):
+    """An app at a commit of its folder: the two newest exports stay, and what some process ran lately."""
+    exports = tmp_path / "managed" / APP / "snapshots"
+    exports.mkdir(parents=True)
+    world.folder = exports
+
+    class Redis:
+        answers = False
+
+        async def zrangebyscore(self, *_):
+            if not self.answers:
+                raise ConnectionError("Redis is away")
+            return [str(exports / "v2").encode()]
+
+    world.lifecycle.redis = Redis()
+    monkeypatch.setattr(runtime, "prune_snapshots", partial(runtime.prune_snapshots, managed_root=tmp_path / "managed"))
+    for age, version in enumerate(("v1", "v2", "v3", "v4", "v5")):
+        await world.reload(version, git=False, commit=version)
+        os.utime(exports / version, (1000 + age, 1000 + age))
+        await world.settled()
+    assert {p.name for p in exports.iterdir()} == {"v1", "v2", "v3", "v4", "v5"}  # not before the grace has passed
+
+    monkeypatch.setattr(runtime, "REPLACED_VERSION_GRACE_SECONDS", 0)
+    await world.reload("v5", git=False, commit="v5")
+    await world.settled()
+    await asyncio.gather(*world.lifecycle._pruning.values())
+    assert len(list(exports.iterdir())) == 5  # nobody can say what the other processes run
+
+    world.lifecycle.redis.answers = True
+    world.lifecycle._prune_later(APP)
+    await asyncio.gather(*world.lifecycle._pruning.values())
+    assert {p.name for p in exports.iterdir()} == {"v2", "v4", "v5"}
+    assert await world.call() == "v5"
     await world.lifecycle.shutdown()
 
 
