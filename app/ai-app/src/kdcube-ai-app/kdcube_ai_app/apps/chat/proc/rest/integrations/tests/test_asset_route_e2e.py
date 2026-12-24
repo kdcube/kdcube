@@ -24,6 +24,7 @@ from fastapi import HTTPException
 
 from kdcube_ai_app.apps.chat.proc import web_app
 from kdcube_ai_app.apps.chat.proc.rest.integrations import asset_serving, integrations as rest
+from kdcube_ai_app.apps.chat.sdk.solutions.sites.registry import ApplicationSite, ApplicationSiteTarget
 from kdcube_ai_app.apps.middleware.gateway import FastAPIGatewayAdapter
 from kdcube_ai_app.apps.middleware.gateway_policy import EndpointClass, GatewayPolicyResolver
 from kdcube_ai_app.auth.sessions import UserType
@@ -148,9 +149,9 @@ class _Harness:
         for name, value in (("gateway_adapter", adapter), ("test_run", self.run), ("draining", False)):
             monkeypatch.setitem(web_app.app.state._state, name, value)
 
-        site = SimpleNamespace(
+        site = ApplicationSite(
             alias="project-board", application_id="problem-board@1-0", auth_mode=site_auth_mode,
-            target=SimpleNamespace(path="/bundles/problem-board", module="entrypoint", singleton=False),
+            target=ApplicationSiteTarget(path="/bundles/problem-board", module="entrypoint", singleton=False),
             hosts=("app.example.com",), default=False,
         )
 
