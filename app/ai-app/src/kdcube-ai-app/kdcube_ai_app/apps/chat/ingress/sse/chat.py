@@ -553,11 +553,12 @@ class _PageStream(StreamingResponse):
 _CLOSING: set[asyncio.Task] = set()
 
 
-def _close_soon(close_page) -> None:
+def _close_soon(close_page) -> asyncio.Task:
     """In a task of its own: what ends the answer may cancel everything that is awaited there."""
     closing = asyncio.get_running_loop().create_task(close_page())
     _CLOSING.add(closing)
     closing.add_done_callback(_CLOSING.discard)
+    return closing
 
 
 def create_sse_router(
@@ -740,7 +741,9 @@ def create_sse_router(
             await app.state.sse_hub.register(client)
         except BaseException as e:
             if close_page is not None:
-                _close_soon(close_page)
+                closing = _close_soon(close_page)
+                if not isinstance(e, asyncio.CancelledError):
+                    await asyncio.shield(closing)     # a page that tries again at once finds its place free
             if not isinstance(e, SSECapacityError):
                 raise
             logger.warning("[sse_stream] SSE capacity reached: %s", e)

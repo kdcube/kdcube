@@ -375,12 +375,25 @@ async def test_a_quiet_stream_writes_its_keepalives_when_it_ends(world, route, m
 async def test_a_full_server_and_an_answer_never_begun_give_the_place_back(world, route):
     await world.allow(pages=1)
     route.hub.full = True
+
+    class Slow:
+        def __getattr__(self, name):
+            return getattr(world.redis, name)
+
+        async def eval(self, script, *args):
+            if script == module._CLOSE:
+                await asyncio.sleep(0.05)
+            return await world.redis.eval(script, *args)
+
+    world.a.redis = Slow()
     with pytest.raises(HTTPException) as exc:
         await route.open("one")
     assert exc.value.status_code == 429
     route.hub.full, gone = False, asyncio.Event()
     gone.set()
-    serving = asyncio.create_task(_serve(await route.open("two"), [], gone=gone))
+    answer = await route.open("two")               # at once, though Redis is slow
+    world.a.redis = world.redis
+    serving = asyncio.create_task(_serve(answer, [], gone=gone))
     await asyncio.sleep(0)
     serving.cancel()                               # gone before the first frame
     await asyncio.gather(serving, return_exceptions=True)
