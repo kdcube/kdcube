@@ -58,6 +58,8 @@ class TelegramMessage:
     # keyboard (reply_markup, for example a copy_text button).
     reply_to_message_id: int | None = None
     reply_markup: Mapping[str, Any] | None = None
+    # Deliver without a sound (Bot API disable_notification): a text, a photo or a document.
+    silent: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         value = {"kind": self.kind, "text": self.text, "files": list(self.files), "parse_mode": self.parse_mode}
@@ -65,6 +67,8 @@ class TelegramMessage:
             value["reply_to_message_id"] = int(self.reply_to_message_id)
         if self.reply_markup:
             value["reply_markup"] = dict(self.reply_markup)
+        if self.silent:
+            value["silent"] = True
         return value
 
 
@@ -458,6 +462,8 @@ async def send_telegram_messages(
                         fields["caption"] = message.text[:1024]
                     if parse_mode:
                         fields["parse_mode"] = parse_mode
+                    if getattr(message, "silent", False):
+                        fields["disable_notification"] = "true"
                     try:
                         response = await asyncio.to_thread(
                             _post_telegram_multipart,
@@ -509,6 +515,8 @@ async def send_telegram_messages(
                 )
             if getattr(message, "reply_markup", None):
                 data["reply_markup"] = json.dumps(dict(message.reply_markup))
+        if getattr(message, "silent", False):
+            data["disable_notification"] = "true"
         try:
             response = await asyncio.to_thread(
                 _post_telegram_form,
