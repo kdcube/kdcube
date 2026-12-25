@@ -122,6 +122,40 @@ async def test_authoritative_assembly_uses_effective_hub_props_and_all_apps(
 
 
 @pytest.mark.asyncio
+async def test_the_running_hub_keeps_the_settings_that_are_no_part_of_its_catalogue(monkeypatch, tmp_path):
+    registry = _registry(tmp_path)
+    entry = [{"application": "example@1-0", "resource": "*/public/mcp/example*", "profile": "reader"}]
+    with_entry = _base_props()
+    with_entry["connections"]["delegated_credentials"]["oauth"]["device_approvals"] = entry
+
+    async def bundle_props(**kwargs):
+        return with_entry if kwargs["bundle_id"] == "connection-hub@1-0" else _app_props()
+
+    async def resolved(_registry):
+        return registry.bundles["connection-hub@1-0"]
+
+    async def storage(**_):
+        return tmp_path / "storage"
+
+    monkeypatch.setattr(delegated_catalog, "get_bundle_props_from_authority", bundle_props)
+    monkeypatch.setattr(delegated_catalog, "_resolved_connection_hub_entry", resolved)
+    monkeypatch.setattr(delegated_catalog, "resolve_app_storage_root", storage)
+    where = {"registry": registry, "tenant": "tenant-a", "project": "project-a", "pg_pool": None, "redis": None}
+
+    async def both(props):
+        running = await delegated_catalog.connection_hub_props_with_authoritative_catalog(props, **where)
+        published = await delegated_catalog.assemble_authoritative_delegated_catalog(
+            connection_hub_effective_props=props, **where)
+        return running["connections"]["delegated_credentials"]["oauth"], published.assembly.connections
+
+    running, published = await both(with_entry)
+    assert running["device_approvals"] == entry
+    assert {"grant": "example:read"} in running["capabilities"]
+    without, published_without = await both(_base_props())
+    assert "device_approvals" not in without and published == published_without
+
+
+@pytest.mark.asyncio
 async def test_authoritative_check_compares_against_request_serving_catalog(
     monkeypatch,
     tmp_path,

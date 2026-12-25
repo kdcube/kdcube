@@ -15,6 +15,9 @@ from connection_hub.delegated_credentials.catalog.publisher import (
     SharedStorageOperationRunner,
     ensure_delegated_catalog as _ensure_delegated_catalog,
 )
+from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.catalog.assembly import (
+    without_hub_only_settings,
+)
 from kdcube_ai_app.infra.plugin.bundle_once import run_once_for_shared_bundle_storage
 
 
@@ -29,12 +32,15 @@ async def ensure_delegated_catalog(
     logger: Any = None,
     operation_runner: SharedStorageOperationRunner | None = None,
 ) -> CatalogPublicationResult:
+    async def read_again() -> Mapping[str, Any]:
+        return without_hub_only_settings(await reread())
+
     return await _ensure_delegated_catalog(
-        connections=connections,
+        connections=without_hub_only_settings(connections),
         store=store,
         cache=cache,
         operation_runner=operation_runner or run_once_for_shared_bundle_storage,
-        reread=reread,
+        reread=read_again if reread is not None else None,
         reason=reason,
         settings=settings,
         logger=logger,
