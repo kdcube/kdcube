@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import copy
+import logging
 from dataclasses import dataclass
 from typing import Any, Mapping
 
@@ -13,6 +14,10 @@ from typing import Any, Mapping
 CATALOG_DECLARATION_KEY = "delegated_catalog"
 CATALOG_DECLARATION_VERSION = "1"
 CONNECTION_HUB_BUNDLE_ID = "connection-hub@1-0"
+# Which application may approve a waiting device is said by the deployment, in Connection Hub's own settings only. An
+# application can write its own settings while it runs, so here it could give that to itself.
+HUB_ONLY_KEYS = frozenset({"device_approvals"})
+LOGGER = logging.getLogger("kdcube.connection_hub.catalog")
 
 
 @dataclass(frozen=True)
@@ -176,6 +181,16 @@ def _declaration(
     }
 
 
+def _claims_hub_only_key(props: Any) -> bool:
+    raw = props.get(CATALOG_DECLARATION_KEY) if isinstance(props, Mapping) else None
+    return isinstance(raw, Mapping) and not HUB_ONLY_KEYS.isdisjoint(raw)
+
+
+def _declared_resource_names(raw: Mapping[str, Any]) -> set[str]:
+    rows = raw.get("resources")
+    return {str(row.get("resource") or "").strip() for row in rows if isinstance(row, Mapping)} if isinstance(rows, list) else set()
+
+
 def _claim(
     owners: dict[str, str],
     identity: str,
@@ -260,6 +275,8 @@ def assemble_delegated_catalog(
     """Merge all app declarations into one exact Connection Hub catalog body."""
     connections = copy.deepcopy(dict(base_connections or {}))
     oauth = _catalog_oauth(connections)
+    for key in HUB_ONLY_KEYS:
+        oauth.pop(key, None)   # read from the settings at each use; no part of what a person's permission rests on
     capabilities, _capability_rows, capability_owners = _base_rows(
         oauth,
         field="capabilities",
@@ -272,8 +289,15 @@ def assemble_delegated_catalog(
     )
 
     declarations: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    left_out: set[str] = set()   # the resources of an application whose part is refused
     for owner in sorted(str(value).strip() for value in app_props if str(value).strip()):
         if owner == CONNECTION_HUB_BUNDLE_ID:
+            continue
+        if _claims_hub_only_key(app_props.get(owner)):
+            # only this application's part: one application must not be able to stop the access of all others
+            LOGGER.error("[connection-hub.catalog] declaration refused owner=%s code=hub_only_setting keys=%s", owner,
+                         ",".join(sorted(HUB_ONLY_KEYS)))
+            left_out.update(_declared_resource_names(app_props[owner][CATALOG_DECLARATION_KEY]))
             continue
         declaration = _declaration(app_props.get(owner), owner=owner)
         if declaration is not None:
@@ -315,6 +339,10 @@ def assemble_delegated_catalog(
                 f"bundles[{owner}].config.{CATALOG_DECLARATION_KEY}"
                 f".named_service_namespaces[{resource_id}]"
             )
+            if resource is None and resource_id in left_out:
+                LOGGER.error("[connection-hub.catalog] extension left out owner=%s code=resource_refused resource=%s",
+                             owner, resource_id)
+                continue
             if resource is None:
                 raise CatalogAssemblyError(
                     "named_service_resource_not_declared",

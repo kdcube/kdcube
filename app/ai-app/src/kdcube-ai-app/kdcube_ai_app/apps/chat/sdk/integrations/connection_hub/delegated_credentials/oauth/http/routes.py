@@ -107,6 +107,14 @@ from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentia
     consent_label as _consent_label,
     oauth_card_label as _oauth_card_label,
 )
+from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.oauth.device_approvals import (
+    DEVICE_APPROVALS_KEY,
+    DeviceApproval,
+    approval_receipt_key,
+    device_approval,
+    device_matches,
+    facts_named,
+)
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.oauth.http.device import (
     DEVICE_CONSENT_SCHEMA,
     device_completion_kind,
@@ -2874,6 +2882,192 @@ async def _succeeding_selection(
     ):
         return JSONResponse(status_code=409, content={"error": "card_succession_already_used"})
     return selection
+
+
+class _DeviceApprovalRefused(Exception):
+    def __init__(self, error: str, status: int, **details: Any) -> None:
+        super().__init__(error)
+        self.body, self.status = {"error": error, **details}, status
+
+
+def _declared_device_approval(
+    request: Request, cfg: OAuthDelegatedClientConfig, *, application: str, resource: str, profile: str | None = None,
+) -> tuple[DeviceApproval, Any]:
+    """The deployment's entry and the profile it names, from Connection Hub's own settings at this moment."""
+    settings = getattr(getattr(request, "state", None), "oauth_delegated_config", None)
+    declared, _ = resolve_declared_resource(cfg, resource)
+    entry = device_approval(settings, application=application, resource=declared) if declared else None
+    if entry is None:
+        raise _DeviceApprovalRefused(
+            "device_approval_not_declared", 403, application=application, resource=resource,
+            setting={"app": "connection-hub@1-0", "path": f"connections.delegated_credentials.oauth.{DEVICE_APPROVALS_KEY}"})
+    if profile is not None and profile != entry.profile:
+        raise _DeviceApprovalRefused("device_approval_profile_changed", 409)
+    row = next((item for item in getattr(cfg.resource_config(declared), "authorization_profiles", ())
+                if item.name == entry.profile), None)
+    if row is None or not row.scope:
+        raise _DeviceApprovalRefused("device_approval_profile_unavailable", 409)
+    return entry, row
+
+
+def _profile_selection(cfg: OAuthDelegatedClientConfig, *, scope: str, resource: str) -> dict[str, Any]:
+    """What the profile gives on this one resource, even when the device asked for a credential of many."""
+    proposal = requested_card_selection([scope], config=cfg, resource=resource, full_catalog=False)
+    operations = dict(proposal["resource_operations"])
+    if set(operations) != {resource} or not operations[resource]:
+        raise _DeviceApprovalRefused("device_approval_profile_unavailable", 409)
+    return {**proposal, "resource_operations": operations}
+
+
+async def prepare_device_approval(
+    request: Request, *, owner: Mapping[str, Any], application: str, resource: str,
+) -> dict[str, Any]:
+    """What a person is asked before an application may approve devices for them.
+
+    ``profile`` and ``match`` are kept with their permission: which profile it is for, and how each fact it is limited to
+    is compared later."""
+    version = await _active_catalog_version_for_consent(request)
+    cfg = await _consent_config(request, owner_subject=_user_subject(owner))
+    if not version or cfg is None:
+        return {"ok": False, "error": "delegated_catalog_unavailable", "status": 503}
+    try:
+        entry, profile = _declared_device_approval(request, cfg, application=application, resource=resource)
+        proposal = _profile_selection(cfg, scope=profile.scope, resource=entry.resource)
+    except _DeviceApprovalRefused as refused:
+        return {"ok": False, **refused.body, "status": refused.status}
+    grants = sorted(set(proposal["resource_grants"].get(entry.resource, [])))
+    inventory = await _platform_grant_inventory(owner, grants, cfg=cfg, resource=entry.resource)
+    if not grants or set(grants) - set(inventory.grant_names()):
+        return {"ok": False, "error": "delegated_access_grants_not_delegable", "status": 403}
+    return {
+        "ok": True, "catalog_version": version, "profile": entry.profile, "permissions": grants,
+        "match": {name: {"field": fact.field, **({"compare": fact.compare} if fact.compare else {})}
+                  for name, fact in entry.asked().items()},
+    }
+
+
+async def approve_device_for_person(
+    request: Request,
+    *,
+    owner: Mapping[str, Any],
+    application: str,
+    resource: str,
+    profile: str,
+    facts: Mapping[str, str],
+    limited_to: Mapping[str, Mapping[str, str]],
+    receipt_facts: Iterable[str],
+    user_code: str,
+    catalog_version: str,
+    actor_principal: str,
+    grant_version: str,
+    within: Mapping[str, Any],
+    succession: Any = None,
+) -> Response:
+    """Approve one waiting device for a person who allowed this application to do so.
+
+    ``facts``, ``receipt_facts`` and ``user_code`` come from the application's call. The host takes ``application`` from
+    the verified peer, and ``owner``, ``profile``, ``limited_to``, ``within``, ``actor_principal`` and ``grant_version``
+    from its own record of the permission, read at this moment. ``limited_to`` holds the facts the person's yes counts
+    for, each as ``{"field", "compare", "value"}``; an empty mapping is a yes for every device that matches. ``within``
+    is the most the new access may hold, a selection of operations, grants and named services.
+
+    ``succession`` lets the new access follow an earlier one: ``names`` as the device's own request has them,
+    ``select(...)`` answers what it may hold or a refusal, ``given(receipt)`` hears that it was approved.
+    """
+    subject = _user_subject(owner)
+    if not subject or not catalog_version or not user_code or not actor_principal:
+        return JSONResponse(status_code=403, content={"error": "device_approval_required"})
+    receipts = list(receipt_facts) if isinstance(receipt_facts, (list, tuple)) else []
+    if not receipts or any(not isinstance(one, str) or not one for one in receipts) or not isinstance(facts, Mapping) or any(
+            not isinstance(name, str) or not isinstance(value, str) for name, value in facts.items()):
+        return JSONResponse(status_code=400, content={"error": "device_approval_facts_invalid"})
+    names = dict(succession.names) if succession is not None else {}
+    store = get_device_grant_store(request)
+    receipt = approval_receipt_key(
+        application=application, person=subject, resource=resource, profile=profile, receipt_facts=receipts, facts=facts,
+        user_code=user_code, succession=names)
+    decision = {"actor_principal": actor_principal, "grant_version": grant_version}
+
+    async def approved(original: Mapping[str, str], *, replayed: bool) -> Response:
+        if succession is not None:
+            await succession.given(receipt)
+        return JSONResponse({"ok": True, "state": "approved", "replayed": replayed, "approval": dict(original)})
+
+    original = await store.approval_receipt(receipt)
+    if original is not None:
+        return await approved(original, replayed=True)
+    cfg = await _consent_config(request, owner_subject=subject)
+    if cfg is None:
+        return JSONResponse(status_code=503, content={"error": "delegated_catalog_unavailable"})
+    try:
+        entry, row = _declared_device_approval(request, cfg, application=application, resource=resource, profile=profile)
+        if catalog_version != await _active_catalog_version_for_consent(request):
+            raise _DeviceApprovalRefused("consent_catalog_changed", 409)
+        named = facts_named(entry, facts)
+        if named is None:
+            raise _DeviceApprovalRefused("device_approval_facts_invalid", 400)
+
+        found = await store.read_user_code(user_code, attempt_key=f"device-approval:{application}:{subject}")
+        if found.status == "rate_limited":
+            raise _DeviceApprovalRefused("oauth_device_approval_rate_limited", 429)
+        if found.status != "found" or found.request is None:
+            # The same decision, made at the same time, can have used the code after our first read of the receipt.
+            original = await store.approval_receipt(receipt)
+            if original is not None:
+                return await approved(original, replayed=True)
+            raise _DeviceApprovalRefused("oauth_device_decision_unavailable", 409)
+        context = found.request.get("context")
+        if not isinstance(context, Mapping) or not isinstance(context.get("authorize_params"), Mapping):
+            return _consent_draft_error("invalid")
+        if dict(context.get("succession") or {}) != names:
+            raise _DeviceApprovalRefused("card_succession_mismatch", 409)
+        draft = _device_draft(found, user_code)
+        binding = draft["device_authorization"]
+        if any(binding.get(key) for key in ("requested_access_id", "expected_card_revision", "continuity_proven_access_id")):
+            raise _DeviceApprovalRefused("device_approval_new_access_required", 409)
+        req, consent, failure = await _request_from_consent_draft(request, subject=subject, context=draft)
+        if failure is not None:
+            return failure
+        if req is None or consent is None or req.client is None:
+            return _consent_draft_error("invalid")
+
+        asked_for, _ = resolve_declared_resource(consent, req.resource) if req.resource else (entry.resource, False)
+        metadata = normalize_public_client_metadata(req.client.client_metadata)
+        if (asked_for != entry.resource or set(req.scopes) != {row.scope} or metadata.get("kdcube_app_id") != application
+                or not device_matches(entry, facts=named, limited_to=limited_to, metadata=metadata)):
+            raise _DeviceApprovalRefused("device_approval_device_mismatch", 403)
+
+        proposal = _profile_selection(consent, scope=row.scope, resource=entry.resource)
+        selection = _selection_within(proposal, within, config=consent, resource=entry.resource)
+        if selection is None:
+            raise _DeviceApprovalRefused("device_approval_nothing_within_limit", 409)
+        if succession is not None:
+            chosen = await succession.select(selection, receipt=receipt, client=req.client, entry_resource=req.resource)
+            if isinstance(chosen, Response):
+                return chosen
+            selection = _selection_within(selection, chosen, config=consent, resource=entry.resource)
+            if selection is None:
+                raise _DeviceApprovalRefused("device_approval_nothing_within_limit", 409)
+    except _DeviceApprovalRefused as refused:
+        LOGGER.info("[connection-hub.oauth] device approval refused application=%s code=%s", application, refused.body["error"])
+        return JSONResponse(status_code=refused.status, content=refused.body)
+
+    draft_id = await get_grant_store(request).create_consent_draft(subject, context=draft)
+    response = await _apply_consent_decision(
+        request, owner,
+        {
+            "draft_id": draft_id, "decision": "approve", "expected_card_revision": 0,
+            "expected_catalog_version": catalog_version, **selection, "account_scope": {},
+            "invocation_policies": {entry.resource: dict.fromkeys(selection["resource_operations"][entry.resource], "always")},
+        },
+        device_receipt=(receipt, decision),
+    )
+    if response.status_code == 200:
+        return await approved(decision, replayed=False)
+    original = await store.approval_receipt(receipt)
+    if original is not None:
+        return await approved(original, replayed=True)
+    return response
 
 
 @router.post("/oauth/authorize/consent", include_in_schema=False)

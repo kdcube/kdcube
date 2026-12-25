@@ -11,7 +11,7 @@ see_also:
 
 # An application approves a waiting device for a person
 
-**State: a design, not built yet.**
+**State: built in the platform, not used by a published Connection Hub yet.**
 
 A device signs in with a user code, and a person approves it on a page. Sometimes the person has said beforehand:
 "this application may do that for me, for these devices". A shop then puts ten new scanners into use without ten visits
@@ -59,7 +59,8 @@ connections:
 
 ```python
 profile = await prepare_device_approval(request, owner=person, application="orders@1-0", resource="orders:desk")
-# {"ok": True, "profile": "scanner", "catalog_version": …, "permissions": [...]}   what the person is asked for
+# {"ok": True, "profile": "scanner", "catalog_version": …, "permissions": [...],
+#  "match": {"station": {"field": "station_id"}, …}}      what the person is asked for, and how each fact is compared
 
 response = await approve_device_for_person(
     request, owner=person, application="orders@1-0", resource="orders:desk", profile="scanner",
@@ -67,6 +68,7 @@ response = await approve_device_for_person(
     receipt_facts=("shift-2027-03", "row-17"),                              # the application's own reference, in order
     user_code=code, catalog_version=version, actor_principal=actor, grant_version=grant,
     within=limit,                                                           # what the person allowed
+    limited_to={"station": {"field": "station_id", "value": "north-3"}},    # the facts their yes counts for
 )
 ```
 
@@ -74,14 +76,14 @@ response = await approve_device_for_person(
 
 - takes `application` from the platform's peer identity;
 - reads the person's permission from its own record at this moment, and takes `owner`, `actor_principal`, `grant_version`,
-  `profile` and `within` from there. When the permission is gone, it refuses.
+  `profile`, `within` and `limited_to` from there. When the permission is gone, it refuses.
 
 `profile` must be the one in the settings at this moment.
 
 ## What the person is asked
 
 The page names the application, the profile and **the facts the yes counts for,** for example "station north-3". Those
-facts are kept with the permission. Each is compared at every approval, **also when the settings no longer name it:** a
+facts are kept with the permission, each with the `field` and `compare` that `prepare_device_approval` gave. Each is compared at every approval, **also when the settings no longer name it:** a
 wider `match` later doesn't widen an earlier yes. A fact the settings add later is compared too.
 
 ## What must hold, in this order
