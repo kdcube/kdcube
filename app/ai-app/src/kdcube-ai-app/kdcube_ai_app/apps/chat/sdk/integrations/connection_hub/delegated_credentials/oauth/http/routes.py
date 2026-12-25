@@ -2331,6 +2331,8 @@ class _DecisionReceipt:
         self._choices = digest(draft_id, json.dumps(choices, sort_keys=True, separators=(",", ":"), default=str))
 
     def to_keep(self, completion: Mapping[str, str]) -> dict[str, Any]:
+        if "receipt_ttl" not in inspect.signature(get_device_grant_store(self._request).deny).parameters:
+            return {}  # an older Connection Hub keeps no such receipt: the decision itself counts all the same
         page = {f"page_{key}": value for key, value in completion.items()}
         # 0: it lives as long as the request it belongs to.
         return {

@@ -583,6 +583,34 @@ def test_a_second_page_of_a_decided_request_never_claims_its_own_decision(device
     assert (device_store.authorization is not None) == (first == "approve")
 
 
+class OlderDeviceStore(MemoryDeviceStore):
+    """The store of a Connection Hub from before the receipt of a person's decision."""
+
+    async def approve(self, *, device_digest, user_digest, approving_subject, authorization, receipt="", receipt_data=None):
+        return await super().approve(device_digest=device_digest, user_digest=user_digest,
+                                     approving_subject=approving_subject, authorization=authorization)
+
+    async def deny(self, *, device_digest, user_digest, approving_subject, error="access_denied"):
+        return await super().deny(device_digest=device_digest, user_digest=user_digest,
+                                  approving_subject=approving_subject, error=error)
+
+
+@pytest.mark.parametrize("decision", ["approve", "deny"])
+def test_both_buttons_work_with_an_older_connection_hub(device_client, decision):
+    client, _ = device_client
+    older = OlderDeviceStore()
+    client.app.state.oauth_device_grant_store = older
+    draft = _read_draft(client, _open_draft(client, _start(client).json())).json()
+    decided = _approve(client, draft, decision=decision)
+    assert decided.status_code == 200, decided.text
+    assert f"result={'approved' if decision == 'approve' else 'denied'}" in decided.json()["redirect_url"]
+    assert older.decisions == 1 and older.receipts == {}
+    again = _approve(client, draft, decision=decision)
+    assert again.status_code in (403, 410), again.text
+    assert again.json()["error"] == "oauth_consent_draft_unavailable"
+    assert older.decisions == 1
+
+
 def test_two_presses_at_once_make_one_decision_and_get_one_answer(device_client):
     """The second press passes every check before the first is saved: the store decides, the receipt answers."""
     client, device_store = device_client
