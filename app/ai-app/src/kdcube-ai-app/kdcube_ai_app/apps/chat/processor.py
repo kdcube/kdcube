@@ -3015,6 +3015,7 @@ class EnhancedChatRequestProcessor:
                                         keep_serving=await self._application_lifecycle.versions_kept_serving(
                                             current, {bundle_id}, settings_only=True
                                         ),
+                                        settings_of=bundle_id,
                                     )
                             except Exception:
                                 logger.warning(

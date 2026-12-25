@@ -200,6 +200,8 @@ changed app:
   the changed app, and schedules its replacement generation.
 - `bundles.update` carries changed app ids to other proc processes.
 - `bundles.props.update` creates a new props/resource generation.
+  Every app's props are read then, and the source files of the updated app. Files of another app that were edited in
+  place are picked up by that app's own update, by a bundle reload, or when the processor starts.
 - explicit Reload replays authority and force-prepares the selected app.
 
 Admin requests return after publishing desired state. The lifecycle supervisor

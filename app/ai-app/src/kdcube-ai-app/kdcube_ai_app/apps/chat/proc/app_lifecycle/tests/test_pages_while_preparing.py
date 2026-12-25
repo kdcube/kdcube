@@ -201,8 +201,17 @@ async def test_new_settings_during_the_preparation_keep_the_present_version(worl
     await _announce_v2(world, "being prepared")
     wanted = world.snapshot().desired_generation
     pages.settings = {**STATIC, "n": 2}
+    reconcile, settings_of = world.lifecycle.reconcile, []
+
+    async def noted(registry, **kwargs):
+        settings_of.append(kwargs.get("settings_of"))
+        await reconcile(registry, **kwargs)
+
+    monkeypatch.setattr(world.lifecycle, "reconcile", noted)
     await message()
     assert notified == ["v1"]
+    # The listener looks at every app once when it connects. For the message only this app's files are read.
+    assert settings_of == [None, APP]
     assert world.snapshot().desired_generation != wanted
     assert await world.call() == "v1"
     world.gates["v2"].set()
