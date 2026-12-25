@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, Optional
 
+from kdcube_ai_app.infra.metrics.app_counters import app_counter_metrics
+
 
 def parse_json_dict(raw: str) -> Dict[str, str]:
     if not raw:
@@ -200,4 +202,5 @@ def extract_metrics(ingress: Optional[Dict[str, Any]], proc: Optional[Dict[str, 
         if back_503 is not None:
             metrics["throttling.backpressure_503"] = back_503
 
-    return metrics
+    proc_entry = _nested_dict(proc, "components", "proc") or {}
+    return app_counter_metrics(proc_entry.get("app_counters"), metrics)

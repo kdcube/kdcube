@@ -43,6 +43,7 @@ from kdcube_ai_app.infra.aws.ecs_container_instance_drain import (
     build_ecs_container_instance_drain_detector,
 )
 from kdcube_ai_app.infra.aws.task_protection import build_task_scale_in_protection
+from kdcube_ai_app.infra.metrics.app_counters import forget_other_applications, opened_counters
 from kdcube_ai_app.infra.metrics.rolling_stats import record_metric
 from kdcube_ai_app.infra.namespaces import REDIS
 from kdcube_ai_app.infra.redis.pubsub import close_pubsub
@@ -776,6 +777,8 @@ class EnhancedChatRequestProcessor:
                 metadata["data_bus_streams"] = manager.stream_refs()
             except Exception:
                 logger.debug("Data Bus stream refs unavailable", exc_info=True)
+        # The applications of this process that publish counters of their own, so the exporter knows what to expect.
+        metadata["app_counters"] = opened_counters()
         try:
             metadata["task_protection"] = self._task_scale_in_protection.snapshot()
         except Exception:
@@ -2547,6 +2550,7 @@ class EnhancedChatRequestProcessor:
                         force=set(normalized_changed_bundle_ids),
                         keep_serving=kept_serving,
                     )
+            forget_other_applications(getattr(current, "bundles", None) or {})
             if self._scheduler is not None:
                 if normalized_removed_bundle_ids:
                     for bundle_id in normalized_removed_bundle_ids:
@@ -2602,6 +2606,7 @@ class EnhancedChatRequestProcessor:
                 if self._scheduler is not None or self._data_bus_manager is not None:
                     try:
                         current_reg = await store_load(self.redis)
+                        forget_other_applications(getattr(current_reg, "bundles", None) or {})
                         if self._scheduler is not None:
                             await self._scheduler.reconcile(current_reg)
                         if self._data_bus_manager is not None:

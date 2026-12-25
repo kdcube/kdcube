@@ -213,6 +213,29 @@ this bundle exposes. It is separate from `enabled`: `enabled` decides whether a
 surface exists; `surfaces.as_provider` decides who can see/call it and which
 authority/grants are required.
 
+`config.metrics` declares the load counters an application publishes itself, for
+example how many of its own places are taken:
+
+```yaml
+bundles:
+  items:
+    - id: orders@1-0
+      config:
+        metrics:
+          counters:              # 1 to 16
+            places_taken: sum    # how the processes are added up: sum or max
+            places: sum
+            oldest_wait_ms: max
+          export_prefix: orders.load
+```
+
+`export_prefix` is optional. Without it the names begin with `app.` and the
+application id, here `app.orders_1_0`. A prefix has two to four parts and can't
+begin with one the platform exports itself (`app`, `data_bus`, `ingress`, `proc`,
+`throttling`). A declaration that can't be used is ignored with a warning, and
+the application runs on. How an application publishes and what is exported:
+[metrics](../service/scale/metrics-README.md#31-an-applications-own-counters).
+
 `connection-hub@1-0.config.authority_registry` is also platform-owned. It is
 the canonical registry for authority realms and their entries, including
 Cognito authenticators and server-side login lanes. `assembly.yaml` selects an

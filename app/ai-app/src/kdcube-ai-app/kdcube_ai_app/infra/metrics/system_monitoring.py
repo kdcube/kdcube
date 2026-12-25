@@ -36,6 +36,7 @@ from kdcube_ai_app.infra.metrics.rolling_stats import (
     read_metric_percentiles,
 )
 from kdcube_ai_app.infra.namespaces import REDIS, ns_key, tp_prefix
+from kdcube_ai_app.infra.metrics.app_counters import read_app_counters
 from kdcube_ai_app.infra.metrics.pressure import (
     ingress_socket_pressure,
     ingress_sse_pressure,
@@ -998,6 +999,8 @@ async def compute_system_monitoring(
                           for p in flat]
             component_entry["data_bus"] = await read_data_bus_pressure(redis, procs_meta)
             component_entry["board_pressure"] = await read_board_pressure(
+                redis, procs_meta, prefix=tp_prefix(settings.TENANT, settings.PROJECT))
+            component_entry["app_counters"] = await read_app_counters(
                 redis, procs_meta, prefix=tp_prefix(settings.TENANT, settings.PROJECT))
 
         components[comp] = component_entry

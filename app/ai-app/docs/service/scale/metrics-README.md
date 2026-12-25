@@ -184,6 +184,23 @@ Notes:
   - `chat/proc/exec/p95` <- `components.proc.latency.exec_ms.1m.p95`
 - Proc watchdog internals (`task_idle_timeout_sec`, `task_max_wall_time_sec`, task wall/idle ages) are raw heartbeat/debug data, not first-class autoscaling metrics.
 
+### 3.1) An application's own counters
+
+An application declares its counters under `config.metrics` in `bundles.yaml`
+([format](../../configuration/bundles-descriptor-README.md#reserved-runtime-config-under-config)),
+opens them once per process and publishes one number for each about once a minute:
+
+```python
+counters = self.app_counters()          # in the entrypoint
+await counters.publish({"places_taken": 3, "places": 7, "oldest_wait_ms": 40})
+```
+
+- Exported are `<prefix>.<counter>`, `<prefix>.expected_processes` and `<prefix>.reporting_processes`.
+- Expected is every live process that opened them. Unless all of them reported within three minutes, only the two
+  counts are exported: a missing value is never a 0.
+- The settings decide the names and the platform names the application; the application gives finite numbers only.
+- Two applications with one prefix: neither is exported, and the log says so.
+
 ---
 
 ## 4) Autoscaler behavior (recommended)
