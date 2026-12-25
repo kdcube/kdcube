@@ -401,6 +401,29 @@ def assemble_delegated_catalog(
     )
 
 
+def without_hub_only_settings(connections: Mapping[str, Any]) -> dict[str, Any]:
+    """What is published as the catalogue, whoever publishes it and whatever settings they run with."""
+    result = dict(connections)
+    delegated = result.get("delegated_credentials")
+    oauth = delegated.get("oauth") if isinstance(delegated, Mapping) else None
+    if isinstance(oauth, Mapping) and not HUB_ONLY_KEYS.isdisjoint(oauth):
+        kept = {key: value for key, value in oauth.items() if key not in HUB_ONLY_KEYS}
+        result["delegated_credentials"] = {**delegated, "oauth": kept}
+    return result
+
+
+def with_hub_only_settings(connections: dict[str, Any], *, settings: Mapping[str, Any]) -> dict[str, Any]:
+    """The assembled catalogue as Connection Hub runs with it: its own settings that are no part of a catalogue are back.
+
+    ``settings`` are the ``connections`` of its own entry. ``connections`` is changed and returned."""
+    node = settings.get("delegated_credentials")
+    own = node.get("oauth") if isinstance(node, Mapping) else None
+    kept = {key: copy.deepcopy(own[key]) for key in HUB_ONLY_KEYS if key in own} if isinstance(own, Mapping) else {}
+    if kept:
+        _catalog_oauth(connections).update(kept)
+    return connections
+
+
 def catalog_connection_differences(
     *,
     expected: Mapping[str, Any],
@@ -510,4 +533,6 @@ __all__ = [
     "DelegatedCatalogAssembly",
     "assemble_delegated_catalog",
     "catalog_connection_differences",
+    "with_hub_only_settings",
+    "without_hub_only_settings",
 ]
