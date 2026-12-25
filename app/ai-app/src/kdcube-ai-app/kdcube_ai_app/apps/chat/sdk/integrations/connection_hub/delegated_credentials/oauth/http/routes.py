@@ -2584,6 +2584,13 @@ async def _apply_consent_decision(
         "expected_card_revision": int(resolved.get("card_revision") or 0),
     }
     if device_binding is not None:
+        # The words for the result page come first: once the approval is saved, nothing may fail any more.
+        declared = declared_device_kind(cfg.resource_config(entry_key) if entry_key else None, req.scopes)
+        completion = {"result": "approved"}
+        if agent := device_completion_name(authorization["client_metadata"], declared):
+            completion["agent"] = agent
+        if (kind := device_completion_kind(authorization["client_metadata"], declared)) != "agent":
+            completion["kind"] = kind
         decision_state = await get_device_grant_store(request).approve(
             device_digest=str(device_binding["device_digest"]),
             user_digest=str(device_binding["user_digest"]),
@@ -2599,14 +2606,6 @@ async def _apply_consent_decision(
                     "reason": decision_state,
                 },
             )
-        completion = {"result": "approved"}
-        declared = declared_device_kind(cfg.resource_config(entry_key) if entry_key else None, req.scopes)
-        agent = device_completion_name(authorization["client_metadata"], declared)
-        if agent:
-            completion["agent"] = agent
-        kind = device_completion_kind(authorization["client_metadata"], declared)
-        if kind != "agent":
-            completion["kind"] = kind
         return JSONResponse({
             "ok": True,
             "redirect_url": f"{verification_uri(issuer)}/complete?{urlencode(completion)}",

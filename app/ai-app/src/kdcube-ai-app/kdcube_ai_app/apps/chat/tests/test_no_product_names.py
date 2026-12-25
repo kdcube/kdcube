@@ -36,7 +36,6 @@ KNOWN: dict[str, int] = {
     f"{CHAT}/proc/web_app.py": 1,
     f"{CHAT}/sdk/runtime/data_bus/size_report.py": 1,
     f"{OAUTH}/card_labels.py": 1,
-    f"{OAUTH}/http/device.py": 2,
     f"{OAUTH}/http/routes.py": 14,
     f"{SOURCE}/kdcube_ai_app/apps/metrics/export_metrics.py": 4,
     f"{SOURCE}/kdcube_ai_app/infra/gateway/asset_routes.py": 4,

@@ -162,6 +162,25 @@ def test_the_result_page_has_the_same_plain_style_as_the_code_page():
     assert "<style>" in html and "font-family: ui-sans-serif" in html
 
 
+def test_nothing_is_approved_when_the_catalogue_cannot_be_read(device_client, monkeypatch):
+    client, store = device_client
+    asked = []
+    approve = store.approve
+
+    async def saved(**kwargs):
+        asked.append(kwargs)
+        return await approve(**kwargs)
+
+    def unreadable(*_args):
+        raise RuntimeError("catalogue unavailable")
+
+    monkeypatch.setattr(store, "approve", saved)
+    monkeypatch.setattr(oauth_routes, "declared_device_kind", unreadable)
+    with pytest.raises(RuntimeError, match="catalogue unavailable"):
+        _approve_a_worker(client)
+    assert asked == []
+
+
 def _resource(**kinds):
     return SimpleNamespace(authorization_profiles=tuple(
         SimpleNamespace(name=name, scope=f"p:{name}", **({"kind": kind} if kind is not None else {}))
