@@ -156,11 +156,30 @@ _DEVICE_PAGE_STYLE = """
 """
 
 DEVICE_COMPLETION_NAME_LIMIT = 80
-# Authorization profiles whose Card belongs to a machine, not an agent (Project Board's machine and resident).
+# What an authorization profile may say it is for. Only a word on the result page: no right may ever hang on it.
+PROFILE_KINDS = frozenset({"machine", "agent"})
+# The two names that count as a machine while no profile of the resource declares a ``kind``.
 MACHINE_PROFILES = frozenset({"machine", "resident"})
 
 
-def device_completion_name(client_metadata: Mapping[str, Any]) -> str:
+def declared_device_kind(resource_config: Any, scopes: Any) -> str:
+    """What the requested profile says it is for: ``machine``, ``agent``, or ``device`` when it doesn't say.
+
+    The profile is the one the request asked for by its scope, as the resource declares it; what the client calls
+    itself doesn't count here. ``""`` while no profile of the resource declares a kind: then the page keeps the
+    words it had (see ``device_completion_kind``).
+    """
+
+    profiles = tuple(getattr(resource_config, "authorization_profiles", ()) or ())
+    if not any(str(getattr(profile, "kind", "") or "").strip() for profile in profiles):
+        return ""
+    requested = {str(scope).strip() for scope in scopes or ()}
+    kinds = {str(getattr(profile, "kind", "") or "").strip() for profile in profiles if profile.scope in requested}
+    kind = kinds.pop() if len(kinds) == 1 else ""
+    return kind if kind in PROFILE_KINDS else "device"
+
+
+def device_completion_name(client_metadata: Mapping[str, Any], declared: str = "") -> str:
     """The name the approval page shows for the device it authorized.
 
     A KDCube worker registers its alias (``kdcube_worker_alias``), so the
@@ -171,7 +190,7 @@ def device_completion_name(client_metadata: Mapping[str, Any]) -> str:
     metadata = client_metadata if isinstance(client_metadata, Mapping) else {}
     asserted = metadata.get("client_metadata")
     asserted = asserted if isinstance(asserted, Mapping) else {}
-    machine = device_completion_kind(metadata) == "machine"
+    machine = device_completion_kind(metadata, declared) == "machine"
     name = str(
         (asserted.get("kdcube_machine_label") if machine else "")
         or asserted.get("kdcube_worker_alias") or metadata.get("client_name") or ""
@@ -179,10 +198,13 @@ def device_completion_name(client_metadata: Mapping[str, Any]) -> str:
     return name[:DEVICE_COMPLETION_NAME_LIMIT]
 
 
-def device_completion_kind(client_metadata: Mapping[str, Any]) -> str:
-    """``machine`` when the Card belongs to a machine (a machine or resident profile), else ``agent``: a machine is
-    never called an agent on the page, and it is shown by its name (Project Board's walk, 6 Dec 2026)."""
+def device_completion_kind(client_metadata: Mapping[str, Any], declared: str = "") -> str:
+    """``machine``, ``agent`` or ``device``, for the words on the page. What the profile declares
+    (``declared_device_kind``) counts; without it the two names in ``MACHINE_PROFILES`` are a machine and everything
+    else is an agent. A machine is never called an agent, and it is shown by its name."""
 
+    if declared:
+        return declared
     metadata = client_metadata if isinstance(client_metadata, Mapping) else {}
     asserted = metadata.get("client_metadata")
     asserted = asserted if isinstance(asserted, Mapping) else {}
@@ -195,6 +217,9 @@ def device_completion_page(*, approved: bool, agent: str = "", kind: str = "") -
     if approved and kind == "machine":
         title = f"{name} is connected as your machine." if name else "Your machine is connected."
         body = "It goes on by itself from here. You can close this window."
+    elif approved and kind == "device":
+        title = f"Device connected: {name}" if name else "Device connected"
+        body = "The terminal continues on its own. You can close this window."
     elif approved:
         title = f"Agent authorized: {name}" if name else "Device connected"
         body = "The terminal continues on its own. You can close this window."
@@ -210,6 +235,7 @@ def device_completion_page(*, approved: bool, agent: str = "", kind: str = "") -
 
 __all__ = [
     "DEVICE_CONSENT_SCHEMA",
+    "declared_device_kind",
     "device_completion_kind",
     "device_completion_name",
     "device_completion_page",

@@ -109,6 +109,7 @@ from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentia
 )
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.oauth.http.device import (
     DEVICE_CONSENT_SCHEMA,
+    declared_device_kind,
     device_completion_kind,
     device_completion_name,
     device_completion_page,
@@ -2583,6 +2584,13 @@ async def _apply_consent_decision(
         "expected_card_revision": int(resolved.get("card_revision") or 0),
     }
     if device_binding is not None:
+        # The words for the result page come first: once the approval is saved, nothing may fail any more.
+        declared = declared_device_kind(cfg.resource_config(entry_key) if entry_key else None, req.scopes)
+        completion = {"result": "approved"}
+        if agent := device_completion_name(authorization["client_metadata"], declared):
+            completion["agent"] = agent
+        if (kind := device_completion_kind(authorization["client_metadata"], declared)) != "agent":
+            completion["kind"] = kind
         decision_state = await get_device_grant_store(request).approve(
             device_digest=str(device_binding["device_digest"]),
             user_digest=str(device_binding["user_digest"]),
@@ -2598,12 +2606,6 @@ async def _apply_consent_decision(
                     "reason": decision_state,
                 },
             )
-        completion = {"result": "approved"}
-        agent = device_completion_name(authorization["client_metadata"])
-        if agent:
-            completion["agent"] = agent
-        if device_completion_kind(authorization["client_metadata"]) == "machine":
-            completion["kind"] = "machine"
         return JSONResponse({
             "ok": True,
             "redirect_url": f"{verification_uri(issuer)}/complete?{urlencode(completion)}",
