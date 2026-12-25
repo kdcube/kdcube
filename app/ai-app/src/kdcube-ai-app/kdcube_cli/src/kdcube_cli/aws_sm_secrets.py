@@ -23,6 +23,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from kdcube_cli import secret_records
 from kdcube_cli.export_live_bundles import aws_cli_env
 from kdcube_cli.management.models import ManagementSecretTarget
@@ -50,6 +52,8 @@ STATUS_DIFFERENT = "different"
 
 # Matched pairs: one value that two apps must both hold (Project Board and Connection Hub sign and
 # verify each other's requests with it). An import that would leave the two sides different is refused.
+# An environment declares its own pairs in bundles.yaml (``declared_pairs``). These three stay until every
+# environment that needs them declares them.
 _PB = "bundles.problem-board@1-0.secrets."
 _CH = "bundles.connection-hub@1-0.secrets."
 MATCHED_PAIRS: tuple[tuple[str, str, str], ...] = (
@@ -65,6 +69,9 @@ MATCHED_PAIRS: tuple[tuple[str, str, str], ...] = (
         _CH + "connections.delegated_credentials.admission.services.problem-board.signing_secret",
     ),
 )
+
+# Where an application declares its pairs, under ``config`` of its entry in bundles.yaml.
+MATCHED_SECRETS = "matched_secrets"
 
 PAIR_MATCH = "match"
 PAIR_DIFFERS = "differs"
@@ -363,14 +370,23 @@ class AwsSecretsCli:
 class PairCheck:
     name: str
     status: str  # match | differs | one-side (only one of the two holds a value after the import)
+    declared: bool = False  # by the environment's bundles.yaml
+
+    @property
+    def refused(self) -> bool:
+        """Sides that differ always refuse the import; a missing side does for a declared pair."""
+        return self.status == PAIR_DIFFERS or (self.declared and self.status == PAIR_ONE_SIDE)
 
 
 class AwsSecretsPairMismatch(AwsSecretsError):
     def __init__(self, pairs: tuple[PairCheck, ...]):
-        names = ", ".join(pair.name for pair in pairs if pair.status == PAIR_DIFFERS)
-        super().__init__(
-            f"Matched pair(s) would differ after the import: {names}. Both apps must hold the same value; nothing was written."
-        )
+        refused = [pair for pair in pairs if pair.refused]
+        differ = ", ".join(pair.name for pair in refused if pair.status == PAIR_DIFFERS)
+        one_side = ", ".join(pair.name for pair in refused if pair.status == PAIR_ONE_SIDE)
+        said = [f"Matched pair(s) would differ after the import: {differ}."] if differ else []
+        if one_side:
+            said.append(f"Matched pair(s) would have a value on one side only after the import: {one_side}.")
+        super().__init__(f"{' '.join(said)} Both apps must hold the same value; nothing was written.")
         self.pairs = pairs
 
 
@@ -432,10 +448,89 @@ def _group(prefix: str, values: Mapping[str, str]) -> dict[str, dict[str, str]]:
     return grouped
 
 
+def declared_pairs(directory: Path) -> tuple[tuple[str, str, str], ...]:
+    """The pairs the folder's bundles.yaml declares: a name and two keys, never a value. No file: none.
+
+    An application lists them under ``config.matched_secrets`` of its own entry, and one key of each pair is its own.
+    A declaration that can't be read refuses the import, since a pair that is skipped would go unchecked.
+    """
+    path = directory / "bundles.yaml"
+    if not path.exists():
+        return ()
+    try:
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise AwsSecretsError("bundles.yaml can't be read, so its matched_secrets are unknown; nothing was written.") from exc
+    bundles = document.get("bundles") if isinstance(document, Mapping) else None
+    items = bundles.get("items") if isinstance(bundles, Mapping) else None
+    places = 0
+    pairs: list[tuple[str, str, str]] = []
+    for item in items if isinstance(items, list) else []:
+        config = item.get("config") if isinstance(item, Mapping) else None
+        if not isinstance(config, Mapping) or MATCHED_SECRETS not in config:
+            continue
+        app, entries = str(item.get("id") or "").strip(), config[MATCHED_SECRETS]
+        if not isinstance(entries, list):
+            raise AwsSecretsError(f"{MATCHED_SECRETS} of {app!r} in bundles.yaml must be a list; nothing was written.")
+        places += 1
+        for number, entry in enumerate(entries, 1):
+            pairs.append(_declared_pair(app, number, entry))
+    if _count_key(document, MATCHED_SECRETS) != places:
+        raise AwsSecretsError(
+            f"bundles.yaml has {MATCHED_SECRETS} in a place where it isn't read. It belongs under bundles.items, "
+            "directly in the config of an application's entry; nothing was written."
+        )
+    names = [name for name, _left, _right in pairs]
+    if twice := sorted({name for name in names if names.count(name) > 1}):
+        raise AwsSecretsError(f"bundles.yaml declares matched pair(s) twice: {', '.join(twice)}; nothing was written.")
+    return tuple(pairs)
+
+
+def _count_key(node: Any, name: str, above: tuple[int, ...] = ()) -> int:
+    """How often a mapping anywhere in the document has this key."""
+    if not isinstance(node, (Mapping, list)) or id(node) in above:
+        return 0
+    inside = (*above, id(node))
+    if isinstance(node, list):
+        return sum(_count_key(value, name, inside) for value in node)
+    return sum((key == name) + _count_key(value, name, inside) for key, value in node.items())
+
+
+def _declared_pair(app: str, number: int, entry: Any) -> tuple[str, str, str]:
+    def refuse(why: str) -> AwsSecretsError:
+        return AwsSecretsError(f"{MATCHED_SECRETS} {number} of {app!r} in bundles.yaml {why}; nothing was written.")
+
+    if not isinstance(entry, Mapping) or set(entry) != {"name", "keys"}:
+        raise refuse("needs exactly a name and keys")
+    name, keys = entry["name"], entry["keys"]
+    if not isinstance(name, str) or not name.strip():
+        raise refuse("has no name")
+    if not isinstance(keys, list) or len(keys) != 2 or not all(isinstance(key, str) for key in keys):
+        raise refuse("needs two keys")
+    left, right = (key.strip() for key in keys)
+    apps = [split[0] if (split := _split_bundle_key(key)) else None for key in (left, right)]
+    if None in apps or left == right:
+        raise refuse("needs two different keys of the form bundles.<app>.secrets.<key>")
+    if app not in apps:
+        raise refuse("names no key of this application")
+    return name.strip(), left, right
+
+
 def check_pairs(
-    cli: AwsSecretsCli, prefix: str, values: Mapping[str, str], *, write_rule: str
+    cli: AwsSecretsCli,
+    prefix: str,
+    values: Mapping[str, str],
+    *,
+    write_rule: str,
+    declared: Iterable[tuple[str, str, str]] = (),
 ) -> tuple[PairCheck, ...]:
-    """Each matched pair the folder touches, compared as both sides will be after the import. Never a value."""
+    """Each matched pair the folder touches, compared as both sides will be after the import. Never a value.
+
+    A fixed pair that is declared too counts once, as declared.
+    """
+    declared = tuple(declared)
+    same = {frozenset(keys) for _name, *keys in declared}
+    fixed = tuple(pair for pair in MATCHED_PAIRS if frozenset(pair[1:]) not in same)
     documents: dict[str, dict[str, Any]] = {}
 
     def stored(key: str) -> Any:
@@ -453,14 +548,15 @@ def check_pairs(
         return current
 
     checks: list[PairCheck] = []
-    for name, left, right in MATCHED_PAIRS:
+    for name, left, right in (*declared, *fixed):
         if left not in values and right not in values:
             continue
         left_value, right_value = after(left), after(right)
         if left_value is None or right_value is None:
-            checks.append(PairCheck(name=name, status=PAIR_ONE_SIDE))
+            status = PAIR_ONE_SIDE
         else:
-            checks.append(PairCheck(name=name, status=PAIR_MATCH if left_value == right_value else PAIR_DIFFERS))
+            status = PAIR_MATCH if left_value == right_value else PAIR_DIFFERS
+        checks.append(PairCheck(name=name, status=status, declared=(name, left, right) in declared))
     return tuple(checks)
 
 
@@ -481,19 +577,21 @@ def apply_import(
     values: Mapping[str, str],
     *,
     write_rule: str,
+    declared: Iterable[tuple[str, str, str]] = (),
 ) -> ImportResult:
     """Write the selected keys: the inventory first, then each document re-read just before its write.
 
     ``overwrite`` writes new and different keys; ``write-new`` writes only keys that have no value yet.
-    A matched pair that would differ afterwards refuses the whole import first.
+    A matched pair that would differ afterwards refuses the whole import first, and so does a declared one that
+    would have a value on one side only.
     Equal keys are not rewritten. Then ``<prefix>/bundles/secrets``, where it exists, gets each imported
     app's whole document. The first failed write stops the run and names the documents already
     written, so a rerun is safe; a rerun with nothing left to write still brings the aggregate up to date.
     """
     if write_rule not in WRITE_RULES:
         raise AwsSecretsError(f"--write-rule must be one of {', '.join(WRITE_RULES)}.")
-    pairs = check_pairs(cli, prefix, values, write_rule=write_rule)
-    if any(pair.status == PAIR_DIFFERS for pair in pairs):
+    pairs = check_pairs(cli, prefix, values, write_rule=write_rule, declared=declared)
+    if any(pair.refused for pair in pairs):
         raise AwsSecretsPairMismatch(pairs)
     plan = plan_import(cli, prefix, values)
     selected = {
@@ -698,6 +796,7 @@ __all__ = [
     "PAIR_DIFFERS",
     "PairCheck",
     "check_pairs",
+    "declared_pairs",
     "ImportResult",
     "KeyPlan",
     "WRITE_RULES",
