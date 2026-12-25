@@ -325,7 +325,8 @@ kdcube config import --aws-sm-prefix kdcube/<tenant>/<project> --aws-region <reg
   `bundles.yaml`: a name and two keys, never a value. The import reads the
   `bundles.yaml` in the folder. A declared pair is compared the same way, and
   it also refuses the import when only one side would hold a value. A
-  declaration that cannot be read refuses the import too. Without a
+  declaration that cannot be read refuses the import too, and so does
+  `matched_secrets` in any other place of the file. Without a
   declaration the command cannot know that a pair is missing, so the check of
   an environment that needs a pair has to demand it.
 

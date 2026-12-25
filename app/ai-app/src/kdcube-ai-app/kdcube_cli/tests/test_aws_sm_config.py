@@ -472,6 +472,30 @@ def test_a_declaration_that_cannot_be_read_is_refused(tmp_path, matched, why):
     assert "never" not in str(caught.value)
 
 
+_PAIR = [{"name": SIGNATURE[0], "keys": list(SIGNATURE[1:])}]
+_RIGHT = {"id": "orders@1-0", "config": {"matched_secrets": _PAIR}}
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"bundles": {"items": {"orders@1-0": {"config": {"matched_secrets": _PAIR}}}}},  # items as a mapping
+        {"bundles": [_RIGHT]},
+        {"items": [_RIGHT]},  # without bundles
+        [_RIGHT],
+        {"matched_secrets": _PAIR},
+        {"bundles": {"items": [{"id": "orders@1-0", "matched_secrets": _PAIR}]}},  # beside config
+        {"bundles": {"items": [{"id": "orders@1-0", "config": [{"matched_secrets": _PAIR}]}]}},
+        {"bundles": {"items": [{"id": "orders@1-0", "config": {"secrets": {"matched_secrets": _PAIR}}}]}},
+        {"bundles": {"items": [_RIGHT], "matched_secrets": []}},  # one right, one wrong
+    ],
+)
+def test_a_declaration_in_the_wrong_place_is_refused_never_passed_over(tmp_path, document):
+    (tmp_path / "bundles.yaml").write_text(yaml.safe_dump(document))
+    with pytest.raises(aws_sm.AwsSecretsError, match="in a place where it isn't read"):
+        aws_sm.declared_pairs(tmp_path)
+
+
 def test_a_broken_bundles_yaml_is_refused_without_its_text(tmp_path):
     (tmp_path / "bundles.yaml").write_text("bundles: [secret-material")
     with pytest.raises(aws_sm.AwsSecretsError, match="can't be read") as caught:

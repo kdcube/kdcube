@@ -463,6 +463,7 @@ def declared_pairs(directory: Path) -> tuple[tuple[str, str, str], ...]:
         raise AwsSecretsError("bundles.yaml can't be read, so its matched_secrets are unknown; nothing was written.") from exc
     bundles = document.get("bundles") if isinstance(document, Mapping) else None
     items = bundles.get("items") if isinstance(bundles, Mapping) else None
+    places = 0
     pairs: list[tuple[str, str, str]] = []
     for item in items if isinstance(items, list) else []:
         config = item.get("config") if isinstance(item, Mapping) else None
@@ -471,12 +472,28 @@ def declared_pairs(directory: Path) -> tuple[tuple[str, str, str], ...]:
         app, entries = str(item.get("id") or "").strip(), config[MATCHED_SECRETS]
         if not isinstance(entries, list):
             raise AwsSecretsError(f"{MATCHED_SECRETS} of {app!r} in bundles.yaml must be a list; nothing was written.")
+        places += 1
         for number, entry in enumerate(entries, 1):
             pairs.append(_declared_pair(app, number, entry))
+    if _count_key(document, MATCHED_SECRETS) != places:
+        raise AwsSecretsError(
+            f"bundles.yaml has {MATCHED_SECRETS} in a place where it isn't read. It belongs under bundles.items, "
+            "directly in the config of an application's entry; nothing was written."
+        )
     names = [name for name, _left, _right in pairs]
     if twice := sorted({name for name in names if names.count(name) > 1}):
         raise AwsSecretsError(f"bundles.yaml declares matched pair(s) twice: {', '.join(twice)}; nothing was written.")
     return tuple(pairs)
+
+
+def _count_key(node: Any, name: str, above: tuple[int, ...] = ()) -> int:
+    """How often a mapping anywhere in the document has this key."""
+    if not isinstance(node, (Mapping, list)) or id(node) in above:
+        return 0
+    inside = (*above, id(node))
+    if isinstance(node, list):
+        return sum(_count_key(value, name, inside) for value in node)
+    return sum((key == name) + _count_key(value, name, inside) for key, value in node.items())
 
 
 def _declared_pair(app: str, number: int, entry: Any) -> tuple[str, str, str]:
