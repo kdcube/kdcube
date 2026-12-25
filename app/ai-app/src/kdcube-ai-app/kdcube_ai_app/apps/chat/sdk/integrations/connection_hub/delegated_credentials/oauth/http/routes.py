@@ -2313,6 +2313,67 @@ async def authorize_consent_decision(request: Request) -> Response:
     return await _apply_consent_decision(request, user or {}, await _json_data(request))
 
 
+class _DecisionReceipt:
+    """The outcome of one decision about a waiting device, for the person who made it and lost the answer.
+
+    The device store writes it in the same step as the decision itself, so there is never one without the other. It holds
+    digests and the words of the result page: no code, no token, no address and no name of the person.
+    """
+
+    def __init__(self, request: Request, draft_id: str, subject: str, payload: Mapping[str, Any]) -> None:
+        def digest(*parts: str) -> str:
+            return hashlib.sha256(json.dumps(parts).encode("utf-8")).hexdigest()
+
+        self._request = request
+        self.name = digest("consent-decision", draft_id) if draft_id else ""
+        self._person = digest(draft_id, subject)
+        choices = {key: value for key, value in payload.items() if key != "draft_id"}
+        self._choices = digest(draft_id, json.dumps(choices, sort_keys=True, separators=(",", ":"), default=str))
+
+    def to_keep(self, completion: Mapping[str, str]) -> dict[str, Any]:
+        page = {f"page_{key}": value for key, value in completion.items()}
+        # 0: it lives as long as the request it belongs to.
+        return {
+            "receipt": self.name,
+            "receipt_data": {"person": self._person, "choices": self._choices, **page},
+            "receipt_ttl": 0,
+        }
+
+    async def answer(self) -> Response | None:
+        """The same answer for the same person and the same choices; ``None`` when nothing is known for this person."""
+        kept = await get_device_grant_store(self._request).approval_receipt(self.name) if self.name else None
+        if not kept or kept.get("person") != self._person:
+            return None
+        page = {key.removeprefix("page_"): value for key, value in kept.items() if key.startswith("page_")}
+        if kept.get("choices") == self._choices:
+            return _device_decision_response(self._request, page)
+        result = str(page.get("result") or "")
+        return JSONResponse(
+            status_code=409,
+            content={
+                "error": "oauth_consent_already_decided",
+                "result": result,
+                "error_description": f"This was already {'declined' if result == 'denied' else 'approved'}.",
+            },
+            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+        )
+
+
+def _device_decision_response(request: Request, completion: Mapping[str, str]) -> Response:
+    return JSONResponse({
+        "ok": True,
+        "redirect_url": f"{verification_uri(resolve_issuer(request))}/complete?{urlencode(completion)}",
+    })
+
+
+async def _close_decided_draft(store: Any, draft_id: str, subject: str) -> None:
+    """The decision stands already; a draft that can't be removed now ends by itself and decides nothing any more."""
+    try:
+        await store.consume_consent_draft_context(draft_id, subject)
+    except GrantStoreUnavailable:
+        LOGGER.warning("The draft of a decided device request was not removed; it expires by itself")
+
+
 async def _apply_consent_decision(
     request: Request,
     user: Mapping[str, Any],
@@ -2324,6 +2385,10 @@ async def _apply_consent_decision(
     subject = _user_subject(user)
     draft_id = str(payload.get("draft_id") or "").strip()
     store = get_grant_store(request)
+    # A caller with a receipt of its own recovers a lost answer itself.
+    decided = _DecisionReceipt(request, draft_id, subject, payload) if device_receipt is None else None
+    if decided is not None and (known := await decided.answer()) is not None:
+        return known
     ok, reason, context = await store.read_consent_draft_context(draft_id, subject)
     if not ok:
         return _consent_draft_error(reason)
@@ -2347,24 +2412,24 @@ async def _apply_consent_decision(
             content={"error": "oauth_consent_decision_invalid"},
         )
     if decision == "deny":
+        if device_binding is not None:
+            completion = {"result": "denied"}
+            decision_state = await get_device_grant_store(request).deny(
+                device_digest=str(device_binding["device_digest"]),
+                user_digest=str(device_binding["user_digest"]),
+                approving_subject=subject,
+                **(decided.to_keep(completion) if decided is not None else {}),
+            )
+            if decision_state != "denied" and decided is not None and (known := await decided.answer()) is not None:
+                return known
+            await _close_decided_draft(store, draft_id, subject)
+            return _device_decision_response(request, completion)
         consumed, consume_reason, _ = await store.consume_consent_draft_context(
             draft_id,
             subject,
         )
         if not consumed:
             return _consent_draft_error(consume_reason)
-        if device_binding is not None:
-            await get_device_grant_store(request).deny(
-                device_digest=str(device_binding["device_digest"]),
-                user_digest=str(device_binding["user_digest"]),
-                approving_subject=subject,
-            )
-            return JSONResponse({
-                "ok": True,
-                "redirect_url": (
-                    f"{verification_uri(issuer)}/complete?result=denied"
-                ),
-            })
         return JSONResponse({
             "ok": True,
             "redirect_url": build_redirect(
@@ -2545,14 +2610,18 @@ async def _apply_consent_decision(
     # Consume only after every submitted authority dimension has passed. A
     # correctable validation error leaves the same editor usable; a successful
     # decision is still single-use and cannot mint two authorization codes.
-    consumed, consume_reason, consumed_context = await store.consume_consent_draft_context(
-        draft_id,
-        subject,
-    )
-    if not consumed:
-        return _consent_draft_error(consume_reason)
-    if consumed_context != context:
-        return _consent_draft_error("context_changed")
+    # A device request is decided once by its own store, together with the
+    # receipt of the outcome. Its draft goes after that: a failure in between
+    # leaves either nothing decided or an outcome that a repeat can read.
+    if device_binding is None:
+        consumed, consume_reason, consumed_context = await store.consume_consent_draft_context(
+            draft_id,
+            subject,
+        )
+        if not consumed:
+            return _consent_draft_error(consume_reason)
+        if consumed_context != context:
+            return _consent_draft_error("context_changed")
 
     entry_key = ""
     if req.resource:
@@ -2604,8 +2673,12 @@ async def _apply_consent_decision(
             user_digest=str(device_binding["user_digest"]),
             approving_subject=subject,
             authorization=authorization,
-            **({"receipt": device_receipt[0], "receipt_data": device_receipt[1]} if device_receipt else {}),
+            **({"receipt": device_receipt[0], "receipt_data": device_receipt[1]} if device_receipt
+               else decided.to_keep(completion)),
         )
+        if decision_state != "approved" and decided is not None and (known := await decided.answer()) is not None:
+            return known
+        await _close_decided_draft(store, draft_id, subject)
         if decision_state != "approved":
             return JSONResponse(
                 status_code=409 if decision_state == "already_decided" else 410,
@@ -2614,10 +2687,7 @@ async def _apply_consent_decision(
                     "reason": decision_state,
                 },
             )
-        return JSONResponse({
-            "ok": True,
-            "redirect_url": f"{verification_uri(issuer)}/complete?{urlencode(completion)}",
-        })
+        return _device_decision_response(request, completion)
 
     code = await store.create_auth_code(**authorization)
     return JSONResponse({

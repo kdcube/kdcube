@@ -9,6 +9,7 @@ import json
 import urllib.parse as up
 from typing import Any, Mapping
 
+import anyio
 import pytest
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
@@ -95,6 +96,21 @@ class MemoryDeviceStore:
         self.authorization: dict[str, Any] | None = None
         self.terminal_error = ""
         self.consumed = False
+        self.receipts: dict[str, dict[str, str]] = {}
+        self.decisions = 0
+
+    async def approval_receipt(self, receipt: str) -> dict[str, str] | None:
+        return self.receipts.get(receipt)
+
+    def _decide(self, receipt: str, data: Mapping[str, str] | None, ttl: int) -> bool:
+        """As the real store: one decision for a request, its receipt written in the same step."""
+        if self.decisions:
+            return False
+        self.decisions += 1
+        if receipt:
+            assert ttl == 0, "a receipt of a person's decision ends with the request"
+            self.receipts[receipt] = dict(data or {})
+        return True
 
     async def create(self, **request: Any) -> DeviceAuthorizationIssue:
         self.request = {
@@ -136,10 +152,15 @@ class MemoryDeviceStore:
         user_digest: str,
         approving_subject: str,
         authorization: Mapping[str, Any],
+        receipt: str = "",
+        receipt_data: Mapping[str, str] | None = None,
+        receipt_ttl: int = 172800,
     ) -> str:
         assert device_digest == "d" * 64
         assert user_digest == "u" * 64
         assert approving_subject == "google:admin@example.test"
+        if not self._decide(receipt, receipt_data, receipt_ttl):
+            return "not_found"
         self.authorization = dict(authorization)
         return "approved"
 
@@ -150,10 +171,15 @@ class MemoryDeviceStore:
         user_digest: str,
         approving_subject: str,
         error: str = "access_denied",
+        receipt: str = "",
+        receipt_data: Mapping[str, str] | None = None,
+        receipt_ttl: int = 172800,
     ) -> str:
         assert device_digest == "d" * 64
         assert user_digest == "u" * 64
         assert approving_subject == "google:admin@example.test"
+        if not self._decide(receipt, receipt_data, receipt_ttl):
+            return "not_found"
         self.terminal_error = error
         return "denied"
 
@@ -514,6 +540,97 @@ def test_an_unreadable_catalog_shows_nothing_to_approve(device_client, monkeypat
     assert _read_draft(client, draft_id).status_code == 503
     assert _approve(client, shown).status_code == 503
     assert device_store.authorization is None
+
+
+@pytest.mark.parametrize("decision", ["approve", "deny"])
+def test_a_repeated_decision_whose_answer_was_lost_gets_the_same_answer(device_client, decision):
+    client, device_store = device_client
+    draft = _read_draft(client, _open_draft(client, _start(client).json())).json()
+    first = _approve(client, draft, decision=decision)
+    again = _approve(client, draft, decision=decision)
+    assert first.status_code == again.status_code == 200, again.text
+    assert first.json() == again.json()
+    assert f"result={'approved' if decision == 'approve' else 'denied'}" in again.json()["redirect_url"]
+    assert device_store.decisions == 1
+
+    # The other decision, or other choices, are no repeat: they are told what stands, and change nothing.
+    for changes in ({"decision": "deny" if decision == "approve" else "approve"}, {"decision": decision, "label": "Another name"}):
+        other = _approve(client, draft, **changes)
+        assert other.status_code == 409, other.text
+        assert other.json()["error"] == "oauth_consent_already_decided"
+        assert other.json()["result"] == ("approved" if decision == "approve" else "denied")
+        assert "redirect_url" not in other.json()
+    assert device_store.decisions == 1
+
+    kept = json.dumps(device_store.receipts)
+    for secret in (draft["draft_id"], "admin@example.test", "device-secret-value", "BCDF", "http", ACCESS_ID):
+        assert secret not in kept
+
+
+def test_two_presses_at_once_make_one_decision_and_get_one_answer(device_client):
+    """The second press passes every check before the first is saved: the store decides, the receipt answers."""
+    client, device_store = device_client
+    draft = _read_draft(client, _open_draft(client, _start(client).json())).json()
+    answers = []
+    save = device_store.approve
+
+    async def slower(**fields: Any) -> str:
+        device_store.approve = save
+        answers.append(await anyio.to_thread.run_sync(lambda: _approve(client, draft)))
+        return await save(**fields)
+
+    device_store.approve = slower
+    answers.append(_approve(client, draft))
+    assert [answer.status_code for answer in answers] == [200, 200], [answer.text for answer in answers]
+    assert answers[0].json() == answers[1].json() and device_store.decisions == 1
+
+
+def test_a_failure_right_after_the_decision_leaves_an_answer_to_a_repeat(device_client, monkeypatch):
+    client, device_store = device_client
+    draft = _read_draft(client, _open_draft(client, _start(client).json())).json()
+    store = client.app.state.oauth_grant_store
+
+    async def unavailable(*_args: Any) -> Any:
+        raise oauth_routes.GrantStoreUnavailable("consent_draft.consume")
+
+    monkeypatch.setattr(store, "consume_consent_draft_context", unavailable)
+    first, again = _approve(client, draft), _approve(client, draft)
+    assert first.status_code == again.status_code == 200, first.text
+    assert first.json() == again.json() and device_store.decisions == 1
+
+
+def test_a_failure_before_the_decision_leaves_the_request_open(device_client):
+    client, device_store = device_client
+    draft = _read_draft(client, _open_draft(client, _start(client).json())).json()
+    save = device_store.approve
+
+    async def unavailable(**_fields: Any) -> str:
+        raise oauth_routes.GrantStoreUnavailable("device_authorization.decide")
+
+    device_store.approve = unavailable
+    assert _approve(client, draft).status_code == 503
+    device_store.approve = save
+    assert _approve(client, draft).status_code == 200
+    assert device_store.decisions == 1
+
+
+def test_another_person_learns_nothing_from_a_decided_request(device_client):
+    client, device_store = device_client
+    draft = _read_draft(client, _open_draft(client, _start(client).json())).json()
+    assert _approve(client, draft).status_code == 200
+
+    async def somebody_else(_token: str) -> dict[str, Any]:
+        return {"user_id": "google:other@example.test", "roles": ["admin"]}
+
+    client.app.state.oauth_authenticate = somebody_else
+    other = _approve(client, draft)
+    assert other.status_code in {403, 410} and other.json()["error"] == "oauth_consent_draft_unavailable"
+    client.app.state.oauth_authenticate = _authenticate
+
+    device_store.receipts.clear()  # the request's time is over
+    late = _approve(client, draft)
+    assert late.status_code == 410 and late.json()["error"] == "oauth_consent_draft_unavailable"
+    assert device_store.decisions == 1
 
 
 def test_discovery_and_dynamic_registration_enable_device_requests(device_client):
