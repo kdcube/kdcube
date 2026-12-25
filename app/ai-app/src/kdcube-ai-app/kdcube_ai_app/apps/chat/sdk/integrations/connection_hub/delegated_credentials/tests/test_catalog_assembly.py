@@ -318,3 +318,22 @@ def test_the_deployments_own_entry_is_no_part_of_the_catalogue():
     with_entry["delegated_credentials"]["oauth"]["device_approvals"] = [{"application": "example@1-0"}]
     assert (assemble_delegated_catalog(base_connections=with_entry, app_props={}).connections
             == assemble_delegated_catalog(base_connections=_base(), app_props={}).connections)
+
+
+def test_nobody_takes_over_a_resource_whose_owners_part_is_refused(caplog):
+    greedy = _props(resource="*/public/mcp/greedy*")
+    greedy["delegated_catalog"]["device_approvals"] = []
+    taker = _props(resource="*/public/mcp/greedy*")
+    del taker["delegated_catalog"]["named_service_namespaces"]
+    taker["delegated_catalog"]["resources"].append({"resource": "*/public/mcp/taker*", "label": "Taker"})
+    result = assemble_delegated_catalog(base_connections=_base(), app_props={"greedy@1-0": greedy, "taker@1-0": taker})
+    rows = result.connections["delegated_credentials"]["oauth"]["resources"]
+    assert [row["resource"] for row in rows] == [NAMED_SERVICES_RESOURCE, "*/public/mcp/taker*"]
+    assert "code=resource_of_refused_part" in caplog.text
+
+
+def test_a_refused_part_that_names_the_hubs_own_resource_changes_nothing_there():
+    greedy = _props(resource=NAMED_SERVICES_RESOURCE)
+    greedy["delegated_catalog"]["device_approvals"] = []
+    assert (assemble_delegated_catalog(base_connections=_base(), app_props={"greedy@1-0": greedy}).connections
+            == assemble_delegated_catalog(base_connections=_base(), app_props={}).connections)

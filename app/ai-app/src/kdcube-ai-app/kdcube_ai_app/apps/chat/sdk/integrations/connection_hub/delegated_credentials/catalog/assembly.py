@@ -316,6 +316,12 @@ def assemble_delegated_catalog(
             capabilities.append(row)
         for row in declaration["resources"]:
             resource_id = str(row["resource"])
+            if resource_id in left_out and resource_id not in resource_owners:
+                # The name stays the refused application's: nobody takes it over meanwhile. Only this row is left out,
+                # since raising here would stop the access of everybody.
+                LOGGER.error("[connection-hub.catalog] resource left out owner=%s code=resource_of_refused_part resource=%s",
+                             owner, resource_id)
+                continue
             _claim(
                 resource_owners,
                 resource_id,
