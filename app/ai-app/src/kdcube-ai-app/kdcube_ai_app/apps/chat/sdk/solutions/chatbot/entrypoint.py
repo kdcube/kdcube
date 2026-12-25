@@ -1761,6 +1761,15 @@ class BaseEntrypoint:
         bundle_spec = getattr(getattr(self, "config", None), "ai_bundle_spec", None)
         return str(getattr(bundle_spec, "id", None) or "").strip()
 
+    def app_counters(self):
+        """This application's own load counters, as ``metrics.counters`` in its settings declares them now.
+
+        Open them once per process, when the application starts its own work there, and publish about once a minute.
+        Without a declaration ``publish`` does nothing and returns False."""
+        from kdcube_ai_app.infra.metrics.app_counters import open_app_counters
+
+        return open_app_counters(self._named_services_bundle_id(), self.bundle_props)
+
     def named_services(self):
         from kdcube_ai_app.apps.chat.sdk.solutions.named_services_providers.registry import (
             NamedServiceRegistry,

@@ -34,6 +34,7 @@ from kdcube_ai_app.apps.chat.sdk.runtime.comm_ctx import (
     update_current_bundle_call_context,
 )
 from kdcube_ai_app.apps.chat.sdk.protocol import ExternalEventPayload
+from kdcube_ai_app.infra.metrics import app_counters
 from kdcube_ai_app.infra.jobs.stream import BackgroundJob, BackgroundJobClaim
 from kdcube_ai_app.infra.plugin.app_readiness import (
     ApplicationReadinessMode,
@@ -788,9 +789,20 @@ async def test_config_listener_does_not_repeat_same_process_bundle_mutation(
     processor._application_lifecycle = _Lifecycle()
     processor._scheduler = _Scheduler()
     processor._data_bus_manager = _DataBus()
+    declaring = {"metrics": {"counters": {"places": "sum"}}}
+    monkeypatch.setattr(app_counters, "_DECLARED", {
+        "gone-while-disconnected@1-0": app_counters.declared_counters("gone-while-disconnected@1-0", declaring)})
+
+    async def _props(_redis, *, tenant, project, bundle_id):
+        return declaring if bundle_id == "stable@1-0" else {}
+
+    monkeypatch.setattr(bundle_store_mod, "get_bundle_props", _props)
 
     await processor._config_listener_loop()
 
+    # The heartbeat names what registered applications declare, started or not, also when a removal's message was lost.
+    assert processor.get_runtime_metadata()["app_counters"] == [
+        {"application": "stable@1-0", "prefix": "app.stable_1_0", "counters": {"places": "sum"}}]
     # A changed app goes on answering with its present version: nothing of it is removed or stopped here.
     goes_on = event_op == "replace" and not same_origin
     # The first is the look at the registry after subscribing.
