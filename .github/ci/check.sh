@@ -41,6 +41,7 @@ BACKEND_SUITES=(
   kdcube_ai_app/apps/chat/sdk/runtime/tests/data_bus/test_exact_delivery_dispatch.py
   kdcube_ai_app/apps/chat/tests/test_processor.py
   kdcube_ai_app/apps/chat/tests/test_unresolved_names.py
+  kdcube_ai_app/apps/chat/tests/test_no_product_names.py
   kdcube_ai_app/apps/chat/tests/test_secret_write_broadcast.py
   kdcube_ai_app/apps/chat/sdk/solutions/sites/tests/test_runtime.py
   kdcube_ai_app/apps/chat/sdk/solutions/sites/tests/test_catalog_convergence.py
