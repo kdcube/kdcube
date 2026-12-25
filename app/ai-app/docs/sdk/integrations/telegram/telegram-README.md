@@ -734,6 +734,9 @@ result = await send_telegram_messages(
 )
 ```
 
+`TelegramMessage(..., silent=True)` is delivered without a sound (Bot API
+`disable_notification`): a text, a photo or a document. The default rings.
+
 The sender handles:
 
 - Telegram text length limits
