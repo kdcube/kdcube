@@ -46,11 +46,13 @@ connections:
             kind:    {field: device.kind, equals: scanner}
 ```
 
+- The list is empty by default. Then no application may do this.
 - Without an entry for application, resource and profile the call is refused. So is a profile the resource doesn't have.
 - At most one entry for an application and a resource. An entry that can't be read refuses; it is never skipped in favour of a wider one.
 - `match` needs at least one fact without `equals`: something has to tell this device from another.
 - `compare: sha256` takes the value trimmed and in lower case, so the application needs to hold only its hash.
-- An entry in an application's `delegated_catalog` under this name refuses the catalogue.
+- An application's `delegated_catalog` can't carry `device_approvals`. If it does, that application's part of the
+  catalogue is refused and logged, and the rest stands: an application must not be able to stop the access of all others.
 - The entry isn't part of the catalogue row. Adding one leaves every permission a person gave as it is. Removing one ends approvals at once.
 
 ## The two calls
@@ -68,16 +70,29 @@ response = await approve_device_for_person(
 )
 ```
 
-The host takes `application` from the platform's peer identity, never from the call's payload. `profile` is what the
-person's permission names; it must be the one in the settings at this moment.
+**What the application's own call may supply: the facts, its reference and the user code. Nothing else.** The host
+
+- takes `application` from the platform's peer identity;
+- reads the person's permission from its own record at this moment, and takes `owner`, `actor_principal`, `grant_version`,
+  `profile` and `within` from there. When the permission is gone, it refuses.
+
+`profile` must be the one in the settings at this moment.
+
+## What the person is asked
+
+The page names the application, the profile and **the facts the yes counts for,** for example "station north-3". Those
+facts are kept with the permission. Each is compared at every approval, **also when the settings no longer name it:** a
+wider `match` later doesn't widen an earlier yes. A fact the settings add later is compared too.
 
 ## What must hold, in this order
 
-1. A receipt for exactly this decision exists: the earlier answer is given again.
+1. A receipt for exactly this decision exists: the earlier answer is given again. **That approves nothing:** no new
+   access and no second one, also when the entry or the permission has gone in the meantime.
 2. The settings have an entry for application and resource, and its profile is the one named.
 3. The catalogue version is the active one.
 4. The user code belongs to a waiting request for a **new** access of this resource, with exactly this profile's scope. The device named this application.
 5. The facts are exactly those the entry declares, none empty, none more. Each equals what the device says about itself.
+   So does each fact the person's permission is limited to.
 6. The new access is the profile, cut to `within`. A limit that can't be read, or leaves nothing, refuses.
 7. The usual decision for a person's consent runs, with everything it checks: what the person may delegate, and the grants at this moment.
 
@@ -106,7 +121,7 @@ can give less, never more.
 
 | Code | Status | When |
 |---|---|---|
-| `device_approval_not_declared` | 403 | no entry, or one that can't be read |
+| `device_approval_not_declared` | 403 | no entry, or one that can't be read. The answer names the setting: `connection-hub@1-0`, `connections.delegated_credentials.oauth.device_approvals`, with the application and the resource it looked for |
 | `device_approval_profile_changed` | 409 | the permission names another profile than the settings |
 | `device_approval_profile_unavailable` | 409 | the resource has no such profile, or it gives nothing |
 | `device_approval_facts_invalid` | 400 | a fact is missing, empty or not declared |
@@ -121,12 +136,22 @@ The codes of the catalogue, the user code and the consent stay as they are.
 The present functions for one application stay beside these, unchanged, with their own receipt and codes. They go when no
 published Connection Hub calls them.
 
-1. The settings get the entry.
-2. This version of the platform runs.
-3. Connection Hub uses the new calls. It **doesn't fall back** to the old ones where the new ones exist: a missing entry
-   refuses. It keeps the receiving application's present codes until that application knows the new ones.
-4. A person's earlier permission names no profile. It counts for the one profile it was given for, and for no other. If the
-   settings name another, the person is asked again.
+**The order, at each server**
+
+1. This version of the platform runs. Nothing changes yet.
+2. The settings get the entry.
+3. Connection Hub is changed, in an announced quiet window: a sign-in that waits at that moment may have to begin again.
+   It **doesn't fall back** to the old calls where the new ones exist: a missing entry refuses. It gives the application's
+   present codes until that application knows the new ones.
+4. The application is changed.
+
+**The way back** is the same in reverse: the application, then Connection Hub. The entry can stay; an older Connection Hub
+doesn't read it. An access that was approved in the meantime stays valid.
+
+A person's earlier permission names no profile. It counts for the one profile it was given for, and for no other. If the
+settings name another, the person is asked again.
+
+The old functions go only after a real device was really approved this way, and when no published Connection Hub calls them.
 
 ## Cost
 
@@ -137,7 +162,10 @@ already.
 
 - Each row of the refusals; each of the seven conditions broken alone, the others right.
 - The application names a wider profile of the same resource, its own resource without an entry, another application's entry.
-- The application writes an entry into its own `delegated_catalog`.
+- The application writes an entry into its own `delegated_catalog`: its part is refused, the other applications' access stands.
+- The application's call names another person, another limit or another permission than the host's record: they have no effect.
+- The entry is removed and the permission taken back; the same call again gives the old answer, and there is no new access.
+- The person's yes is for one station; the settings no longer name the station; a device of another station is refused.
 - One fact missing, one too many, one empty; two waiting devices, the facts of the one with the code of the other.
 - `within` unreadable, empty, wider than the profile; `select` answers more than the proposal.
 - The same call twice, and twice at once; the same facts with another profile.
