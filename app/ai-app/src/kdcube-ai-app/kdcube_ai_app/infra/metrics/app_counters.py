@@ -10,13 +10,15 @@ An application knows load that the platform can't see: how many of its own place
 - **The settings decide** which counters exist, how the processes are added up (``sum`` or ``max``) and under which
   name they are exported. The application gives numbers only.
 - **The platform names the application,** in the entrypoint that opens the counters, in the heartbeat and in the key.
-- A process that opened its counters is expected to report. The heartbeat says so, and the exporter reads exactly those
-  snapshots by their key: no key scan.
-- A value that is missing is left out, never reported as 0. Unless every expected process reported, only the two
-  counts are exported, so a partial minute is recognised as one.
+- **Every live process is expected to report,** as soon as one process's heartbeat says the settings declare counters:
+  also a process that hangs at its start, and one that runs an older version. The exporter reads their snapshots by
+  exact key: no key scan.
+- A value that is missing is left out, never reported as 0. Unless every live process reported, only the two counts are
+  exported: a few quiet processes must never pass for the whole, or scaling would take servers away from full ones.
 
-Server cost: per agent per minute 0, per user 0, per change one deploy, per piece of work 0. Per minute: one small write
-for each process and application that declares counters, and one MGET for each such application.
+Server cost: per agent per minute 0, per user 0, per change one read of each application's settings per process (also at the
+processor's own periodic look at the registry), per piece of work 0. Per minute: one small write for each process and application that declares counters, and one MGET for
+each such application.
 """
 from __future__ import annotations
 
@@ -25,7 +27,7 @@ import logging
 import math
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Awaitable, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -95,18 +97,45 @@ def declared_counters(application: str, props: Optional[Mapping[str, Any]]) -> O
     return _declaration(application, metrics["counters"], metrics.get("export_prefix"))
 
 
-# The applications of this process that opened their counters: what the heartbeat tells the exporter to expect.
-_OPENED: Dict[str, CounterDeclaration] = {}
+# What the settings of this process's registered applications declare, for its heartbeat.
+_DECLARED: Dict[str, CounterDeclaration] = {}
 
 
-def opened_counters() -> List[Dict[str, Any]]:
-    return [_OPENED[application].to_heartbeat() for application in sorted(_OPENED)]
+def _usable_declaration(application: str, props: Optional[Mapping[str, Any]]) -> Optional[CounterDeclaration]:
+    """A declaration that can't be used counts as none, with a warning: a wrong setting never stops anything, and its
+    missing series is seen."""
+    try:
+        return declared_counters(application, props)
+    except AppCountersError as exc:
+        logger.warning("[metrics.app_counters] Declaration ignored: application=%s reason=%s", application, exc)
+        return None
 
 
-def forget_other_applications(registered: Iterable[str]) -> None:
-    """Applications that are registered no longer aren't expected to report any more."""
-    for application in set(_OPENED) - {str(one) for one in registered}:
-        del _OPENED[application]
+def heartbeat_declarations() -> List[Dict[str, Any]]:
+    return [_DECLARED[application].to_heartbeat() for application in sorted(_DECLARED)]
+
+
+async def refresh_declared_counters(registered: Iterable[str], read_props: Callable[[str], Awaitable[Any]]) -> None:
+    """Read again what the registered applications declare; called whenever the registry or a setting changed.
+
+    It doesn't matter whether an application has started here or opened its counters. When its settings can't be read,
+    what was known stays."""
+    from kdcube_ai_app.apps.chat.sdk.runtime.bundle_scheduler import is_bundle_enabled
+
+    current: Dict[str, CounterDeclaration] = {}
+    for application in {str(one) for one in registered}:
+        try:
+            props = dict(await read_props(application) or {})
+        except Exception as exc:
+            logger.warning("[metrics.app_counters] Settings unreadable, the last known count: application=%s error=%s",
+                           application, type(exc).__name__)
+            declaration = _DECLARED.get(application)
+        else:
+            declaration = _usable_declaration(application, props) if is_bundle_enabled(props) else None
+        if declaration is not None:
+            current[application] = declaration
+    _DECLARED.clear()
+    _DECLARED.update(current)
 
 
 def _snapshot_key(prefix: str, application: str, process_ref: str) -> str:
@@ -155,31 +184,13 @@ class AppCounters:
 
 
 def open_app_counters(application: str, props: Optional[Mapping[str, Any]]) -> AppCounters:
-    """The application's counters as its settings declare them now; from here on this process is expected to report.
-
-    A declaration that can't be used counts as none, with a warning: a wrong setting never stops the application, and
-    its missing series is seen."""
-    application = str(application or "").strip()
-    try:
-        declaration = declared_counters(application, props)
-    except AppCountersError as exc:
-        logger.warning("[metrics.app_counters] Declaration ignored: application=%s reason=%s", application, exc)
-        declaration = None
-    if declaration is None:
-        _OPENED.pop(application, None)
-    else:
-        _OPENED[application] = declaration
-    return AppCounters(declaration)
+    """The application's counters as its settings declare them now."""
+    return AppCounters(_usable_declaration(str(application or "").strip(), props))
 
 
-def _expected(processes: Iterable[Mapping[str, Any]]) -> Dict[str, Dict[str, CounterDeclaration]]:
-    """For each application the live processes that opened its counters, each with what it declared."""
-    expected: Dict[str, Dict[str, CounterDeclaration]] = {}
-    for process in processes:
-        metadata = process.get("metadata") or {}
-        ref = str(metadata.get("process_ref") or "")
-        if str(process.get("status") or "") == "stale" or not ref:
-            continue
+def _declarations(live: Sequence[Mapping[str, Any]]) -> Dict[str, Set[CounterDeclaration]]:
+    declared: Dict[str, Set[CounterDeclaration]] = {}
+    for metadata in live:
         for item in metadata.get("app_counters") or []:
             if not isinstance(item, Mapping):
                 continue
@@ -188,8 +199,8 @@ def _expected(processes: Iterable[Mapping[str, Any]]) -> Dict[str, Dict[str, Cou
             except AppCountersError as exc:
                 logger.warning("[metrics.app_counters] Heartbeat entry ignored: reason=%s", exc)
                 continue
-            expected.setdefault(declaration.application, {})[ref] = declaration
-    return expected
+            declared.setdefault(declaration.application, set()).add(declaration)
+    return declared
 
 
 def _sample(raw: Any, declaration: CounterDeclaration) -> Optional[Dict[str, float]]:
@@ -208,15 +219,15 @@ def _sample(raw: Any, declaration: CounterDeclaration) -> Optional[Dict[str, flo
 async def read_app_counters(
     redis: Any, processes: Sequence[Mapping[str, Any]], *, prefix: str
 ) -> List[Dict[str, Any]]:
-    """Every declaring application's counters over the live processes that opened them."""
+    """Every declaring application's counters over all live processes."""
     readings: List[Dict[str, Any]] = []
-    for application, by_process in sorted(_expected(processes).items()):
-        refs = sorted(by_process)
-        declarations = set(by_process.values())
+    live = [process.get("metadata") or {} for process in processes if str(process.get("status") or "") != "stale"]
+    refs = sorted({str(metadata["process_ref"]) for metadata in live if metadata.get("process_ref")})
+    for application, declarations in sorted(_declarations(live).items()):
         reading: Dict[str, Any] = {
             "application": application,
-            "prefix": by_process[refs[0]].prefix,
-            "expected_processes": len(refs),
+            "prefix": min(declaration.prefix for declaration in declarations),
+            "expected_processes": len(live),
             "reporting_processes": 0,
         }
         readings.append(reading)
@@ -231,7 +242,7 @@ async def read_app_counters(
             continue
         samples = [sample for sample in (_sample(value, declaration) for value in raw or []) if sample is not None]
         reading["reporting_processes"] = len(samples)
-        if len(samples) == len(refs):
+        if len(samples) == len(live):
             reading["values"] = {name: _TOTALS[total](sample[name] for sample in samples)
                                  for name, total in declaration.counters}
     return readings
@@ -240,8 +251,8 @@ async def read_app_counters(
 def app_counter_metrics(readings: Any, metrics: Mapping[str, float]) -> Dict[str, float]:
     """The exported metrics with the applications' counters in them.
 
-    Where a prefix is exported already by an older way, the application's own reading replaces it as soon as one of its
-    processes reports. Two applications with one prefix: neither is exported."""
+    Where a prefix is exported already by an older way, that reading stays until the application's own one is complete.
+    Two applications with one prefix: neither is exported."""
     exported = dict(metrics)
     rows = [row for row in readings or [] if isinstance(row, Mapping) and row.get("prefix")]
     prefixes = [row["prefix"] for row in rows]
@@ -252,7 +263,7 @@ def app_counter_metrics(readings: Any, metrics: Mapping[str, float]) -> Dict[str
                            prefix, row.get("application"))
             continue
         older = [name for name in exported if name.startswith(f"{prefix}.")]
-        if older and not row["reporting_processes"]:
+        if older and not row.get("values"):
             continue
         for name in older:
             del exported[name]
@@ -271,8 +282,8 @@ __all__ = [
     "CounterDeclaration",
     "app_counter_metrics",
     "declared_counters",
-    "forget_other_applications",
+    "heartbeat_declarations",
     "open_app_counters",
-    "opened_counters",
     "read_app_counters",
+    "refresh_declared_counters",
 ]

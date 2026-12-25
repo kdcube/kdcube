@@ -43,7 +43,7 @@ from kdcube_ai_app.infra.aws.ecs_container_instance_drain import (
     build_ecs_container_instance_drain_detector,
 )
 from kdcube_ai_app.infra.aws.task_protection import build_task_scale_in_protection
-from kdcube_ai_app.infra.metrics.app_counters import forget_other_applications, opened_counters
+from kdcube_ai_app.infra.metrics.app_counters import heartbeat_declarations, refresh_declared_counters
 from kdcube_ai_app.infra.metrics.rolling_stats import record_metric
 from kdcube_ai_app.infra.namespaces import REDIS
 from kdcube_ai_app.infra.redis.pubsub import close_pubsub
@@ -777,8 +777,8 @@ class EnhancedChatRequestProcessor:
                 metadata["data_bus_streams"] = manager.stream_refs()
             except Exception:
                 logger.debug("Data Bus stream refs unavailable", exc_info=True)
-        # The applications of this process that publish counters of their own, so the exporter knows what to expect.
-        metadata["app_counters"] = opened_counters()
+        # What the registered applications declare as counters of their own, so the exporter knows what to read.
+        metadata["app_counters"] = heartbeat_declarations()
         try:
             metadata["task_protection"] = self._task_scale_in_protection.snapshot()
         except Exception:
@@ -977,6 +977,19 @@ class EnhancedChatRequestProcessor:
                 logger.warning("ECS host-drain watcher failed", exc_info=True)
                 await asyncio.sleep(self._host_drain_poll_interval_sec)
 
+    async def _reconcile_data_bus(self, registry: Any) -> None:
+        """After every change of the registry or of a setting: what the applications count, and their consumers."""
+        from kdcube_ai_app.infra.plugin.bundle_store import get_bundle_props
+
+        settings = get_settings()
+
+        async def read_props(bundle_id: str) -> Dict[str, Any]:
+            return await get_bundle_props(
+                self.redis, tenant=settings.TENANT, project=settings.PROJECT, bundle_id=bundle_id)
+
+        await refresh_declared_counters(getattr(registry, "bundles", None) or {}, read_props)
+        await self._data_bus_manager.reconcile(registry)
+
     async def _reconcile_bundle_scheduler_from_authority(self, reason: str) -> None:
         if self._scheduler is None and self._data_bus_manager is None:
             return
@@ -987,7 +1000,7 @@ class EnhancedChatRequestProcessor:
         if self._scheduler is not None:
             await self._scheduler.reconcile(reg)
         if self._data_bus_manager is not None:
-            await self._data_bus_manager.reconcile(reg)
+            await self._reconcile_data_bus(reg)
         logger.info(
             "Bundle runtime reconcile complete: reason=%s bundles=%s default=%s scheduler=%s data_bus=%s",
             reason,
@@ -2550,7 +2563,6 @@ class EnhancedChatRequestProcessor:
                         force=set(normalized_changed_bundle_ids),
                         keep_serving=kept_serving,
                     )
-            forget_other_applications(getattr(current, "bundles", None) or {})
             if self._scheduler is not None:
                 if normalized_removed_bundle_ids:
                     for bundle_id in normalized_removed_bundle_ids:
@@ -2562,7 +2574,7 @@ class EnhancedChatRequestProcessor:
                     for bundle_id in normalized_removed_bundle_ids:
                         await self._data_bus_manager.remove_bundle(bundle_id)
                 else:
-                    await self._data_bus_manager.reconcile(current)
+                    await self._reconcile_data_bus(current)
             logger.info(
                 "Bundle runtime catch-up complete: reason=%s tenant=%s project=%s pid=%s bundles=%s default=%s changed_bundles=%s evicted_bundles=%s",
                 reason,
@@ -2606,11 +2618,10 @@ class EnhancedChatRequestProcessor:
                 if self._scheduler is not None or self._data_bus_manager is not None:
                     try:
                         current_reg = await store_load(self.redis)
-                        forget_other_applications(getattr(current_reg, "bundles", None) or {})
                         if self._scheduler is not None:
                             await self._scheduler.reconcile(current_reg)
                         if self._data_bus_manager is not None:
-                            await self._data_bus_manager.reconcile(current_reg)
+                            await self._reconcile_data_bus(current_reg)
                     except Exception:
                         logger.warning(
                             "Catch-up bundle runtime reconcile after (re)subscribe failed",
@@ -2936,7 +2947,7 @@ class EnhancedChatRequestProcessor:
                                 if self._scheduler is not None:
                                     await self._scheduler.reconcile(current)
                                 if self._data_bus_manager is not None:
-                                    await self._data_bus_manager.reconcile(current)
+                                    await self._reconcile_data_bus(current)
                             except Exception:
                                 logger.warning("Bundle runtime reconcile failed after props update", exc_info=True)
                         bundle_id = str(evt.get("bundle_id") or "").strip()

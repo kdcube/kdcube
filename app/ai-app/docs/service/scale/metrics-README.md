@@ -196,8 +196,9 @@ await counters.publish({"places_taken": 3, "places": 7, "oldest_wait_ms": 40})
 ```
 
 - Exported are `<prefix>.<counter>`, `<prefix>.expected_processes` and `<prefix>.reporting_processes`.
-- Expected is every live process that opened them. Unless all of them reported within three minutes, only the two
-  counts are exported: a missing value is never a 0.
+- Expected is every live process, also one that hangs at its start or runs an older version. Unless all of them
+  reported within three minutes, only the two counts are exported: a missing value is never a 0. So an application
+  that starts only in some processes never gets a total.
 - The settings decide the names and the platform names the application; the application gives finite numbers only.
 - Two applications with one prefix: neither is exported, and the log says so.
 
