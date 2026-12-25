@@ -2374,6 +2374,21 @@ async def _close_decided_draft(store: Any, draft_id: str, subject: str) -> None:
         LOGGER.warning("The draft of a decided device request was not removed; it expires by itself")
 
 
+def _device_decision_unavailable(state: str) -> JSONResponse:
+    """The store did not take this decision, and this page has no receipt of an earlier one."""
+    return JSONResponse(
+        status_code=409 if state == "already_decided" else 410,
+        content={
+            "error": "oauth_device_decision_unavailable",
+            "error_description": (
+                "This request was answered on another page already, or its time is over. "
+                "Look in the program that asked."
+            ),
+            "reason": state,
+        },
+    )
+
+
 async def _apply_consent_decision(
     request: Request,
     user: Mapping[str, Any],
@@ -2423,6 +2438,9 @@ async def _apply_consent_decision(
             if decision_state != "denied" and decided is not None and (known := await decided.answer()) is not None:
                 return known
             await _close_decided_draft(store, draft_id, subject)
+            if decision_state != "denied":
+                # Decided through another page of the same request, or ended: never "denied" when it may be approved.
+                return _device_decision_unavailable(decision_state)
             return _device_decision_response(request, completion)
         consumed, consume_reason, _ = await store.consume_consent_draft_context(
             draft_id,
@@ -2680,13 +2698,7 @@ async def _apply_consent_decision(
             return known
         await _close_decided_draft(store, draft_id, subject)
         if decision_state != "approved":
-            return JSONResponse(
-                status_code=409 if decision_state == "already_decided" else 410,
-                content={
-                    "error": "oauth_device_decision_unavailable",
-                    "reason": decision_state,
-                },
-            )
+            return _device_decision_unavailable(decision_state)
         return _device_decision_response(request, completion)
 
     code = await store.create_auth_code(**authorization)

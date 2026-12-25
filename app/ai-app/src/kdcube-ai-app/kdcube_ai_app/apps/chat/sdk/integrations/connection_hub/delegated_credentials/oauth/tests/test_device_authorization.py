@@ -567,6 +567,22 @@ def test_a_repeated_decision_whose_answer_was_lost_gets_the_same_answer(device_c
         assert secret not in kept
 
 
+@pytest.mark.parametrize("first, second", [("approve", "deny"), ("deny", "approve")])
+def test_a_second_page_of_a_decided_request_never_claims_its_own_decision(device_client, first, second):
+    client, device_store = device_client
+    started = _start(client).json()
+    pages = [_read_draft(client, _open_draft(client, started)).json() for _ in range(2)]
+    assert pages[0]["draft_id"] != pages[1]["draft_id"]
+    assert _approve(client, pages[0], decision=first).status_code == 200
+    refused = _approve(client, pages[1], decision=second)
+    assert refused.status_code == 410, refused.text
+    assert refused.json()["error"] == "oauth_device_decision_unavailable"
+    assert refused.json()["reason"] == "not_found"
+    assert "answered on another page already" in refused.json()["error_description"]
+    assert device_store.decisions == 1
+    assert (device_store.authorization is not None) == (first == "approve")
+
+
 def test_two_presses_at_once_make_one_decision_and_get_one_answer(device_client):
     """The second press passes every check before the first is saved: the store decides, the receipt answers."""
     client, device_store = device_client
