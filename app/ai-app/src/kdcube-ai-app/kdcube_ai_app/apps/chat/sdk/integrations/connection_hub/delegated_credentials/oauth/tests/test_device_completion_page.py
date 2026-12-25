@@ -9,8 +9,15 @@ needed nothing from them. The page now names the worker by its alias.
 from __future__ import annotations
 
 import urllib.parse as up
+from types import SimpleNamespace
 
+import pytest
+
+from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.oauth.http import (
+    routes as oauth_routes,
+)
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.oauth.http.device import (
+    declared_device_kind,
     device_completion_kind,
     device_completion_name,
     device_completion_page,
@@ -71,8 +78,7 @@ def test_the_completion_route_renders_the_name_it_is_given(device_client):
     assert "<h1>Agent authorized: claude-ops</h1>" in page.text
 
 
-def test_approving_a_worker_s_device_names_it_on_the_page(device_client):
-    client, _store = device_client
+def _approve_a_worker(client) -> str:
     registered = client.post(
         "/oauth/register",
         json={
@@ -118,9 +124,25 @@ def test_approving_a_worker_s_device_names_it_on_the_page(device_client):
     )
 
     assert approved.status_code == 200, approved.text
-    redirect = approved.json()["redirect_url"]
+    return approved.json()["redirect_url"]
+
+
+def test_approving_a_worker_s_device_names_it_on_the_page(device_client):
+    client, _store = device_client
+    redirect = _approve_a_worker(client)
     assert up.parse_qs(up.urlsplit(redirect).query) == {"result": ["approved"], "agent": ["claude-ops"]}
     assert "<h1>Agent authorized: claude-ops</h1>" in client.get(redirect).text
+
+
+def test_the_page_follows_what_the_requested_profile_declares(device_client, monkeypatch):
+    client, _store = device_client
+    asked = []
+    monkeypatch.setattr(oauth_routes, "declared_device_kind",
+                        lambda resource, scopes: asked.append((resource.resource, list(scopes))) or "device")
+    redirect = _approve_a_worker(client)
+    assert asked == [("*", ["records:read"])]  # the declared entry that covers the requested resource
+    assert up.parse_qs(up.urlsplit(redirect).query)["kind"] == ["device"]
+    assert "<h1>Device connected: claude-ops</h1>" in client.get(redirect).text
 
 
 def test_a_machine_is_named_by_its_machine_name_and_never_called_an_agent():
@@ -138,3 +160,35 @@ def test_a_machine_is_named_by_its_machine_name_and_never_called_an_agent():
 def test_the_result_page_has_the_same_plain_style_as_the_code_page():
     html = _html(device_completion_page(approved=True, agent="claude-ops"))
     assert "<style>" in html and "font-family: ui-sans-serif" in html
+
+
+def _resource(**kinds):
+    return SimpleNamespace(authorization_profiles=tuple(
+        SimpleNamespace(name=name, scope=f"p:{name}", **({"kind": kind} if kind is not None else {}))
+        for name, kind in kinds.items()))
+
+
+@pytest.mark.parametrize(("resource", "scopes", "kind"), [
+    # no profile of the resource declares a kind: nothing is said, and the page keeps its words
+    (_resource(machine=None, worker=None), ["p:machine"], ""),
+    (None, ["p:machine"], ""),
+    (_resource(scanner="machine", helper="agent"), ["p:scanner"], "machine"),
+    (_resource(scanner="machine", helper="agent"), ["p:helper", "records:read"], "agent"),
+    # missing, unknown, not asked for, or two that differ: a device, never a guess
+    (_resource(scanner="machine", other=None), ["p:other"], "device"),
+    (_resource(scanner="machine", other="robot"), ["p:other"], "device"),
+    (_resource(scanner="machine"), ["records:read"], "device"),
+    (_resource(scanner="machine", helper="agent"), ["p:scanner", "p:helper"], "device"),
+])
+def test_the_requested_profile_says_what_it_is_for(resource, scopes, kind):
+    assert declared_device_kind(resource, scopes) == kind
+
+
+def test_a_declared_kind_counts_before_the_client_s_own_word():
+    says_machine = {"client_name": "CLI", "client_metadata": {
+        "kdcube_authorization_profile": "machine", "kdcube_machine_label": "Lab Mac", "kdcube_worker_alias": "claude-ops"}}
+    assert device_completion_kind(says_machine) == "machine"
+    assert device_completion_kind(says_machine, "agent") == "agent"
+    assert device_completion_name(says_machine, "agent") == "claude-ops"
+    assert device_completion_kind({}, "device") == "device"
+    assert "<h1>Device connected</h1>" in _html(device_completion_page(approved=True, kind="device"))

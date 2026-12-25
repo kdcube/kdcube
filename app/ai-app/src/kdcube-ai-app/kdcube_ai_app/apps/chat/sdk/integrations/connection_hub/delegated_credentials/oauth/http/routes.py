@@ -109,6 +109,7 @@ from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentia
 )
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.oauth.http.device import (
     DEVICE_CONSENT_SCHEMA,
+    declared_device_kind,
     device_completion_kind,
     device_completion_name,
     device_completion_page,
@@ -2599,11 +2600,13 @@ async def _apply_consent_decision(
                 },
             )
         completion = {"result": "approved"}
-        agent = device_completion_name(authorization["client_metadata"])
+        declared = declared_device_kind(cfg.resource_config(entry_key) if entry_key else None, req.scopes)
+        agent = device_completion_name(authorization["client_metadata"], declared)
         if agent:
             completion["agent"] = agent
-        if device_completion_kind(authorization["client_metadata"]) == "machine":
-            completion["kind"] = "machine"
+        kind = device_completion_kind(authorization["client_metadata"], declared)
+        if kind != "agent":
+            completion["kind"] = kind
         return JSONResponse({
             "ok": True,
             "redirect_url": f"{verification_uri(issuer)}/complete?{urlencode(completion)}",
