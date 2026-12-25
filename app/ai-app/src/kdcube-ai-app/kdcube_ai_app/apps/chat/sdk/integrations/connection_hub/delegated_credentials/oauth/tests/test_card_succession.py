@@ -88,7 +88,7 @@ def hub(monkeypatch):
 
     def card(access_id, project, operations=("records.list", "records.write")):
         authority = CardAuthority(
-            access_id=access_id, client_id=access_id, grantor_subject="owner", delegate_subject="agent", source="manual",
+            access_id=access_id, client_id=access_id, grantor_subject="owner", delegate_subject="agent", source="oauth",
             card_kind="agent", resource_grants={RESOURCE: ("records:read",)}, resource_operations={RESOURCE: operations},
             named_service_operations=NamedServiceSelection.none(),
             client_metadata={"kdcube_machine_id": "studio", "kdcube_agent_session_id": "native-one"},
