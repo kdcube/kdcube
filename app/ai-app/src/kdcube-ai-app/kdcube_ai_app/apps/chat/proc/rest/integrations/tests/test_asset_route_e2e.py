@@ -163,6 +163,9 @@ class _Harness:
                     return site if alias == "project-board" else None
                 return site if host.split(":")[0].lower() == "app.example.com" else None
 
+            def resolve_path_alias(self, *, alias, path):
+                return None
+
         async def _catalog(request):
             return _Catalog()
 
