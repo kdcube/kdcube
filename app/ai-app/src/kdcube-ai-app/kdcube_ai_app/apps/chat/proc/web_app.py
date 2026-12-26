@@ -46,6 +46,7 @@ os.environ.setdefault("INSTANCE_ID", f"proc-{uuid.uuid4().hex[:8]}")
 
 from kdcube_ai_app.apps.utils.cors import configure_cors
 from kdcube_ai_app.apps.middleware.count_after_proof import count_if_not_counted
+from kdcube_ai_app.apps.middleware.gateway_policy import STATE_PRESSED_ROUTE
 from kdcube_ai_app.apps.middleware.request_trace import RequestTraceMiddleware, shared_cacheable
 from kdcube_ai_app.apps.utils.request_trace import update_trace
 from kdcube_ai_app.apps.middleware.gateway import (
@@ -895,6 +896,15 @@ async def gateway_middleware(request: Request, call_next):
             )
         if isinstance(asset_route, AssetRoute):
             return await _serve_asset_route(request, asset_route, gateway_config)
+
+        # What a person presses (gateway pressed_routes): the policy reads this, and the gateway then has a
+        # small reserve for the call when background reads have used up the ordinary budget. The path is the
+        # router's own: request.url.path ends at an encoded "?", which the router keeps in the path.
+        pressed_routes = getattr(gateway_config, "pressed_routes", None)
+        if pressed_routes is not None and pressed_routes.names(
+            request.method, request.scope["path"], tenant=gateway_config.tenant_id, project=gateway_config.project_id,
+        ):
+            setattr(request.state, STATE_PRESSED_ROUTE, True)
 
         mcp_route = _is_bundle_mcp_route(request.url.path)
 
