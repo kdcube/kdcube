@@ -4,8 +4,8 @@ import logging
 from unittest.mock import AsyncMock
 
 import pytest
-from redis.asyncio import BlockingConnectionPool, ConnectionPool
-from kdcube_ai_app.infra.redis.pool import ObservedBlockingConnectionPool
+from redis.asyncio import BlockingConnectionPool
+from kdcube_ai_app.infra.redis.pool import EmptyContextConnectionPool, ObservedBlockingConnectionPool
 from redis.exceptions import ConnectionError
 
 from kdcube_ai_app.infra.redis.factory import RedisClientFactory
@@ -76,7 +76,7 @@ async def test_factory_client_owns_its_pool_and_uncapped_requests_keep_standard_
     for cap in (None, 2):
         client = client_for_pool(monkeypatch, cap)
         pool = client.connection_pool
-        assert type(pool) is (ConnectionPool if cap is None else ObservedBlockingConnectionPool)
+        assert type(pool) is (EmptyContextConnectionPool if cap is None else ObservedBlockingConnectionPool)
         monkeypatch.setattr(pool, 'disconnect', AsyncMock())
         await client.aclose()
         pool.disconnect.assert_awaited_once()

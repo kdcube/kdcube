@@ -25,6 +25,8 @@ from typing import Any, Dict, List, Tuple
 
 import asyncpg
 
+from kdcube_ai_app.infra.connection_context import connect_asyncpg
+
 DEFAULT_MIN_SIZE = 0
 DEFAULT_MAX_SIZE = 2
 # PostgreSQL keeps NAMEDATALEN - 1 bytes of application_name and silently cuts the rest.
@@ -83,6 +85,7 @@ async def create_sdk_pool(name: str, **kwargs: Any) -> asyncpg.Pool:
     if kwargs["min_size"] > kwargs["max_size"]:
         kwargs["min_size"] = kwargs["max_size"]
     with_application_name(kwargs, f"sdk-{name}")
+    kwargs.setdefault("connect", connect_asyncpg)
     pool = await asyncpg.create_pool(**kwargs)
     return register_sdk_pool(name, pool)
 
