@@ -220,6 +220,8 @@ class ProcApplicationLifecycle:
         self._catalog_participants: set[str] = set()
         self._catalog_reconcile_error: Exception | None = None
         self._loaded_sources: dict[str, dict[str, Any]] = {}
+        # Each app's files as the last reconcile read them, with the source they were read from.
+        self._read_sources: dict[str, tuple[tuple[str, str], str]] = {}
         # Versions that were replaced and wait for their code to be dropped, by app and folder.
         self._replaced: dict[tuple[str, str], tuple[BundleSpec, asyncio.TimerHandle]] = {}
         self._served: dict[str, ServingVersion] = {}
@@ -383,7 +385,30 @@ class ProcApplicationLifecycle:
             kept.add(application_id)
         return kept
 
-    async def _build_preparation(self, entry: BundleEntry) -> ApplicationPreparation:
+    async def _source_fingerprints(self, entries: list[BundleEntry], *, settings_of: str | None) -> dict[str, str]:
+        """Every app's file fingerprint for one reconcile, kept for the next one.
+
+        ``settings_of`` names the only app whose settings changed. Then only its files are read, and the others keep
+        the fingerprint of the last reconcile, if their source is still the same one.
+        """
+
+        async def one(entry: BundleEntry) -> tuple[tuple[str, str], str]:
+            spec = bundle_entry_to_spec(entry)
+            source = (str(entry.path or ""), source_generation_for_spec(spec))
+            if settings_of is not None and entry.id != settings_of:
+                kept = self._read_sources.get(entry.id)
+                if kept is not None and kept[0] == source:
+                    return kept
+            return source, await app_source_fingerprint(spec)
+
+        read = dict(zip((entry.id for entry in entries), await asyncio.gather(*(one(entry) for entry in entries))))
+        # A folder that isn't there yet has nothing to keep: it is looked for again the next time.
+        self._read_sources = {key: value for key, value in read.items() if value[1] != "unavailable"}
+        return {key: fingerprint for key, (_source, fingerprint) in read.items()}
+
+    async def _build_preparation(
+        self, entry: BundleEntry, *, source_fingerprint: str | None = None
+    ) -> ApplicationPreparation:
         configuration_read = True
         try:
             props = await get_bundle_props_from_authority(
@@ -402,7 +427,9 @@ class ProcApplicationLifecycle:
             props_hash = "unavailable"
             configuration_read = False
 
-        source_hash = await app_source_fingerprint(bundle_entry_to_spec(entry))
+        source_hash = source_fingerprint
+        if source_hash is None:
+            source_hash = await app_source_fingerprint(bundle_entry_to_spec(entry))
 
         return ApplicationPreparation(
             application_id=entry.id,
@@ -422,11 +449,16 @@ class ProcApplicationLifecycle:
         *,
         force: Iterable[str] | None = None,
         keep_serving: Iterable[str] | None = None,
+        settings_of: str | None = None,
     ) -> None:
         """Publish desired state and start, replace, or retain per-app tasks.
 
         ``keep_serving`` is the answer of ``versions_kept_serving``. A forced app that isn't in it stops answering now.
         For the others the same question is asked here: their settings can have changed without a message.
+
+        ``settings_of`` names the app whose settings changed, when nothing else did. Every app's settings are read as
+        always, but only that app's files. Files of another app that were edited in place, without a message, are then
+        found by that app's own settings change, by a reload, or at the start.
         """
         async with self._reconcile_lock:
             self._last_registry = registry
@@ -439,8 +471,9 @@ class ProcApplicationLifecycle:
                 for application_id, entry in (registry.bundles or {}).items()
                 if application_id != ADMIN_BUNDLE_ID
             ]
+            sources = await self._source_fingerprints(entries, settings_of=settings_of)
             built = await asyncio.gather(
-                *(self._build_preparation(entry) for entry in entries),
+                *(self._build_preparation(entry, source_fingerprint=sources[entry.id]) for entry in entries),
             )
             preparations = {item.application_id: item for item in built}
             forced = {str(value).strip() for value in (force or ()) if str(value).strip()}
