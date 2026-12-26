@@ -51,7 +51,8 @@ def test_an_sdk_pool_is_lazy_and_small_by_default(clean_registry, monkeypatch):
     monkeypatch.setenv("GATEWAY_COMPONENT", "proc")
     asyncio.run(sdk_pools.create_sdk_pool("context.memory", host="h", database="d"))
     assert clean_registry == [{"host": "h", "database": "d", "min_size": 0, "max_size": 2,
-                               "server_settings": {"application_name": "kdcube-proc-sdk-context.memory"}}]
+                               "server_settings": {"application_name": "kdcube-proc-sdk-context.memory"},
+                               "connect": sdk_pools.connect_asyncpg}]
 
 
 def test_pg_sdk_pool_max_size_bounds_every_sdk_pool_and_a_caller_may_still_choose(clean_registry, monkeypatch):
