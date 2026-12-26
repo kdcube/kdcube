@@ -22,7 +22,7 @@ RUN which patch && patch --version | head -n 1
 RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH" \
     PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
-RUN --mount=type=cache,target=/root/.cache/pip pip install --upgrade pip
+RUN --mount=type=cache,target=/root/.cache/pip pip install "pip==26.3.1"
 
 # Ordinary requirements, keyed by the requirement files and by WHICH
 # distributions are maintainer-selected (the manifest, not their sources).
