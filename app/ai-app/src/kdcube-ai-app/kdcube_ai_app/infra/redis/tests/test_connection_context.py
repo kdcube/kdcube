@@ -2,10 +2,12 @@
 """A connection keeps nothing of the call that opened it, and its callers keep their own context."""
 from __future__ import annotations
 
+import ast
 import asyncio
 import gc
 import weakref
 from contextvars import ContextVar
+from pathlib import Path
 
 import pytest
 
@@ -114,3 +116,28 @@ def test_asyncpg_opens_every_connection_in_an_empty_context(monkeypatch):
 
     asyncio.run(run())
     assert seen == [("nobody", ("dsn",), {"timeout": 3})]
+
+
+# Pools that may open in the context of a call, and why.
+MAY_KEEP_A_CONTEXT = {
+    "apps/chat/sdk/infra/economics/profile_user_economics.py": "a command that ends after one report",
+    "ops/authority_cutover/runtime.py": "a command that ends after its work",
+    "infra/secrets/runtime_aws_service.py": "a service of its own that loads no application",
+}
+
+
+def test_every_pool_of_the_platform_opens_in_an_empty_context():
+    """A pool that asks asyncpg itself names ``connect``, or stands above with its reason."""
+    package = Path(__file__).parents[3]
+    without = set()
+    for file in package.rglob("*.py"):
+        text = file.read_text(encoding="utf-8")
+        if "create_pool" not in text or "tests" in file.parts:
+            continue
+        for call in ast.walk(ast.parse(text)):
+            if not (isinstance(call, ast.Call) and getattr(call.func, "attr", "") == "create_pool"):
+                continue
+            named = {keyword.arg for keyword in call.keywords}
+            if "connect" not in named and 'kwargs.setdefault("connect", connect_asyncpg)' not in text:
+                without.add(file.relative_to(package).as_posix())
+    assert without == set(MAY_KEEP_A_CONTEXT)
