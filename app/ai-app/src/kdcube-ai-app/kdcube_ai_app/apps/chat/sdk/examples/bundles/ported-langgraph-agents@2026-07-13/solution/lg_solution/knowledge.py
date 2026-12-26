@@ -6,7 +6,7 @@ run can answer something immediately.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any, List, Optional, Sequence
 
 from ._pg import StorageScope, to_vector_literal
@@ -74,6 +74,20 @@ class KBHit:
     title: str
     text: str
     score: float
+
+
+def state_record(hit: Any) -> dict:
+    """A retrieval hit as it is kept in graph state: a plain dict of its fields.
+
+    The checkpointer rebuilds only LangChain's, LangGraph's and explicitly
+    allowed types; an app's own class would be stored under the module name the
+    app was loaded with, which changes with its install path. So hits enter the
+    state as dicts. A checkpoint written before that holds the dataclass, and a
+    strict checkpointer returns its fields as a dict; both read the same.
+    """
+    if isinstance(hit, dict):
+        return hit
+    return asdict(hit)
 
 
 # A tiny domain KB so the assistant is useful out of the box.

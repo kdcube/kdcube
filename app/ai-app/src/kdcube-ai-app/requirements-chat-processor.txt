@@ -16,15 +16,16 @@ langgraph==1.0.10
 # newer langgraph.runtime than the pinned core ships -> ImportError on create_react_agent.
 # 1.0.8 is the version compatible with the pinned langgraph core (used for create_react agents).
 langgraph-prebuilt==1.0.8
-langgraph-checkpoint==3.0.1
+# langgraph-checkpoint >= 4.1.1: strict deserialization (allowed_msgpack_modules, set in
+# code by sdk/frameworks/langgraph) and the lg:2 envelope fix (GHSA-fjqc-hq36-qh5p).
+# langgraph 1.0.10 accepts langgraph-checkpoint <5.
+langgraph-checkpoint==4.3.2
 # langgraph-checkpoint-postgres — the durable Postgres checkpointer (AsyncPostgresSaver)
 # a ported LangGraph agent opens so its per-conversation history survives restarts and
-# is restored when a conversation is reloaded. Pinned to the release compatible with
-# langgraph-checkpoint 3.0.1: unpinned it resolves a newer build that requires
-# langgraph-checkpoint >=4, which conflicts with the pinned langgraph core's <4.0.0 ceiling.
+# is restored when a conversation is reloaded. 3.2.x is the line for langgraph-checkpoint 4.x.
 # Pulls psycopg-pool transitively. Without it the checkpointer degrades to an in-memory
 # saver (no cross-turn history) — see docs/sdk/solutions/conversation/hosted-agent-conversation-README.md.
-langgraph-checkpoint-postgres==3.0.5
+langgraph-checkpoint-postgres==3.2.1
 langmem==0.0.30
 dramatiq==1.18.0
 PyJWT[crypto]==2.15.1

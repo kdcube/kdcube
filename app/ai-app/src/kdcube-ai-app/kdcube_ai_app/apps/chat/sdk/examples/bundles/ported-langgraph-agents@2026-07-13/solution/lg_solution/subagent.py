@@ -12,12 +12,12 @@ from typing import List, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from .deps import Deps
-from .knowledge import KBHit
+from .knowledge import state_record
 
 
 class SubState(TypedDict):
     sub_question: str
-    kb_hits: List[KBHit]
+    kb_hits: List[dict]
     finding: str
 
 
@@ -34,11 +34,11 @@ def build_subagent(deps: Deps):
             import sys
             print(f"  [subagent] KB unavailable: {e}", file=sys.stderr)
             hits = []
-        return {"kb_hits": hits}
+        return {"kb_hits": [state_record(h) for h in hits]}
 
     async def synthesize(state: SubState) -> dict:
-        hits = state.get("kb_hits", [])
-        context = "\n\n".join(f"- {h.title}: {h.text}" for h in hits) or "(no documents found)"
+        hits = [state_record(h) for h in state.get("kb_hits", [])]
+        context = "\n\n".join(f"- {h['title']}: {h['text']}" for h in hits) or "(no documents found)"
         system = (
             "You are a focused research subagent. Answer the single sub-question "
             "using only the provided sources. Be concise (2-3 sentences)."

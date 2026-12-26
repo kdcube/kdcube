@@ -141,6 +141,43 @@ are resolved per deployment from the descriptor, and per agent from the turn
 identity — so two agents in one app never read each other's state, and the same
 agent in two projects never shares one.
 
+## Checkpoint state
+
+A checkpoint is read back by rebuilding the Python objects it names. With
+LangGraph's default serializer, any importable class in a checkpoint row is
+rebuilt, so whoever can write to the checkpoint store can make the process
+construct objects of their choosing. Open the checkpointer through
+`kdcube_ai_app.apps.chat.sdk.frameworks.langgraph`, which sets LangGraph's
+strict mode in code:
+
+```python
+from kdcube_ai_app.apps.chat.sdk.frameworks.langgraph import (
+    memory_checkpointer, open_postgres_checkpointer,
+)
+
+ALLOWED = (("langmem.short_term.summarization", "RunningSummary"),)
+
+async with open_postgres_checkpointer(dsn, allowed_types=ALLOWED) as checkpointer:
+    graph = builder.compile(checkpointer=checkpointer)
+```
+
+The strict serializer rebuilds LangGraph's and LangChain's own types (its
+built-in safe set, messages included) plus the exact third-party types listed,
+and never falls back to pickle. A type outside that set is not rebuilt: LangGraph
+returns its fields as a dict and logs the type once. `open_postgres_checkpointer`
+also runs the saver's `setup()`, which creates or migrates the checkpoint
+tables. `memory_checkpointer` is the same serializer over an in-memory saver.
+
+Keep the graph state to LangChain messages, primitives, and dicts and lists of
+them. An app's own class is stored under the module name the app was loaded
+with, and that name changes with where the app is installed, so it cannot be
+allowed by name and would not be rebuilt after the app moves. Convert such
+values to dicts before they enter the state (`dataclasses.asdict`), and read
+them as dicts. A node that reads both shapes keeps checkpoints written before
+the change working: under the strict serializer an old object comes back as the
+dict of its fields. Allow a third-party class only when it is stable and needed
+in the state, such as LangMem's `RunningSummary`.
+
 ## Where to read further
 
 - [Chat With A LangGraph Agent](../../../recipes/components/chat-with-langgraph-agent-README.md)
