@@ -105,7 +105,11 @@ If you know the `session_id`, delete only that session's rate-limit keys:
 ```text
 <tenant>:<project>:kdcube:system:ratelimit:<session_id>:burst
 <tenant>:<project>:kdcube:system:ratelimit:<session_id>:hour:*
+<tenant>:<project>:kdcube:system:ratelimit:<session_id>:pressed:burst
+<tenant>:<project>:kdcube:system:ratelimit:<session_id>:pressed:hour:*
 ```
+
+The last two exist only where `pressed_routes` is configured and the reserve was used.
 
 In Redis Browser:
 

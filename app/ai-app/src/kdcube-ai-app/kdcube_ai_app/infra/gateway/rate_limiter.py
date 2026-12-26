@@ -64,6 +64,53 @@ return {1, burst, hour, ''}
 """
 
 
+# A call a person makes by pressing something (gateway pressed_routes): the ordinary budget first, exactly
+# as in _ADMIT_SCRIPT, and only when that refuses, the subject's small reserve. One atomic step, so calls
+# at the same moment never pass either limit. The call is written to the one budget that admits it, and a
+# refused call to none. Returns {admitted, burst, hour, freeing, by_reserve, reserve_burst, reserve_hour,
+# reserve_freeing}; the reserve's fields are 0 and '' when it was not asked. The reserve's limits are
+# always positive (pressed_routes never accepts -1).
+_PRESSED_ADMIT_SCRIPT = """
+local now = tonumber(ARGV[1])
+local hour_ttl = tonumber(ARGV[2])
+local member = ARGV[3]
+local function look(burst_key, hour_key, window, burst_limit, hour_limit)
+  redis.call('ZREMRANGEBYSCORE', burst_key, 0, now - window)
+  local burst = redis.call('ZCARD', burst_key) + 1
+  local hour = tonumber(redis.call('GET', hour_key) or '0') + 1
+  local burst_refused = burst_limit ~= -1 and burst > burst_limit
+  local freeing = ''
+  if burst_refused then
+    local index = burst - 1 - burst_limit
+    local entry = redis.call('ZRANGE', burst_key, index, index, 'WITHSCORES')
+    if entry[2] then
+      freeing = entry[2]
+    end
+  end
+  return not (burst_refused or (hour_limit ~= -1 and hour > hour_limit)), burst, hour, freeing
+end
+local function write(burst_key, hour_key, window)
+  redis.call('ZADD', burst_key, now, member)
+  redis.call('EXPIRE', burst_key, window)
+  redis.call('INCR', hour_key)
+  redis.call('EXPIRE', hour_key, hour_ttl)
+end
+local window = tonumber(ARGV[4])
+local ok, burst, hour, freeing = look(KEYS[1], KEYS[2], window, tonumber(ARGV[5]), tonumber(ARGV[6]))
+if ok then
+  write(KEYS[1], KEYS[2], window)
+  return {1, burst, hour, '', 0, 0, 0, ''}
+end
+local r_window = tonumber(ARGV[7])
+local r_ok, r_burst, r_hour, r_freeing = look(KEYS[3], KEYS[4], r_window, tonumber(ARGV[8]), tonumber(ARGV[9]))
+if r_ok then
+  write(KEYS[3], KEYS[4], r_window)
+  return {1, burst, hour, freeing, 1, r_burst, r_hour, ''}
+end
+return {0, burst, hour, freeing, 0, r_burst, r_hour, r_freeing}
+"""
+
+
 # The registered build files' own budget (gateway asset_routes): one atomic step over the subject's
 # burst and hourly counts and the deployment-wide aggregate burst and hourly counts. All four are
 # checked before anything is written, so a refusal by any of them (the aggregate included) records
@@ -153,6 +200,14 @@ def hourly_retry_after(now: float) -> int:
     """
 
     return _seconds_until((math.floor(now / 3600) + 1) * 3600, now)
+
+
+def _try_again(seconds: int) -> str:
+    """When to try again, in words a person reads."""
+
+    if seconds <= 90:
+        return f"Try again in {seconds} second{'' if seconds == 1 else 's'}."
+    return f"Try again in {math.ceil(seconds / 60)} minutes."
 
 
 
@@ -327,8 +382,19 @@ class RateLimiter:
         if not self.redis:
             self.redis = get_async_redis_client(self.redis_url)
 
-    async def check_and_record(self, session: UserSession, context: RequestContext, endpoint: str) -> None:
-        """Your existing check_and_record with monitoring integration"""
+    def _reserve_for(self, session: UserSession):
+        """The reserve for what this session's person presses, or None when its role has none."""
+
+        settings = getattr(self.gateway_config, "pressed_routes", None)
+        return settings.limit_for(getattr(session.user_type, "value", session.user_type)) if settings else None
+
+    async def check_and_record(self, session: UserSession, context: RequestContext, endpoint: str,
+                               *, pressed: bool = False) -> None:
+        """Count one request on the subject's budget, or refuse it.
+
+        ``pressed`` marks a call a person makes by pressing something (gateway pressed_routes): when the
+        ordinary budget refuses it, the subject's small reserve is asked before it is refused.
+        """
         await self.init_redis()
 
         config = self.limits.get(session.user_type)
@@ -346,22 +412,51 @@ class RateLimiter:
         burst_key = f"{rate_key}:burst"
         hour_key = f"{rate_key}:hour:{int(current_time // 3600)}"
         member = f"{current_time:.6f}:{uuid.uuid4().hex}"
-        admitted, burst_count, hour_count, freeing_score = await self.redis.eval(
-            _ADMIT_SCRIPT,
-            2,
-            burst_key,
-            hour_key,
-            current_time,
-            config.burst_window,
-            config.burst_limit,
-            config.requests_per_hour,
-            self.gateway_config.redis.rate_limit_key_ttl,
-            member,
-        )
+        reserve = self._reserve_for(session) if pressed else None
+        by_reserve, reserve_burst, reserve_hour, reserve_freeing = 0, 0, 0, ""
+        if reserve is None:
+            admitted, burst_count, hour_count, freeing_score = await self.redis.eval(
+                _ADMIT_SCRIPT,
+                2,
+                burst_key,
+                hour_key,
+                current_time,
+                config.burst_window,
+                config.burst_limit,
+                config.requests_per_hour,
+                self.gateway_config.redis.rate_limit_key_ttl,
+                member,
+            )
+        else:
+            (admitted, burst_count, hour_count, freeing_score,
+             by_reserve, reserve_burst, reserve_hour, reserve_freeing) = await self.redis.eval(
+                _PRESSED_ADMIT_SCRIPT,
+                4,
+                burst_key,
+                hour_key,
+                f"{rate_key}:pressed:burst",
+                f"{rate_key}:pressed:hour:{int(current_time // 3600)}",
+                current_time,
+                self.gateway_config.redis.rate_limit_key_ttl,
+                member,
+                config.burst_window,
+                config.burst_limit,
+                config.requests_per_hour,
+                reserve.burst_window,
+                reserve.burst,
+                reserve.hourly,
+            )
         burst_count = int(burst_count)
         hour_count = int(hour_count)
         if isinstance(freeing_score, bytes):
             freeing_score = freeing_score.decode("utf-8", "replace")
+        if int(by_reserve):
+            logger.info(
+                "rate limit reserve used subject=%s user_type=%s endpoint=%s reserve_burst=%s/%s reserve_hour=%s/%s",
+                _subject_digest(rate_limit_subject(session)), session.user_type.value, endpoint,
+                int(reserve_burst), reserve.burst, int(reserve_hour), reserve.hourly,
+            )
+            return
         burst_refused = config.burst_limit != -1 and burst_count > config.burst_limit
         hour_refused = config.requests_per_hour != -1 and hour_count > config.requests_per_hour
         # Retry-After is the exact wait until this request would be admitted:
@@ -371,6 +466,18 @@ class RateLimiter:
             burst_retry_after(freeing_score, config.burst_window, current_time) if burst_refused else 0
         )
         retry_after = max(burst_wait, hour_wait)
+        when = ""
+        if reserve is not None and not int(admitted):
+            # Either budget lets the call through, so the wait is the shorter of the two.
+            if isinstance(reserve_freeing, bytes):
+                reserve_freeing = reserve_freeing.decode("utf-8", "replace")
+            retry_after = min(retry_after, max(
+                burst_retry_after(reserve_freeing, reserve.burst_window, current_time)
+                if int(reserve_burst) > reserve.burst else 0,
+                hourly_retry_after(current_time) if int(reserve_hour) > reserve.hourly else 0,
+            ))
+            # Clients recognise the refusal by its first words, so the sentence follows them.
+            when = f". {_try_again(retry_after)}"
         if not int(admitted):
             # One line per refusal, so a burst can be traced to its
             # session and path without reading tokens, cookies or bodies.
@@ -408,7 +515,7 @@ class RateLimiter:
                 }
             )
             raise RateLimitError(
-                f"Burst limit exceeded ({burst_count}/{config.burst_limit})",
+                f"Burst limit exceeded ({burst_count}/{config.burst_limit}){when}",
                 retry_after,
                 session=session
             )
@@ -436,7 +543,7 @@ class RateLimiter:
             )
 
             raise RateLimitError(
-                f"Hourly limit exceeded ({hour_count}/{config.requests_per_hour})",
+                f"Hourly limit exceeded ({hour_count}/{config.requests_per_hour}){when}",
                 retry_after,
                 session=session
             )
