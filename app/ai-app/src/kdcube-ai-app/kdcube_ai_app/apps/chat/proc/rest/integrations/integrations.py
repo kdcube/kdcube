@@ -4380,6 +4380,9 @@ async def _serve_application_site(
     try:
         catalog = await _application_site_catalog(request)
         site = catalog.resolve(alias=site_alias, host=host)
+        if site is None and site_alias:
+            # A further name of a site answers its short paths, and nothing else of it.
+            site = catalog.resolve_path_alias(alias=site_alias, path=path)
     except SiteRegistryError as exc:
         logger.error("Invalid application site registry: %s", exc)
         raise HTTPException(status_code=503, detail=str(exc)) from exc
