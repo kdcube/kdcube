@@ -65,6 +65,8 @@ class ApplicationSite:
     discovery_mcp_endpoint: str = ""
     # Short paths of the site: (name, alias of a public operation of the same application).
     paths: tuple[tuple[str, str], ...] = ()
+    # Further names under /sites/ that answer the short paths, and nothing else of the site.
+    path_aliases: tuple[str, ...] = ()
 
     def operation_for(self, path: str) -> str:
         """The public operation a site path names, or "" when it is no short path. Exact match only."""
@@ -87,6 +89,8 @@ class ApplicationSite:
             value["discovery"] = {"mcp_endpoint": self.discovery_mcp_endpoint}
         if self.paths:
             value["paths"] = dict(self.paths)
+        if self.path_aliases:
+            value["path_aliases"] = list(self.path_aliases)
         return value
 
     @classmethod
@@ -112,6 +116,7 @@ class ApplicationSite:
             auth_mode=_site_auth_mode(value.get("auth")),
             discovery_mcp_endpoint=_site_discovery_mcp_endpoint(value.get("discovery")),
             paths=_site_paths(value.get("paths")),
+            path_aliases=_site_path_aliases(value.get("path_aliases")),
         )
 
 
@@ -142,6 +147,14 @@ class ApplicationSiteCatalog:
         if host_matches:
             return host_matches[0]
         return next((site for site in self.sites if site.default), None)
+
+    def resolve_path_alias(self, *, alias: str, path: str) -> Optional[ApplicationSite]:
+        """The site that answers ``path`` under a further name: for its short paths only, otherwise None."""
+        requested = str(alias or "").strip().lower()
+        return next(
+            (site for site in self.sites if requested in site.path_aliases and site.operation_for(path)),
+            None,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -242,6 +255,21 @@ def _site_paths(value: Any) -> tuple[tuple[str, str], ...]:
     return tuple(sorted(paths.items()))
 
 
+def _site_path_aliases(value: Any) -> tuple[str, ...]:
+    """The further names a site declares under ``path_aliases``, checked like ``alias``."""
+    if value is None:
+        return ()
+    if isinstance(value, (str, bytes, Mapping)) or not isinstance(value, Iterable):
+        raise SiteRegistryError("application site path_aliases must be a list of names")
+    names: list[str] = []
+    for item in value:
+        name = item.strip().lower() if isinstance(item, str) else ""
+        if not _ALIAS_RE.fullmatch(name) or name == "_root":
+            raise SiteRegistryError(f"application site path_aliases: not a valid site name: {item!r}")
+        names.append(name)
+    return tuple(sorted(set(names)))
+
+
 def _refuse_paths_at_the_control_plane(sites: Iterable[ApplicationSite], route_prefix: Any) -> None:
     mount = str(route_prefix or "").strip() or _DEFAULT_ROUTE_PREFIX
     segment = mount.strip("/").split("/", 1)[0]
@@ -336,6 +364,7 @@ def application_site_from_props(
         auth_mode=_site_auth_mode(site.get("auth")),
         discovery_mcp_endpoint=_site_discovery_mcp_endpoint(site.get("discovery")),
         paths=_site_paths(site.get("paths")),
+        path_aliases=_site_path_aliases(site.get("path_aliases")),
     )
 
 
@@ -416,6 +445,17 @@ def compile_application_site_catalog(
                         f"{existing_pattern}, {pattern}"
                     )
             host_patterns[pattern] = site
+
+    # After every site's own name is known, so the order of the applications decides nothing.
+    for site in catalog:
+        for name in site.path_aliases:
+            owner = aliases.get(name)
+            if owner is not None:
+                raise SiteRegistryError(
+                    f"application site {site.alias!r}: the name {name!r} in path_aliases is already "
+                    f"a name of the site {owner.alias!r}"
+                )
+            aliases[name] = site
 
     if len(defaults) > 1:
         raise SiteRegistryError("multiple default application sites are configured")

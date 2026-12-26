@@ -44,6 +44,7 @@ is not interpreted by the CLI.
 | `hosts` | Optional exact hosts or `*.example.com` patterns used before the default. |
 | `discovery.mcp_endpoint` | Optional. The alias of the app's public MCP endpoint that a client given only the site's address should connect to. Declaring it opts the site into the discovery route (below); without it the site is not discoverable. One path segment (letters, digits, `.`, `_`, `-`). |
 | `paths` | Optional. Short paths for the app's own public pages, `<name>: <public operation alias>` ([below](#short-paths-for-the-apps-public-pages)). Without it nothing changes. |
+| `path_aliases` | Optional. Further names under `/sites/` that answer the short paths only ([below](#short-paths-for-the-apps-public-pages)). Without it nothing changes. |
 
 ## App And Deployment Cardinality
 
@@ -205,6 +206,13 @@ then answer what `.../public/greeting_page?x=1` answers.
 - **Before the site's sign-in check,** also on a `platform_session` site, so
   the short path can be the deployment's sign-in page
   (`issuer.sign_in.page_url: /welcome`).
+- **Under a further name, if the site declares one.** `path_aliases: [hi]`
+  beside `paths` makes `/sites/hi/welcome` answer the same. A further name
+  answers the short paths and nothing else: no page of the site, no sign-in, no
+  discovery. `alias` stays the site's own name and the one the platform writes
+  into links. A further name follows the rules of `alias`, and no other site may
+  have it, as its own name or as a further one: such a setting is refused,
+  whatever the order of the apps.
 - **`GET` only, and the exact name only.** `/welcome/more` and `/Welcome` are
   ordinary site paths. Where the site has a page of that name, the short path
   answers instead of it.
@@ -215,12 +223,12 @@ then answer what `.../public/greeting_page?x=1` answers.
   `health`, `profile`, `sites`, `sse`), names that begin with `monitoring`, and
   the first segment of `proxy.route_prefix` are refused. Like every invalid site
   setting, a refused one keeps the last valid catalog in use.
-- **Going forward: `paths` only after every proc process runs a version that
+- **Going forward: `paths` and `path_aliases` only after every proc process runs a version that
   knows it, and `issuer.sign_in.page_url` last.** An earlier version can't read
-  a catalog with `paths` and publishes its own without them, so while both run,
+  a catalog with them and publishes its own without them, so while both run,
   a short path answers only some of the time. The site itself keeps working.
 - **Going back to an earlier version: take the short path out of
-  `issuer.sign_in.page_url` first,** then `paths`. An earlier version serves the
+  `issuer.sign_in.page_url` first,** then `path_aliases` and `paths`. An earlier version serves the
   short path as an ordinary site page. On a `platform_session` site that page
   asks for a sign-in, and the browser goes in a circle: nobody can sign in.
 
