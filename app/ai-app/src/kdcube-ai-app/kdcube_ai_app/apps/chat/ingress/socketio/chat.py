@@ -644,8 +644,9 @@ class SocketIOChatHandler:
             if traffic is not None and session.user_type.value != "anonymous":
                 # A delegated Card's socket counts for the person who granted the Card.
                 granted = data_bus_scope.get("grantor_user_id") if isinstance(data_bus_scope, Mapping) else None
+                delegated = isinstance(data_bus_scope, Mapping) and data_bus_scope.get("credential_kind") == "delegated_card"
                 traffic.connected(sid, self.sio.manager.eio_sid_from_sid(sid, "/"), tenant or get_settings().TENANT,
-                                  project or get_settings().PROJECT, granted or session.user_id)
+                                  project or get_settings().PROJECT, granted or session.user_id, delegated=delegated)
             await self._comm.acquire_session_channel(
                 session.session_id,
                 callback=self._on_pubsub_message,

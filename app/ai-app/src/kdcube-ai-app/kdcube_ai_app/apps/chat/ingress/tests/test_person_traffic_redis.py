@@ -16,7 +16,9 @@ import socketio
 from fastapi import HTTPException
 
 from kdcube_ai_app.apps.chat.ingress import person_traffic as module
-from kdcube_ai_app.apps.chat.ingress.person_traffic import ALLOWED, SENT, PageRefused, PersonTraffic
+from kdcube_ai_app.apps.chat.ingress.person_traffic import (
+    ALLOWED, SENT, SENT_MACHINES, SENT_PAGES, PageRefused, PersonTraffic,
+)
 from kdcube_ai_app.apps.chat.ingress.sse import chat as sse_chat
 from kdcube_ai_app.auth.sessions import UserSession, UserType
 
@@ -45,8 +47,8 @@ class _World:
             await self.open(page, traffic)
         return exc.value
 
-    async def sent(self):
-        key = SENT.format(tenant=self.tenant, project="p", hour=int(self.now[0]) // 3600 * 3600)
+    async def sent(self, kind=SENT):
+        key = kind.format(tenant=self.tenant, project="p", hour=int(self.now[0]) // 3600 * 3600)
         return {one.decode(): int(size) for one, size in (await self.redis.hgetall(key)).items()}
 
 
@@ -72,6 +74,80 @@ async def test_two_processes_add_up_and_write_once_a_minute(world):
     assert await world.sent() == {"ann": 112, "bob": 1}
     key = SENT.format(tenant=world.tenant, project="p", hour=1_800_000_000)
     assert 0 < await world.redis.ttl(key) <= module.KEEP_SECONDS
+
+
+async def test_one_person_with_a_page_and_machine_has_two_sums_and_the_compatible_total(world):
+    class Counting:
+        def __init__(self, redis):
+            self.redis, self.packages = redis, 0
+
+        def pipeline(self, **kwargs):
+            self.packages += 1
+            return self.redis.pipeline(**kwargs)
+
+    world.a.redis = counting = Counting(world.redis)
+    for _ in range(20):
+        world.a.sent(world.tenant, "p", "ann", 5)
+        world.a.sent(world.tenant, "p", "ann", 7, delegated=True)
+    world.b.sent(world.tenant, "p", "ann", 11, delegated=True)
+    world.a.sent(world.tenant, "p", "bob", 3)
+    assert counting.packages == 0 and await world.sent() == {}
+    await asyncio.gather(world.a.flush(), world.b.flush())
+    assert counting.packages == 1
+    assert await world.sent(SENT_PAGES) == {"ann": 100, "bob": 3}
+    assert await world.sent(SENT_MACHINES) == {"ann": 151}
+    assert await world.sent() == {"ann": 251, "bob": 3}
+    for kind in (SENT, SENT_PAGES, SENT_MACHINES):
+        key = kind.format(tenant=world.tenant, project="p", hour=int(world.now[0]))
+        assert 0 < await world.redis.ttl(key) <= module.KEEP_SECONDS
+    await world.a.flush()
+    assert counting.packages == 1 and await world.sent() == {"ann": 251, "bob": 3}
+
+
+async def test_a_retry_keeps_both_kinds_and_writes_them_into_the_new_hour(world):
+    class Away:
+        def pipeline(self, **_):
+            raise ConnectionError("away")
+
+    world.a.sent(world.tenant, "p", "ann", 5)
+    world.a.sent(world.tenant, "p", "ann", 7, delegated=True)
+    world.a.redis = Away()
+    await world.a.flush()
+    world.a.redis = world.redis
+    world.now[0] += 3600
+    await world.a.flush()
+    assert await world.sent() == {"ann": 12}
+    assert await world.sent(SENT_PAGES) == {"ann": 5}
+    assert await world.sent(SENT_MACHINES) == {"ann": 7}
+    world.now[0] -= 3600
+    for kind in (SENT, SENT_PAGES, SENT_MACHINES):
+        assert await world.sent(kind) == {}
+
+
+async def test_an_older_hour_keeps_its_total_without_inventing_a_split(world):
+    before = int(world.now[0]) - 3600
+    old = dict(tenant=world.tenant, project="p", hour=before)
+    await world.redis.hset(SENT.format(**old), "ann", 99)
+    world.a.sent(world.tenant, "p", "ann", 5)
+    await world.a.flush()
+    assert await world.redis.hget(SENT.format(**old), "ann") == b"99"
+    for kind in (SENT_PAGES, SENT_MACHINES):
+        assert await world.redis.hget(kind.format(**old), "ann") is None, "unknown, never a manufactured zero"
+
+
+async def test_machine_traffic_keeps_quiet_page_bytes_pending_until_the_page_ends(world):
+    world.a.sent(world.tenant, "p", "ann", 14, keepalive=True)
+    world.a.sent(world.tenant, "p", "ann", 100, delegated=True)
+    await world.a.flush()
+    assert await world.sent(SENT_MACHINES) == {"ann": 100}
+    assert await world.sent(SENT_PAGES) == {}
+    world.a.ended(world.tenant, "p", "ann", delegated=True)
+    await world.a.flush()
+    assert await world.sent(SENT_PAGES) == {}
+    world.a.ended(world.tenant, "p", "ann")
+    await world.a.flush()
+    assert await world.sent(SENT_PAGES) == {"ann": 14}
+    assert await world.sent() == {"ann": 114}
 
 
 async def test_what_redis_did_not_take_is_written_later_into_the_hour_of_writing(world):
@@ -247,7 +323,8 @@ async def test_a_page_open_again_is_not_freed_by_what_was_owed(world):
     await world.refused("two", world.b)
 
 
-async def test_every_packet_of_a_known_socket_counts_and_pings_and_strangers_do_not(world):
+@pytest.mark.parametrize("delegated", [False, True])
+async def test_every_packet_of_a_known_socket_counts_and_pings_and_strangers_do_not(world, delegated):
     server = socketio.AsyncServer(async_mode="asgi")
     out = []
 
@@ -262,7 +339,7 @@ async def test_every_packet_of_a_known_socket_counts_and_pings_and_strangers_do_
         server.eio.sockets[engine_sid] = Socket()
         sid = await server.manager.connect(engine_sid, "/")
         if engine_sid == "e1":
-            world.a.connected(sid, engine_sid, world.tenant, "p", "ann")
+            world.a.connected(sid, engine_sid, world.tenant, "p", "ann", delegated=delegated)
             known = sid
     await server.emit("hello", {"text": "grüße"}, to=known)
     await server.emit("hello", b"\x00" * 100, to=known)
@@ -271,6 +348,8 @@ async def test_every_packet_of_a_known_socket_counts_and_pings_and_strangers_do_
     await server.emit("hello", "all")
     await world.a.flush()
     assert await world.sent() == {"ann": size + len('2["hello","all"]')}
+    assert await world.sent(SENT_MACHINES if delegated else SENT_PAGES) == await world.sent()
+    assert await world.sent(SENT_PAGES if delegated else SENT_MACHINES) == {}
     world.a.disconnected(known)
     await server.emit("hello", "all")
     await world.a.flush()
