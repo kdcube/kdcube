@@ -9,6 +9,7 @@ one of the places only under a row lock of the settings row; known and listed pe
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from typing import Any
@@ -21,10 +22,17 @@ REASON_NO_PLACE_LEFT = "no_place_left"
 REASON_TAKEN_OFF = "taken_off"
 REASON_EMAIL_NOT_CONFIRMED = "email_not_confirmed"
 REASON_UNAVAILABLE = "unavailable"
+REASON_ASKED = "asked"  # refused, and the request to come in stands on the administrator's page
 REFUSAL_REASONS = (REASON_NOT_INVITED, REASON_NO_PLACE_LEFT, REASON_TAKEN_OFF, REASON_EMAIL_NOT_CONFIRMED, REASON_UNAVAILABLE)
 
 
 logger = logging.getLogger(__name__)
+
+MAX_OPEN_REQUESTS = 1000
+REQUESTS_SHOWN = 200
+REQUEST_DAYS = 30
+REQUESTS_WAIT_SECONDS = 2.0
+MAX_ADDRESS_LENGTH = 254
 
 
 # One place per person, and one place per address: two accounts with the same verified address take one place.
@@ -87,6 +95,16 @@ CREATE TABLE IF NOT EXISTS {schema}.first_sign_in_log (
     who     TEXT NOT NULL,
     what    JSONB NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS {schema}.first_sign_in_requests (
+    address_norm  TEXT PRIMARY KEY,
+    first_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    tries         INT NOT NULL DEFAULT 1,
+    state         TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'refused')),
+    decided_by    TEXT NOT NULL DEFAULT '',
+    decided_at    TIMESTAMPTZ
+);
 """
 
 
@@ -104,7 +122,7 @@ class Admission:
 class FirstSignInStore:
     """The list. ``pool`` is the deployment's asyncpg-style pool (acquire() gives a connection with fetch/fetchrow/execute)."""
 
-    def __init__(self, *, pool: Any, tenant: str, project: str) -> None:
+    def __init__(self, *, pool: Any, tenant: str, project: str, max_open_requests: int = MAX_OPEN_REQUESTS) -> None:
         if pool is None:
             logger.error("first sign-in list: no database pool")
             raise FirstSignInStoreError(REASON_UNAVAILABLE)
@@ -112,6 +130,9 @@ class FirstSignInStore:
         self.schema = list_schema(tenant=tenant, project=project)
         self.tenant = str(tenant or "").strip() or "default"
         self.project = str(project or "").strip() or "default"
+        self._max_open_requests = int(max_open_requests)
+        # Requests are written one at a time anyway: a wave of them holds one connection of this process, not all.
+        self._one_request = asyncio.Lock()
 
     async def ensure_schema(self) -> None:
         try:
@@ -175,9 +196,41 @@ class FirstSignInStore:
                 {"when": row["at"].isoformat(), "who": row["who"], "what": _json(row["what"])}
                 for row in log
             ],
+            **await self._requests_on(connection),
+        }
+
+    async def _requests_on(self, connection: Any) -> dict[str, Any]:
+        """The requests as the page shows them. Requests that cannot be read are left out; the list itself still answers."""
+        try:
+            async with connection.transaction():
+                rows = await connection.fetch(
+                    f"""SELECT address_norm, first_at, last_at, tries, state FROM {self.schema}.first_sign_in_requests
+                        ORDER BY (state = 'open') DESC, last_at DESC, address_norm LIMIT {REQUESTS_SHOWN}""",
+                    timeout=REQUESTS_WAIT_SECONDS)
+                waiting = int(await connection.fetchval(
+                    f"SELECT count(*) FROM {self.schema}.first_sign_in_requests WHERE state = 'open'",
+                    timeout=REQUESTS_WAIT_SECONDS) or 0)
+        except Exception as exc:
+            logger.error("first sign-in list: requests not read (%s)", type(exc).__name__)
+            return {}
+        return {
+            "requests": [
+                {"address": row["address_norm"], "first": row["first_at"].isoformat(),
+                 "last": row["last_at"].isoformat(), "tries": int(row["tries"]), "state": row["state"]}
+                for row in rows
+            ],
+            "requests_total": waiting,
+            "requests_full": waiting >= self._max_open_requests,
         }
 
     async def read_state(self) -> dict[str, Any]:
+        try:
+            # Requests past their time go before the page shows them; a failure here never costs the page.
+            async with self._pool.acquire() as connection:
+                async with connection.transaction():
+                    await self._clear_requests(connection)
+        except Exception as exc:
+            logger.error("first sign-in list: old requests not cleared (%s)", type(exc).__name__)
         try:
             async with self._pool.acquire() as connection:
                 async with connection.transaction(isolation="repeatable_read", readonly=True):
@@ -330,6 +383,7 @@ class FirstSignInStore:
         address_norm = norm(address)
 
         async def work(connection: Any) -> dict[str, Any]:
+            await self._answer_request(connection, address_norm)
             row = await connection.fetchrow(
                 f"""INSERT INTO {self.schema}.first_sign_in_addresses (address_norm, state, added_by)
                     VALUES ($1, 'listed', $2)
@@ -453,6 +507,7 @@ class FirstSignInStore:
             }
             was_in = [account for account in subjects
                       if account not in rows or not rows[account]["kept_out"]]
+            await self._answer_request(connection, row_email)
             if address:
                 freed = int(freed_rows or 0) > 0
                 await connection.execute(
@@ -490,6 +545,106 @@ class FirstSignInStore:
                 return {"address": {"address": address_norm, "invited": bool(invited), "kept_out_now": True},
                         "person": person, "place_freed": freed, "state": state_now}
             return {"person": person, "place_freed": freed, "state": state_now}
+
+        return await self._write(work)
+
+    # ---- Requests to come in: who was refused for want of an invitation or a place. A request lets nobody in. ----
+
+    async def _requests_turn(self, connection: Any) -> None:
+        """One change at a time where a request and the decision on its address meet, until the transaction ends.
+
+        Whoever writes, drops or decides a request takes this first, before any row: a sign-in refused a moment ago then
+        sees the address the administrator has just added or taken off, and never writes an open request beside it.
+        """
+        await connection.execute(
+            "SELECT pg_advisory_xact_lock(hashtext($1))", f"first_sign_in_requests:{self.schema}",
+            timeout=REQUESTS_WAIT_SECONDS)
+
+    async def _clear_requests(self, connection: Any) -> None:
+        """Requests past their time, and those answered another way: the address is on the list, has a place, or was
+        taken off."""
+        await self._requests_turn(connection)
+        await connection.execute(
+            f"""DELETE FROM {self.schema}.first_sign_in_requests AS request
+                WHERE (state = 'open' AND last_at < now() - interval '{REQUEST_DAYS} days')
+                   OR (state = 'refused' AND decided_at < now() - interval '{REQUEST_DAYS} days')
+                   OR EXISTS (SELECT 1 FROM {self.schema}.first_sign_in_addresses AS address
+                              WHERE address.address_norm = request.address_norm)
+                   OR EXISTS (SELECT 1 FROM {self.schema}.first_sign_in_people AS person
+                              WHERE person.email_norm = request.address_norm
+                                AND (person.admitted_by = 'place' OR person.kept_out))""",
+            timeout=REQUESTS_WAIT_SECONDS)
+
+    async def _answer_request(self, connection: Any, address_norm: str) -> None:
+        """The administrator's own decision answers a request of the same address. Called before the decision's rows are
+        written; a request that cannot be reached never holds the decision up, and is cleared later."""
+        if not address_norm:
+            return
+        try:
+            async with connection.transaction():
+                await self._requests_turn(connection)
+                await connection.execute(
+                    f"DELETE FROM {self.schema}.first_sign_in_requests WHERE address_norm = $1", address_norm,
+                    timeout=REQUESTS_WAIT_SECONDS)
+        except Exception as exc:
+            logger.error("first sign-in list: request not answered (%s)", type(exc).__name__)
+
+    async def ask_to_come_in(self, *, email: str) -> bool:
+        """Keep the request of somebody just refused. True only when it stands open.
+
+        Called after the decision, in a transaction of its own that takes no lock the decision needs, and asks once more
+        whether the address is on the list or has a place by now. ``email`` must be
+        verified. One row for each address; another try counts at most once a minute, and a refused one stays refused.
+        At most ``max_open_requests`` open ones, also with many at the same moment: new rows are written one after the
+        other. A newer request never pushes an older one out.
+        """
+        address = norm(email)
+        if address.count("@") != 1 or len(address) > MAX_ADDRESS_LENGTH:
+            return False
+        read = f"SELECT state FROM {self.schema}.first_sign_in_requests WHERE address_norm = $1"
+        try:
+            async with self._one_request, self._pool.acquire() as connection:
+                async with connection.transaction():
+                    await self._clear_requests(connection)
+                    await connection.execute(
+                        f"""UPDATE {self.schema}.first_sign_in_requests SET last_at = now(), tries = tries + 1
+                            WHERE address_norm = $1 AND last_at < now() - interval '1 minute'""", address)
+                    state = await connection.fetchval(read, address)
+                    if state is None:
+                        await connection.execute(
+                            f"""INSERT INTO {self.schema}.first_sign_in_requests (address_norm)
+                                SELECT $1::text
+                                WHERE (SELECT count(*) FROM {self.schema}.first_sign_in_requests
+                                       WHERE state = 'open') < $2
+                                  AND NOT EXISTS (SELECT 1 FROM {self.schema}.first_sign_in_addresses
+                                                  WHERE address_norm = $1::text)
+                                  AND NOT EXISTS (SELECT 1 FROM {self.schema}.first_sign_in_people
+                                                  WHERE email_norm = $1::text AND (admitted_by = 'place' OR kept_out))
+                                ON CONFLICT (address_norm) DO NOTHING""",
+                            address, self._max_open_requests)
+                        state = await connection.fetchval(read, address)
+                    return state == "open"
+        except Exception as exc:
+            logger.error("first sign-in list: request not kept (%s)", type(exc).__name__)
+            raise FirstSignInStoreError(REASON_UNAVAILABLE) from None
+
+    async def refuse_request(self, *, address: str, actor: str) -> dict[str, Any]:
+        """The request stays, marked refused, until its time is over. The change log names no address."""
+        address_norm = norm(address)
+
+        async def work(connection: Any) -> dict[str, Any]:
+            await self._requests_turn(connection)
+            known = await connection.fetchval(
+                f"SELECT state FROM {self.schema}.first_sign_in_requests WHERE address_norm = $1 FOR UPDATE", address_norm)
+            if known is None:
+                return {"error": "unknown_request"}
+            if known == "open":
+                await connection.execute(
+                    f"""UPDATE {self.schema}.first_sign_in_requests
+                        SET state = 'refused', decided_by = $2, decided_at = now() WHERE address_norm = $1""",
+                    address_norm, actor)
+                await self._log(connection, actor, {"kind": "request_refused"})
+            return {"state": await self._state_on(connection)}
 
         return await self._write(work)
 

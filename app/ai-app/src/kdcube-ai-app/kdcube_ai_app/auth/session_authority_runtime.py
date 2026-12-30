@@ -239,6 +239,9 @@ class BoundFirstSignInList:
     async def taken_off(self, **kwargs: Any) -> bool:
         return await self._list().taken_off(**kwargs)
 
+    async def ask_to_come_in(self, **kwargs: Any) -> bool:
+        return await self._list().ask_to_come_in(**kwargs)
+
 
 def bundle_session_store_for(
     *,

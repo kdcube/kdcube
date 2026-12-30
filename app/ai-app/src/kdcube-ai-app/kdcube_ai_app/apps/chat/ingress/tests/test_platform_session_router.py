@@ -215,6 +215,10 @@ class _ListUnavailable(FirstSignInRefused):
     reason = "unavailable"
 
 
+class _Asked(FirstSignInRefused):
+    reason = "asked"
+
+
 class _RefusingBackend(MemorySessionBackend):
     def __init__(self, refusal):
         super().__init__(secret="s")
@@ -460,3 +464,24 @@ def test_an_unavailable_attempt_store_answers_a_coded_safe_page(harness, route):
     assert "/api/platform/session/login" in response.text
     assert "Connection refused" not in response.text
     assert "Traceback" not in response.text
+
+
+def test_a_kept_request_reaches_the_configured_page_as_its_own_reason(monkeypatch):
+    client = _refusal_client(monkeypatch, refusal=_Asked, provider_logout=False)
+    response = _callback(client)
+    assert response.status_code == 302
+    assert parse_qs(urlsplit(response.headers["location"]).query)["refused"] == ["asked"]
+    assert "__Secure-LATC" not in _cookies(response)
+
+
+def test_a_kept_request_is_told_on_the_platforms_own_page(monkeypatch):
+    client = _refusal_client(monkeypatch, custom_page=False, refusal=_Asked, provider_logout=False)
+    response = _callback(client)
+    assert response.status_code == 403 and "We have your request" in response.text
+    assert "Ask the person who runs this place" not in response.text
+
+
+def test_the_identity_provider_cannot_claim_a_kept_request(monkeypatch):
+    client = _refusal_client(monkeypatch, provider_logout=False)
+    response = _callback(client, error_description="PreSignUp failed with error signup:asked.")
+    assert parse_qs(urlsplit(response.headers["location"]).query)["refused"] == ["failed"]

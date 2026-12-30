@@ -604,6 +604,7 @@ first_sign_in:
 - **Each entry has a rule of its own.** The Google and Telegram sign-ins an app hosts read it from their own provider entry, not from the selected one: whoever has such entries sets it there too. Telegram has no address, so only known people come in; its own row about the person is written before the refusal.
 - **Left out,** everybody who proves who they are may sign in. An entry that can't be read is an error, never an open door.
 - **`places: <number>`** (only with `known_only: true`): a new verified person who is not listed takes one of that many places, counted and taken under the sign-in lock, and marked on the edge they get. Listed people and known people take no place; the sign-in page refuses a full deployment with `no_place_left` before anything is written; the bundle sign-in door lets nobody in who is not listed. A full answer is kept for 30 seconds per process. Server cost: per agent per minute nothing; per user, one read of the edge file, under the lock, once for each new person who is not listed (and at most once per 30 seconds for a stranger who is refused as full); per change nothing; per piece of work, one edge write.
+- **Requests to come in.** Whoever is refused with `not_invited` or `no_place_left` and has a verified address is kept as a request, one row for each address in `first_sign_in_requests`: the address, the first and the last try, how many tries (counted at most once a minute), and open or refused. The page then gets the reason `asked` instead. A request lets nobody in: it is written after the decision, in its own transaction, within two seconds, and a failure there leaves the refusal as it was. The administrator allows one with `first_sign_in_add_address` or refuses it with `first_sign_in_refuse` (`auth/bundle/first_sign_in_admin.py`); `first_sign_in_state` returns the newest 200 as `requests`, the number of open ones as `requests_total`, and `requests_full` at 1000 open ones, when no new one is kept. A row goes 30 days after the last try, or after the refusal: with the next request, the next look at the state, or the next start. With `known_only: true` and no `places`, nobody new comes in without the administrator. Server cost: per agent per minute nothing; per user nothing; per refused sign-in one small transaction; per decision one.
 - A sign-in on the page reads the entry as it stands then. The check of directly shown tokens is built when the service starts, so switching `known_only` on or off needs a restart.
 
 ### Routes
@@ -700,7 +701,7 @@ the session). The platform then carries no look for it.
   is refused when the lane's descriptor is read.
 - **When a sign-in is refused**, the callback returns to the configured page
   with the original `next` and a `refused` code. Show the matching notice for
-  `no_place_left`, `taken_off`, `not_invited`, `has_account`,
+  `no_place_left`, `taken_off`, `not_invited`, `asked`, `has_account`,
   `email_not_confirmed`, `now_linked`, `unavailable`, or `failed` and offer a fresh
   attempt. For `now_linked`, ask the person to sign in again. For
   `unavailable`, the person can retry with the same provider session. `failed`

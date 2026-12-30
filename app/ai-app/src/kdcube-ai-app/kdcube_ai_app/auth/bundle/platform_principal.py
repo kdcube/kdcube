@@ -34,7 +34,9 @@ from connection_hub.server_side_login.model import VerifiedIdentity
 from kdcube_ai_app.auth.AuthManager import AuthenticationError, User
 from kdcube_ai_app.auth.bundle.first_sign_in import FirstSignInFull, FirstSignInRefused
 from kdcube_ai_app.auth.bundle.first_sign_in_store import (
+    REASON_ASKED,
     REASON_NO_PLACE_LEFT,
+    REASON_NOT_INVITED,
     REASON_TAKEN_OFF,
     FirstSignInStore,
     FirstSignInStoreError,
@@ -42,6 +44,8 @@ from kdcube_ai_app.auth.bundle.first_sign_in_store import (
 from kdcube_ai_app.auth.bundle.sessions import BundleSessionAuthority, BundleSessionError
 
 logger = logging.getLogger(__name__)
+
+REQUEST_TIMEOUT_SECONDS = 2.0
 
 
 def _str(value: Any) -> str:
@@ -209,12 +213,34 @@ class PlatformPrincipalResolver:
         The account the sign-in leads to is asked of the list too: a second address linked to a taken-off account is
         not let in as that account, whether the answer came from the cache, the edge or the older record.
         """
-        resolution = await self._resolve_account(identity)
+        try:
+            resolution = await self._resolve_account(identity)
+        except FirstSignInRefused as refused:
+            # The decision is made and its lock is free. Whatever happens now, this sign-in stays refused.
+            if await self._asked(identity, refused.reason):
+                refused.reason = REASON_ASKED
+            raise
         own = canonical_platform_user_id(provider=_str(identity.provider).lower(), subject=_str(identity.subject))
         if (self._sign_in_list is not None and resolution.user_id and resolution.user_id != own
                 and not self._protected(identity)):
             await self._refuse_if_account_taken_off(identity, resolution.user_id)
         return resolution
+
+    async def _asked(self, identity: VerifiedIdentity, reason: str) -> bool:
+        """Whether the refused person's request now stands on the list, for the administrator to allow or refuse.
+
+        Only for want of an invitation or a place, and only with a verified address. A list that is slow or cannot
+        write leaves the refusal exactly as it was.
+        """
+        if (reason not in (REASON_NOT_INVITED, REASON_NO_PLACE_LEFT) or identity.email_verified is not True
+                or self._sign_in_list is None):
+            return False
+        try:
+            return await asyncio.wait_for(
+                self._sign_in_list.ask_to_come_in(email=_str(identity.email)), REQUEST_TIMEOUT_SECONDS) is True
+        except Exception as exc:  # noqa: BLE001 - kinds only in the log, never an address
+            logger.warning("first sign-in: the request was not kept (%s)", type(exc).__name__)
+            return False
 
     async def _resolve_account(self, identity: VerifiedIdentity) -> PlatformPrincipalResolution:
         provider = _str(identity.provider).lower()

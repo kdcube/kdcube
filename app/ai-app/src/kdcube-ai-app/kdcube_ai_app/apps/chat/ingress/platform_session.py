@@ -108,8 +108,9 @@ TurnstileProvider = Callable[[Request], TurnstileVerifier | None]
 NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 REQUIRE_SESSION_ROUTE = "/api/platform/require-session"
 LOGIN_LOCATION_HEADER = "X-KDCube-Login-Location"
-_ACCOUNT_REFUSALS = frozenset({"no_place_left", "taken_off", "not_invited", "email_not_confirmed"})
+_ACCOUNT_REFUSALS = frozenset({"no_place_left", "taken_off", "not_invited", "email_not_confirmed", "asked"})
 _REFUSALS = _ACCOUNT_REFUSALS | {"has_account", "now_linked", "unavailable"}
+_SIGNUP_REFUSALS = _REFUSALS - {"asked"}  # only the platform's own list keeps requests
 _SIGNUP_REFUSAL = re.compile(r"(?:^|[\s(])signup:([a-z_]+)(?=$|[\s,;)]|\.(?!\S))")
 
 
@@ -178,17 +179,19 @@ def _failure_page(
     return HTMLResponse(body, status_code=status_code, headers=NO_STORE)
 
 
-def _no_access_page(email: str, *, another_url: str) -> HTMLResponse:
+def _no_access_page(email: str, *, another_url: str, asked: bool = False) -> HTMLResponse:
     """For somebody who proved who they are and isn't let in here (``first_sign_in``): nothing failed, so no error,
     no reason code and no "try again"; which address they used, whom to ask, and the way to use another one."""
     look = _default_page_look(None)
+    text = ("We have your request. You can sign in as soon as somebody has let you in." if asked
+            else "Ask the person who runs this place to add your address.")
     signed_in_as = f" You signed in as <strong>{html.escape(email)}</strong>." if email else ""
     body = (
         "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width, initial-scale=1'><title>No access yet</title>"
         f"<style>:root{{{look.css_variables()}}}{BASE_CSS}strong{{overflow-wrap:anywhere}}</style></head>"
         f"<body><main>{brand_html(look)}<h1>You don't have access here yet</h1>"
-        f"<p>Ask the person who runs this place to add your address.{signed_in_as}</p>"
+        f"<p>{text}{signed_in_as}</p>"
         f"<a class='button' href='{html.escape(another_url)}'>Sign in with another account</a></main></body></html>"
     )
     return HTMLResponse(body, status_code=403, headers=NO_STORE)
@@ -241,7 +244,7 @@ def _signup_refusal(detail: str) -> str:
     if not detail or detail.count("signup:") != 1:
         return "failed"
     code = _SIGNUP_REFUSAL.search(detail)
-    return code[1] if code and code[1] in _REFUSALS else "failed"
+    return code[1] if code and code[1] in _SIGNUP_REFUSALS else "failed"
 
 
 def _refusal_url(target: str, reason: str, next_path: str | None) -> str:
@@ -631,7 +634,7 @@ def create_platform_session_router(
             # The identity provider still has them signed in and would send the same account again: the button ends
             # that first, then comes back here to the sign-in page.
             upstream = flow.upstream.logout_url(post_logout_redirect=f"{public_origin(request)}{SIGNED_OUT_ROUTE}")
-            response = _no_access_page(exc.email, another_url=upstream or back)
+            response = _no_access_page(exc.email, another_url=upstream or back, asked=reason == "asked")
             if upstream:
                 apply_cookie(response, flow.cookies.return_cookie(back, max_age=RETURN_COOKIE_TTL_SECONDS))
             apply_cookie(response, flow.cookies.clear_attempt_cookie())

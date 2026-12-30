@@ -30,6 +30,7 @@ ERROR_ALREADY_THERE = "already_there"
 ERROR_ADDRESS_INVALID = "address_invalid"
 ERROR_UNKNOWN_PERSON = "unknown_person"
 ERROR_NO_PLACE_LEFT = "no_place_left"
+ERROR_UNKNOWN_REQUEST = "unknown_request"
 ERROR_PLACES_INVALID = "places_invalid"
 ERROR_UNAVAILABLE = "unavailable"
 MAX_PLACES = 1_000_000
@@ -79,6 +80,22 @@ async def add_address(store: FirstSignInStore, actor: str, *, address: str | Non
         return {"error": ERROR_UNAVAILABLE}
     if not answer["added"] and not answer["cleared"]:
         return {"error": ERROR_ALREADY_THERE}
+    return _flat(answer)
+
+
+async def refuse(store: FirstSignInStore, actor: str, *, address: str | None = None) -> dict[str, Any]:
+    """A request to come in is refused. Allowing one is ``add_address``, which also takes the request away."""
+    target = norm(address)
+    if not _valid_address(target):
+        return {"error": ERROR_ADDRESS_INVALID}
+    try:
+        answer = await store.refuse_request(address=target, actor=norm(actor))
+    except FirstSignInStoreUncertain:
+        raise
+    except FirstSignInStoreError:
+        return {"error": ERROR_UNAVAILABLE}
+    if answer.get("error") == "unknown_request":
+        return {"error": ERROR_UNKNOWN_REQUEST}
     return _flat(answer)
 
 
@@ -232,6 +249,10 @@ async def first_sign_in_state(request: Any) -> dict[str, Any]:
 async def first_sign_in_add_address(request: Any, *, address: str | None = None,
                                     person: str | None = None) -> dict[str, Any]:
     return await _call(request, add_address, address=address, person=person)
+
+
+async def first_sign_in_refuse(request: Any, *, address: str | None = None) -> dict[str, Any]:
+    return await _call(request, refuse, address=address)
 
 
 async def first_sign_in_set_places(request: Any, *, places: Any) -> dict[str, Any]:

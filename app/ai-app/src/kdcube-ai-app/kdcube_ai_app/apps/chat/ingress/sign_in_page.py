@@ -212,6 +212,7 @@ __BRAND__<h1 id="heading">__TITLE__</h1>
     new_password_missing: 'Enter a new password.',
     try_later: 'Too many attempts. Wait a few minutes and try again.',
     not_invited: 'You don’t have access here yet. Ask the person who runs this place to add your address.',
+    asked: 'We have your request. You can sign in as soon as somebody has let you in.',
     attempt_missing: 'This sign-in has expired. Start again.',
     binding_mismatch: 'This sign-in was started in another browser. Start again.',
     challenge_unsupported: 'This account needs a sign-in step this page does not offer.',
