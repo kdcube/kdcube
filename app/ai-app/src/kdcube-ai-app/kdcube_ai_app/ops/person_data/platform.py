@@ -53,7 +53,10 @@ CONVERSATIONS = (
            Rule(CLEAR, "the proof that an archive was cleaned stays; whose it was goes", (
                Match("actor"), Match("scope", ("user_id",)))),
            may="reason error", never="deletion_id state"),
-    _table("conv_archive_deletion_objects", may="key", never="deletion_id kind sha256 state"),
+    _table("conv_archive_deletion_objects",
+           Rule(CLEAR, "the proof that a file of the archive went stays; the name in its path goes", (
+               Via("deletion_id", "conv_archive_deletions", "deletion_id"),)),
+           may="key", never="kind sha256 state"),
 )
 
 MEMORY = (

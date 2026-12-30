@@ -106,6 +106,13 @@ async def test_json_is_read_as_an_object_and_as_a_text_inside_json(database):
         assert result.rows == {"log": {CLEAR: 2}}, match
 
 
+async def test_an_address_is_found_however_it_was_written(database):
+    await database.run("CREATE TABLE @.asked (address text)")
+    await database.run("INSERT INTO @.asked VALUES ('ANN@example.ORG'),('ann@example.org'),('joann@example.org')")
+    result = await database.look(Table("asked", (Rule(DELETE, "theirs", (Match("address", form=ADDRESS),)),)))
+    assert result.rows == {"asked": {DELETE: 2}}
+
+
 async def test_the_first_rule_that_fits_counts_so_a_row_is_counted_once(database):
     await database.run("CREATE TABLE @.people (owner text, by_whom text, out boolean, paid text)")
     await database.run("INSERT INTO @.people VALUES ('ann-1','ann-1',true,''),('ann-1','bob',false,''),"
