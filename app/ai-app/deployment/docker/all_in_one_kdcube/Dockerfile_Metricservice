@@ -1,77 +1,8 @@
-# Multi-stage build for metrics service
+FROM kdcube/kdcube-metrics:2026.12.23.1210@sha256:b654a3d81c5d301cb45b0afa0b924033bfed206f5783189403128163b18ddb3d
 
-# Stage 1: Build stage
-FROM python:3.12-slim AS builder
-
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    PIP_CACHE_DIR=/root/.cache/pip
-
-RUN apt-get update && apt-get install -y \
-    --no-install-recommends \
-    build-essential \
-    gcc \
-    python3-dev \
-    && rm -rf /var/lib/apt/lists/*
-
-RUN python -m venv /opt/venv
-ENV PATH="/opt/venv/bin:$PATH"
-
-COPY src/kdcube-ai-app/requirements-metric-service.txt requirements.txt
-COPY src/kdcube-ai-app/requirements-aws.txt requirements-aws.txt
-RUN --mount=type=cache,target=/root/.cache/pip pip install --upgrade pip
-COPY deployment/docker/scripts/kdcube_local_python_packages_plan.py /usr/local/bin/kdcube-local-packages-plan
-# The manifest of maintainer-selected distributions only, never their sources
-# (the [n] / [t] globs make the two files optional): the requirements layer is
-# keyed by which distributions are selected, not by their content.
-COPY deployment/docker/local-python-packages/.gitkeep \
-     deployment/docker/local-python-packages/manifest.jso[n] \
-     deployment/docker/local-python-packages/requirements.tx[t] \
-     /tmp/kdcube-local-python-packages/
-# Plan the two passes: the ordinary requirements without the selected
-# distributions (their version floors are met by the selected sources), and
-# the selected sources with the extras those requirements asked for.
-RUN python /usr/local/bin/kdcube-local-packages-plan \
-      --requirements requirements.txt \
-      --stage /tmp/kdcube-local-python-packages \
-      --out /tmp/kdcube-pip
-RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install -r /tmp/kdcube-pip/requirements.txt
-# The selected sources arrive last: the only pip layer a maintainer edit
-# re-runs. First with their declared dependencies, then the exact sources
-# without dependencies.
-COPY deployment/docker/local-python-packages/ /tmp/kdcube-local-python-packages/
-RUN --mount=type=cache,target=/root/.cache/pip \
-    if [ -s /tmp/kdcube-pip/local-install.txt ]; then \
-      pip install -r /tmp/kdcube-pip/local-install.txt && \
-      pip install --no-deps --force-reinstall -r /tmp/kdcube-pip/local-install.txt; \
-    fi
-
-# Stage 2: Production stage
-FROM python:3.12-slim AS production
-
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    PYTHONPATH=/app \
-    PATH="/opt/venv/bin:$PATH"
-
-WORKDIR /app
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    curl \
-    && rm -rf /var/lib/apt/lists/* \
-    && apt-get clean
-
-COPY --from=builder /opt/venv /opt/venv
-
-# Create non-root user
-RUN groupadd --gid 1000 appuser && \
-    useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash appuser
-
-# The platform source is the most volatile input, so it is the last layer;
-# --chown sets ownership at copy time.
-COPY --chown=appuser:appuser src/kdcube-ai-app/ .
-
-USER appuser
-CMD ["python", "kdcube_ai_app/apps/metrics/web_app.py"]
+# Replace only these files and preserve the existing directories.
+COPY --chown=1000:1000 --chmod=0644 src/kdcube-ai-app/kdcube_ai_app/auth/bundle/sessions.py /app/kdcube_ai_app/auth/bundle/sessions.py
+COPY --chown=1000:1000 --chmod=0644 src/kdcube-ai-app/builder_plugin/.claude-plugin/marketplace.json /app/builder_plugin/.claude-plugin/marketplace.json
+COPY --chown=1000:1000 --chmod=0644 src/kdcube-ai-app/builder_plugin/plugins/kdcube-builder/scripts/kdcube_local.py /app/builder_plugin/plugins/kdcube-builder/scripts/kdcube_local.py
+COPY --chown=1000:1000 --chmod=0644 src/kdcube-ai-app/builder_plugin/plugins/kdcube-builder/templates/assembly.yaml /app/builder_plugin/plugins/kdcube-builder/templates/assembly.yaml
+COPY --chown=1000:1000 --chmod=0644 src/kdcube-ai-app/kdcube_cli/pyproject.toml /app/kdcube_cli/pyproject.toml

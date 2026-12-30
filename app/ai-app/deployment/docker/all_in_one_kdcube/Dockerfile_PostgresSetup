@@ -1,50 +1,8 @@
-# deployment/docker/all_in_one/Dockerfile_PostgresSetup
+FROM kdcube/kdcube-postgres-setup:2026.12.23.1210@sha256:3117349ed421806999942b073092e58ede54826f206b25444205f0b52e3eabb0
 
-FROM python:3.12-slim
-
-ENV PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONPATH=/app
-
-# Create non-root user
-RUN groupadd --gid 1000 appuser && \
-    useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash appuser
-
-WORKDIR /app
-
-# Minimal deps for the deploy script
-COPY src/kdcube-ai-app/requirements-dbdeploy.txt .
-COPY deployment/docker/scripts/kdcube_local_python_packages_plan.py /usr/local/bin/kdcube-local-packages-plan
-# The manifest of maintainer-selected distributions only, never their sources
-# (the [n] / [t] globs make the two files optional): the requirements layer is
-# keyed by which distributions are selected, not by their content.
-COPY deployment/docker/local-python-packages/.gitkeep \
-     deployment/docker/local-python-packages/manifest.jso[n] \
-     deployment/docker/local-python-packages/requirements.tx[t] \
-     /tmp/kdcube-local-python-packages/
-# Plan the two passes: the ordinary requirements without the selected
-# distributions (their version floors are met by the selected sources), and
-# the selected sources with the extras those requirements asked for.
-RUN python /usr/local/bin/kdcube-local-packages-plan \
-      --requirements requirements-dbdeploy.txt \
-      --stage /tmp/kdcube-local-python-packages \
-      --out /tmp/kdcube-pip
-RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install -r /tmp/kdcube-pip/requirements.txt
-# The selected sources arrive last: the only pip layer a maintainer edit
-# re-runs. First with their declared dependencies, then the exact sources
-# without dependencies.
-COPY deployment/docker/local-python-packages/ /tmp/kdcube-local-python-packages/
-RUN --mount=type=cache,target=/root/.cache/pip \
-    if [ -s /tmp/kdcube-pip/local-install.txt ]; then \
-      pip install -r /tmp/kdcube-pip/local-install.txt && \
-      pip install --no-deps --force-reinstall -r /tmp/kdcube-pip/local-install.txt; \
-    fi
-
-# Copy sources (run from source, not as a package)
-COPY --chown=appuser:appuser src/kdcube-ai-app/ .
-
-# Run as non-root
-USER appuser
-
-CMD ["python", "kdcube_ai_app/ops/deployment/sql/deploy_project.py"]
+# Replace only these files and preserve the existing directories.
+COPY --chown=1000:1000 --chmod=0644 src/kdcube-ai-app/kdcube_ai_app/auth/bundle/sessions.py /app/kdcube_ai_app/auth/bundle/sessions.py
+COPY --chown=1000:1000 --chmod=0644 src/kdcube-ai-app/builder_plugin/.claude-plugin/marketplace.json /app/builder_plugin/.claude-plugin/marketplace.json
+COPY --chown=1000:1000 --chmod=0644 src/kdcube-ai-app/builder_plugin/plugins/kdcube-builder/scripts/kdcube_local.py /app/builder_plugin/plugins/kdcube-builder/scripts/kdcube_local.py
+COPY --chown=1000:1000 --chmod=0644 src/kdcube-ai-app/builder_plugin/plugins/kdcube-builder/templates/assembly.yaml /app/builder_plugin/plugins/kdcube-builder/templates/assembly.yaml
+COPY --chown=1000:1000 --chmod=0644 src/kdcube-ai-app/kdcube_cli/pyproject.toml /app/kdcube_cli/pyproject.toml

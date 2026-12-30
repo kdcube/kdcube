@@ -1,18 +1,12 @@
 platform:
   repo: "kdcube-ai-app"
-  ref: "2026.12.23.1210"
+  ref: "2026.12.23.1211"
   description: |
-    Platform and kdcube-cli 2026.12.23.1210 follow 2026.12.23.0515. The source is exactly f817c55d, the
-    commit the platform was tested on.
+    A sign-in preserves the account's existing access setting.
+    A new account starts enabled.
 
-    Calls between apps. An app operation can be proved by its calling app's own signature, so
-    a call between two apps does not depend on the Card of the request around it. An app kept
-    as one shared instance gets its own request context back after such a call, and cannot
-    declare such operations itself (#684).
-
-    The images install connection-hub 2026.12.23.1205, and app-foundation and
-    service-foundation 2026.12.20.1340. Installed package versions and immutable image
-    identities are recorded at publication.
+    This update keeps Connection Hub 2026.12.23.1205 and both foundations
+    at 2026.12.20.1340.
 
 config:
-  version: "2026.12.23.1210"
+  version: "2026.12.23.1211"

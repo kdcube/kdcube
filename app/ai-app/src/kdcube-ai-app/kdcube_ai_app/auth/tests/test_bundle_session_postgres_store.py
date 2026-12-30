@@ -22,7 +22,7 @@ from kdcube_ai_app.auth.bundle.session_store import (
     BundleSessionValidationState,
     PostgresBundleSessionStore,
 )
-
+from kdcube_ai_app.auth.tests.test_bundle_sessions import FakeRedis
 
 class _Transaction:
     def __init__(self, connection: "_Connection") -> None:
@@ -479,6 +479,33 @@ async def test_authority_uses_durable_store_without_persisting_raw_token() -> No
     with pytest.raises(BundleSessionInvalid, match="not active"):
         await authority.validate_token(grant.token)
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("durable", [False, True], ids=["redis", "durable"])
+@pytest.mark.parametrize("existing_disabled", [True, None, False], ids=["disabled", "new", "active"])
+async def test_sign_in_preserves_account_access(durable: bool, existing_disabled: bool | None) -> None:
+    authority = BundleSessionAuthority(
+        tenant="demo-tenant",
+        project="demo-project",
+        secret="session-secret",
+        redis=FakeRedis() if not durable else None,
+        authority_store=_MemoryAuthorityStore() if durable else None,
+    )
+    sub = "test-user"
+    if existing_disabled is not None:
+        await authority.register_user(sub=sub, username="before", disabled=existing_disabled)
+
+    if existing_disabled is True:
+        with pytest.raises(BundleSessionInvalid, match="user is disabled"):
+            await authority.login_or_register(sub=sub, username="after")
+    else:
+        grant = await authority.login_or_register(sub=sub, username="after")
+        assert (await authority.validate_token(grant.token)).user.sub == sub
+
+    user = await authority.get_user(sub)
+    assert user is not None
+    assert user.disabled is bool(existing_disabled)
+    assert user.username == "after"
 
 @pytest.mark.asyncio
 async def test_bundle_session_revision_contract_against_real_postgres() -> None:
