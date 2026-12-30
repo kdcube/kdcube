@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Elena Viter
 
 """Somebody signs in here for the first time and isn't let in: the whole walk against a real token issuer, with the
-real resolver behind it. They read what happened and whom to ask, nothing of them is kept, and no cookie is a session.
+real resolver behind it. They read what happened and what comes next, they get no account, and no cookie is a session.
 """
 
 from __future__ import annotations
@@ -21,11 +21,36 @@ from kdcube_ai_app.apps.chat.ingress.tests.test_platform_session_end_to_end impo
 )
 from kdcube_ai_app.auth.implementations.cognito import CognitoUser
 from kdcube_ai_app.auth.bundle.first_sign_in import FirstSignIn, FirstSignInRefused
+from kdcube_ai_app.auth.bundle.first_sign_in_store import REASON_EMAIL_NOT_CONFIRMED, REASON_NOT_INVITED, Admission
 from kdcube_ai_app.auth.bundle.login_lane import PlatformSessionBackend
 from kdcube_ai_app.auth.bundle.platform_principal import PlatformPrincipalResolver
 
 ANA = "idp-user-1"
 SUB = f"mock-idp:{ANA}"
+
+
+class SignInList:
+    """Stands for the list in PostgreSQL, in the same order: known, verified, listed. ``asked`` are its requests."""
+
+    def __init__(self, rule: FirstSignIn) -> None:
+        self.rule, self.asked, self.keeps_requests = rule, [], True
+
+    async def taken_off(self, **_who) -> bool:
+        return False
+
+    async def admit(self, *, subject, email, email_verified, known_here) -> Admission:
+        if known_here:
+            return Admission(True, "", "known")
+        if not email_verified:
+            return Admission(False, REASON_EMAIL_NOT_CONFIRMED)
+        if self.rule.listed(email=email, email_verified=email_verified):
+            return Admission(True, "", "list")
+        return Admission(False, REASON_NOT_INVITED)
+
+    async def ask_to_come_in(self, *, email) -> bool:
+        if self.keeps_requests:
+            self.asked.append(email)
+        return self.keeps_requests
 
 
 class Place(Harness):
@@ -35,8 +60,10 @@ class Place(Harness):
         self.set_rule(rule)
 
     def set_rule(self, rule: FirstSignIn) -> None:
+        self.list = SignInList(rule) if rule.known_only else None
         self.resolver = PlatformPrincipalResolver(
-            authority=self.authority, edge_store=self.edges, tenant="t", project="p", first_sign_in=rule)
+            authority=self.authority, edge_store=self.edges, tenant="t", project="p",
+            sign_in_list=self.list, open_sign_in=not rule.known_only)
         self.flow._backend = PlatformSessionBackend(
             self.authority, grants=lambda identity, user: (["kdcube:role:registered"], [], "test"),
             principal_resolver=self.resolver.resolve, policy=self.policy)
@@ -60,11 +87,15 @@ def _as_before(issuer):  # noqa: F811
     issuer.email, issuer.email_verified = "Person@Example.com", True
 
 
-def test_a_stranger_reads_whom_to_ask_and_nothing_of_them_is_kept(issuer, tmp_path):  # noqa: F811
+@pytest.mark.parametrize("kept, read", [
+    (True, "We have your request."), (False, "Ask the person who runs this place to add your address.")])
+def test_a_stranger_reads_what_comes_next_and_gets_no_account(issuer, tmp_path, kept, read):  # noqa: F811
     place = Place(issuer, tmp_path, NOBODY)
+    place.list.keeps_requests = kept
     seen = place.sign_in(issuer)
     assert seen.status_code == 403
-    assert "You don't have access here yet" in seen.text and "Person@Example.com" in seen.text
+    assert "You don't have access here yet" in seen.text and "Person@Example.com" in seen.text and read in seen.text
+    assert [one.lower() for one in place.list.asked] == (["person@example.com"] if kept else [])
     assert "Reason code" not in seen.text and "not_invited" not in seen.text and "did not complete" not in seen.text
     cookies = _cookie_values(seen)
     assert not cookies.get("__Secure-LATC") and cookies.get("__Host-kdcube-login") == ""
@@ -91,7 +122,9 @@ def test_a_listed_address_comes_in(issuer, tmp_path):  # noqa: F811
 @pytest.mark.parametrize("said", [False, "false", None])
 def test_a_listed_address_the_issuer_does_not_vouch_for_stays_out(issuer, tmp_path, said):  # noqa: F811
     issuer.email_verified = said
-    assert Place(issuer, tmp_path, LISTED).sign_in(issuer).status_code == 403
+    place = Place(issuer, tmp_path, LISTED)
+    seen = place.sign_in(issuer)
+    assert seen.status_code == 403 and "We have your request." not in seen.text and not place.list.asked
 
 
 def test_who_was_here_before_the_rule_comes_in_also_when_the_cache_is_empty(issuer, tmp_path):  # noqa: F811
