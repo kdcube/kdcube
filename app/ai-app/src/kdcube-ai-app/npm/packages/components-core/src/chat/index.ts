@@ -26,6 +26,7 @@ export {
   objectActionExternalUrl,
 } from './contextPinActions.ts'
 export type { ActionableContext } from './contextPinActions.ts'
+export { pictureMayOpenAlone, webAddress } from '../shared/webAddress.ts'
 export { buildExternalEventBatch, contextRef, isCanvasContext } from './eventBatch.ts'
 export { projectServiceEventToChatStep } from './serviceSteps.ts'
 export { connectionsConsentOpen, consentOpenForClaims, consentTiersForClaims, agentGrantConsentOpen, cardApprovalConsentOpen } from './connectionsConsent.ts'

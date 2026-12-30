@@ -1542,6 +1542,16 @@ class EnhancedChatRequestProcessor:
                                conversation_id, exc_info=True)
                 return
 
+    @staticmethod
+    def _has_conversation_state(payload: ExternalEventPayload) -> bool:
+        """False for a background job no person stands behind: its conversation id only names the job.
+
+        A job that runs for a person keeps its state at the end: the row is what later shows, to the chat
+        and to Connection Hub, that the run's conversation exists and whose it is.
+        """
+        is_job = str(getattr(payload.request, "operation", "") or "") == BACKGROUND_JOB_OPERATION
+        return not is_job or bool(str(payload.user.user_id or "").strip())
+
     async def _mark_task_interrupted(self, task_dict: Dict[str, Any], *, reason: str) -> None:
         try:
             payload = await self._resolve_queue_item_payload(task_dict)
@@ -1550,32 +1560,33 @@ class EnhancedChatRequestProcessor:
             return
 
         request_id, svc, conv, comm = self._build_runtime_context(payload)
-        try:
-            res = await self.conversation_ctx.set_conversation_state(
-                tenant=payload.actor.tenant_id,
-                project=payload.actor.project_id,
-                user_id=payload.user.user_id,
-                conversation_id=payload.routing.conversation_id,
-                new_state="error",
-                by_instance=f"{self.middleware.instance_id}:{self.process_id}",
-                request_id=request_id,
-                last_turn_id=payload.routing.turn_id,
-                require_not_in_progress=False,
-                user_type=payload.user.user_type,
-                bundle_id=payload.routing.bundle_id,
-            )
-            await self._relay.emit_conv_status(
-                svc,
-                conv,
-                routing=payload.routing,
-                state="error",
-                updated_at=res["updated_at"],
-                current_turn_id=res.get("current_turn_id"),
-                completion="interrupted",
-                target_sid=None,
-            )
-        except Exception:
-            logger.warning("Failed to mark interrupted conversation state for task %s", payload.meta.task_id, exc_info=True)
+        if self._has_conversation_state(payload):
+            try:
+                res = await self.conversation_ctx.set_conversation_state(
+                    tenant=payload.actor.tenant_id,
+                    project=payload.actor.project_id,
+                    user_id=payload.user.user_id,
+                    conversation_id=payload.routing.conversation_id,
+                    new_state="error",
+                    by_instance=f"{self.middleware.instance_id}:{self.process_id}",
+                    request_id=request_id,
+                    last_turn_id=payload.routing.turn_id,
+                    require_not_in_progress=False,
+                    user_type=payload.user.user_type,
+                    bundle_id=payload.routing.bundle_id,
+                )
+                await self._relay.emit_conv_status(
+                    svc,
+                    conv,
+                    routing=payload.routing,
+                    state="error",
+                    updated_at=res["updated_at"],
+                    current_turn_id=res.get("current_turn_id"),
+                    completion="interrupted",
+                    target_sid=None,
+                )
+            except Exception:
+                logger.warning("Failed to mark interrupted conversation state for task %s", payload.meta.task_id, exc_info=True)
 
         try:
             await comm.error(
@@ -2403,6 +2414,11 @@ class EnhancedChatRequestProcessor:
                 normalized_changed_bundle_ids,
             )
             evictions: dict[str, dict[str, int]] = {}
+            lifecycle = self._application_lifecycle
+            # The apps whose present version answers until the new one is prepared: nothing of theirs is removed here.
+            kept_serving: set[str] = set()
+            if lifecycle is not None and normalized_changed_bundle_ids and not local_bundle_changes_applied:
+                kept_serving = await lifecycle.versions_kept_serving(current, normalized_changed_bundle_ids)
             if normalized_changed_bundle_ids and not local_bundle_changes_applied:
                 for bundle_id in normalized_changed_bundle_ids:
                     entry = (current.bundles or {}).get(bundle_id) or previous_bundles.get(bundle_id)
@@ -2430,6 +2446,15 @@ class EnhancedChatRequestProcessor:
                             module=module,
                             singleton=bool(singleton),
                         )
+                        if bundle_id in kept_serving:
+                            evictions[bundle_id] = lifecycle.evict_unless_serving(spec)
+                            # A version that never became ready is not the one that serves: it goes now.
+                            loaded_path = str((previous_bundles.get(bundle_id) or {}).get("path") or "")
+                            if loaded_path and loaded_path != path:
+                                lifecycle.evict_unless_serving(
+                                    BundleSpec(id=bundle_id, path=loaded_path, module=module, singleton=bool(singleton))
+                                )
+                            continue
                         evictions[bundle_id] = evict_bundle_scope(spec, drop_sys_modules=True)
                         invalidate_static_bundle_entrypoint_loads(
                             bundle_id=bundle_id,
@@ -2476,7 +2501,7 @@ class EnhancedChatRequestProcessor:
                     from kdcube_ai_app.apps.chat.sdk.runtime.local_sidecars import stop_local_sidecars_for_bundle_ids
 
                     stopped_sidecars = stop_local_sidecars_for_bundle_ids(
-                        bundle_ids=set(normalized_changed_bundle_ids),
+                        bundle_ids=set(normalized_changed_bundle_ids) - kept_serving,
                         tenant=tenant,
                         project=project,
                         terminate_timeout_sec=2.0,
@@ -2520,6 +2545,7 @@ class EnhancedChatRequestProcessor:
                     await self._application_lifecycle.reconcile(
                         current,
                         force=set(normalized_changed_bundle_ids),
+                        keep_serving=kept_serving,
                     )
             if self._scheduler is not None:
                 if normalized_removed_bundle_ids:
@@ -2732,6 +2758,8 @@ class EnhancedChatRequestProcessor:
                                 ))
                             except Exception:
                                 continue
+                        if self._application_lifecycle is not None:
+                            active_specs.extend(self._application_lifecycle.serving_specs())
                         drop_sys_modules = bool(evt.get("drop_sys_modules", True))
                         result = evict_inactive_specs(
                             active_specs=active_specs,
@@ -2761,6 +2789,10 @@ class EnhancedChatRequestProcessor:
                                 tenant=tenant,
                                 project=project,
                             )
+                            if self._application_lifecycle is not None:
+                                active_paths = set(active_paths or ()) | {
+                                    str(spec.path) for spec in self._application_lifecycle.serving_specs()
+                                }
                             bundles = current_reg.bundles or {}
                             active_storage_paths = []
                             for _bid, entry in bundles.items():
@@ -2937,15 +2969,22 @@ class EnhancedChatRequestProcessor:
                                     BundleSpec,
                                     notify_cached_bundle_props_changed,
                                 )
+                                from kdcube_ai_app.infra.plugin.bundle_snapshot import running_entry
 
                                 current = await store_load(self.redis)
                                 entry = (current.bundles or {}).get(bundle_id) if current else None
                                 if entry is not None:
+                                    running = running_entry(
+                                        {"id": bundle_id, "path": entry.path, "module": entry.module,
+                                         "singleton": bool(getattr(entry, "singleton", False))},
+                                        tenant=tenant,
+                                        project=project,
+                                    )
                                     spec = BundleSpec(
                                         id=bundle_id,
-                                        path=entry.path,
-                                        module=entry.module,
-                                        singleton=bool(getattr(entry, "singleton", False)),
+                                        path=running["path"],
+                                        module=running.get("module"),
+                                        singleton=bool(running.get("singleton")),
                                     )
                                     notified = await notify_cached_bundle_props_changed(
                                         spec,
@@ -2969,9 +3008,13 @@ class EnhancedChatRequestProcessor:
                             try:
                                 current = await store_load(self.redis, tenant, project)
                                 if self._application_lifecycle is not None:
+                                    # New settings don't end the version that serves: its calls read them at once.
                                     await self._application_lifecycle.reconcile(
                                         current,
                                         force={bundle_id},
+                                        keep_serving=await self._application_lifecycle.versions_kept_serving(
+                                            current, {bundle_id}, settings_only=True
+                                        ),
                                     )
                             except Exception:
                                 logger.warning(
@@ -3412,33 +3455,34 @@ class EnhancedChatRequestProcessor:
                         )
                 except Exception:
                     logger.debug("Failed to record task latency metrics", exc_info=True)
-                try:
-                    res = await self.conversation_ctx.set_conversation_state(
-                        tenant=payload.actor.tenant_id,
-                        project=payload.actor.project_id,
-                        user_id=payload.user.user_id,
-                        conversation_id=payload.routing.conversation_id,
-                        new_state=("idle" if success else "error"),
-                        by_instance=f"{self.middleware.instance_id}:{self.process_id}",
-                        request_id=request_id,
-                        last_turn_id=payload.routing.turn_id,
-                        require_not_in_progress=False,
-                        user_type=payload.user.user_type,
-                        bundle_id=payload.routing.bundle_id,
-                    )
-                    # broadcast to session
-                    await self._relay.emit_conv_status(
-                        svc,
-                        conv,
-                        routing=payload.routing,
-                        state=("idle" if success else "error"),
-                        updated_at=res["updated_at"],
-                        current_turn_id=res.get("current_turn_id"),
-                        completion="success" if success else "error",
-                        target_sid=None,
-                    )
-                except Exception as ex:
-                    logger.error(traceback.format_exc())
+                if self._has_conversation_state(payload):
+                    try:
+                        res = await self.conversation_ctx.set_conversation_state(
+                            tenant=payload.actor.tenant_id,
+                            project=payload.actor.project_id,
+                            user_id=payload.user.user_id,
+                            conversation_id=payload.routing.conversation_id,
+                            new_state=("idle" if success else "error"),
+                            by_instance=f"{self.middleware.instance_id}:{self.process_id}",
+                            request_id=request_id,
+                            last_turn_id=payload.routing.turn_id,
+                            require_not_in_progress=False,
+                            user_type=payload.user.user_type,
+                            bundle_id=payload.routing.bundle_id,
+                        )
+                        # broadcast to session
+                        await self._relay.emit_conv_status(
+                            svc,
+                            conv,
+                            routing=payload.routing,
+                            state=("idle" if success else "error"),
+                            updated_at=res["updated_at"],
+                            current_turn_id=res.get("current_turn_id"),
+                            completion="success" if success else "error",
+                            target_sid=None,
+                        )
+                    except Exception as ex:
+                        logger.error(traceback.format_exc())
             if ephemeral_task_details and current_processor_task is not None:
                 self._active_task_details.pop(current_processor_task, None)
             if ephemeral_active_task_registration and current_processor_task is not None:

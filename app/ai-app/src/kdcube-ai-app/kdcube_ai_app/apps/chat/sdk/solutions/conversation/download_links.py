@@ -64,11 +64,15 @@ def mint_file_download_token(
     now: int | None = None,
     include_identity: bool = True,
     media_type: str = "",
+    writes: bool = False,
 ) -> tuple[str, int]:
     """Mint a signed download token bound to a single artifact + requester.
 
     ``media_type`` signs the type the route must serve the bytes as, for a
     caller that measured them; the route then never derives it from a name.
+
+    ``writes`` makes the token one for an upload. It never reads, and one that
+    reads never uploads.
 
     ``include_identity=False`` leaves tenant, project, user and conversation
     out of the payload. Use it for a URL handed to a third party that records
@@ -95,6 +99,8 @@ def mint_file_download_token(
     }
     if str(media_type or "").strip():
         payload["media_type"] = str(media_type).strip().lower()
+    if writes:
+        payload["use"] = "write"
     if include_identity:
         payload.update(
             {
@@ -116,6 +122,7 @@ def verify_file_download_token(
     fi_ref: str,
     now: int | None = None,
     require_user_scope: bool = True,
+    writes: bool = False,
 ) -> Dict[str, Any]:
     """Verify a download token and return its payload dict.
 
@@ -140,6 +147,8 @@ def verify_file_download_token(
         raise ValueError("download token payload is invalid")
     if str(payload.get("fi_ref") or "") != str(fi_ref or "").strip():
         raise ValueError("download token does not match the requested file")
+    if payload.get("use") != ("write" if writes else None):
+        raise ValueError("token is not for this use")
     try:
         expires_at = int(payload.get("exp") or 0)
     except Exception:

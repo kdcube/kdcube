@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import json
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -72,6 +73,7 @@ class _FakeOAuthAdapter(DelegatedToKdcubeAdapter):
     kind = "oauth2"
     authorize_url = "https://provider.example.test/oauth/authorize"
     token_url = "https://provider.example.test/oauth/token"
+    granted = "provider.read"
 
     async def exchange_code(self, *, code: str, redirect_uri: str, client_id: str, client_secret: str) -> dict[str, Any]:
         assert code == "code-1"
@@ -81,7 +83,7 @@ class _FakeOAuthAdapter(DelegatedToKdcubeAdapter):
         return {
             "access_token": "token-1",
             "refresh_token": "refresh-1",
-            "scope": "provider.read",
+            "scope": self.granted,
             "expires_in": 3600,
             "expires_at": 4_000_000_000,
         }
@@ -172,6 +174,7 @@ def _install_fake_storage(monkeypatch):
         secrets.pop((user_id or "", bundle_id or "", key), None)
 
     monkeypatch.setattr(ui_store.sdk_config, "get_user_prop", get_user_prop)
+    monkeypatch.setattr(ui_store.sdk_config, "get_props_manager", lambda: SimpleNamespace(get_user_prop=get_user_prop))
     monkeypatch.setattr(ui_store.sdk_config, "set_user_prop", set_user_prop)
     monkeypatch.setattr(ui_store.sdk_config, "delete_user_prop", delete_user_prop)
     monkeypatch.setattr(ui_store.sdk_config, "set_user_secret", set_user_secret)
@@ -1059,6 +1062,7 @@ async def test_operations_start_and_complete_oauth_stores_user_credential(monkey
     assert "scope=provider.read" in started["authorize_url"]
 
     completed = await ops.complete_oauth(
+        signed_in_user_id="user-1",
         code="code-1",
         state=started["authorize_url"].split("state=", 1)[1].split("&", 1)[0],
         callback_url="https://kdcube.example.test/oauth/callback",
@@ -1082,6 +1086,7 @@ async def test_operations_start_and_complete_oauth_stores_user_credential(monkey
 
     with pytest.raises(ValueError, match="already used"):
         await ops.complete_oauth(
+            signed_in_user_id="user-1",
             code="code-1",
             state=started["authorize_url"].split("state=", 1)[1].split("&", 1)[0],
             callback_url="https://kdcube.example.test/oauth/callback",
@@ -1131,9 +1136,9 @@ async def test_broker_distinguishes_claim_upgrade_from_connect(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_broker_missing_credential_is_reconnect_and_marks_account(monkeypatch):
-    """Credential record gone -> reconnect_required, and the account's health
-    metadata flips to credential_status=missing so Connection Hub shows it."""
+async def test_broker_missing_credential_is_reconnect_and_leaves_the_record(monkeypatch):
+    """Credential record gone -> reconnect_required. The stored account stays as it was: whether its credential
+    is there is read each time, never kept in the record."""
     _install_fake_storage(monkeypatch)
     config = _sample_config()
     store = DelegatedToKdcubeStore(user_id="user-1")
@@ -1158,8 +1163,8 @@ async def test_broker_missing_credential_is_reconnect_and_marks_account(monkeypa
     assert result.error == "reconnect_required"
     assert result.retry_hint is True
     account = await store.get_account("acct-1")
-    assert account.metadata.get("credential_status") == "missing"
-    assert account.metadata.get("last_error")
+    assert account.metadata.get("credential_status") != "missing"
+    assert not account.metadata.get("last_error")
 
 
 @pytest.mark.asyncio
@@ -1309,7 +1314,9 @@ def test_consent_payload_scopes_claims_to_the_named_provider():
 def _multi_claim_oauth_config():
     """OAuth provider with three claims so a user-picked subset is observable
     in the requested scopes (the consent-plan claim checkboxes feed this)."""
-    register_adapter(_FakeOAuthAdapter())
+    adapter = _FakeOAuthAdapter()
+    adapter.granted = "provider.read provider.write provider.files.read provider.files.write"
+    register_adapter(adapter)
     return delegated_to_kdcube_config(
         {
             "enabled": True,
@@ -1462,6 +1469,7 @@ async def test_complete_oauth_reapproval_preserves_explicit_account_and_replaces
         state_secret="state-secret",
     )
     completed = await ops.complete_oauth(
+        signed_in_user_id="user-1",
         code="code-1",
         state=started["authorize_url"].split("state=", 1)[1].split("&", 1)[0],
         callback_url="https://kdcube.example.test/oauth/callback",
@@ -1565,6 +1573,7 @@ async def test_claim_upgrade_becomes_visible_to_the_next_resolution(monkeypatch)
             state_secret="state-secret",
         )
         return await ops.complete_oauth(
+            signed_in_user_id="user-1",
             code="code-1",
             state=started["authorize_url"].split("state=", 1)[1].split("&", 1)[0],
             callback_url="https://kdcube.example.test/oauth/callback",
@@ -2086,6 +2095,7 @@ async def test_connect_credential_fires_the_consent_granted_notifier(monkeypatch
         state_secret="state-secret",
     )
     completed = await ops.complete_oauth(
+        signed_in_user_id="user-1",
         code="code-1",
         state=started["authorize_url"].split("state=", 1)[1].split("&", 1)[0],
         callback_url="https://kdcube.example.test/oauth/callback",

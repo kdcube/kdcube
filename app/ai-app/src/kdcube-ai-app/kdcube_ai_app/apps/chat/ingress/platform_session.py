@@ -37,10 +37,11 @@ social provider (``?idp=Google``), which goes straight to that provider:
 
 Every POST must come from this origin (its ``Origin`` header), is bound to the
 attempt cookie where it continues a sign-in, and is throttled per client
-address and per account. When the deployment turns Cloudflare Turnstile on
+address, per name from one address, per started sign-in (codes) and per
+account (``auth.sign_in_limits``). When the deployment turns Cloudflare Turnstile on
 (``auth.turnstile``), the password and reset steps also need the widget's
 token, checked with Siteverify after the origin and the per-address throttle,
-before the per-account throttle counts the request and before the
+before the per-name and per-account throttles count the request and before the
 authenticator is asked (``kdcube_ai_app.auth.bundle.turnstile``); the
 attempt JSON and the platform's page carry the site key. Answers are JSON: ``signed_in`` with the session
 cookie set, ``challenge`` with the next step's state, or ``error`` with a
@@ -55,8 +56,9 @@ from __future__ import annotations
 
 import html
 import logging
+import re
 from typing import Any, Awaitable, Callable
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -74,6 +76,7 @@ from connection_hub.server_side_login.next_url import safe_next_target
 
 from kdcube_ai_app.auth.client_address import forwarded_client_address
 from kdcube_ai_app.auth.AuthManager import AuthenticationError
+from kdcube_ai_app.auth.bundle.first_sign_in import FirstSignInRefused
 from kdcube_ai_app.auth.bundle.login_lane import (
     CALLBACK_ROUTE,
     CHALLENGE_ROUTE,
@@ -81,6 +84,7 @@ from kdcube_ai_app.auth.bundle.login_lane import (
     PASSWORD_ROUTE,
     RESET_CONFIRM_ROUTE,
     RESET_ROUTE,
+    RETURN_COOKIE_TTL_SECONDS,
     SIGN_IN_PAGE_ROUTE,
     LOGOUT_ROUTE,
     PROFILE_ROUTE,
@@ -88,7 +92,7 @@ from kdcube_ai_app.auth.bundle.login_lane import (
     platform_login_flow,
     public_origin,
 )
-from kdcube_ai_app.auth.bundle.sign_in_throttle import SignInThrottle, default_throttle
+from kdcube_ai_app.auth.bundle.sign_in_throttle import AddressAttempt, SignInThrottle, default_throttle
 from kdcube_ai_app.auth.bundle.turnstile import TOKEN_FIELD, TurnstileRefused, TurnstileVerifier, default_verifier
 from kdcube_ai_app.apps.chat.ingress.sign_in_page import content_security_policy, render_sign_in_page
 from kdcube_ai_app.auth.bundle.sign_in_look import BASE_CSS, SignInLook, brand_html
@@ -104,6 +108,9 @@ TurnstileProvider = Callable[[Request], TurnstileVerifier | None]
 NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 REQUIRE_SESSION_ROUTE = "/api/platform/require-session"
 LOGIN_LOCATION_HEADER = "X-KDCube-Login-Location"
+_ACCOUNT_REFUSALS = frozenset({"no_place_left", "taken_off", "not_invited", "email_not_confirmed"})
+_REFUSALS = _ACCOUNT_REFUSALS | {"has_account", "now_linked", "unavailable"}
+_SIGNUP_REFUSAL = re.compile(r"(?:^|[\s(])signup:([a-z_]+)(?=$|[\s,;)]|\.(?!\S))")
 
 
 
@@ -116,8 +123,6 @@ def with_signed_out_marker(destination: str) -> str:
     Only a path on this origin carries it: another listed website (a return
     origin) is not this platform's app and keeps its URL as given.
     """
-
-    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
     parts = urlsplit(destination or "/")
     if parts.scheme or parts.netloc:
@@ -173,8 +178,27 @@ def _failure_page(
     return HTMLResponse(body, status_code=status_code, headers=NO_STORE)
 
 
+def _no_access_page(email: str, *, another_url: str) -> HTMLResponse:
+    """For somebody who proved who they are and isn't let in here (``first_sign_in``): nothing failed, so no error,
+    no reason code and no "try again"; which address they used, whom to ask, and the way to use another one."""
+    look = _default_page_look(None)
+    signed_in_as = f" You signed in as <strong>{html.escape(email)}</strong>." if email else ""
+    body = (
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width, initial-scale=1'><title>No access yet</title>"
+        f"<style>:root{{{look.css_variables()}}}{BASE_CSS}strong{{overflow-wrap:anywhere}}</style></head>"
+        f"<body><main>{brand_html(look)}<h1>You don't have access here yet</h1>"
+        f"<p>Ask the person who runs this place to add your address.{signed_in_as}</p>"
+        f"<a class='button' href='{html.escape(another_url)}'>Sign in with another account</a></main></body></html>"
+    )
+    return HTMLResponse(body, status_code=403, headers=NO_STORE)
+
+
 async def _default_flow_provider(request: Request) -> BrowserSessionFlow | None:
-    return await platform_login_flow(origin=public_origin(request))
+    def remember_next(next_path: str) -> None:
+        request.state.platform_login_next = next_path
+
+    return await platform_login_flow(origin=public_origin(request), on_attempt_taken=remember_next)
 
 
 def _lane_config():
@@ -211,6 +235,23 @@ def _with_next(target: str, raw_next: str | None) -> str:
     if not raw_next:
         return target
     return f"{target}{'&' if '?' in target else '?'}{urlencode({'next': raw_next})}"
+
+
+def _signup_refusal(detail: str) -> str:
+    if not detail or detail.count("signup:") != 1:
+        return "failed"
+    code = _SIGNUP_REFUSAL.search(detail)
+    return code[1] if code and code[1] in _REFUSALS else "failed"
+
+
+def _refusal_url(target: str, reason: str, next_path: str | None) -> str:
+    parts = urlsplit(target)
+    query = [(key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True)
+             if key not in {"refused", "next"}]
+    query.append(("refused", reason))
+    if next_path:
+        query.append(("next", next_path))
+    return urlunsplit(parts._replace(query=urlencode(query)))
 
 
 def _default_turnstile(_request: Request) -> TurnstileVerifier | None:
@@ -289,6 +330,22 @@ def create_platform_session_router(
 
     def limiter() -> SignInThrottle:
         return throttle or default_throttle()
+
+    def refused_redirect(
+        flow: BrowserSessionFlow, request: Request, page: str, reason: str, *, end_provider_session: bool,
+    ) -> RedirectResponse:
+        # The callback has verified the attempt's browser binding by this point.
+        attempted_next = getattr(request.state, "platform_login_next", None)
+        next_path = safe_next_target(attempted_next, allowed_origins=flow.policy.return_origins) if attempted_next else None
+        back = _refusal_url(page, reason, next_path)
+        upstream = ""
+        if end_provider_session:
+            upstream = flow.upstream.logout_url(post_logout_redirect=f"{public_origin(request)}{SIGNED_OUT_ROUTE}")
+        response = RedirectResponse(upstream or back, status_code=302, headers=NO_STORE)
+        if upstream:
+            apply_cookie(response, flow.cookies.return_cookie(back, max_age=RETURN_COOKIE_TTL_SECONDS))
+        apply_cookie(response, flow.cookies.clear_attempt_cookie())
+        return response
 
     async def turnstile_refusal(request: Request, body: dict[str, Any]) -> TurnstileRefused | None:
         """Check the step's Turnstile token when Turnstile is on; the refusal, or ``None``."""
@@ -386,7 +443,7 @@ def create_platform_session_router(
             apply_cookie(response, start.attempt_cookie)
         return response
 
-    async def _password_result(flow: BrowserSessionFlow, run) -> JSONResponse:
+    async def _password_result(flow: BrowserSessionFlow, run, *attempts: AddressAttempt) -> JSONResponse:
         try:
             result = await run()
         except OneTimeStateUnavailable as exc:
@@ -398,9 +455,14 @@ def create_platform_session_router(
             return _error(exc.reason)
         except LoginRejected as exc:
             return _error(exc.reason)
+        except FirstSignInRefused as exc:
+            logger.info("platform sign-in refused: %s", exc.reason)
+            return _error(exc.reason, status_code=403)
         except AuthenticationError:
             logger.error("platform sign-in could not resolve its platform identity", exc_info=True)
             return _error("platform_identity_unavailable", status_code=503)
+        for attempt in attempts:
+            await attempt.give_back()
         if isinstance(result, PasswordStep):
             return _answer({"status": "challenge", "state": result.state, "challenge": result.challenge, "public": dict(result.public)})
         assert isinstance(result, LoginCompleted)
@@ -429,7 +491,8 @@ def create_platform_session_router(
         body = await _json_body(request)
         state = str(body.get("state") or "")
         email = str(body.get("email") or "").strip()
-        if not await limiter().allow_address(address(request)):
+        attempt = await limiter().address_attempt(address(request))
+        if not attempt.allowed:
             # Refused before the attempt is touched: the same state stays usable.
             return _error("try_later", state=state, status_code=429)
         refused = await turnstile_refusal(request, body)
@@ -438,12 +501,13 @@ def create_platform_session_router(
             return _error(refused.reason, state=state, status_code=refused.status_code)
         # The account is counted only after the Turnstile check, so requests
         # without a valid token cannot use up a person's sign-in attempts.
-        if not await limiter().allow_account(email):
+        named = await limiter().name_attempt(address(request), email)
+        if not named.allowed or not await limiter().allow_account(email):
             return _error("try_later", state=state, status_code=429)
         binding = request.cookies.get(flow.cookies.clear_attempt_cookie().name)
         return await _password_result(flow, lambda: flow.password_sign_in(
             state, email, str(body.get("password") or ""), attempt_binding=binding,
-        ))
+        ), attempt, named)
 
     @router.post(CHALLENGE_ROUTE, include_in_schema=False)
     async def password_challenge(request: Request) -> Response:
@@ -453,10 +517,14 @@ def create_platform_session_router(
         body = await _json_body(request)
         state = str(body.get("state") or "")
         answers = body.get("answers") if isinstance(body.get("answers"), dict) else {}
-        if not await limiter().allow(address=address(request)):
+        attempt = await limiter().address_attempt(address(request))
+        if not attempt.allowed:
             return _error("try_later", state=state, status_code=429)
         binding = request.cookies.get(flow.cookies.clear_attempt_cookie().name)
-        return await _password_result(flow, lambda: flow.password_answer(state, answers, attempt_binding=binding))
+        answer = await limiter().code_attempt(binding or "")
+        if not answer.allowed:
+            return _error("try_later", state=state, status_code=429)
+        return await _password_result(flow, lambda: flow.password_answer(state, answers, attempt_binding=binding), attempt, answer)
 
     @router.post(RESET_ROUTE, include_in_schema=False)
     async def password_reset(request: Request) -> Response:
@@ -467,7 +535,7 @@ def create_platform_session_router(
         email = str(body.get("email") or "").strip()
         if not email:
             return _error("email_missing")
-        if not await limiter().allow_address(address(request)):
+        if not await limiter().allow_address(address(request), reset=True):
             return _error("try_later", status_code=429)
         refused = await turnstile_refusal(request, body)
         if refused is not None:
@@ -540,9 +608,39 @@ def create_platform_session_router(
             logger.info("platform session sign-in refused: %s", exc.reason)
             return _failure_page(exc.reason, "The sign-in attempt is unknown, expired, or was started in another browser.", retry_url=LOGIN_ROUTE)
         except LoginRejected as exc:
-            logger.warning("platform session sign-in rejected by the authenticator: %s %s", exc.reason, exc.detail)
-            return _failure_page(exc.reason, "The identity provider did not confirm the sign-in.", retry_url=LOGIN_ROUTE)
+            reason = _signup_refusal(exc.detail)
+            logger.warning("platform session sign-in rejected by the authenticator: %s", reason)
+            page = sign_in_url_for(request)
+            if page != SIGN_IN_PAGE_ROUTE:
+                return refused_redirect(flow, request, page, reason, end_provider_session=reason in _ACCOUNT_REFUSALS)
+            legacy_code = exc.reason if re.fullmatch(r"[a-z][a-z0-9_]{0,63}", exc.reason or "") else "unavailable"
+            return _failure_page(legacy_code, "The identity provider did not confirm the sign-in.", retry_url=LOGIN_ROUTE)
+        except FirstSignInRefused as exc:
+            reason = exc.reason if exc.reason in _REFUSALS else "unavailable"
+            logger.info("platform session sign-in refused: %s", reason)
+            back = sign_in_url_for(request)
+            if back != SIGN_IN_PAGE_ROUTE:
+                return refused_redirect(flow, request, back, reason, end_provider_session=reason in _ACCOUNT_REFUSALS)
+            if reason == "unavailable":
+                response = _failure_page(
+                    reason, "Sign-in is temporarily unavailable. Try again in a moment.",
+                    retry_url=LOGIN_ROUTE, status_code=503,
+                )
+                apply_cookie(response, flow.cookies.clear_attempt_cookie())
+                return response
+            # The identity provider still has them signed in and would send the same account again: the button ends
+            # that first, then comes back here to the sign-in page.
+            upstream = flow.upstream.logout_url(post_logout_redirect=f"{public_origin(request)}{SIGNED_OUT_ROUTE}")
+            response = _no_access_page(exc.email, another_url=upstream or back)
+            if upstream:
+                apply_cookie(response, flow.cookies.return_cookie(back, max_age=RETURN_COOKIE_TTL_SECONDS))
+            apply_cookie(response, flow.cookies.clear_attempt_cookie())
+            return response
         except AuthenticationError:
+            page = sign_in_url_for(request)
+            if page != SIGN_IN_PAGE_ROUTE:
+                logger.warning("platform session sign-in could not resolve its platform identity")
+                return refused_redirect(flow, request, page, "unavailable", end_provider_session=False)
             logger.error("platform session sign-in could not resolve its platform identity", exc_info=True)
             return _failure_page(
                 "platform_identity_unavailable",

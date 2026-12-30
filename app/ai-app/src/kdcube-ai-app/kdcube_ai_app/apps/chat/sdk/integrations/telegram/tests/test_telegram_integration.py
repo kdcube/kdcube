@@ -2154,6 +2154,26 @@ async def test_telegram_delivery_without_token_is_explicit():
 
 
 @pytest.mark.asyncio
+async def test_telegram_delivery_logs_only_the_host_of_a_file(monkeypatch, caplog):
+    import kdcube_ai_app.apps.chat.sdk.integrations.telegram.bot as telegram
+
+    sent = []
+    monkeypatch.setattr(telegram, "_post_telegram_form", lambda **call: sent.append(call["data"]) or {"ok": True})
+    address = "https://files.example.test/report.pdf?signature=made-up-key"
+    with caplog.at_level("DEBUG"):
+        await telegram.send_telegram_messages(
+            bot_token="token",
+            chat_id=1001,
+            messages=[telegram.TelegramMessage(kind="document", text="Report", files=({"url": address, "filename": "report.pdf"},))],
+        )
+    assert sent[0]["document"] == address
+    assert "url=https://files.example.test/..." in caplog.text
+    assert "made-up-key" not in caplog.text
+    assert telegram._place("s3://bucket/a/report.pdf?signature=made-up-key") == "s3://bucket/..."
+    assert telegram._place("/data/turn/report.pdf") == "/data/turn/report.pdf"
+
+
+@pytest.mark.asyncio
 async def test_telegram_delivery_sends_hosted_document(monkeypatch):
     import kdcube_ai_app.apps.chat.sdk.integrations.telegram.bot as telegram
 

@@ -110,6 +110,24 @@ def test_a_replica_whose_clock_is_a_little_behind_still_reads_the_slot(tmp_path,
         staging.load_staged(area, ref, owner=OWNER)
 
 
+def test_a_file_somebody_is_asked_about_is_kept_for_a_day_on_every_replica(tmp_path, monkeypatch, bucket):
+    area, other = _replica(tmp_path, "a", monkeypatch), _replica(tmp_path, "b", monkeypatch)
+    ref, empty, now = staging.new_staged_ref("image.png"), staging.new_staged_ref("empty.png"), time.time()
+    staging.save_staged(area, ref, b"bytes", owner=OWNER)
+    staging.create_slot(area, empty, OWNER)
+    for wrong, owner in ((ref, OTHER), (ref, None), (empty, OWNER), (staging.new_staged_ref("image.png"), OWNER)):
+        with pytest.raises(FileNotFoundError):
+            staging.keep_staged(other, wrong, owner=owner)
+    asked = now + staging.STAGED_TTL_SECONDS - 60
+    monkeypatch.setattr(staging.time, "time", lambda: asked)
+    asyncio.run(staging.keep_staged_a(other, ref, owner=OWNER))
+    monkeypatch.setattr(staging.time, "time", lambda: asked + staging.STAGED_TTL_MAX_SECONDS - 1)
+    assert staging.load_staged(area, ref, owner=OWNER) == ("image.png", b"bytes")
+    monkeypatch.setattr(staging.time, "time", lambda: asked + staging.STAGED_TTL_MAX_SECONDS + 1)
+    with pytest.raises(FileNotFoundError):
+        staging.load_staged(area, ref, owner=OWNER)
+
+
 def test_no_replica_sweeps_the_shared_area(tmp_path, monkeypatch, bucket):
     area = _replica(tmp_path, "a", monkeypatch)
     ref = staging.new_staged_ref("image.png")
@@ -247,4 +265,31 @@ def test_an_unavailable_store_is_not_reported_as_a_missing_file(tmp_path, monkey
 
     monkeypatch.setattr(bucket, "read_bytes", down)
     with pytest.raises(StorageUnavailableError):
+        staging.load_staged(area, ref, owner=OWNER)
+
+
+@pytest.mark.parametrize("old_renewal", [False, True])
+def test_replicas_stop_renewing_one_day_after_the_original_slot_time(tmp_path, monkeypatch, bucket, old_renewal):
+    area, replica = _replica(tmp_path, "a", monkeypatch), _replica(tmp_path, "b", monkeypatch)
+    now, elapsed = time.time(), [0]
+    monkeypatch.setattr(staging.time, "time", lambda: now + elapsed[0])
+    ref = staging.new_staged_ref("image.png")
+    staging.save_staged(area, ref, b"bytes", owner=OWNER)
+    if old_renewal:
+        staged_id, _ = staging.parse_staged_ref(ref)
+        owner_key = area.key(staged_id, ".owner.json")
+        record = json.loads(area.backend.read_bytes(owner_key))
+        area.backend.write_bytes(owner_key, json.dumps({**record, "ttl": staging.STAGED_TTL_MAX_SECONDS}).encode())
+
+    day = staging.STAGED_TTL_MAX_SECONDS
+    for offset, store in ((staging.STAGED_TTL_SECONDS // 2, replica), (day - 1, area)):
+        elapsed[0] = offset
+        staging.keep_staged(store, ref, owner=OWNER)
+    elapsed[0] = day
+    with pytest.raises(FileNotFoundError):
+        staging.keep_staged(replica, ref, owner=OWNER)
+    elapsed[0] = 2 * day - 2
+    assert staging.load_staged(replica, ref, owner=OWNER) == ("image.png", b"bytes")
+    elapsed[0] = 2 * day
+    with pytest.raises(FileNotFoundError):
         staging.load_staged(area, ref, owner=OWNER)

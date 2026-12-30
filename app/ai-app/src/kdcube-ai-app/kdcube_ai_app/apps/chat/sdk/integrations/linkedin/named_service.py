@@ -292,6 +292,7 @@ LINKEDIN_SCHEMA = {
     },
     "actions": {
         ACTION_PUBLISH_POST: {
+            "kind": "sends",
             # The pointer to the image action lives in the rejection message,
             # not here: this text is indexed for capability search.
             "description": "Publish a post with no media. Post text is required.",
@@ -308,6 +309,7 @@ LINKEDIN_SCHEMA = {
             "grants": [LINKEDIN_POST_CLAIM],
         },
         ACTION_PUBLISH_IMAGE_POST: {
+            "kind": "sends",
             "description": (
                 "Publish a post whose media are the given images. Post text is "
                 "required too: a LinkedIn post always carries commentary. One "
@@ -337,6 +339,7 @@ LINKEDIN_SCHEMA = {
             "grants": [LINKEDIN_POST_CLAIM],
         },
         ACTION_PUBLISH_ARTICLE_POST: {
+            "kind": "sends",
             "description": (
                 "Publish a post carrying a LINK-PREVIEW CARD (source URL + title, "
                 "optional description and thumbnail image). A post holds a card OR "
@@ -372,6 +375,7 @@ LINKEDIN_SCHEMA = {
             "grants": [LINKEDIN_POST_CLAIM],
         },
         ACTION_PUBLISH_POLL: {
+            "kind": "sends",
             "description": (
                 "Publish a poll post: a question with 2-4 options, open for a "
                 "fixed duration. Non-sponsored only; results are visible to the "
@@ -390,6 +394,7 @@ LINKEDIN_SCHEMA = {
             "grants": [LINKEDIN_POST_CLAIM],
         },
         ACTION_PUBLISH_DOCUMENT_POST: {
+            "kind": "sends",
             "description": (
                 "Publish a post carrying ONE document (PDF, DOC/DOCX, PPT/PPTX; "
                 "up to 100 MB). LinkedIn renders it as a swipeable document. A "
@@ -407,6 +412,7 @@ LINKEDIN_SCHEMA = {
             "grants": [LINKEDIN_POST_CLAIM],
         },
         ACTION_PUBLISH_VIDEO_POST: {
+            "kind": "sends",
             "description": (
                 "Publish a post carrying ONE MP4 video (75 KB - 500 MB, 3 s - 30 "
                 "min). The upload is multipart; LinkedIn processes the video "
@@ -424,6 +430,7 @@ LINKEDIN_SCHEMA = {
             "grants": [LINKEDIN_POST_CLAIM],
         },
         ACTION_REQUEST_UPLOAD: {
+            "kind": "changes",
             "description": (
                 "Reserve an upload slot for one image. Returns {upload_url, "
                 "staged_ref, expires_at, max_bytes}: POST the raw bytes to "
@@ -439,6 +446,7 @@ LINKEDIN_SCHEMA = {
             "grants": [LINKEDIN_POST_CLAIM],
         },
         ACTION_DISCARD_UPLOAD: {
+            "kind": "changes",
             "description": (
                 "Remove one staged image before it is used. Staged bytes are "
                 "single-use and are removed automatically once a post consumes them."
@@ -451,6 +459,7 @@ LINKEDIN_SCHEMA = {
             "grants": [LINKEDIN_POST_CLAIM],
         },
         ACTION_ADD_COMMENT: {
+            "kind": "sends",
             "description": (
                 "Add a comment to a LinkedIn post. Uses the unversioned "
                 "/v2/socialActions endpoint; the versioned one requires "
@@ -469,6 +478,7 @@ LINKEDIN_SCHEMA = {
             "grants": [LINKEDIN_POST_CLAIM],
         },
         ACTION_UPDATE_POST_TEXT: {
+            "kind": "sends",
             "description": (
                 "Replace the TEXT of a post published through a connected "
                 "account (with as_organization, a post the organization page "
@@ -486,6 +496,7 @@ LINKEDIN_SCHEMA = {
             "grants": [LINKEDIN_POST_CLAIM],
         },
         ACTION_DELETE_POST: {
+            "kind": "deletes",
             "description": (
                 "Delete a post published through a connected account (with "
                 "as_organization, a post the organization page authored). "
@@ -503,6 +514,7 @@ LINKEDIN_SCHEMA = {
             "grants": [LINKEDIN_POST_CLAIM],
         },
         ACTION_DELETE_COMMENT: {
+            "kind": "deletes",
             "description": (
                 "Delete a comment the connected member authored on a LinkedIn "
                 "post. Deletion is permanent. Uses the unversioned "
@@ -518,6 +530,7 @@ LINKEDIN_SCHEMA = {
             "grants": [LINKEDIN_POST_CLAIM],
         },
         ACTION_PUBLISH_ORG_POST: {
+            "kind": "sends",
             "description": (
                 "Publish a text post AS THE ORGANIZATION PAGE the connected "
                 "org-lane account administers. Post text is required."
@@ -535,6 +548,7 @@ LINKEDIN_SCHEMA = {
             "grants": [LINKEDIN_ORG_POST_CLAIM],
         },
         ACTION_LIST_ORG_POSTS: {
+            "kind": "reads",
             "description": (
                 "List posts authored by the connected org-lane account's "
                 "organization page, newest first — the only post listing this "
@@ -550,6 +564,7 @@ LINKEDIN_SCHEMA = {
             "grants": [LINKEDIN_ORG_READ_CLAIM],
         },
         ACTION_READ_POST_ENGAGEMENT: {
+            "kind": "reads",
             "description": (
                 "Read comment/reaction counts — and optionally the comments — of "
                 "one post authored by the org-lane account's organization page."

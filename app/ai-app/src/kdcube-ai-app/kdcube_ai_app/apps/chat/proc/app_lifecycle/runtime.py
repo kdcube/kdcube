@@ -40,6 +40,7 @@ from kdcube_ai_app.infra.plugin.app_readiness import (
     ApplicationLifecycleState,
     ApplicationReadinessMode,
     ApplicationReadinessRegistry,
+    ServingVersion,
     application_readiness_registry,
     normalize_readiness_mode,
 )
@@ -48,17 +49,21 @@ from kdcube_ai_app.infra.plugin.authority_discovery import (
 )
 from kdcube_ai_app.infra.plugin.bundle_loader import (
     BundleSpec,
+    can_load_beside_another_version,
     evict_bundle_scope,
+    invalidate_static_bundle_entrypoint_loads,
     load_bundle_for_deprovision_async,
     load_bundle_manifest,
     preload_bundle_async,
+    stop_bundle_background_work,
 )
 from kdcube_ai_app.infra.plugin.bundle_registry import (
     ADMIN_BUNDLE_ID,
     resolve_git_bundle_entry_async,
     upsert_bundles_async,
 )
-from kdcube_ai_app.infra.plugin.bundle_snapshot import bundle_source_identity
+from kdcube_ai_app.infra.plugin.bundle_refs import get_active_paths
+from kdcube_ai_app.infra.plugin.bundle_snapshot import bundle_source_identity, fixed_source_key, prune_snapshots
 from kdcube_ai_app.infra.plugin.bundle_store import (
     BundleEntry,
     BundlesRegistry,
@@ -66,6 +71,10 @@ from kdcube_ai_app.infra.plugin.bundle_store import (
     get_bundle_props_from_authority,
 )
 APP_PREPARATION_SCHEMA_VERSION = 1
+
+# How long a replaced version's code stays loaded after the switch, for the calls that still run in it. Not a setting:
+# a call that outlives it is told to come back, as after any reload (bundle_loader.evicted_generation_not_ready).
+REPLACED_VERSION_GRACE_SECONDS = 60.0
 
 
 def _stable_json(value: Any) -> str:
@@ -105,6 +114,7 @@ async def validate_prepared_application_manifest(
     tenant: str,
     project: str,
     logger: logging.Logger,
+    evict: Callable[[BundleSpec], dict[str, int]] = evict_bundle_scope,
 ) -> None:
     """Prove that this process can discover each configured static UI surface."""
     props = await get_bundle_props_from_authority(
@@ -118,7 +128,7 @@ async def validate_prepared_application_manifest(
     missing_widgets = sorted(set(expected_widgets) - set(discovered_widgets))
 
     if missing_widgets:
-        evicted = evict_bundle_scope(spec, drop_sys_modules=True)
+        evicted = evict(spec)
         logger.warning(
             "Application manifest mismatch; evicted local caches and retrying discovery: "
             "application=%s expected_widgets=%s discovered_widgets=%s evicted=%s",
@@ -173,6 +183,15 @@ def _application_generation(
     return hashlib.sha256(_stable_json(payload).encode("utf-8")).hexdigest()[:24]
 
 
+def _version_spec(version: ServingVersion) -> BundleSpec:
+    return BundleSpec(
+        id=str(version.entry.get("id") or ""),
+        path=version.path,
+        module=version.entry.get("module"),
+        singleton=bool(version.entry.get("singleton")),
+    )
+
+
 class ProcApplicationLifecycle:
     """Process-local app preparation, state publication, and supersession."""
 
@@ -201,6 +220,10 @@ class ProcApplicationLifecycle:
         self._catalog_participants: set[str] = set()
         self._catalog_reconcile_error: Exception | None = None
         self._loaded_sources: dict[str, dict[str, Any]] = {}
+        # Versions that were replaced and wait for their code to be dropped, by app and folder.
+        self._replaced: dict[tuple[str, str], tuple[BundleSpec, asyncio.TimerHandle]] = {}
+        self._served: dict[str, ServingVersion] = {}
+        self._pruning: dict[str, asyncio.Task[None]] = {}
         self._ready_callback: Callable[[ApplicationPreparation], Awaitable[None]] | None = None
         self._authority_discovery_lock = asyncio.Lock()
         self._authority_discovery_registry_revision = 0
@@ -229,10 +252,139 @@ class ProcApplicationLifecycle:
         self._ready_callback = callback
 
     async def _notify_ready(self, preparation: ApplicationPreparation) -> None:
-        if self._ready_callback is not None:
-            await self._ready_callback(preparation)
+        replaced = self._switch_served_version(preparation.application_id)
+        try:
+            if self._ready_callback is not None:
+                await self._ready_callback(preparation)
+        finally:
+            if replaced is not None:
+                self._drop_later(replaced)
+            self._prune_later(preparation.application_id)
+
+    def serving_version(self, application_id: str) -> ServingVersion | None:
+        return self.registry.serving_version(
+            tenant=self.tenant, project=self.project, application_id=application_id
+        )
+
+    def _switch_served_version(self, application_id: str) -> ServingVersion | None:
+        """Note the version calls run since READY. Returns the one it replaced, whose background work ends here."""
+        now_serving = self.serving_version(application_id)
+        before = self._served.pop(application_id, None)
+        if now_serving is not None:
+            self._served[application_id] = now_serving
+        if before is None or (now_serving is not None and now_serving.path == before.path):
+            return None
+        stopped = stop_bundle_background_work(_version_spec(before))
+        invalidate_static_bundle_entrypoint_loads(
+            bundle_id=application_id, tenant=self.tenant, project=self.project
+        )
+        self.logger.info(
+            "Application switched to its new version: application=%s from=%s to=%s background_tasks_stopped=%s",
+            application_id,
+            before.path,
+            now_serving.path if now_serving is not None else "<its declared folder>",
+            stopped,
+        )
+        return before
+
+    def _drop_later(self, version: ServingVersion) -> None:
+        spec = _version_spec(version)
+        key = (spec.id, spec.path)
+        self._drop_replaced(*key)
+        timer = asyncio.get_running_loop().call_later(REPLACED_VERSION_GRACE_SECONDS, self._drop_replaced, *key)
+        self._replaced[key] = (spec, timer)
+
+    def _prune_later(self, application_id: str) -> None:
+        """An app that loads a commit of its folder leaves one exported folder per commit: remove the old ones."""
+        serving = self.serving_version(application_id)
+        if serving is None or serving.source_key[0] != "commit":
+            return
+        if (before := self._pruning.get(application_id)) is not None:
+            before.cancel()
+        self._pruning[application_id] = asyncio.create_task(self._prune(application_id))
+
+    async def _prune(self, application_id: str) -> None:
+        await asyncio.sleep(REPLACED_VERSION_GRACE_SECONDS)
+        try:
+            # Every process notes in Redis which folders its calls ran in the last hour. Unread, nothing goes.
+            in_use = await get_active_paths(self.redis, tenant=self.tenant, project=self.project, strict=True)
+            in_use |= {spec.path for spec in self.serving_specs()}
+            removed = await asyncio.to_thread(prune_snapshots, application_id, in_use)
+        except Exception:
+            self.logger.warning("Old exported versions stay: application=%s", application_id, exc_info=True)
+            return
+        if removed:
+            self.logger.info("Old exported versions removed: application=%s commits=%s", application_id, removed)
+
+    def _drop_replaced(self, application_id: str, path: str | None = None) -> None:
+        """Drop the code of an app's replaced versions, or of the one in ``path``. Never of the one it serves."""
+        for key in tuple(self._replaced):
+            if key[0] != application_id or (path is not None and key[1] != path):
+                continue
+            spec, timer = self._replaced.pop(key)
+            timer.cancel()
+            serving = self.serving_version(application_id)
+            if serving is None or serving.path != spec.path:
+                evict_bundle_scope(spec, drop_sys_modules=True)
+
+    def serving_specs(self) -> list[BundleSpec]:
+        """The versions whose code must stay loaded: those that serve, and those replaced a moment ago."""
+        return [_version_spec(version) for version in self._served.values()] + [
+            spec for spec, _timer in self._replaced.values()
+        ]
+
+    def evict_unless_serving(self, spec: BundleSpec) -> dict[str, int]:
+        """Drop one version's code for a reload, except when it is the version that goes on answering."""
+        serving = self.serving_version(spec.id)
+        if serving is not None and serving.path == str(spec.path or ""):
+            return {}
+        return evict_bundle_scope(spec, drop_sys_modules=True)
+
+    async def versions_kept_serving(
+        self,
+        registry: BundlesRegistry,
+        application_ids: Iterable[str],
+        *,
+        settings_only: bool = False,
+    ) -> set[str]:
+        """The apps among these whose present version goes on answering while the new one is prepared.
+
+        Ask before anything of an app is evicted, and hand the answer to ``reconcile``. An app is kept when the version
+        it serves lies in a folder of its own and the new one comes from another source, or when the change goes back to
+        the version still serving. It is not kept when it runs a sidecar, has its own Python environment or imports its
+        own modules by a plain name: those exist once per app, not once per version.
+
+        ``settings_only`` says that nobody asked for a fresh load. An app whose source is the one it serves then keeps
+        its code and goes on answering, with the settings as they are now: each call reads them.
+        """
+        from kdcube_ai_app.apps.chat.sdk.runtime.local_sidecars import has_running_local_sidecar
+
+        kept: set[str] = set()
+        for application_id in {str(value).strip() for value in application_ids}:
+            entry = (registry.bundles or {}).get(application_id)
+            serving = self.serving_version(application_id)
+            if entry is None or serving is None or not Path(serving.path).exists():
+                continue
+            if settings_only and fixed_source_key(entry) == serving.source_key:
+                kept.add(application_id)
+                continue
+            if has_running_local_sidecar(bundle_id=application_id, tenant=self.tenant, project=self.project):
+                continue
+            if not can_load_beside_another_version(_version_spec(serving)):
+                continue
+            if fixed_source_key(entry) == serving.source_key:
+                snapshot = self.registry.snapshot(
+                    tenant=self.tenant, project=self.project, application_id=application_id
+                )
+                if snapshot is None or snapshot.desired_generation == serving.generation:
+                    continue
+                if (await self._build_preparation(entry)).generation != serving.generation:
+                    continue
+            kept.add(application_id)
+        return kept
 
     async def _build_preparation(self, entry: BundleEntry) -> ApplicationPreparation:
+        configuration_read = True
         try:
             props = await get_bundle_props_from_authority(
                 tenant=self.tenant,
@@ -248,6 +400,7 @@ class ProcApplicationLifecycle:
                 exc_info=True,
             )
             props_hash = "unavailable"
+            configuration_read = False
 
         source_hash = await app_source_fingerprint(bundle_entry_to_spec(entry))
 
@@ -260,6 +413,7 @@ class ProcApplicationLifecycle:
             ),
             readiness=_readiness_mode(entry),
             payload=entry,
+            configuration_read=configuration_read,
         )
 
     async def reconcile(
@@ -267,8 +421,13 @@ class ProcApplicationLifecycle:
         registry: BundlesRegistry,
         *,
         force: Iterable[str] | None = None,
+        keep_serving: Iterable[str] | None = None,
     ) -> None:
-        """Publish desired state and start, replace, or retain per-app tasks."""
+        """Publish desired state and start, replace, or retain per-app tasks.
+
+        ``keep_serving`` is the answer of ``versions_kept_serving``. A forced app that isn't in it stops answering now.
+        For the others the same question is asked here: their settings can have changed without a message.
+        """
         async with self._reconcile_lock:
             self._last_registry = registry
             await self._reconcile_delegated_catalog(
@@ -284,10 +443,50 @@ class ProcApplicationLifecycle:
                 *(self._build_preparation(entry) for entry in entries),
             )
             preparations = {item.application_id: item for item in built}
-            await self.supervisor.reconcile(
-                preparations,
-                force={str(value).strip() for value in (force or ()) if str(value).strip()},
+            forced = {str(value).strip() for value in (force or ()) if str(value).strip()}
+            kept = {str(value).strip() for value in (keep_serving or ())}
+            kept |= await self.versions_kept_serving(registry, set(self._served) - forced, settings_only=True)
+            for application_id in forced - kept:
+                self._release_served_version(application_id)
+            await self.supervisor.reconcile(preparations, force=forced, keep_serving=kept)
+            for application_id in tuple(self._served):
+                if self.serving_version(application_id) is None:
+                    self._served.pop(application_id, None)
+
+    def _release_served_version(self, application_id: str) -> None:
+        """Stop serving an app's version now and drop its code, replaced versions included."""
+        released = self.registry.release_serving(
+            tenant=self.tenant, project=self.project, application_id=application_id
+        )
+        self._served.pop(application_id, None)
+        self._drop_replaced(application_id)
+        if released is not None:
+            evict_bundle_scope(_version_spec(released), drop_sys_modules=True)
+
+    async def changed_application_ids(self, registry: BundlesRegistry) -> set[str]:
+        """The applications whose source or configuration is not what this process was last asked to prepare.
+
+        One whose configuration can't be read counts as changed."""
+        entries = [
+            entry
+            for application_id, entry in (registry.bundles or {}).items()
+            if application_id != ADMIN_BUNDLE_ID
+        ]
+        built = await asyncio.gather(*(self._build_preparation(entry) for entry in entries))
+        changed: set[str] = set()
+        for preparation in built:
+            snapshot = self.registry.snapshot(
+                tenant=self.tenant,
+                project=self.project,
+                application_id=preparation.application_id,
             )
+            if (
+                snapshot is None
+                or not preparation.configuration_read
+                or snapshot.desired_generation != preparation.generation
+            ):
+                changed.add(preparation.application_id)
+        return changed
 
     async def retire(self, application_id: str, registry: BundlesRegistry) -> None:
         """Retire one application while retaining all sibling lifecycle tasks."""
@@ -297,6 +496,7 @@ class ProcApplicationLifecycle:
                 registry,
                 reason=f"application_retire:{application_id}",
             )
+            self._release_served_version(application_id)
             await self.supervisor.retire(application_id)
             self._loaded_sources.pop(application_id, None)
 
@@ -430,6 +630,10 @@ class ProcApplicationLifecycle:
                 raise
 
             self._loaded_sources.pop(application_id, None)
+            served = self._served.pop(application_id, None)
+            self._drop_replaced(application_id)
+            if served is not None:
+                evict_bundle_scope(_version_spec(served), drop_sys_modules=True)
             return {**result, "quiesce": quiesce_result}
 
     async def retry(self, application_id: str) -> None:
@@ -438,7 +642,8 @@ class ProcApplicationLifecycle:
         normalized_id = str(application_id or "").strip()
         if normalized_id not in (self._last_registry.bundles or {}):
             raise KeyError(f"Application {normalized_id!r} is not configured")
-        await self.reconcile(self._last_registry, force={normalized_id})
+        kept = await self.versions_kept_serving(self._last_registry, {normalized_id})
+        await self.reconcile(self._last_registry, force={normalized_id}, keep_serving=kept)
 
     def loaded_source_diagnostic(self, application_id: str) -> dict[str, Any] | None:
         source = self._loaded_sources.get(str(application_id or "").strip())
@@ -498,6 +703,8 @@ class ProcApplicationLifecycle:
                 f"path={resolved_entry.path!r}"
             )
 
+        # A version replaced a moment ago is wanted again: load it afresh, before its timer would drop it.
+        self._drop_replaced(resolved_entry.id, resolved_entry.path)
         bundle_spec = bundle_entry_to_spec(resolved_entry)
         spec = BundleSpec(
             id=resolved_entry.id,
@@ -519,6 +726,7 @@ class ProcApplicationLifecycle:
             tenant=self.tenant,
             project=self.project,
             logger=self.logger,
+            evict=self.evict_unless_serving,
         )
         effective_props_transform = None
         if resolved_entry.id == CONNECTION_HUB_BUNDLE_ID:
@@ -570,6 +778,18 @@ class ProcApplicationLifecycle:
             path=resolved_entry.path if pinned else None,
             commit=str(source_identity.get("commit")) if pinned else None,
         )
+        source_key = fixed_source_key(entry)
+        if source_key is not None:
+            self.registry.record_prepared_version(
+                tenant=self.tenant,
+                project=self.project,
+                application_id=resolved_entry.id,
+                version=ServingVersion(
+                    generation=preparation.generation,
+                    source_key=source_key,
+                    entry=resolved_entry.model_dump(mode="python", exclude_none=True),
+                ),
+            )
 
     async def wait_for_current(self) -> None:
         await self.supervisor.wait_for_current()
@@ -597,5 +817,10 @@ class ProcApplicationLifecycle:
         # with the process, bounded, before preparation itself is cancelled.
         from kdcube_ai_app.infra.plugin.bundle_loader import cancel_bundle_background_tasks
 
+        for _spec, timer in self._replaced.values():
+            timer.cancel()
+        self._replaced.clear()
+        for task in self._pruning.values():
+            task.cancel()
         await cancel_bundle_background_tasks(tenant=self.tenant, project=self.project)
         await self.supervisor.shutdown()

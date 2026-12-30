@@ -118,8 +118,10 @@ async def test_interrupted_publication_leaves_the_previous_catalog_active(
         await _ensure(_changed(["mem:read"]), store, cache)
     monkeypatch.undo()
 
+    # The serving entry goes first, so a request reads the durable copy, which is still the previous catalog.
     assert (await store.read_active()).version == first.version
-    assert (await cache.read_active()).version == first.version
+    assert await cache.read_active() is None
+    assert (await DelegatedCatalogResolver(cache=cache, store=store).resolve_active()).version == first.version
 
     # The generation is not ready, so the next deployment completes it.
     second = await _ensure(_changed(["mem:read"]), store, cache, reason="app_deploy:retry")

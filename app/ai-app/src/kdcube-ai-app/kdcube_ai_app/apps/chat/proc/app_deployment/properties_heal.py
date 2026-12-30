@@ -14,7 +14,8 @@ until someone reloaded the app.
 Here the page publishes that update itself. One request claims the properties it saw, in the
 shared Redis, so that any number of page loads on any number of processes and machines start one
 preparation per app and set of properties, and again at most once per ``CLAIM_SECONDS`` while
-that preparation has not yet written its manifest. The page keeps answering the retryable 503.
+that preparation has not yet written its manifest. Until then the version that serves answers the
+page, by the live properties; an app that loads from a folder keeps answering the retryable 503.
 """
 
 from __future__ import annotations

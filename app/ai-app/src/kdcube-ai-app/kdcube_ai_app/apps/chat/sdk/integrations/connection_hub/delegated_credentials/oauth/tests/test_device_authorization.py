@@ -9,6 +9,7 @@ import json
 import urllib.parse as up
 from typing import Any, Mapping
 
+import anyio
 import pytest
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
@@ -95,6 +96,21 @@ class MemoryDeviceStore:
         self.authorization: dict[str, Any] | None = None
         self.terminal_error = ""
         self.consumed = False
+        self.receipts: dict[str, dict[str, str]] = {}
+        self.decisions = 0
+
+    async def approval_receipt(self, receipt: str) -> dict[str, str] | None:
+        return self.receipts.get(receipt)
+
+    def _decide(self, receipt: str, data: Mapping[str, str] | None, ttl: int) -> bool:
+        """As the real store: one decision for a request, its receipt written in the same step."""
+        if self.decisions:
+            return False
+        self.decisions += 1
+        if receipt:
+            assert ttl == 0, "a receipt of a person's decision ends with the request"
+            self.receipts[receipt] = dict(data or {})
+        return True
 
     async def create(self, **request: Any) -> DeviceAuthorizationIssue:
         self.request = {
@@ -136,10 +152,15 @@ class MemoryDeviceStore:
         user_digest: str,
         approving_subject: str,
         authorization: Mapping[str, Any],
+        receipt: str = "",
+        receipt_data: Mapping[str, str] | None = None,
+        receipt_ttl: int = 172800,
     ) -> str:
         assert device_digest == "d" * 64
         assert user_digest == "u" * 64
         assert approving_subject == "google:admin@example.test"
+        if not self._decide(receipt, receipt_data, receipt_ttl):
+            return "not_found"
         self.authorization = dict(authorization)
         return "approved"
 
@@ -150,10 +171,15 @@ class MemoryDeviceStore:
         user_digest: str,
         approving_subject: str,
         error: str = "access_denied",
+        receipt: str = "",
+        receipt_data: Mapping[str, str] | None = None,
+        receipt_ttl: int = 172800,
     ) -> str:
         assert device_digest == "d" * 64
         assert user_digest == "u" * 64
         assert approving_subject == "google:admin@example.test"
+        if not self._decide(receipt, receipt_data, receipt_ttl):
+            return "not_found"
         self.terminal_error = error
         return "denied"
 
@@ -514,6 +540,154 @@ def test_an_unreadable_catalog_shows_nothing_to_approve(device_client, monkeypat
     assert _read_draft(client, draft_id).status_code == 503
     assert _approve(client, shown).status_code == 503
     assert device_store.authorization is None
+
+
+@pytest.mark.parametrize("decision", ["approve", "deny"])
+def test_a_repeated_decision_whose_answer_was_lost_gets_the_same_answer(device_client, decision):
+    client, device_store = device_client
+    draft = _read_draft(client, _open_draft(client, _start(client).json())).json()
+    first = _approve(client, draft, decision=decision)
+    again = _approve(client, draft, decision=decision)
+    assert first.status_code == again.status_code == 200, again.text
+    assert first.json() == again.json()
+    assert f"result={'approved' if decision == 'approve' else 'denied'}" in again.json()["redirect_url"]
+    assert device_store.decisions == 1
+
+    # The other decision leads to the page that says what stands, and changes nothing.
+    other = _approve(client, draft, decision="deny" if decision == "approve" else "approve", label="Another name")
+    assert other.status_code == 200 and other.json() == first.json(), other.text
+    assert device_store.decisions == 1
+
+    kept = json.dumps(device_store.receipts)
+    for secret in (draft["draft_id"], "admin@example.test", "device-secret-value", "BCDF", "http", ACCESS_ID):
+        assert secret not in kept
+
+
+def test_an_approval_with_other_choices_is_never_answered_with_connected(device_client):
+    """The answer was lost, the person takes something out and presses again: the first choices count, so it can't say yes."""
+    client, device_store = device_client
+    draft = _read_draft(client, _open_draft(client, _start(client).json())).json()
+    first = _approve(client, draft)
+    stands = dict(device_store.authorization)
+    grants = draft["selection"]["resource_grants"]
+    assert any(grants.values()), grants
+    for changes in ({"resource_grants": {name: [] for name in grants}}, {"label": "Another name"}):
+        other = _approve(client, draft, **changes)
+        assert other.status_code == 403 and "redirect_url" not in other.json(), other.text
+        assert other.json()["error"] == "oauth_consent_draft_unavailable"
+        assert other.json()["error_description"].startswith("This authorization review expired")
+    assert device_store.decisions == 1 and device_store.authorization == stands
+    assert _approve(client, draft).json() == first.json()  # the same choices still get their answer
+
+
+@pytest.mark.parametrize("first, second", [("approve", "deny"), ("deny", "approve")])
+def test_a_second_page_of_a_decided_request_never_claims_its_own_decision(device_client, first, second):
+    client, device_store = device_client
+    started = _start(client).json()
+    pages = [_read_draft(client, _open_draft(client, started)).json() for _ in range(2)]
+    assert pages[0]["draft_id"] != pages[1]["draft_id"]
+    assert _approve(client, pages[0], decision=first).status_code == 200
+    refused = _approve(client, pages[1], decision=second)
+    assert refused.status_code == 410, refused.text
+    assert refused.json()["error"] == "oauth_device_decision_unavailable"
+    assert refused.json()["reason"] == "not_found"
+    assert refused.json()["error_description"].startswith("This authorization review expired")
+    assert device_store.decisions == 1
+    assert (device_store.authorization is not None) == (first == "approve")
+
+
+class OlderDeviceStore(MemoryDeviceStore):
+    """The store of a Connection Hub from before the receipt of a person's decision."""
+
+    async def approve(self, *, device_digest, user_digest, approving_subject, authorization, receipt="", receipt_data=None):
+        return await super().approve(device_digest=device_digest, user_digest=user_digest,
+                                     approving_subject=approving_subject, authorization=authorization)
+
+    async def deny(self, *, device_digest, user_digest, approving_subject, error="access_denied"):
+        return await super().deny(device_digest=device_digest, user_digest=user_digest,
+                                  approving_subject=approving_subject, error=error)
+
+
+@pytest.mark.parametrize("decision", ["approve", "deny"])
+def test_both_buttons_work_with_an_older_connection_hub(device_client, decision):
+    client, _ = device_client
+    older = OlderDeviceStore()
+    client.app.state.oauth_device_grant_store = older
+    draft = _read_draft(client, _open_draft(client, _start(client).json())).json()
+    decided = _approve(client, draft, decision=decision)
+    assert decided.status_code == 200, decided.text
+    assert f"result={'approved' if decision == 'approve' else 'denied'}" in decided.json()["redirect_url"]
+    assert older.decisions == 1 and older.receipts == {}
+    again = _approve(client, draft, decision=decision)
+    assert again.status_code in (403, 410), again.text
+    assert again.json()["error"] == "oauth_consent_draft_unavailable"
+    assert older.decisions == 1
+
+
+def test_two_presses_at_once_make_one_decision_and_get_one_answer(device_client):
+    """The second press passes every check before the first is saved: the store decides, the receipt answers."""
+    client, device_store = device_client
+    draft = _read_draft(client, _open_draft(client, _start(client).json())).json()
+    answers = []
+    save = device_store.approve
+
+    async def slower(**fields: Any) -> str:
+        device_store.approve = save
+        answers.append(await anyio.to_thread.run_sync(lambda: _approve(client, draft)))
+        return await save(**fields)
+
+    device_store.approve = slower
+    answers.append(_approve(client, draft))
+    assert [answer.status_code for answer in answers] == [200, 200], [answer.text for answer in answers]
+    assert answers[0].json() == answers[1].json() and device_store.decisions == 1
+
+
+def test_a_failure_right_after_the_decision_leaves_an_answer_to_a_repeat(device_client, monkeypatch):
+    client, device_store = device_client
+    draft = _read_draft(client, _open_draft(client, _start(client).json())).json()
+    store = client.app.state.oauth_grant_store
+
+    async def unavailable(*_args: Any) -> Any:
+        raise oauth_routes.GrantStoreUnavailable("consent_draft.consume")
+
+    monkeypatch.setattr(store, "consume_consent_draft_context", unavailable)
+    first, again = _approve(client, draft), _approve(client, draft)
+    assert first.status_code == again.status_code == 200, first.text
+    assert first.json() == again.json() and device_store.decisions == 1
+
+
+def test_a_failure_before_the_decision_leaves_the_request_open(device_client):
+    client, device_store = device_client
+    draft = _read_draft(client, _open_draft(client, _start(client).json())).json()
+    save = device_store.approve
+
+    async def unavailable(**_fields: Any) -> str:
+        raise oauth_routes.GrantStoreUnavailable("device_authorization.decide")
+
+    device_store.approve = unavailable
+    assert _approve(client, draft).status_code == 503
+    device_store.approve = save
+    assert _approve(client, draft).status_code == 200
+    assert device_store.decisions == 1
+
+
+def test_another_person_learns_nothing_from_a_decided_request(device_client):
+    client, device_store = device_client
+    draft = _read_draft(client, _open_draft(client, _start(client).json())).json()
+    assert _approve(client, draft).status_code == 200
+
+    async def somebody_else(_token: str) -> dict[str, Any]:
+        return {"user_id": "google:other@example.test", "roles": ["admin"]}
+
+    client.app.state.oauth_authenticate = somebody_else
+    other = _approve(client, draft)
+    assert other.status_code in {403, 410} and other.json()["error"] == "oauth_consent_draft_unavailable"
+    client.app.state.oauth_authenticate = _authenticate
+
+    device_store.receipts.clear()  # the request's time is over
+    late = _approve(client, draft)
+    assert late.status_code == 410 and late.json()["error"] == "oauth_consent_draft_unavailable"
+    assert device_store.decisions == 1
 
 
 def test_discovery_and_dynamic_registration_enable_device_requests(device_client):
@@ -1180,3 +1354,154 @@ def test_board_device_decision_binds_the_run_metadata_and_uses_shared_consent(mo
         assert decisions[0]["invocation_policies"] == {RESOURCE: {"records.list": "always"}}
 
     asyncio.run(scenario())
+
+
+def _profile_config(*, operations=("records.list", "records.read"), row_grants=("records:read", "records:write")):
+    from connection_hub.delegated_credentials.oauth.config import oauth_delegated_config_from_connections
+
+    return oauth_delegated_config_from_connections({"delegated_credentials": {"oauth": {
+        "enabled": True,
+        "capabilities": [{"grant": "records:read", "label": "Read"}, {"grant": "records:write", "label": "Write"}],
+        "resources": [{
+            "resource": RESOURCE, "label": "Records", "grants": list(row_grants),
+            "tools": {
+                "records.list": {"label": "List", "grants": ["records:read"]},
+                "records.read": {"label": "Read", "grants": ["records:read"]},
+                "records.delete": {"label": "Delete", "grants": ["records:read"]},
+                "records.write": {"label": "Write", "grants": ["records:write"]},
+                "records.any": {"label": "Any"},
+            },
+            "authorization_profiles": {"worker": {"scope": "work:profile:worker", "label": "Worker",
+                                                  "operations": list(operations)}},
+        }],
+    }}})
+
+
+def _narrowed(config, operations, grants, **parts):
+    proposal = oauth_routes.requested_card_selection(
+        ["work:profile:worker"], config=config, resource=RESOURCE, full_catalog=False)
+    within = {"resource_operations": {RESOURCE: operations}, "resource_grants": {RESOURCE: grants},
+              "named_service_operations": {}, **parts}
+    return oauth_routes._selection_within(proposal, within, config=config, resource=RESOURCE)
+
+
+def test_a_limit_leaves_out_what_the_profile_gained_and_adds_nothing():
+    config = _profile_config(operations=("records.list", "records.read", "records.delete", "records.write"))
+    assert _narrowed(config, ["records.list", "records.read", "records.gone"], ["records:read", "other:grant"]) == {
+        "resource_operations": {RESOURCE: ["records.list", "records.read"]},
+        "resource_grants": {RESOURCE: ["records:read"]}, "named_service_operations": {},
+    }
+    # The operation lies inside, a grant it needs does not: it is left out, never given without its grant.
+    assert _narrowed(config, ["records.list", "records.write"], ["records:read"])["resource_operations"] == {
+        RESOURCE: ["records.list"]}
+    # An operation that names no grants of its own needs the row's.
+    wide = _profile_config(operations=("records.list", "records.any"))
+    assert _narrowed(wide, ["records.list", "records.any"], ["records:read"])["resource_operations"] == {
+        RESOURCE: ["records.list"]}
+
+
+def test_a_limit_that_holds_the_whole_profile_changes_nothing():
+    config = _profile_config()
+    proposal = oauth_routes.requested_card_selection(
+        ["work:profile:worker"], config=config, resource=RESOURCE, full_catalog=False)
+    assert _narrowed(config, ["records.list", "records.read"], ["records:read"]) == {
+        key: proposal[key] for key in ("resource_grants", "resource_operations", "named_service_operations")}
+
+
+@pytest.mark.parametrize("within", [
+    {}, [], "all", {"resource_operations": {}, "resource_grants": {}, "named_service_operations": {}},
+    {"resource_operations": {RESOURCE: "records.list"}, "resource_grants": {RESOURCE: ["records:read"]},
+     "named_service_operations": {}},
+    {"resource_operations": {RESOURCE: ["records.list"]}, "resource_grants": {RESOURCE: ["records:read"]}},
+    {"resource_operations": {RESOURCE: ["records.write"]}, "resource_grants": {RESOURCE: ["records:write"]},
+     "named_service_operations": {}},
+])
+def test_a_limit_that_cannot_be_read_or_leaves_nothing_is_no_free_pass(within):
+    config = _profile_config()
+    proposal = oauth_routes.requested_card_selection(
+        ["work:profile:worker"], config=config, resource=RESOURCE, full_catalog=False)
+    assert oauth_routes._selection_within(proposal, within, config=config, resource=RESOURCE) is None
+
+
+def test_a_limit_narrows_named_services_one_by_one():
+    config = _profile_config()
+    proposal = {"resource_operations": {RESOURCE: ["records.list"]}, "resource_grants": {RESOURCE: ["records:read"]},
+                "named_service_operations": {RESOURCE: {"notes": ["read", "write"], "files": ["read"]}}}
+    within = {"resource_operations": {RESOURCE: ["records.list"]}, "resource_grants": {RESOURCE: ["records:read"]},
+              "named_service_operations": {RESOURCE: {"notes": ["read"]}}}
+    kept = oauth_routes._selection_within(proposal, within, config=config, resource=RESOURCE)
+    assert kept["named_service_operations"] == {RESOURCE: {"notes": ["read"]}}
+
+
+@pytest.mark.asyncio
+async def test_a_launch_approval_applies_only_what_lies_within_its_limit(monkeypatch):
+    import hashlib
+    from types import SimpleNamespace
+
+    from connection_hub.delegated_credentials.oauth.clients import PublicClient
+
+    client = PublicClient(
+        client_id="board-client", redirect_uris=("http://127.0.0.1/callback",),
+        client_metadata={
+            "kdcube_app_id": "host-app@1-0", "kdcube_machine_id": "studio", "kdcube_agent_provider": "codex",
+            "kdcube_agent_session_id": "native-one", "kdcube_authorization_profile": "worker",
+            "kdcube_agent_account": {"email": "worker@example.test"},
+        },
+    )
+    req = SimpleNamespace(client=client, scopes=["work:profile:worker"], resource=RESOURCE)
+    config = _profile_config(operations=("records.list", "records.read", "records.delete"))
+    decisions, receipts = [], {}
+
+    async def catalog(_request):
+        return "catalog-7"
+
+    async def parse(_request, **_):
+        return req, config, None
+
+    async def looked_up(code, *, attempt_key):
+        return DeviceUserCodeResult(status="found", device_digest="d" * 64, user_digest="u" * 64,
+                                    request={"client_id": "board-client", "context": {"authorize_params": {}}})
+
+    async def receipt(key):
+        return receipts.get(key)
+
+    async def draft(subject, *, context):
+        return "owner-draft"
+
+    async def decide(_request, owner, payload, *, device_receipt):
+        decisions.append(payload)
+        receipts[device_receipt[0]] = device_receipt[1]
+        return JSONResponse({"ok": True})
+
+    monkeypatch.setattr(oauth_routes, "get_device_grant_store", lambda _: SimpleNamespace(
+        approval_receipt=receipt, read_user_code=looked_up))
+    monkeypatch.setattr(oauth_routes, "get_grant_store", lambda _: SimpleNamespace(create_consent_draft=draft))
+    monkeypatch.setattr(oauth_routes, "_active_catalog_version_for_consent", catalog)
+    monkeypatch.setattr(oauth_routes, "_request_from_consent_draft", parse)
+    monkeypatch.setattr(oauth_routes, "_apply_consent_decision", decide)
+    request = {
+        "owner": {"user_id": "owner"}, "board_bundle": "host-app@1-0", "resource": RESOURCE,
+        "project_ref": "work:project:p", "run_request_id": "run", "machine": "studio", "runtime": "codex",
+        "runtime_session_id": "native-one", "user_code": "BCDF-GHJK", "catalog_version": "catalog-7",
+        "actor_principal": "card:lead", "grant_version": "grant-1",
+        "account_fingerprint": hashlib.sha256(b"worker@example.test").hexdigest(),
+    }
+    within = {"resource_operations": {RESOURCE: ["records.list", "records.read"]},
+              "resource_grants": {RESOURCE: ["records:read"]}, "named_service_operations": {}}
+
+    for refused in ({}, {**within, "resource_operations": {RESOURCE: ["records.write"]}}):
+        answer = await oauth_routes.approve_board_launch_device(object(), **request, within=refused)
+        assert answer.status_code == 409
+        assert json.loads(answer.body) == {"error": "board_launch_nothing_within_approval"}
+    moved = await oauth_routes.approve_board_launch_device(
+        object(), **{**request, "catalog_version": "catalog-6"}, within=within)
+    assert moved.status_code == 409 and decisions == []
+
+    first = await oauth_routes.approve_board_launch_device(object(), **request, within=within)
+    # A repeated call answers with the first decision, also without the limit: no second and no wider Card.
+    again = await oauth_routes.approve_board_launch_device(object(), **request)
+    assert json.loads(first.body)["replayed"] is False and json.loads(again.body)["replayed"] is True
+    assert len(decisions) == 1
+    assert decisions[0]["resource_operations"] == {RESOURCE: ["records.list", "records.read"]}
+    assert decisions[0]["resource_grants"] == {RESOURCE: ["records:read"]}
+    assert decisions[0]["invocation_policies"] == {RESOURCE: {"records.list": "always", "records.read": "always"}}

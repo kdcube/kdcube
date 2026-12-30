@@ -118,7 +118,10 @@ service:
 `independent` keeps unrelated proc traffic ready while this app prepares.
 `required` also makes this app contribute to aggregate proc `GET /health`.
 Both modes deny this app's REST, MCP, UI, turn, job, event, and peer-call doors
-until its desired generation is ready.
+until its desired generation is ready. When a reload brings another version from
+Git, the present version goes on answering until then, and background work from
+`on_bundle_load` runs in both versions meanwhile. The conditions are in
+[The present version serves until the new one is prepared](../../arch/proc/application-startup-health-and-readiness-README.md#the-present-version-serves-until-the-new-one-is-prepared).
 
 HTTP callers receive a retryable `503` with `type: application_not_ready`,
 also when a reload invalidates the `on_bundle_load` they were waiting on, or
@@ -492,7 +495,7 @@ app independently.
 |---|---|---|
 | Refresh/list/read props | Read-only | No build and no lifecycle transition |
 | Save app | Persist authority, update the full active registry, evict only changed app state, publish `bundles.update`, and schedule that app generation | The owned app preparation task builds/publishes UI when configured; Save does not wait |
-| Reload app / reload from authority | Re-read authority, evict the selected app, and force its preparation task | UI reconciliation belongs to the replacement task; Reload does not wait |
+| Reload app / reload from authority | Re-read authority, evict the selected app (a version that goes on answering is evicted after the switch), and force its preparation task | UI reconciliation belongs to the replacement task; Reload does not wait |
 | Set or reset props | Persist effective inputs, invalidate that app generation, and schedule preparation | UI and policy manifests reconcile from the new props generation |
 | Open or reload main-view/widget HTML | Check app readiness and serve prepared output | Never builds, imports for repair, or scans source signatures |
 | Proc startup | Publish every desired app generation and start bounded owned tasks | Each task prepares configured UI before marking that app ready |

@@ -68,11 +68,13 @@ from kdcube_ai_app.auth.sessions import RequestContext, UserSession, UserType
 from kdcube_ai_app.auth.session_authority_runtime import (
     SessionAuthorityUnavailable,
 )
+from kdcube_ai_app.infra.log_values import FixedFormValues
 from kdcube_ai_app.infra.plugin.bundle_store import (
     _get_bundle_props_from_authority as get_bundle_props_from_authority,
 )
 
 logger = logging.getLogger(__name__)
+logger.addFilter(FixedFormValues(limit=256))
 
 DEFAULT_CONNECTION_HUB_BUNDLE_ID = "connection-hub@1-0"
 DEFAULT_CONNECTION_HUB_AUTH_OPERATION = "request_authenticate"

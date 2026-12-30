@@ -6,10 +6,11 @@ from __future__ import annotations
 import asyncio
 import copy
 import inspect
+import json
 import logging
 from collections.abc import AsyncIterable, AsyncIterator
-from contextlib import contextmanager
-from contextvars import ContextVar
+from contextlib import contextmanager, nullcontext
+from contextvars import Context, ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping
@@ -39,6 +40,7 @@ BundleOperationCaller = Callable[["BundleOperationCall"], Awaitable[Mapping[str,
 BundleOperationStreamCaller = Callable[["BundleOperationStreamCall"], Awaitable["BundleOperationStreamResult"]]
 BundleNamedServiceCaller = Callable[["BundleNamedServiceCall"], Awaitable["BundleNamedServiceResult"]]
 BundleMCPCaller = Callable[["BundleMCPCall"], Awaitable["BundleMCPResult"]]
+BundleToolListCaller = Callable[["BundleToolListCall"], Awaitable[tuple[dict[str, Any], ...]]]
 
 BUNDLE_OPERATION_CALLER_CV: ContextVar[BundleOperationCaller | None] = ContextVar(
     "BUNDLE_OPERATION_CALLER_CV",
@@ -54,6 +56,10 @@ BUNDLE_NAMED_SERVICE_CALLER_CV: ContextVar[BundleNamedServiceCaller | None] = Co
 )
 BUNDLE_MCP_CALLER_CV: ContextVar[BundleMCPCaller | None] = ContextVar(
     "BUNDLE_MCP_CALLER_CV",
+    default=None,
+)
+BUNDLE_TOOL_LIST_CALLER_CV: ContextVar[BundleToolListCaller | None] = ContextVar(
+    "BUNDLE_TOOL_LIST_CALLER_CV",
     default=None,
 )
 
@@ -172,6 +178,11 @@ def _api_enabled(props: Mapping[str, Any] | None, spec: Any) -> bool:
     if route_key in sub:
         return _is_truthy_enabled(sub.get(route_key))
     return _is_truthy_enabled(sub.get(f"{spec.alias}.{spec.http_method}"))
+
+
+def _mcp_enabled(props: Mapping[str, Any] | None, spec: Any) -> bool:
+    sub = _enabled_section(props, "mcp")
+    return sub is None or _is_truthy_enabled(sub.get(spec.alias))
 
 
 def _session_user_type(session: Any) -> str:
@@ -427,7 +438,7 @@ def _apply_request_projection_to_session(session: Any, comm_context: ExternalEve
 
 
 def _target_comm_context(
-    source: ExternalEventPayload,
+    source: ExternalEventPayload | None,
     *,
     bundle_id: str,
     tenant: str,
@@ -460,6 +471,28 @@ def _target_comm_context(
     )
 
 
+def service_call_session() -> Any:
+    """The session of a call an application proves with its own signature: nobody's."""
+    from kdcube_ai_app.auth.sessions import RequestContext, UserSession
+
+    return UserSession(
+        session_id="",
+        user_type="anonymous",
+        request_context=RequestContext(client_ip="", user_agent=""),
+    )
+
+
+def service_call_context(*, bundle_id: str, tenant: str, project: str) -> ExternalEventPayload:
+    """The context of such a call: the target application and the request id, no person, agent or session."""
+    return _target_comm_context(
+        None,
+        bundle_id=bundle_id,
+        tenant=tenant,
+        project=project,
+        session=service_call_session(),
+    )
+
+
 async def _invoke_local_bundle_operation_raw(
     call: BundleOperationCall,
     *,
@@ -475,6 +508,7 @@ async def _invoke_local_bundle_operation_raw(
     operation visibility, and awaits the target API method directly.
     """
 
+    from kdcube_ai_app.apps.chat.sdk.infra.auth_context import AuthContext, PRINCIPAL_ANONYMOUS, bind_auth_context
     from kdcube_ai_app.apps.chat.sdk.runtime.comm_ctx import bind_current_request_context
     from kdcube_ai_app.apps.chat.sdk.solutions.named_services_providers.discovery import (
         RedisNamedServiceDiscovery,
@@ -558,6 +592,24 @@ async def _invoke_local_bundle_operation_raw(
                 f"Bundle operation {operation} does not support POST. Allowed: {', '.join(allowed_methods)}"
             )
         raise RuntimeError(f"Bundle does not support operation {operation}")
+    # What the handler sees. Calls it makes in turn keep the surrounding context (target_context).
+    handler_context = target_context
+    auth_binding: Any = nullcontext()
+    if endpoint_spec.service_proved:
+        session = service_call_session()
+        handler_context = service_call_context(bundle_id=spec_resolved.id, tenant=tenant, project=project)
+        auth_binding = bind_auth_context(
+            AuthContext.from_external_event_payload(
+                handler_context, source="bundle_operation", principal_kind=PRINCIPAL_ANONYMOUS,
+            )
+        )
+        workflow, _mod = await get_workflow_instance_async(
+            spec,
+            wf_config,
+            comm_context=handler_context,
+            redis=redis,
+            pg_pool=pg_pool,
+        )
     endpoint_spec = apply_api_overrides(endpoint_spec, props or {})
     endpoint_auth = provider_surface_auth(
         props or {},
@@ -598,7 +650,8 @@ async def _invoke_local_bundle_operation_raw(
         comm_context=target_context,
     )
     with (
-        bind_current_request_context(target_context, comm=None),
+        auth_binding,
+        bind_current_request_context(handler_context, comm=None),
         bind_named_service_discovery(RedisNamedServiceDiscovery(redis, tenant=tenant, project=project)),
         bind_bundle_named_service_caller(nested_named_service_caller),
         bind_bundle_operation_caller(nested_caller),
@@ -1003,6 +1056,175 @@ def get_current_bundle_mcp_caller() -> BundleMCPCaller | None:
     return BUNDLE_MCP_CALLER_CV.get()
 
 
+# What an MCP endpoint says about its tools, asked by another app of the same tenant and project.
+TOOL_LIST_SECONDS = 5.0
+TOOL_LIST_MOST_TOOLS = 512
+TOOL_LIST_MOST_BYTES = 1024 * 1024
+TOOL_LIST_FIELDS = ("name", "title", "description", "inputSchema", "outputSchema", "annotations", "_meta")
+
+TOOL_LIST_NOT_OFFERED = "tool_list_not_offered"      # no such endpoint, switched off, or it doesn't declare it
+TOOL_LIST_TOO_SLOW = "tool_list_too_slow"
+TOOL_LIST_TOO_LARGE = "tool_list_too_large"
+TOOL_LIST_UNREADABLE = "tool_list_unreadable"
+
+
+@dataclass(frozen=True)
+class BundleToolListCall:
+    """Which endpoint is asked. Tenant and project aren't named: they are always the caller's own."""
+
+    bundle_id: str
+    endpoint_alias: str
+    route: str = "public"
+
+
+class BundleToolListUnavailable(RuntimeError):
+    """There is no list. ``code`` says why; no tool is ever named here."""
+
+    def __init__(self, code: str) -> None:
+        self.code = code
+        super().__init__(code)
+
+
+@contextmanager
+def bind_bundle_tool_list_caller(caller: BundleToolListCaller | None):
+    token = BUNDLE_TOOL_LIST_CALLER_CV.set(caller)
+    try:
+        yield caller
+    finally:
+        BUNDLE_TOOL_LIST_CALLER_CV.reset(token)
+
+
+async def call_bundle_tool_list(
+    *, bundle_id: str, endpoint_alias: str, route: str = "public"
+) -> tuple[dict[str, Any], ...]:
+    """What an MCP endpoint of this tenant and project says about its tools, as in ``tools/list``.
+
+    Each tool has the fields of ``TOOL_LIST_FIELDS`` that it says. The answer is a description and gives no
+    right; its texts are data. It is there only while a person's request runs, by HTTP or the Data Bus, never in a
+    background job.
+    Raises ``BundleToolListUnavailable`` when there is no whole list in time.
+    """
+    caller = BUNDLE_TOOL_LIST_CALLER_CV.get()
+    if caller is None:
+        raise RuntimeError("No request-bound tool list caller is available")
+    return await caller(
+        BundleToolListCall(
+            bundle_id=str(bundle_id or "").strip(),
+            endpoint_alias=str(endpoint_alias or "").strip(),
+            route=str(route or "public").strip().lower(),
+        )
+    )
+
+
+def make_local_bundle_tool_list_caller(
+    *, tenant: str, project: str, caller_bundle_id: str, redis: Any, pg_pool: Any
+) -> BundleToolListCaller:
+    """Platform use only. The caller's request and session aren't taken here, so they can't be passed on."""
+
+    async def _call(call: BundleToolListCall) -> tuple[dict[str, Any], ...]:
+        return await invoke_local_bundle_tool_list(
+            call, tenant=tenant, project=project, caller_bundle_id=caller_bundle_id, redis=redis, pg_pool=pg_pool
+        )
+
+    return _call
+
+
+async def invoke_local_bundle_tool_list(
+    call: BundleToolListCall, *, tenant: str, project: str, caller_bundle_id: str, redis: Any, pg_pool: Any
+) -> tuple[dict[str, Any], ...]:
+    """Ask the endpoint's own server object for its tools. No tool runs, and the endpoint's door isn't passed:
+    nobody is let in, so there is nobody to check."""
+    try:
+        async with asyncio.timeout(TOOL_LIST_SECONDS):
+            # A context of its own, empty: nothing that is bound for the caller, by whatever part, is seen there,
+            # and nothing that is bound there comes back.
+            tools = await asyncio.create_task(
+                _tools_said_by(call, tenant=tenant, project=project, caller_bundle_id=caller_bundle_id,
+                               redis=redis, pg_pool=pg_pool),
+                context=Context())
+        return _tool_list(tools)
+    except BundleToolListUnavailable as exc:
+        code = exc.code
+    except TimeoutError:
+        code = TOOL_LIST_TOO_SLOW
+    except Exception as exc:  # noqa: BLE001 - the cause may hold what the other app knows: only its kind is logged
+        LOGGER.warning("Tool list failed: bundle=%s endpoint=%s error=%s", call.bundle_id, call.endpoint_alias, type(exc).__name__)
+        code = TOOL_LIST_UNREADABLE
+    LOGGER.info("No tool list: bundle=%s endpoint=%s caller=%s reason=%s", call.bundle_id, call.endpoint_alias, caller_bundle_id, code)
+    raise BundleToolListUnavailable(code)
+
+
+def _tool_list(tools: Any) -> tuple[dict[str, Any], ...]:
+    if not isinstance(tools, (list, tuple)):
+        raise BundleToolListUnavailable(TOOL_LIST_UNREADABLE)
+    if len(tools) > TOOL_LIST_MOST_TOOLS:
+        raise BundleToolListUnavailable(TOOL_LIST_TOO_LARGE)
+    said, size = [], 0
+    for tool in tools:
+        whole = tool.model_dump(mode="json", by_alias=True, exclude_none=True)
+        one = {name: whole[name] for name in TOOL_LIST_FIELDS if name in whole}
+        size += len(json.dumps(one, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+        if size > TOOL_LIST_MOST_BYTES:
+            raise BundleToolListUnavailable(TOOL_LIST_TOO_LARGE)
+        said.append(one)
+    return tuple(said)
+
+
+async def _tools_said_by(
+    call: BundleToolListCall, *, tenant: str, project: str, caller_bundle_id: str, redis: Any, pg_pool: Any
+) -> Any:
+    from kdcube_ai_app.apps.chat.sdk.infra.auth_context import AuthContext, PRINCIPAL_ANONYMOUS, bind_auth_context
+    from kdcube_ai_app.apps.chat.sdk.runtime.comm_ctx import bind_current_request_context
+    from kdcube_ai_app.infra.plugin.bundle_loader import (
+        BundleSpec,
+        get_workflow_instance_async,
+        resolve_bundle_mcp_endpoint,
+    )
+    from kdcube_ai_app.infra.plugin.bundle_store import get_bundle_props, resolve_bundle_spec_from_store
+    from kdcube_ai_app.infra.service_hub.inventory import ConfigRequest, create_workflow_config, resolve_config_request_secrets
+
+    if not tenant or not project or call.route not in {"public", "operations"}:
+        raise BundleToolListUnavailable(TOOL_LIST_NOT_OFFERED)
+    found = await resolve_bundle_spec_from_store(redis, tenant=tenant, project=project, bundle_id=call.bundle_id) \
+        if call.bundle_id and call.endpoint_alias else None
+    if found is None:
+        raise BundleToolListUnavailable(TOOL_LIST_NOT_OFFERED)
+    config = create_workflow_config(await resolve_config_request_secrets(
+        ConfigRequest(agentic_bundle_id=found.id, tenant=tenant, project=project), bundle_id=found.id))
+    config.ai_bundle_spec = found
+    nobody = service_call_context(bundle_id=found.id, tenant=tenant, project=project)
+    # Nobody's identity, from the making of the app on: its hooks run too. No way on to another app is bound:
+    # a list that needs either isn't the same for everybody.
+    with (
+        bind_auth_context(AuthContext.from_external_event_payload(
+            nobody, source="bundle_operation", principal_kind=PRINCIPAL_ANONYMOUS)),
+        bind_current_request_context(nobody, comm=None),
+        bind_peer_caller_bundle_id(caller_bundle_id),
+    ):
+        workflow, _mod = await get_workflow_instance_async(
+            BundleSpec(id=found.id, path=found.path, module=found.module, singleton=bool(getattr(found, "singleton", False))),
+            config, comm_context=nobody, redis=redis, pg_pool=pg_pool,
+        )
+        endpoint = resolve_bundle_mcp_endpoint(workflow, alias=call.endpoint_alias, route=call.route, bundle_id=found.id)
+        if endpoint is None or endpoint.tells_apps_its_tools is not True:
+            raise BundleToolListUnavailable(TOOL_LIST_NOT_OFFERED)
+        stored = await get_bundle_props(redis, tenant=tenant, project=project, bundle_id=found.id) or {}
+        props = await _apply_bundle_props_to_workflow(workflow=workflow, props=stored)
+        if not _bundle_enabled(props) or not _mcp_enabled(props, endpoint):
+            raise BundleToolListUnavailable(TOOL_LIST_NOT_OFFERED)
+
+        fn = getattr(workflow, endpoint.method_name)
+        takes = inspect.signature(fn).parameters
+        everything = any(one.kind is inspect.Parameter.VAR_KEYWORD for one in takes.values())
+        given = {name: value for name, value in {"request": None, "alias": endpoint.alias, "mcp_path": ""}.items()
+                 if everything or name in takes}
+        server = await _invoke_bundle_callable(fn, **given)
+        list_tools = getattr(server, "list_tools", None)
+        if not inspect.iscoroutinefunction(list_tools):   # an app of its own form: only its door could answer
+            raise BundleToolListUnavailable(TOOL_LIST_UNREADABLE)
+        return await list_tools()
+
+
 async def call_bundle_operation(
     *,
     bundle_id: str,
@@ -1107,6 +1329,12 @@ async def call_bundle_mcp_surface(
 
 
 __all__ = [
+    "BundleToolListCall",
+    "BundleToolListCaller",
+    "BundleToolListUnavailable",
+    "bind_bundle_tool_list_caller",
+    "call_bundle_tool_list",
+    "make_local_bundle_tool_list_caller",
     "BundleMCPCall",
     "BundleMCPCaller",
     "BundleMCPResult",

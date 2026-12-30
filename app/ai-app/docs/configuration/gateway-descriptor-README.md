@@ -296,9 +296,73 @@ Runtime consumers:
 - [asset_serving.py](../../src/kdcube-ai-app/kdcube_ai_app/apps/chat/proc/rest/integrations/asset_serving.py) (authorization and serving)
 - [rate_limiter.py](../../src/kdcube-ai-app/kdcube_ai_app/infra/gateway/rate_limiter.py) (`check_and_record_asset`)
 
+### `pressed_routes`
+
+A page repeats its reads in the background, and those reads share one request
+budget with what the person presses. `pressed_routes` names the exact addresses
+a person presses and gives them a small reserve, so that background reads can't
+refuse the press. It is a `proc` section and is off when absent.
+
+```yaml
+pressed_routes:
+  proc:
+    routes:
+      - { bundle: some-app@1-0, public: consent/decision, method: POST }
+      - { bundle: some-app@1-0, operation: confirm_order }
+    limits:
+      registered: { burst: 20, hourly: 200 }
+      paid:       { burst: 20, hourly: 200 }
+      privileged: { burst: 20, hourly: 200 }
+```
+
+| Route | Calls it names, below `/api/integrations/bundles/<tenant>/<project>/` |
+|---|---|
+| `public` with `method` (`GET` or `POST`) | that method on `<bundle>/public/<public>` |
+| `operation` | `POST <bundle>/operations/<operation>` and the `GET .../csrf` a browser sends before it |
+
+How a named call is counted:
+
+- first on the subject's ordinary budget (`rate_limits`), like every call. A
+  call admitted there never touches the reserve;
+- only when the ordinary budget refuses it, on the subject's reserve
+  (`<subject>:pressed`). Both are checked in one atomic step, and a refused call
+  is written to neither;
+- so naming a route never refuses a call that was answered before, and the most
+  one subject gets is its ordinary budget plus the reserve;
+- session, sign-in, rights, the gate and backpressure apply unchanged, and
+  `bypass_throttling_patterns` still exempt a call from counting;
+- a call that is counted after the called address has proved its caller (an MCP
+  address with a bearer, the token address) doesn't use the reserve.
+
+When both refuse, the answer is `429`. `Retry-After` is the earlier of the two
+waits, and the detail says it too: `Burst limit exceeded (161/160). Try again in
+23 seconds.` Each use of the reserve is one `INFO` line, `rate limit reserve
+used`, with the counts.
+
+Rules:
+
+- addresses are exact, never patterns, and are compared whole with the decoded
+  path. Another method, a further segment or a slash at the end has no reserve;
+- name only what a person presses. A read that a page repeats would use the
+  reserve up;
+- a press that needs several calls needs each of them named;
+- every limit is a positive number (never `-1` or `0`). An invalid block refuses
+  the configuration: proc does not start, and a live update is not applied;
+- a user type without a limit has no reserve;
+- only the `proc` block is read for proc.
+
+Runtime consumers:
+- [pressed_routes.py](../../src/kdcube-ai-app/kdcube_ai_app/infra/gateway/pressed_routes.py) (parsing and matching)
+- [rate_limiter.py](../../src/kdcube-ai-app/kdcube_ai_app/infra/gateway/rate_limiter.py) (`check_and_record`)
+
 ### `rate_limits`
 
 `rate_limits` defines per-role throttling policy.
+
+A budget belongs to one session, or to one live delegated Card. `anonymous` is
+therefore the limit of all visitors behind one network address with the same
+program together. Agents and other programs that call with a Card don't use it
+up: each Card has its own budget ([how calls are counted](../service/gateway-README.md#rate-limit-vs-backpressure-scope-important)).
 
 Supported per-role fields:
 
@@ -543,6 +607,7 @@ Supported fields:
 | Path | Type | Meaning | Runtime consumer |
 |---|---|---|---|
 | `max_sse_connections_per_instance` | integer | ingress SSE connection cap per instance | [chat.py](../../src/kdcube-ai-app/kdcube_ai_app/apps/chat/ingress/sse/chat.py) |
+| `person_traffic` | `true` | ingress: count the bytes sent to each person and keep to the open pages an application allows them; off otherwise, read at start | [person_traffic.py](../../src/kdcube-ai-app/kdcube_ai_app/apps/chat/ingress/person_traffic.py) |
 | `max_integrations_ops_concurrency` | integer | proc integrations concurrency cap | [integrations.py](../../src/kdcube-ai-app/kdcube_ai_app/apps/chat/proc/rest/integrations/integrations.py) |
 | `max_queue_size` | integer | absolute queue-size ceiling checked by backpressure Lua admission | [backpressure.py](../../src/kdcube-ai-app/kdcube_ai_app/infra/gateway/backpressure.py) |
 
@@ -556,6 +621,19 @@ Validation rules:
 - these values must be `>= 0` when set
 - `max_queue_size = 0` or unset means no explicit hard queue cap
 
+**`person_traffic: true`** (ingress) lets applications know and limit what the platform holds for them:
+
+- **Bytes sent to each person,** by their event streams and sockets, are added to the Redis hash
+  `kdcube:sent-bytes:{tenant}:{project}:{hour}` (user id to bytes; the hour as Unix seconds; kept 48 hours), once a minute for
+  each ingress process. Keepalives alone write nothing: they wait until something real is sent, 64 KB are reached or a
+  connection of the person ends; a process that dies loses at most that much for each person, and its last minute. A delegated Card's socket counts for the person who granted the Card. The bytes are counted before the
+  web server packs them.
+- **The pages a person may keep open** are what an application writes into the hash `kdcube:person-pages:{tenant}:{project}`,
+  user id to JSON: `{"pages": 20, "code": "...", "message": "..."}`. A further event stream is then answered with 429 and that
+  code and message; a page that comes back under its `stream_id` keeps its place. Sockets are never refused. A browser's
+  `EventSource` hides the answer, so the page asks the same address once with `fetch` to read it.
+- **Nobody is refused** without an entry, with one that can't be read, or while Redis is away.
+
 ### `redis`
 
 `redis` controls gateway Redis TTLs and SSE stats retention.
@@ -565,7 +643,7 @@ Supported fields:
 | Path | Type | Meaning |
 |---|---|---|
 | `rate_limit_key_ttl` | integer | rate-limit counter TTL |
-| `session_ttl` | integer | session cache TTL |
+| `session_ttl` | integer | session cache TTL; a session without a signed-in person lasts one hour after its last use, or `session_ttl` when that is shorter |
 | `analytics_ttl` | integer | analytics TTL |
 | `circuit_breaker_stats_ttl` | integer | circuit-breaker stats TTL |
 | `heartbeat_ttl` | integer | process heartbeat TTL |

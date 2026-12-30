@@ -9,6 +9,7 @@ import logging
 import os
 import time
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Literal
@@ -46,6 +47,7 @@ from kdcube_ai_app.apps.middleware.token_extract import (
     resolve_socket_auth_tokens,
 )
 from kdcube_ai_app.apps.chat.ids import new_turn_id
+from kdcube_ai_app.apps.chat.ingress.attachment_scan import ChatAttachmentPreflight, chat_scan_admission
 from kdcube_ai_app.apps.chat.ingress.resolvers import get_auth_manager
 from kdcube_ai_app.infra.plugin.bundle_registry import load_persisted_registry_from_runtime_ctx
 
@@ -330,6 +332,13 @@ def _external_event_object_path(event: Dict[str, Any], *, event_id: str) -> str:
     return safe_event_object_path(f"{source_id.replace('.', '/')}/{event_id}", default=event_id)
 
 
+def _attachment_fields_without_verdict(fields: Dict[str, Any]) -> Dict[str, Any]:
+    cleaned = {key: value for key, value in fields.items() if key != "av"}
+    if isinstance(cleaned.get("meta"), dict):
+        cleaned["meta"] = {key: value for key, value in cleaned["meta"].items() if key != "av"}
+    return cleaned
+
+
 def _accept_external_events(
     message_data: Dict[str, Any],
     *,
@@ -353,6 +362,12 @@ def _accept_external_events(
             event["story_id"] = str(event.get("story_id") or "").strip() or None
         payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
         payload = dict(payload)
+        if event["type"].startswith("event.user.attachment"):
+            event = _attachment_fields_without_verdict(event)
+            payload = _attachment_fields_without_verdict(payload)
+            body = payload.get("event")
+            if isinstance(body, dict):
+                payload["event"] = _attachment_fields_without_verdict(body)
         if "mime" not in payload and event.get("mime"):
             payload["mime"] = str(event.get("mime") or "").strip()
         payload.setdefault("mime", "application/json")
@@ -1036,14 +1051,10 @@ async def process_chat_message(
             return None
 
         store = getattr(app.state, "conversation_store", None)
-        _av = get_settings().PLATFORM.HOSTED_SERVICES.AV
-        enable_av = _av.APP_AV_SCAN
-        av_timeout = _av.APP_AV_TIMEOUT_S
-        from kdcube_ai_app.infra.gateway.safe_preflight import PreflightConfig, preflight_async
-        cfg = PreflightConfig(av_scan=enable_av, av_timeout_s=av_timeout)
-
+        av = settings.PLATFORM.HOSTED_SERVICES.AV
+        policy = av.CHAT_ATTACHMENT_SCAN.policy_for(bundle_id)
         attachment_errors: List[str] = []
-        preflight_ok: List[RawAttachment] = []
+        preflight_ok: List[tuple[RawAttachment, Dict[str, Any]]] = []
 
         async def _safe_attachment_event(reason: str, message: str, att: RawAttachment, extra: Optional[Dict[str, Any]] = None) -> None:
             data = {
@@ -1082,62 +1093,73 @@ async def process_chat_message(
                 {"size_bytes": total_bytes, "max_bytes": MESSAGE_MAX_BYTES, "max_mb": total_limit_mb, "text_bytes": text_bytes},
             )
 
-        for a in raw_attachments:
-            if not a.content:
-                attachment_errors.append("empty")
-                await _safe_attachment_event("empty", "Attachment is empty.", a)
-                continue
-            mime = (a.mime or "").strip().lower()
-            per_file_cap = MESSAGE_MAX_BYTES
-            if mime in MODALITY_IMAGE_MIME:
-                per_file_cap = MODALITY_MAX_IMAGE_BYTES
-            elif mime in MODALITY_DOC_MIME:
-                per_file_cap = MODALITY_MAX_DOC_BYTES
-            if len(a.content) > per_file_cap:
-                attachment_errors.append("size_limit")
-                per_file_mb = int(per_file_cap / (1024 * 1024))
-                await _safe_attachment_event(
-                    "size_limit",
-                    f"Attachment '{a.name or 'file'}' exceeds the per-file size limit ({per_file_mb} MB).",
-                    a,
-                    {"size_bytes": len(a.content), "max_bytes": per_file_cap},
-                )
-                continue
-            if not store:
-                attachment_errors.append("store_missing")
-                await _safe_attachment_event(
-                    "store_missing",
-                    "Attachment store is unavailable.",
-                    a,
-                    {"size_bytes": len(a.content)},
-                )
-                continue
-            if enable_av:
-                try:
-                    pf = await preflight_async(
-                        a.content,
-                        a.name or "file",
-                        a.mime or "application/octet-stream",
-                        cfg,
+        else:
+            admission = chat_scan_admission() if av.APP_AV_SCAN and policy is not None else nullcontext(True)
+            with admission as admitted:
+                if not admitted:
+                    attachment_errors.append("attachment_scan_busy")
+                else:
+                    preflight = ChatAttachmentPreflight(
+                        scan_enabled=av.APP_AV_SCAN, timeout_seconds=av.APP_AV_TIMEOUT_S, policy=policy,
                     )
-                except Exception:
-                    attachment_errors.append("preflight_error")
-                    await _safe_attachment_event("preflight_error", "Attachment preflight failed.", a)
-                    continue
-                if not pf.allowed:
-                    attachment_errors.append("preflight_rejected")
-                    await _safe_attachment_event(
-                        "preflight_rejected",
-                        "Attachment failed security checks.",
-                        a,
-                        {"reasons": pf.reasons},
-                    )
-                    continue
-            preflight_ok.append(a)
+                    for a in raw_attachments:
+                        if not a.content:
+                            attachment_errors.append("empty")
+                            await _safe_attachment_event("empty", "Attachment is empty.", a)
+                            continue
+                        mime = (a.mime or "").strip().lower()
+                        per_file_cap = MESSAGE_MAX_BYTES
+                        if mime in MODALITY_IMAGE_MIME:
+                            per_file_cap = MODALITY_MAX_IMAGE_BYTES
+                        elif mime in MODALITY_DOC_MIME:
+                            per_file_cap = MODALITY_MAX_DOC_BYTES
+                        if len(a.content) > per_file_cap:
+                            attachment_errors.append("size_limit")
+                            per_file_mb = int(per_file_cap / (1024 * 1024))
+                            await _safe_attachment_event(
+                                "size_limit",
+                                f"Attachment '{a.name or 'file'}' exceeds the per-file size limit ({per_file_mb} MB).",
+                                a,
+                                {"size_bytes": len(a.content), "max_bytes": per_file_cap},
+                            )
+                            continue
+                        if not store:
+                            attachment_errors.append("store_missing")
+                            await _safe_attachment_event(
+                                "store_missing",
+                                "Attachment store is unavailable.",
+                                a,
+                                {"size_bytes": len(a.content)},
+                            )
+                            continue
+                        meta = _attachment_fields_without_verdict(a.meta or {})
+                        if av.APP_AV_SCAN or policy is not None:
+                            try:
+                                pf = await preflight.check(
+                                    a.content,
+                                    a.name or "file",
+                                    a.mime or "application/octet-stream",
+                                )
+                            except Exception:
+                                attachment_errors.append("preflight_error")
+                                await _safe_attachment_event("preflight_error", "Attachment preflight failed.", a)
+                                continue
+                            if not pf.allowed:
+                                attachment_errors.append("preflight_rejected")
+                                await _safe_attachment_event(
+                                    "preflight_rejected",
+                                    "Attachment failed security checks.",
+                                    a,
+                                    {"reasons": pf.reasons},
+                                )
+                                continue
+                            if policy is not None:
+                                meta = {**meta, "av": pf.meta["av"]}
+                        preflight_ok.append((a, meta))
 
         attachments: List[Dict[str, Any]] = []
         if not attachment_errors and preflight_ok:
-            for a in preflight_ok:
+            for a, meta in preflight_ok:
                 try:
                     uri, key, rn_f = await store.put_attachment(
                         tenant=tenant_id or "",
@@ -1161,7 +1183,7 @@ async def process_chat_message(
                     "filename": a.name or "file",
                     "mime": a.mime or "application/octet-stream",
                     "size": len(a.content),
-                    "meta": a.meta or {},
+                    "meta": meta,
                     "hosted_uri": uri,
                     "key": key,
                     "rn": rn_f,
@@ -1206,6 +1228,15 @@ async def process_chat_message(
                     )
                 except Exception:
                     logger.exception("failed to reset conv state after attachment failure")
+            if "attachment_scan_busy" in attachment_errors:
+                return IngressResult(
+                    ok=False,
+                    error_type="queue.enqueue_rejected",
+                    error="System under pressure",
+                    http_status=503,
+                    retry_after=_retry_after_for_user_type(session.user_type),
+                    reason="attachment_scan_busy",
+                )
             return IngressResult(
                 ok=False,
                 error_type="attachment_rejected",

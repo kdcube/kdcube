@@ -1,29 +1,24 @@
 platform:
   repo: "kdcube-ai-app"
-  ref: "2026.12.17.0243"
+  ref: "2026.12.30.1800"
   description: |
-    Platform and kdcube-cli 2026.12.17.0243 follow 2026.12.16.1114. The source is
-    exactly 44f757973, the commit the platform was tested on.
+    KDCube Platform and kdcube-cli 2026.12.30.1800.
 
-    Visitors. The caller's address is read from the right of X-Forwarded-For,
-    by a descriptor hop count (trusted_proxy_hops for ingress and proc), so
-    behind a load balancer each anonymous visitor gets their own rate limit.
-    The all-in-one ingress and proc ports bind to loopback (#600).
-
-    Data Bus. Retention is a descriptor setting, six hours by default, and so
-    is Redis's snapshot rule (#601).
-
-    Sites. A sign-in-only site's files are sent with a private cache scope
-    (#602).
-
-    Public content. An item's film (.mp4, .webm) is served with byte ranges:
-    one range answers 206 with Content-Range, a range past the end answers
-    416, and every asset says Accept-Ranges: bytes (#603).
-
-    The platform image requirement files consume connection-hub and
-    app-foundation[mcp] from 2026.12.11.1837, below 2027, unchanged since
-    2026.12.16.1114. Installed package versions and immutable image
-    identities are recorded at publication.
+    - Applications can make signed calls to other applications under their own identity.
+    - Chat ingress checks and accounts for incoming files. An authorized file can be
+      passed on with a signed link that expires after 15 minutes. Interactive requests
+      have a small reserve within the request limit.
+    - A reload prepares changed applications while their current versions keep serving.
+    - Deployments can configure first sign-in and cap new admissions. A refused sign-in
+      explains why access was refused.
+    - Remote MCP sign-in uses the service's own addresses. A client secret goes to the
+      service for which it was configured.
+    - Mail, Slack and LinkedIn tools indicate when an action sends or publishes anything.
+      Publishing requires the account owner's approval. Google Drive and Docs permission
+      descriptions reflect the access Google grants.
+    - Unexpected errors return a plain-language response with a request ID. Logs retain
+      the category of the error and omit private details.
+    - The platform uses the App Ecosystem 2026.12.30.1800 package set.
 
 config:
-  version: "2026.12.17.0243"
+  version: "2026.12.30.1800"

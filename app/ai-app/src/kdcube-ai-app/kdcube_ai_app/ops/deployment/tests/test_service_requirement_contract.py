@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 
@@ -9,7 +10,6 @@ CONFIG_IMPORTING_REQUIREMENTS = (
     "requirements-dbdeploy.txt",
     "requirements-metric-service.txt",
 )
-CONNECTION_HUB_REQUIREMENT = "connection-hub>=2026.12.09.0425,<2027"
 ALL_SERVICE_REQUIREMENTS = tuple(
     sorted(path.name for path in PROJECT_ROOT.glob("requirements*.txt"))
 )
@@ -37,7 +37,8 @@ def test_shared_config_services_use_the_same_connection_hub_compatibility_floor(
         "shared-config service images use different Connection Hub requirements: "
         f"{requirements}"
     )
-    assert requirements == {CONNECTION_HUB_REQUIREMENT}
+    # Which release that is changes with every release: only its shape is fixed.
+    assert re.fullmatch(r"connection-hub>=\d{4}\.\d{2}\.\d{2}\.\d{4},<\d{4}", requirements.pop())
 
 
 def test_no_platform_image_installs_the_project_board_package() -> None:

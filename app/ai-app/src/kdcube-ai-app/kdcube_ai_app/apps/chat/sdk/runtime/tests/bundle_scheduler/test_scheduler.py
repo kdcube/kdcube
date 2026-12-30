@@ -274,13 +274,13 @@ def test_reconcile_reschedules_job_when_cron_changes():
         with pm1, pp1, ph1:
             await mgr.reconcile(_make_registry("demo.bundle"))
         task_v1, expr_v1 = mgr._tasks[key]
-        assert expr_v1 == "* * * * * @ UTC"
+        assert expr_v1 == "* * * * * @ UTC @ /fake/path/demo.bundle"
 
         pm2, pp2, ph2 = _patches(manifest_v2)
         with pm2, pp2, ph2:
             await mgr.reconcile(_make_registry("demo.bundle"))
         task_v2, expr_v2 = mgr._tasks[key]
-        assert expr_v2 == "*/5 * * * * @ UTC"
+        assert expr_v2 == "*/5 * * * * @ UTC @ /fake/path/demo.bundle"
         assert task_v1 is not task_v2
 
         await mgr.shutdown()
@@ -302,13 +302,13 @@ def test_reconcile_reschedules_job_when_timezone_changes():
         with pm1, pp1, ph1:
             await mgr.reconcile(_make_registry("demo.bundle"))
         task_v1, schedule_v1 = mgr._tasks[key]
-        assert schedule_v1 == "0 2 * * * @ UTC"
+        assert schedule_v1 == "0 2 * * * @ UTC @ /fake/path/demo.bundle"
 
         pm2, pp2, ph2 = _patches(manifest_v2)
         with pm2, pp2, ph2:
             await mgr.reconcile(_make_registry("demo.bundle"))
         task_v2, schedule_v2 = mgr._tasks[key]
-        assert schedule_v2 == "0 2 * * * @ Europe/Berlin"
+        assert schedule_v2 == "0 2 * * * @ Europe/Berlin @ /fake/path/demo.bundle"
         assert task_v1 is not task_v2
 
         await mgr.shutdown()

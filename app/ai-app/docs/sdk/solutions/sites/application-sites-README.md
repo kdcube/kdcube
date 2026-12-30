@@ -4,7 +4,7 @@ title: "Application-Hosted Sites"
 summary: "How KDCube apps register directly addressable websites and participate in root host routing."
 status: active
 tags: ["sites", "website", "main-view", "routing", "bundles.yaml"]
-updated_at: 2026-09-14
+updated_at: 2026-12-24
 keywords: ["application site", "site catalog", "host routing", "route prefix", "clean paths"]
 see_also:
   - repo:kdcube/app/ai-app/docs/arch/application-hosted-websites-README.md
@@ -37,12 +37,14 @@ is not interpreted by the CLI.
 
 | Field | Contract |
 | --- | --- |
-| `enabled` | Registers the already-built main view as a site. |
+| `enabled` | `true` registers the already-built main view as a site. `paths` serves its short paths only, and no page of it ([below](#a-site-that-answers-its-short-paths-only)). Anything else is off. |
 | `alias` | Required unique route key. `_root` is reserved. |
 | `auth.mode` | Browser authentication owner: `public` (default) or `platform_session`. A signed-out document request for a `platform_session` site enters the configured sign-in lane before the shell loads. |
 | `default` | Optional root fallback. At most one enabled site may be default. |
 | `hosts` | Optional exact hosts or `*.example.com` patterns used before the default. |
 | `discovery.mcp_endpoint` | Optional. The alias of the app's public MCP endpoint that a client given only the site's address should connect to. Declaring it opts the site into the discovery route (below); without it the site is not discoverable. One path segment (letters, digits, `.`, `_`, `-`). |
+| `paths` | Optional. Short paths for the app's own public pages, `<name>: <public operation alias>` ([below](#short-paths-for-the-apps-public-pages)). Without it nothing changes. |
+| `path_aliases` | Optional. Further names under `/sites/` that answer the short paths only ([below](#short-paths-for-the-apps-public-pages)). Without it nothing changes. |
 
 ## App And Deployment Cardinality
 
@@ -169,6 +171,7 @@ control-plane mount.
 | `/{clean-path}` | no resolved site | Return controlled `404`, not a platform fallback. |
 | `/sites/{alias}` | known alias | Serve that site's `index.html` with base `/sites/{alias}/`. |
 | `/sites/{alias}/{path}` | known alias | Serve file/directory index/SPA fallback for that site. |
+| `/{name}` or `/sites/{alias}/{name}` | the site declares `name` under `paths` | Answer what the named public operation answers at its full address, before any sign-in check. |
 | any `platform_session` site document | signed-out browser | Redirect to the configured sign-in lane with the complete path and query in `next`. |
 | any `platform_session` site non-document request | signed-out caller | Return `401`; site bytes are not served. |
 | any `platform_session` site request | verified platform user | Continue normal site serving; app operations still enforce their own authorization. |
@@ -176,6 +179,83 @@ control-plane mount.
 | `GET /sites/{alias}/.well-known/application` | site declares `discovery.mcp_endpoint` and has a target | Return the routing coordinates (below), before any sign-in check. |
 | `GET /sites/{alias}/.well-known/application` | unknown, disabled, not opted in, or no target | Return the same `404` `{"detail": "Not found"}` for every case. |
 | any site route | invalid or unavailable catalog | Return `503` while the last valid hot catalog remains active. |
+
+## Short Paths For The App's Public Pages
+
+A public page of an app has a long address,
+`/api/integrations/bundles/<tenant>/<project>/<app id>/public/<alias>`. A site
+can give such a page a short one:
+
+```yaml
+site:
+  enabled: true
+  alias: workspace
+  hosts:
+    - workspace.example.com
+  paths:
+    welcome: greeting_page      # <short name>: <alias of a public GET operation of this app>
+```
+
+`https://workspace.example.com/welcome?x=1` and `/sites/workspace/welcome?x=1`
+then answer what `.../public/greeting_page?x=1` answers.
+
+- **Only what is public already.** The name reaches public operations of the
+  site's own app, through the same call as the full address, with that
+  operation's visibility, limits and query. It opens nothing else, and the full
+  address keeps working.
+- **Before the site's sign-in check,** also on a `platform_session` site, so
+  the short path can be the deployment's sign-in page
+  (`issuer.sign_in.page_url: /welcome`).
+- **Under a further name, if the site declares one.** `path_aliases: [hi]`
+  beside `paths` makes `/sites/hi/welcome` answer the same. A further name
+  answers the short paths and nothing else: no page of the site, no sign-in, no
+  discovery. `alias` stays the site's own name and the one the platform writes
+  into links. A further name follows the rules of `alias`, and no other site may
+  have it, as its own name or as a further one: such a setting is refused,
+  whatever the order of the apps.
+- **`GET` only, and the exact name only.** `/welcome/more` and `/Welcome` are
+  ordinary site paths. Where the site has a page of that name, the short path
+  answers instead of it.
+- **The operation isn't checked** when the setting is read: a name that points
+  to no public `GET` operation answers `404`.
+- **Refused names:** a name is one segment of lower-case letters, digits, `-`
+  or `_`. The platform's own first segments (`admin`, `api`, `auth`, `cb`,
+  `health`, `profile`, `sites`, `sse`), names that begin with `monitoring`, and
+  the first segment of `proxy.route_prefix` are refused. Like every invalid site
+  setting, a refused one keeps the last valid catalog in use.
+- **Going forward: `paths` and `path_aliases` only after every proc process runs a version that
+  knows it, and `issuer.sign_in.page_url` last.** An earlier version can't read
+  a catalog with them and publishes its own without them, so while both run,
+  a short path answers only some of the time. The site itself keeps working.
+- **Going back to an earlier version: take the short path out of
+  `issuer.sign_in.page_url` first,** then `path_aliases` and `paths`. An earlier version serves the
+  short path as an ordinary site page. On a `platform_session` site that page
+  asks for a sign-in, and the browser goes in a circle: nobody can sign in.
+
+### A site that answers its short paths only
+
+An app can need one public address without publishing its pages, such as the
+address an outside provider returns the browser to:
+
+```yaml
+ui:
+  main_view:
+    site:
+      enabled: paths
+      alias: hello
+      path_aliases: [hi]
+      paths:
+        welcome: greeting_page
+```
+
+- **Answered:** `/sites/hello/welcome` and `/sites/hi/welcome`, on every host of
+  the deployment, exactly as above.
+- **Not answered, `404`:** the site's root, its pages and files, and its
+  discovery. It never answers for a host's root.
+- **Refused as a setting:** no `paths`, or `hosts`, `default` or
+  `discovery.mcp_endpoint` beside it.
+- **An earlier version reads `paths` as off:** the short path answers `404`
+  there, and the pages stay closed.
 
 ## Discovery: `/sites/{alias}/.well-known/application`
 

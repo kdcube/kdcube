@@ -573,6 +573,7 @@ async def get_pg_pool():
     if pool_kwargs["max_size"] < pool_kwargs["min_size"]:
         pool_kwargs["max_size"] = pool_kwargs["min_size"]
 
+    from kdcube_ai_app.infra.connection_context import connect_asyncpg
     from kdcube_ai_app.infra.relational.psql.sdk_pools import with_application_name
     with_application_name(pool_kwargs, "gateway")
     logger.info("PG pool sizing (gateway config): %s", pool_kwargs)
@@ -590,6 +591,7 @@ async def get_pg_pool():
         database=_settings.PGDATABASE,
         ssl=resolve_asyncpg_ssl(_settings),
         init=_init_conn,
+        connect=connect_asyncpg,
         **pool_kwargs,
     )
     return _pg_pool

@@ -24,6 +24,8 @@ class ApplicationPreparation:
     generation: str
     readiness: ApplicationReadinessMode
     payload: Any
+    # False when the app's configuration couldn't be read: its generation then says nothing about a change.
+    configuration_read: bool = True
 
 
 @dataclass(frozen=True)
@@ -85,6 +87,7 @@ class ApplicationLifecycleSupervisor:
         preparations: Mapping[str, ApplicationPreparation],
         *,
         force: set[str] | None = None,
+        keep_serving: set[str] | None = None,
     ) -> None:
         if self._closed:
             raise RuntimeError("Application lifecycle supervisor is closed")
@@ -104,6 +107,7 @@ class ApplicationLifecycleSupervisor:
                 )
                 for application_id, preparation in normalized.items()
             },
+            keep_serving=keep_serving or (),
         )
         for application_id in force_ids:
             preparation = normalized.get(application_id)

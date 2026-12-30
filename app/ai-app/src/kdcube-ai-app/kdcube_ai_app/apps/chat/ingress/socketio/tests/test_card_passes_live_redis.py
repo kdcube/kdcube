@@ -189,7 +189,7 @@ async def test_with_real_cards_a_control_that_withdraws_the_grant_decides_the_ne
 async def test_with_real_cards_a_control_in_a_change_gives_the_pass_after_it_with_no_warning(live, monkeypatch, caplog):
     """A bound Card read while its Control is under the change marker answers that the Control is unavailable: the
     socket stays on the Card without a warning, and gets its pass from the change's last entry."""
-    monkeypatch.setattr(passes_module, "UPDATING_RETRY_SECONDS", 0.3)
+    monkeypatch.setattr(passes_module, "_retry_delay", lambda attempt: 0.3)
     caplog.set_level("INFO", logger="kdcube.data_bus.card_passes")
     await _connect(live)
     control, mutation = live.world.control, uuid.uuid4().hex

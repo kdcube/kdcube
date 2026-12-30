@@ -87,6 +87,7 @@ def test_registry_has_both_agents_with_distinct_specs() -> None:
 # ── 2. offline smoke of the real dispatch ───────────────────────────────────
 
 def _make_offline_entrypoint(monkeypatch):
+    from kdcube_ai_app.infra.plugin.bundle_registry import BundleSpec
     from kdcube_ai_app.infra.service_hub.inventory import Config as InvConfig
 
     # Force both agents fully offline + deterministic.
@@ -95,7 +96,10 @@ def _make_offline_entrypoint(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "postgresql://nope:nope@127.0.0.1:1/none")
 
     ep_mod = _entrypoint_module()
-    inst = ep_mod.LGPortedAgentsBundle(config=InvConfig(), pg_pool=None, redis=None)
+    config = InvConfig()
+    # A served app always has its id; without one no capability can be decided, or denied.
+    config.ai_bundle_spec = BundleSpec(id=BUNDLE_ROOT.name, path=str(BUNDLE_ROOT))
+    inst = ep_mod.LGPortedAgentsBundle(config=config, pg_pool=None, redis=None)
     # No model service, no economics facade: the pure offline stub path.
     inst.models_service = None
     monkeypatch.setattr(inst, "search_model_service", lambda flow=None: None)

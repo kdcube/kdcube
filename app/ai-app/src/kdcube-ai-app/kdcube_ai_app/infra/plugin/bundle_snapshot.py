@@ -25,9 +25,10 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, Iterable, Mapping, Optional
 
 from kdcube_ai_app.infra.plugin.git_bundle import (
     _bundle_lock,
@@ -39,9 +40,11 @@ from kdcube_ai_app.infra.service_hub.inventory import AgentLogger
 SNAPSHOT_MARKER = ".kdcube-snapshot.json"
 SNAPSHOT_MARKER_SCHEMA = 1
 SNAPSHOTS_DIR = "snapshots"
-# Snapshots kept per bundle after a successful activation: the current one and
-# the previous one, so a rollback has something to point at.
+# Snapshots kept per bundle beside those in use: the current one and the
+# previous one, so a rollback has something to point at.
 SNAPSHOTS_KEPT = 2
+# An export takes seconds. A stage this old was left by a process that ended.
+ABANDONED_STAGE_SECONDS = 3600.0
 
 
 class BundleSnapshotError(ValueError):
@@ -358,6 +361,7 @@ async def materialize_snapshot(
     with _bundle_lock(bundle_id=bundle_id, git_ref=f"snapshot-{sha}", bundles_root=root.parent):
         existing = read_snapshot(final)
         if existing is not None and existing.tree == tree and not verify_snapshot_files(final, subdir, expected):
+            os.utime(final)  # wanted now, so it counts as new for prune_snapshots
             log.log(f"[bundle.snapshot] reuse bundle={bundle_id} commit={sha} path={final}", level="INFO")
             return existing
         if final.exists():
@@ -397,19 +401,33 @@ async def materialize_snapshot(
     return snapshot
 
 
-def prune_snapshots(bundle_id: str, keep: tuple[str, ...], managed_root: Optional[pathlib.Path] = None) -> list[str]:
-    """Remove snapshot directories not named in ``keep`` and any abandoned stage. Returns what went."""
+def prune_snapshots(
+    bundle_id: str, in_use: Iterable[str] = (), managed_root: Optional[pathlib.Path] = None, *, newest: int = SNAPSHOTS_KEPT
+) -> list[str]:
+    """Remove a bundle's old snapshots and abandoned stages. Returns what went.
+
+    ``in_use`` holds paths some process runs. They stay, and so do the ``newest`` ones, by when they were last exported
+    or wanted. One that is wanted again between the look and its removal stays too.
+    """
 
     root = snapshots_root(bundle_id, managed_root)
-    if not root.is_dir():
+    try:
+        found = {entry: entry.stat().st_mtime for entry in root.iterdir() if entry.is_dir() and not entry.is_symlink()}
+    except FileNotFoundError:  # none was ever made, or another process removes the same ones
         return []
-    removed: list[str] = []
-    for entry in sorted(root.iterdir()):
-        if entry.name in keep or not entry.is_dir() or entry.is_symlink():
-            continue
-        shutil.rmtree(entry, ignore_errors=True)
-        removed.append(entry.name)
-    return removed
+    stages = {entry for entry in found if entry.name.startswith(".")}
+    exported = sorted(found.keys() - stages, key=lambda entry: found[entry], reverse=True)
+    used = {pathlib.Path(path).resolve() for path in in_use if path}
+    old = [entry for entry in exported[newest:] if entry.resolve() not in used]
+    old += [entry for entry in stages if time.time() - found[entry] > ABANDONED_STAGE_SECONDS]
+    removed = []
+    for entry in old:
+        commit = entry.name.lstrip(".").partition(".tmp-")[0]
+        with _bundle_lock(bundle_id=bundle_id, git_ref=f"snapshot-{commit}", bundles_root=root.parent):
+            if entry.is_dir() and entry.stat().st_mtime == found[entry]:
+                shutil.rmtree(entry, ignore_errors=True)
+                removed.append(entry.name)
+    return sorted(removed)
 
 
 def activation_block(entry: Dict[str, Any]) -> Dict[str, Any]:
@@ -462,6 +480,41 @@ def _entry_field(entry: Any, name: str) -> Any:
     if isinstance(entry, Mapping):
         return entry.get(name)
     return getattr(entry, name, None)
+
+
+def fixed_source_key(entry: Any) -> Optional[tuple[str, ...]]:
+    """What names an entry's source when that source has a folder of its own, else None.
+
+    A Git ref and a commit each load from their own folder, so the folder of the version before stays as it was. A
+    mounted folder has no key: its files are edited in place.
+    """
+
+    def text(name: str) -> str:
+        return str(_entry_field(entry, name) or "").strip()
+
+    if text("repo"):
+        return "git", text("repo"), text("ref"), text("subdir")
+    block = activation_block(entry if isinstance(entry, Mapping) else {"activation": _entry_field(entry, "activation")})
+    commit = str(block.get("commit") or "").strip()
+    if commit:
+        return "commit", text("mounted_path") or text("path"), commit
+    return None
+
+
+def running_entry(entry: Any, *, tenant: str, project: str, readiness: Any = None) -> Any:
+    """The entry this process runs for a registry entry: the version it serves, or the entry itself.
+
+    While a new version is prepared the registry already names it, and calls, the Data Bus and scheduled jobs still
+    run the version before it. They all ask here, so they switch together.
+    """
+
+    from kdcube_ai_app.infra.plugin.app_readiness import application_readiness_registry
+
+    registry = readiness if readiness is not None else application_readiness_registry
+    serving = registry.serving_version(
+        tenant=tenant, project=project, application_id=str(_entry_field(entry, "id") or "")
+    )
+    return dict(serving.entry) if serving is not None else entry
 
 
 def pinned_snapshot_path(entry: Any, *, tenant: str, project: str, readiness: Any = None) -> Optional[str]:

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 from urllib.parse import quote, urlparse
 
+from kdcube_ai_app.infra.aws.shared_clients import shared_async_client
 from kdcube_ai_app.infra.secrets import records as secret_records
 from kdcube_ai_app.storage.uri import local_file_uri_path
 
@@ -1959,10 +1960,10 @@ class AwsSecretsManagerSecretsManager(ISecretsManager):
         self._project = _first_non_empty(config.project) or "default-project"
         self._redis_url = _first_non_empty(config.redis_url)
         self._lock_key_fmt = namespaces.CONFIG.BUNDLES.SECRETS_AWS_SM_LOCK_FMT
-        self._session: Any | None = None
         self._redis = None
         self._lock = threading.RLock()
         self._write_lock = asyncio.Lock()
+        self._reads: dict[tuple[int, str], asyncio.Task] = {}
         self._runtime_secret_namespaces = config.runtime_secret_namespaces
 
     async def qualify_runtime_custody(self, *, namespace: str, bundle_id: str | None = None) -> bool:
@@ -1999,19 +2000,9 @@ class AwsSecretsManagerSecretsManager(ISecretsManager):
         if namespace not in self._runtime_secret_namespaces:
             raise SecretsManagerWriteError("runtime_secret_scope_forbidden")
 
-    def _get_session(self):
-        if self._session is not None:
-            return self._session
-        import aioboto3
-
-        session_kwargs: dict[str, Any] = {}
-        if self._profile:
-            session_kwargs["profile_name"] = self._profile
-        self._session = aioboto3.Session(**session_kwargs)
-        return self._session
-
     def _client_cm(self):
-        return self._get_session().client("secretsmanager", region_name=self._region)
+        """``async with`` over the event loop's kept client: building one per read holds up every other call."""
+        return shared_async_client("secretsmanager", region_name=self._region, profile_name=self._profile)
 
     def _secret_id(self, key: str) -> str:
         key = validate_secret_provider_key(key)
@@ -2110,6 +2101,31 @@ class AwsSecretsManagerSecretsManager(ISecretsManager):
         *,
         strict: bool,
     ) -> str | None:
+        """Lookups of one document that are under way together share one read; its answer isn't kept.
+
+        A strict read is always its own: a change is built on it.
+        """
+        if strict:
+            return await self._read_secret_string(secret_id, strict=True)
+        loop = asyncio.get_running_loop()
+        key = (id(loop), secret_id)
+        read = self._reads.get(key)
+        if read is None:
+            read = self._reads[key] = loop.create_task(self._read_secret_string(secret_id, strict=False))
+            read.add_done_callback(lambda done: self._reads.pop(key, None) if self._reads.get(key) is done else None)
+        return await asyncio.shield(read)
+
+    def _forget_reads(self, secret_id: str) -> None:
+        """After a write, nobody joins a read that began before it."""
+        for key in [key for key in list(self._reads) if key[1] == secret_id]:
+            self._reads.pop(key, None)
+
+    async def _read_secret_string(
+        self,
+        secret_id: str,
+        *,
+        strict: bool,
+    ) -> str | None:
         try:
             async with self._client_cm() as client:
                 response = await client.get_secret_value(SecretId=secret_id)
@@ -2191,6 +2207,8 @@ class AwsSecretsManagerSecretsManager(ISecretsManager):
             raise
         except Exception as exc:
             raise SecretsManagerWriteError(f"aws-sm create failed for {key}") from exc
+        finally:
+            self._forget_reads(secret_id)
 
     async def _delete_secret_by_id(self, secret_id: str, *, key: str) -> None:
         try:
@@ -2204,6 +2222,8 @@ class AwsSecretsManagerSecretsManager(ISecretsManager):
             if code in {"ResourceNotFoundException", "InvalidRequestException"}:
                 return
             raise SecretsManagerWriteError(f"aws-sm delete failed for {key}") from exc
+        finally:
+            self._forget_reads(secret_id)
 
     async def set_ephemeral_secret(
         self,

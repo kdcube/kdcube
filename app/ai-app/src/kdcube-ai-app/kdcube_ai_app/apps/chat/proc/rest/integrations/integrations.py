@@ -29,13 +29,20 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect
 
 from kdcube_ai_app.infra.secrets import records as secret_records
-from kdcube_ai_app.apps.utils.request_trace import request_id_or_new
+from kdcube_ai_app.apps.utils.private_errors import (
+    ERRORS_PRIVATE,
+    app_errors,
+    keep_server_errors_private,
+    keep_stream_errors_private,
+)
+from kdcube_ai_app.apps.utils.request_trace import failed_answer, request_id_or_new
 from kdcube_ai_app.apps.chat.emitters import build_comm_from_comm_context
 from kdcube_ai_app.apps.chat.ingress.resolvers import (
     require_auth,
     auth_without_pressure,
     get_user_session_dependency,
 )
+from kdcube_ai_app.apps.middleware.count_after_proof import count_on_card, count_on_visitor
 from kdcube_ai_app.apps.middleware.gateway import STATE_SESSION, STATE_STREAM_ID, extract_stream_id
 from kdcube_ai_app.apps.middleware.request_trace import (
     STATE_RECEIVED_MONOTONIC,
@@ -77,6 +84,8 @@ from kdcube_ai_app.apps.chat.sdk.infra.bundle_operations import (
     BUNDLE_OPERATION_CALLER_NOT_ALLOWED,
     bind_peer_caller_bundle_id,
     peer_caller_allowed,
+    service_call_context,
+    service_call_session,
     BundleMCPCall,
     BundleMCPCaller,
     BundleMCPResult,
@@ -86,6 +95,8 @@ from kdcube_ai_app.apps.chat.sdk.infra.bundle_operations import (
     BundleOperationStreamCall,
     BundleOperationStreamResult,
     bind_bundle_mcp_caller,
+    bind_bundle_tool_list_caller,
+    make_local_bundle_tool_list_caller,
     bind_bundle_named_service_caller,
     bind_bundle_operation_caller,
     bind_bundle_operation_stream_caller,
@@ -1657,6 +1668,9 @@ class BundleReloadAuthorityRequest(BaseModel):
     # pinned, and a different pin is refused before anything is evicted.
     commit: Optional[str] = None
     expected_commit: Optional[str] = None
+    # Prepare again only the apps whose source or configuration changed; the
+    # others go on serving. Without it a reload of all apps prepares every app.
+    only_changed: bool = False
 
 
 class BundleRemoveRequest(BaseModel):
@@ -1803,6 +1817,25 @@ async def _resolve_bundle_spec_from_runtime(
         # A pinned app whose snapshot is not prepared refuses; it never runs the mounted folder.
         logger.warning("Pinned application source unavailable: bundle=%s code=%s reason=%s", bundle_id, exc.code, exc)
         raise HTTPException(status_code=503, detail={"code": exc.code, "message": str(exc)}) from exc
+
+
+def running_site_spec(catalog: Any, site: Any) -> BundleSpec:
+    """The code a site's pages run. The catalog names the wanted version; its present one may still be serving."""
+    from kdcube_ai_app.infra.plugin.bundle_snapshot import running_entry
+
+    target = {
+        "id": site.application_id,
+        "path": site.target.path,
+        "module": site.target.module,
+        "singleton": site.target.singleton,
+    }
+    entry = running_entry(target, tenant=catalog.tenant, project=catalog.project)
+    return BundleSpec(
+        id=site.application_id,
+        path=entry["path"],
+        module=entry.get("module"),
+        singleton=bool(entry.get("singleton")),
+    )
 
 
 async def _load_bundle_props_defaults(
@@ -2979,6 +3012,9 @@ async def _internal_bundle_status_one(request: Request, *, tenant_id: str, proje
     from kdcube_ai_app.infra.plugin.bundle_snapshot import pinned_snapshot_path
 
     prepared = application_readiness_registry.snapshot(tenant=tenant_id, project=project_id, application_id=bundle_id)
+    serving = application_readiness_registry.serving_version(
+        tenant=tenant_id, project=project_id, application_id=bundle_id
+    )
     consumers: Dict[str, Any] = {
         "scope": "this process",
         "pid": os.getpid(),
@@ -2989,7 +3025,9 @@ async def _internal_bundle_status_one(request: Request, *, tenant_id: str, proje
     if entry is not None:
         try:
             consumers["path"] = (
-                pinned_snapshot_path(entry, tenant=tenant_id, project=project_id) or str(entry.path or "")
+                getattr(serving, "path", None)
+                or pinned_snapshot_path(entry, tenant=tenant_id, project=project_id)
+                or str(entry.path or "")
             )
         except Exception as exc:
             consumers["refused"] = str(getattr(exc, "code", "") or type(exc).__name__)
@@ -3191,6 +3229,31 @@ async def _invalidate_deployed_widget_manifests(
         await invalidate_deployment_manifest(storage_root)
 
 
+async def _versions_kept_serving(
+        request: Request,
+        *,
+        tenant: str,
+        project: str,
+        registry: BundlesRegistry,
+        bundle_ids: Set[str] | List[str],
+) -> Set[str]:
+    """The changed apps whose present version answers until the new one is prepared (ProcApplicationLifecycle)."""
+    settings = get_settings()
+    lifecycle = getattr(request.app.state, "application_lifecycle", None)
+    if lifecycle is None or tenant != settings.TENANT or project != settings.PROJECT:
+        return set()
+    return await lifecycle.versions_kept_serving(registry, set(bundle_ids))
+
+
+def _evict_changed_bundle(request: Request, spec: BundleSpec, *, kept_serving: Set[str]) -> Dict[str, int]:
+    """Drop a changed app's code, except of the version that goes on answering."""
+    if spec.id in kept_serving:
+        return request.app.state.application_lifecycle.evict_unless_serving(spec)
+    from kdcube_ai_app.infra.plugin.bundle_loader import evict_bundle_scope
+
+    return evict_bundle_scope(spec, drop_sys_modules=True)
+
+
 async def _reconcile_local_application_lifecycle(
         request: Request,
         *,
@@ -3198,6 +3261,7 @@ async def _reconcile_local_application_lifecycle(
         project: str,
         registry: BundlesRegistry | None = None,
         force: Set[str] | List[str] | None = None,
+        keep_serving: Set[str] | None = None,
 ) -> None:
     """Publish changed desired state without making the admin request own preparation."""
     settings = get_settings()
@@ -3210,6 +3274,7 @@ async def _reconcile_local_application_lifecycle(
     await lifecycle.reconcile(
         desired,
         force={str(value).strip() for value in (force or ()) if str(value).strip()},
+        keep_serving=keep_serving,
     )
 
 
@@ -3257,7 +3322,6 @@ async def _do_set_bundles(
     )
     from kdcube_ai_app.infra.plugin.bundle_loader import (
         BundleSpec,
-        evict_bundle_scope,
         invalidate_static_bundle_entrypoint_loads,
     )
     from kdcube_ai_app.apps.chat.sdk.runtime.local_sidecars import stop_local_sidecars_for_bundle_ids
@@ -3322,6 +3386,9 @@ async def _do_set_bundles(
 
     reg = {bid: be.model_dump() for bid, be in updated.bundles.items()}
     default_id = updated.default_bundle_id
+    kept_serving = await _versions_kept_serving(
+        request, tenant=tenant_id, project=project_id, registry=updated, bundle_ids=changed_bundle_ids
+    )
     if tenant_id == settings.TENANT and project_id == settings.PROJECT:
         await set_registry_async(
             reg,
@@ -3330,7 +3397,7 @@ async def _do_set_bundles(
             source="admin.save",
         )
         stopped_sidecars = stop_local_sidecars_for_bundle_ids(
-            bundle_ids=changed_bundle_ids,
+            bundle_ids=set(changed_bundle_ids) - kept_serving,
             tenant=tenant_id,
             project=project_id,
             terminate_timeout_sec=2.0,
@@ -3348,15 +3415,18 @@ async def _do_set_bundles(
             entry = (updated.bundles or {}).get(bundle_id) or (current.bundles or {}).get(bundle_id)
             if entry is None:
                 continue
-            evict_bundle_scope(
+            _evict_changed_bundle(
+                request,
                 BundleSpec(
                     id=bundle_id,
                     path=entry.path,
                     module=entry.module,
                     singleton=bool(entry.singleton),
                 ),
-                drop_sys_modules=True,
+                kept_serving=kept_serving,
             )
+            if bundle_id in kept_serving:
+                continue
             invalidate_static_bundle_entrypoint_loads(
                 bundle_id=bundle_id,
                 tenant=tenant_id,
@@ -3366,7 +3436,7 @@ async def _do_set_bundles(
     await _invalidate_deployed_widget_manifests(
         tenant=tenant_id,
         project=project_id,
-        bundle_ids=changed_bundle_ids,
+        bundle_ids=[bundle_id for bundle_id in changed_bundle_ids if bundle_id not in kept_serving],
     )
     await _reconcile_local_application_lifecycle(
         request,
@@ -3374,6 +3444,7 @@ async def _do_set_bundles(
         project=project_id,
         registry=updated,
         force=changed_bundle_ids,
+        keep_serving=kept_serving,
     )
     try:
         msg = {
@@ -3417,7 +3488,6 @@ async def _do_reload_bundles_from_authority(
     from kdcube_ai_app.infra.plugin.bundle_loader import (
         BundleSpec,
         clear_bundle_loader_caches,
-        evict_bundle_scope,
         invalidate_static_bundle_entrypoint_loads,
     )
     from kdcube_ai_app.apps.chat.sdk.runtime.local_sidecars import stop_local_sidecars_for_bundle_ids
@@ -3431,6 +3501,12 @@ async def _do_reload_bundles_from_authority(
         raise HTTPException(
             status_code=400,
             detail={"code": "bundle_activation_requires_bundle_id", "message": "An activation at a commit names one bundle."},
+        )
+    only_changed = bool(payload and payload.only_changed)
+    if only_changed and requested_bundle_id:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "bundle_reload_only_changed_is_for_all", "message": "A reload of one bundle always prepares it."},
         )
     redis = _get_app_redis(request)
     authority = describe_authoritative_bundle_store(tenant_id, project_id)
@@ -3514,22 +3590,38 @@ async def _do_reload_bundles_from_authority(
     )
 
     bundles_dict = {bid: entry.model_dump() for bid, entry in reg.bundles.items()}
+    changed_bundle_ids = (
+        [requested_bundle_id]
+        if requested_bundle_id
+        else sorted(str(bid).strip() for bid in bundles_dict.keys() if str(bid).strip())
+    )
+    if only_changed:
+        lifecycle = getattr(request.app.state, "application_lifecycle", None)
+        if lifecycle is not None and tenant_id == settings.TENANT and project_id == settings.PROJECT:
+            changed_bundle_ids = sorted(await lifecycle.changed_application_ids(reg))
+        else:
+            # This process can't tell what changed, so nothing is left out.
+            only_changed = False
     eviction_result: dict[str, int] | None = None
+    # A reload of everything starts everything anew; one of named or of changed apps lets each app answer until its
+    # new version is prepared, where that version has a folder of its own.
+    kept_serving: Set[str] = set()
+    if requested_bundle_id or only_changed:
+        kept_serving = await _versions_kept_serving(
+            request, tenant=tenant_id, project=project_id, registry=reg, bundle_ids=changed_bundle_ids
+        )
     if tenant_id == settings.TENANT and project_id == settings.PROJECT:
         # The path this process loaded last time may differ from the
         # descriptor path (a snapshot), and eviction is keyed by path.
-        previously_loaded = dict(get_registry_entries().get(requested_bundle_id) or {}) if requested_bundle_id else {}
+        registry_before = get_registry_entries()
+        previously_loaded = dict(registry_before.get(requested_bundle_id) or {}) if requested_bundle_id else {}
         await set_registry_async(
             bundles_dict,
             reg.default_bundle_id,
             resolve_git=False,
             source="admin.reload-authority",
         )
-        target_bundle_ids = (
-            {requested_bundle_id}
-            if requested_bundle_id
-            else {str(bid).strip() for bid in bundles_dict.keys() if str(bid).strip()}
-        )
+        target_bundle_ids = set(changed_bundle_ids) - kept_serving
         stopped_sidecars = stop_local_sidecars_for_bundle_ids(
             bundle_ids=target_bundle_ids,
             tenant=tenant_id,
@@ -3553,17 +3645,18 @@ async def _do_reload_bundles_from_authority(
                 module=target_payload.get("module"),
                 singleton=bool(target_payload.get("singleton")),
             )
-            eviction_result = evict_bundle_scope(target_spec, drop_sys_modules=True)
+            eviction_result = _evict_changed_bundle(request, target_spec, kept_serving=kept_serving)
             previous_path = str(previously_loaded.get("path") or "").strip()
             if previous_path and previous_path != str(target_payload.get("path") or ""):
-                previous_eviction = evict_bundle_scope(
+                previous_eviction = _evict_changed_bundle(
+                    request,
                     BundleSpec(
                         id=target_spec.id,
                         path=previous_path,
                         module=str(previously_loaded.get("module") or target_payload.get("module") or "") or None,
                         singleton=bool(previously_loaded.get("singleton", target_payload.get("singleton"))),
                     ),
-                    drop_sys_modules=True,
+                    kept_serving=kept_serving,
                 )
                 eviction_result = {
                     key: int(eviction_result.get(key, 0)) + int(previous_eviction.get(key, 0))
@@ -3575,11 +3668,12 @@ async def _do_reload_bundles_from_authority(
                     previous_path,
                     previous_eviction,
                 )
-            invalidate_static_bundle_entrypoint_loads(
-                bundle_id=requested_bundle_id,
-                tenant=tenant_id,
-                project=project_id,
-            )
+            if requested_bundle_id not in kept_serving:
+                invalidate_static_bundle_entrypoint_loads(
+                    bundle_id=requested_bundle_id,
+                    tenant=tenant_id,
+                    project=project_id,
+                )
             logger.info(
                 "[bundle.reload] local bundle eviction complete: tenant=%s project=%s bundle=%s pid=%s eviction=%s",
                 tenant_id,
@@ -3587,6 +3681,36 @@ async def _do_reload_bundles_from_authority(
                 requested_bundle_id,
                 os.getpid(),
                 eviction_result,
+            )
+        elif only_changed:
+            for changed_id in changed_bundle_ids:
+                # Eviction is keyed by path: drop what was loaded and what the descriptor names now.
+                for entry in (registry_before.get(changed_id), get_registry_entries().get(changed_id)):
+                    if entry and str(entry.get("path") or "").strip():
+                        _evict_changed_bundle(
+                            request,
+                            BundleSpec(
+                                id=changed_id,
+                                path=entry.get("path"),
+                                module=entry.get("module"),
+                                singleton=bool(entry.get("singleton")),
+                            ),
+                            kept_serving=kept_serving,
+                        )
+                if changed_id in kept_serving:
+                    continue
+                invalidate_static_bundle_entrypoint_loads(
+                    bundle_id=changed_id,
+                    tenant=tenant_id,
+                    project=project_id,
+                )
+            logger.info(
+                "[bundle.reload] only changed bundles evicted: tenant=%s project=%s changed=%s of=%s pid=%s",
+                tenant_id,
+                project_id,
+                changed_bundle_ids,
+                len(bundles_dict),
+                os.getpid(),
             )
         else:
             clear_bundle_loader_caches()
@@ -3597,22 +3721,16 @@ async def _do_reload_bundles_from_authority(
                 os.getpid(),
             )
 
-    changed_bundle_ids = (
-        [requested_bundle_id]
-        if requested_bundle_id
-        else sorted(str(bid).strip() for bid in bundles_dict.keys() if str(bid).strip())
-    )
-
     await _invalidate_deployed_widget_manifests(
         tenant=tenant_id,
         project=project_id,
-        bundle_ids=changed_bundle_ids,
+        bundle_ids=[bundle_id for bundle_id in changed_bundle_ids if bundle_id not in kept_serving],
     )
 
     if tenant_id == settings.TENANT and project_id == settings.PROJECT:
         lifecycle = getattr(request.app.state, "application_lifecycle", None)
         if lifecycle is not None:
-            await lifecycle.reconcile(reg, force=set(changed_bundle_ids))
+            await lifecycle.reconcile(reg, force=set(changed_bundle_ids), keep_serving=kept_serving)
     msg = {
         "type": "bundles.update",
         "op": "replace",
@@ -3649,6 +3767,8 @@ async def _do_reload_bundles_from_authority(
         "authority": authority,
         "eviction": eviction_result,
         "changed_bundle_ids": changed_bundle_ids,
+        # Their present version answers until the new one is prepared.
+        "kept_serving_bundle_ids": sorted(kept_serving),
         "broadcast_receivers": receivers,
         # What this activation loads: a snapshot named by commit, or the
         # mounted tree with its head and dirty state at the moment of the read.
@@ -4019,6 +4139,9 @@ async def admin_cleanup_bundles(
                 )
             except Exception:
                 continue
+        lifecycle = getattr(request.app.state, "application_lifecycle", None)
+        if lifecycle is not None:
+            active_specs.extend(lifecycle.serving_specs())
 
         result = evict_inactive_specs(
             active_specs=active_specs,
@@ -4265,6 +4388,9 @@ async def _serve_application_site(
     try:
         catalog = await _application_site_catalog(request)
         site = catalog.resolve(alias=site_alias, host=host)
+        if site is None and site_alias:
+            # A further name of a site answers its short paths, and nothing else of it.
+            site = catalog.resolve_path_alias(alias=site_alias, path=path)
     except SiteRegistryError as exc:
         logger.error("Invalid application site registry: %s", exc)
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -4278,6 +4404,23 @@ async def _serve_application_site(
         if not site_alias:
             raise HTTPException(status_code=404, detail="Application site path not found")
         raise HTTPException(status_code=404, detail=f"Application site '{site_alias}' not found")
+
+    operation = site.operation_for(path)
+    if operation:
+        # A short path of the site: the same call as the operation's full public address, on the
+        # same request, so its own visibility, limits and query apply. Before the site's sign-in
+        # check, because the operation is public at its full address too, and may be the sign-in page.
+        return await _call_bundle_op_limited(
+            tenant=catalog.tenant,
+            project=catalog.project,
+            bundle_id=site.application_id,
+            payload=BundleSuggestionsRequest(),
+            uploaded_files=[],
+            request=request,
+            operation=operation,
+            route="public",
+            session=_build_public_api_request_session(request),
+        )
 
     public_base = f"/sites/{site.alias}/" if site_alias else "/"
     if site.auth_mode == SITE_AUTH_PLATFORM_SESSION:
@@ -4298,12 +4441,7 @@ async def _serve_application_site(
             status_code=503,
             detail=f"Application site owner '{site.application_id}' is unavailable",
         )
-    site_spec = BundleSpec(
-        id=site.application_id,
-        path=site.target.path,
-        module=site.target.module,
-        singleton=site.target.singleton,
-    )
+    site_spec = running_site_spec(catalog, site)
 
     try:
         return await serve_static_asset(
@@ -4942,7 +5080,7 @@ async def _fetch_bundle_widget_payload(
             extra.setdefault("widget_path", cleaned_widget_path)
             extra.setdefault("path", cleaned_widget_path)
         runtime_comm = _resolve_bound_runtime_comm(workflow=workflow, comm_context=comm_context)
-        with bind_current_request_context(comm_context, comm=runtime_comm):
+        with bind_current_request_context(comm_context, comm=runtime_comm), app_errors(widget_spec.errors):
             result = await _invoke_bundle_callable(fn, **extra)
     except HTTPException:
         raise
@@ -4963,7 +5101,7 @@ async def _fetch_bundle_widget_payload(
             widget_alias,
             widget_spec.method_name,
         )
-        raise HTTPException(status_code=500, detail=f"{widget_alias}() failed: {e}")
+        raise HTTPException(status_code=500, detail=failed_answer(f"{widget_alias}()"))
     return {
         "status": "ok",
         "tenant": tenant_id,
@@ -5189,7 +5327,8 @@ async def _try_serve_deployed_static_widget_app(
 ):
     """Serve a predeployed widget without importing or instantiating the app.
 
-    With ``asset_root_only`` every check above the file lookup runs unchanged, and the widget's
+    ``application_generation`` is the prepared version whose pages must be there; without it every record that doesn't
+    match is a miss. With ``asset_root_only`` every check above the file lookup runs unchanged, and the widget's
     build root is returned (``WidgetBuildRoot``) instead of a file, for the asset route.
 
     A miss falls back to the legacy loader. A manifest policy denial remains a
@@ -5262,6 +5401,11 @@ async def _try_serve_deployed_static_widget_app(
                 bundle_id=bundle_id,
                 props_fingerprint=live_props_fingerprint,
             )
+            if application_readiness_registry.serving_version(
+                tenant=tenant_id, project=project_id, application_id=bundle_id
+            ) is not None:
+                # The version that serves answers, and decides who may see the page by the settings of now.
+                return _DEPLOYED_STATIC_WIDGET_MISS
             raise _deployed_widget_unavailable(
                 bundle_id=bundle_id,
                 widget_alias=widget_alias,
@@ -5507,8 +5651,10 @@ async def _serve_static_widget_app(
             request=request,
             session=session,
             public=public,
+            # While another version is prepared, the pages on disk may be of either one and the settings may already be
+            # the new ones: a record that doesn't match then sends the page to the version that serves, never away.
             application_generation=(
-                readiness.desired_generation if readiness is not None else None
+                readiness.desired_generation if readiness is not None and readiness.ready else None
             ),
             asset_root_only=asset_root_only,
         )
@@ -5900,6 +6046,41 @@ def _apply_delegated_rest_runtime_projection(
     )
 
 
+# Calls that by their nature never get an answer. Each one takes a place of the
+# concurrency limit and keeps it, also after the client has gone: refused before
+# a place is taken.
+_MCP_NEVER_ENDING_METHODS = frozenset({"subscriptions/listen"})
+
+
+async def _mcp_refusal_before_a_place(request: Request) -> Response | None:
+    """Answer the MCP calls that would hold a place for ever; None for every other call.
+
+    ``subscriptions/listen`` is answered with JSON-RPC "method not found". A POST
+    without a JSON-RPC method, and a GET that asks for an event stream, are
+    answered with 405: this server offers no such stream. An ordinary GET of the
+    address (a browser's page) goes on as before.
+    """
+    if request.method == "POST":
+        try:
+            payload = json.loads((await request.body()).decode("utf-8"))
+        except Exception:
+            payload = None
+        items = payload if isinstance(payload, list) else [payload]
+        methods = [str(item.get("method") or "") for item in items if isinstance(item, Mapping)]
+        methods = [m for m in methods if m]
+        if any(m in _MCP_NEVER_ENDING_METHODS for m in methods):
+            call_id = payload.get("id") if isinstance(payload, Mapping) else None
+            return JSONResponse(
+                {"jsonrpc": "2.0", "id": call_id, "error": {"code": -32601, "message": "Method not found"}},
+            )
+        if not methods:
+            return Response(status_code=405, headers={"Allow": "POST"})
+        return None
+    if request.method == "GET" and "text/event-stream" in request.headers.get("accept", ""):
+        return Response(status_code=405, headers={"Allow": "POST"})
+    return None
+
+
 async def _call_bundle_mcp_limited(
         *,
         tenant: str,
@@ -5911,6 +6092,9 @@ async def _call_bundle_mcp_limited(
         mcp_path: str,
         session: UserSession | None = None,
 ):
+    refusal = await _mcp_refusal_before_a_place(request)
+    if refusal is not None:
+        return refusal
     resolved_session = session or _build_mcp_request_session(request)
     sem = _get_integrations_semaphore()
     try:
@@ -6127,6 +6311,7 @@ async def _call_bundle_mcp_inner(
                 auth=endpoint_spec.auth,
             )
         if denial is not None:
+            await count_on_card(request)  # the visitor's, when the guard found no live Card
             return denial
         _apply_delegated_mcp_runtime_projection(
             request=request,
@@ -6135,6 +6320,9 @@ async def _call_bundle_mcp_inner(
             bundle_id=spec_resolved.id,
             endpoint_alias=endpoint_alias,
         )
+        await count_on_card(request, user_type=resolved_session.user_type)
+    else:
+        await count_on_visitor(request)
 
     await _apply_rest_bundle_props_to_workflow(workflow=workflow, props=_props)
 
@@ -6200,10 +6388,16 @@ async def _call_bundle_mcp_inner(
             ),
             bind_bundle_named_service_caller(_call_peer_bundle_named_service),
             bind_bundle_mcp_caller(_call_peer_bundle_mcp),
+            bind_bundle_tool_list_caller(make_local_bundle_tool_list_caller(
+                tenant=tenant_id, project=project_id, caller_bundle_id=spec_resolved.id,
+                redis=peer_redis, pg_pool=getattr(request.app.state, "pg_pool", None))),
             bind_bundle_operation_caller(_call_peer_bundle_operation),
             bind_bundle_operation_stream_caller(_call_peer_bundle_operation_stream),
+            app_errors(endpoint_spec.errors),
         ):
             result = await _invoke_bundle_callable(fn, **extra)
+            if endpoint_spec.errors == ERRORS_PRIVATE:
+                keep_server_errors_private(result)
             mcp_app = _coerce_bundle_mcp_asgi_app(result, transport=endpoint_spec.transport)
             return await _dispatch_bundle_mcp_request(
                 request=request,
@@ -6232,7 +6426,7 @@ async def _call_bundle_mcp_inner(
             endpoint_alias,
             endpoint_spec.method_name,
         )
-        raise HTTPException(status_code=500, detail=f"mcp/{endpoint_alias} failed: {e}")
+        raise HTTPException(status_code=500, detail=failed_answer(f"mcp/{endpoint_alias}"))
 
 
 @router.api_route(
@@ -6445,6 +6639,42 @@ def _get_query_kwargs(request: Request) -> Dict[str, Any]:
     return out
 
 
+def _surrounding_comm_context(
+        *,
+        request: Request,
+        session: UserSession,
+        tenant_id: str,
+        project_id: str,
+        bundle_id: str,
+        request_id: Optional[str] = None,
+) -> ExternalEventPayload:
+    """The runtime context of one call to an app under the request's own session."""
+    return ExternalEventPayload(
+        request=ExternalEventRequest(request_id=request_id or request_id_or_new()),
+        routing=_build_rest_bundle_routing(
+            request=request,
+            session_id=session.session_id,
+            bundle_id=bundle_id,
+        ),
+        actor=ExternalEventActor(
+            tenant_id=tenant_id,
+            project_id=project_id,
+        ),
+        user=ExternalEventUser(
+            user_type=session.user_type.value,
+            user_id=session.user_id,
+            username=session.username,
+            email=session.email,
+            fingerprint=session.fingerprint,
+            roles=session.roles,
+            permissions=session.permissions,
+            timezone=session.request_context.user_timezone,
+            utc_offset_min=session.request_context.user_utc_offset_min,
+            identity_authority=dict(getattr(session, "identity_authority", None) or {}),
+        ),
+    )
+
+
 async def _load_bundle_workflow(
         *,
         tenant: str,
@@ -6454,7 +6684,13 @@ async def _load_bundle_workflow(
         request: Request,
         session: UserSession,
         phases: Optional[Dict[str, float]] = None,
+        peer_operation: Optional[tuple[str, str, str]] = None,
 ) -> tuple[Any, Any, str, str, ExternalEventPayload]:
+    """Load the app for one call, with the caller's identity in its context.
+
+    ``peer_operation`` (alias, HTTP method, route) is set for a call between two apps. When that operation proves
+    its caller by the calling app's signature, the instance and the returned context carry nobody's identity.
+    """
     cfg_req = payload.config_request or ConfigRequest()
     tenant_id, project_id = _resolve_path_scope(tenant=tenant, project=project)
     _bind_route_scope_to_config_request(cfg_req, tenant=tenant_id, project=project_id)
@@ -6492,30 +6728,9 @@ async def _load_bundle_workflow(
         module=spec_resolved.module,
         singleton=bool(spec_resolved.singleton),
     )
-    routing = _build_rest_bundle_routing(
-        request=request,
-        session_id=session.session_id,
-        bundle_id=spec_resolved.id,
-    )
-    comm_context = ExternalEventPayload(
-        request=ExternalEventRequest(request_id=request_id),
-        routing=routing,
-        actor=ExternalEventActor(
-            tenant_id=tenant_id,
-            project_id=project_id,
-        ),
-        user=ExternalEventUser(
-            user_type=session.user_type.value,
-            user_id=session.user_id,
-            username=session.username,
-            email=session.email,
-            fingerprint=session.fingerprint,
-            roles=session.roles,
-            permissions=session.permissions,
-            timezone=session.request_context.user_timezone,
-            utc_offset_min=session.request_context.user_utc_offset_min,
-            identity_authority=dict(getattr(session, "identity_authority", None) or {}),
-        ),
+    comm_context = _surrounding_comm_context(
+        request=request, session=session, tenant_id=tenant_id, project_id=project_id,
+        bundle_id=spec_resolved.id, request_id=request_id,
     )
 
     redis = _get_app_redis(request)
@@ -6524,6 +6739,14 @@ async def _load_bundle_workflow(
         workflow, _mod = await get_workflow_instance_async(
             spec, wf_config, comm_context=comm_context, redis=redis, pg_pool=pg_pool,
         )
+        if peer_operation is not None and _peer_operation_service_proved(
+                workflow, peer_operation, bundle_id=spec_resolved.id):
+            comm_context = service_call_context(
+                bundle_id=spec_resolved.id, tenant=tenant_id, project=project_id,
+            )
+            workflow, _mod = await get_workflow_instance_async(
+                spec, wf_config, comm_context=comm_context, redis=redis, pg_pool=pg_pool,
+            )
     except ApplicationNotReadyError:
         raise
     except Exception as e:
@@ -6534,11 +6757,20 @@ async def _load_bundle_workflow(
             spec_resolved.id,
             asdict(spec),
         )
-        raise HTTPException(status_code=500, detail=f"Failed to load bundle {spec_resolved.id}: {e}") from e
+        raise HTTPException(status_code=500, detail=failed_answer(f"Loading {spec_resolved.id}")) from e
 
     _bind_proc_runtime_services_to_workflow(workflow=workflow, request=request)
     _mark_peer_phase(phases, "instance")
     return workflow, spec_resolved, tenant_id, project_id, comm_context
+
+
+def _peer_operation_service_proved(workflow: Any, operation: tuple[str, str, str], *, bundle_id: str) -> bool:
+    """Whether a call between two apps reaches an operation that proves its caller by the calling app's signature."""
+    alias, http_method, route = operation
+    endpoint_spec, _allowed = resolve_bundle_api_endpoint(
+        workflow, alias=alias, http_method=http_method, route=route, bundle_id=bundle_id,
+    )
+    return endpoint_spec is not None and endpoint_spec.service_proved
 
 
 def _mark_peer_phase(phases: Optional[Dict[str, float]], name: str) -> None:
@@ -6790,6 +7022,7 @@ async def _call_bundle_op_phases(
         phases: Optional[Dict[str, float]],
         peer_caller_bundle_id: str = "",
 ):
+    request_method = str(method_override or getattr(request, "method", "POST") or "POST").upper()
     workflow, spec_resolved, tenant_id, project_id, comm_context = _unpack_loaded_bundle_workflow(
         await _load_bundle_workflow(
             tenant=tenant,
@@ -6799,6 +7032,7 @@ async def _call_bundle_op_phases(
             request=request,
             session=session,
             phases=phases,
+            peer_operation=((operation, request_method, route) if _internal_peer_call else None),
         )
     )
 
@@ -6815,7 +7049,6 @@ async def _call_bundle_op_phases(
             path_tail=path_tail,
         )
 
-    request_method = str(method_override or getattr(request, "method", "POST") or "POST").upper()
     endpoint_spec, allowed_methods = resolve_bundle_api_endpoint(
         workflow,
         alias=operation,
@@ -6830,6 +7063,12 @@ async def _call_bundle_op_phases(
                 detail=f"Bundle operation {operation} does not support {request_method}. Allowed: {', '.join(allowed_methods)}",
             )
         raise HTTPException(status_code=404, detail=f"Bundle does not support operation {operation}")
+    # A call between two apps to an operation that authenticates the calling app itself is made as that app. The
+    # Card of the surrounding request admitted that request; it says nothing about this call, and the call may be
+    # part of a change that has reserved that very Card. ``session`` stays the surrounding one, for the calls the
+    # handler makes in turn; the handler itself gets ``handler_session`` and no request.
+    service_call = _internal_peer_call and endpoint_spec.service_proved
+    handler_session = service_call_session() if service_call else session
     _props = _authoritative_bundle_props(
         tenant=tenant_id,
         project=project_id,
@@ -6854,14 +7093,16 @@ async def _call_bundle_op_phases(
         route=endpoint_spec.route,
         operation_id=endpoint_spec.operation_id or None,
     )
-    denial = await authorize_delegated_application_operation_request(
-        request=request,
-        operation=application_operation,
-        method=request_method,
-    )
-    if denial is not None:
-        return denial
-    application_card = has_delegated_application_operation_card(request)
+    application_card = False
+    if not service_call:
+        denial = await authorize_delegated_application_operation_request(
+            request=request,
+            operation=application_operation,
+            method=request_method,
+        )
+        if denial is not None:
+            return denial
+        application_card = has_delegated_application_operation_card(request)
     managed_rest_auth = rest_auth_mode(endpoint_auth) == "managed"
     if managed_rest_auth:
         denial = await authorize_delegated_rest_request(
@@ -6871,6 +7112,12 @@ async def _call_bundle_op_phases(
             method=request_method,
         )
         if denial is not None:
+            if service_call:
+                logger.warning(
+                    "[call_bundle_op.peer] refused bundle=%s operation=%s: its settings add managed sign-in, "
+                    "which a call proved by the calling application's signature does not carry",
+                    spec_resolved.id, endpoint_spec.alias,
+                )
             return denial
     elif route == "operations" and not _internal_peer_call:
         # Direct operations HTTP requests require an authenticated user. A
@@ -6878,7 +7125,7 @@ async def _call_bundle_op_phases(
         # boundary; target visibility below remains authoritative for the peer
         # operation itself.
         _ensure_operations_session_authorized(session)
-    if application_card or managed_rest_auth:
+    if (application_card or managed_rest_auth) and not service_call:
         _apply_delegated_rest_runtime_projection(
             request=request,
             session=session,
@@ -6886,7 +7133,7 @@ async def _call_bundle_op_phases(
             bundle_id=spec_resolved.id,
             operation=application_operation,
         )
-    if not _endpoint_visible(endpoint_spec.user_types, endpoint_spec.roles, session, endpoint_auth):
+    if not _endpoint_visible(endpoint_spec.user_types, endpoint_spec.roles, handler_session, endpoint_auth):
         raise HTTPException(status_code=403, detail=f"Bundle operation {operation} is not visible to this user")
     await _apply_rest_bundle_props_to_workflow(workflow=workflow, props=_props)
     if not is_bundle_enabled(effective_props):
@@ -6913,21 +7160,29 @@ async def _call_bundle_op_phases(
     try:
         fn = getattr(workflow, endpoint_spec.method_name)
         extra = payload.data or {}
-        if request_method == "GET":
+        if request_method == "GET" and not service_call:
             extra = _get_query_kwargs(request)
         elif uploaded_files:
             extra = dict(extra or {})
             extra["uploaded_files"] = uploaded_files
         if _callable_accepts_kwarg(fn, "request"):
             extra = dict(extra or {})
-            extra["request"] = request
+            extra["request"] = None if service_call else request
         if path_tail and _callable_accepts_kwarg(fn, "path_tail"):
             extra = dict(extra or {})
             extra["path_tail"] = path_tail
         extra = _with_implicit_bundle_kwargs(
             extra,
-            user_id=session.user_id or session.fingerprint,
-            fingerprint=session.fingerprint,
+            user_id=handler_session.user_id or handler_session.fingerprint,
+            fingerprint=handler_session.fingerprint,
+        )
+        # Streams and named services the handler calls in turn go out under the surrounding identity, as before.
+        surrounding_context = (
+            _surrounding_comm_context(
+                request=request, session=session, tenant_id=tenant_id, project_id=project_id,
+                bundle_id=spec_resolved.id,
+            )
+            if service_call else comm_context
         )
         runtime_comm = _resolve_bound_runtime_comm(workflow=workflow, comm_context=comm_context)
 
@@ -6955,7 +7210,7 @@ async def _call_bundle_op_phases(
         async def _call_peer_bundle_operation_stream(call: BundleOperationStreamCall) -> BundleOperationStreamResult:
             return await invoke_local_bundle_operation_stream(
                 call,
-                comm_context=comm_context,
+                comm_context=surrounding_context,
                 redis=peer_redis,
                 pg_pool=_get_app_pg_pool(request),
             )
@@ -6963,7 +7218,7 @@ async def _call_bundle_op_phases(
         async def _call_peer_bundle_named_service(call: BundleNamedServiceCall) -> BundleNamedServiceResult:
             return await invoke_local_bundle_named_service(
                 call,
-                comm_context=comm_context,
+                comm_context=surrounding_context,
                 redis=peer_redis,
                 pg_pool=_get_app_pg_pool(request),
             )
@@ -6986,7 +7241,7 @@ async def _call_bundle_op_phases(
             comm_context,
             source="bundle_operation",
             principal_kind=(
-                PRINCIPAL_ANONYMOUS if session.user_type == UserType.ANONYMOUS else None
+                PRINCIPAL_ANONYMOUS if handler_session.user_type == UserType.ANONYMOUS else None
             ),
         )
         with (
@@ -6997,6 +7252,9 @@ async def _call_bundle_op_phases(
             ),
             bind_bundle_named_service_caller(_call_peer_bundle_named_service),
             bind_bundle_mcp_caller(_call_peer_bundle_mcp),
+            bind_bundle_tool_list_caller(make_local_bundle_tool_list_caller(
+                tenant=tenant_id, project=project_id, caller_bundle_id=spec_resolved.id,
+                redis=peer_redis, pg_pool=getattr(request.app.state, "pg_pool", None))),
             bind_bundle_operation_caller(_call_peer_bundle_operation),
             bind_bundle_operation_stream_caller(_call_peer_bundle_operation_stream),
             bind_peer_caller_bundle_id(peer_caller_bundle_id),
@@ -7008,10 +7266,13 @@ async def _call_bundle_op_phases(
                     pg_pool=lambda: _get_app_pg_pool(request))
                 if spec_resolved.id == CONNECTION_HUB_BUNDLE_ID else None
             ),
+            app_errors(endpoint_spec.errors),
         ):
             _mark_peer_phase(phases, "prep")
             result = await _invoke_bundle_callable(fn, **extra)
             _mark_peer_phase(phases, "handler")
+            if endpoint_spec.errors == ERRORS_PRIVATE:
+                result = keep_stream_errors_private(result)
     except HTTPException:
         raise
     except Exception as e:
@@ -7031,7 +7292,7 @@ async def _call_bundle_op_phases(
             operation,
             endpoint_spec.method_name,
         )
-        raise HTTPException(status_code=500, detail=f"{operation}() failed: {e}")
+        raise HTTPException(status_code=500, detail=failed_answer(f"{operation}()"))
 
     http_response = _coerce_bundle_http_response(result)
     if http_response is not None:

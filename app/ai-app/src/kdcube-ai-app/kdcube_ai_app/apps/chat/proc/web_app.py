@@ -12,13 +12,13 @@ import os
 import signal
 import sys
 import time
-import traceback
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from dotenv import load_dotenv, find_dotenv
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import JSONResponse
 from starlette.datastructures import MutableHeaders
 
@@ -43,7 +43,10 @@ if not _IN_CONTAINER:
 # Ensure per-replica instance id is set (do not override explicit env)
 os.environ.setdefault("INSTANCE_ID", f"proc-{uuid.uuid4().hex[:8]}")
 
+from kdcube_ai_app.apps.utils.private_errors import told_to_caller
 from kdcube_ai_app.apps.utils.cors import configure_cors
+from kdcube_ai_app.apps.middleware.count_after_proof import count_if_not_counted
+from kdcube_ai_app.apps.middleware.gateway_policy import STATE_PRESSED_ROUTE
 from kdcube_ai_app.apps.middleware.request_trace import RequestTraceMiddleware, shared_cacheable
 from kdcube_ai_app.apps.utils.request_trace import update_trace
 from kdcube_ai_app.apps.middleware.gateway import (
@@ -74,6 +77,7 @@ from kdcube_ai_app.infra.gateway.config import (
     gateway_config_cache_key,
 )
 from kdcube_ai_app.infra.gateway.backpressure import create_atomic_chat_queue_manager
+from kdcube_ai_app.infra.aws.shared_clients import close_shared_async_clients
 from kdcube_ai_app.infra.plugin.bundle_loader import BundleSpec
 from kdcube_ai_app.infra.rendering.link_preview import close_shared_link_preview
 from kdcube_ai_app.infra.rendering.shared_browser import close_shared_browser
@@ -101,6 +105,9 @@ from kdcube_ai_app.apps.chat.sdk.infra.economics.policy import EconomicsLimitExc
 from kdcube_ai_app.apps.chat.sdk.runtime.local_sidecars import shutdown_all_local_sidecars
 from kdcube_ai_app.apps.chat.proc.app_lifecycle import ProcApplicationLifecycle
 from kdcube_ai_app.apps.chat.proc.rest.integrations import mount_integrations_routers
+from kdcube_ai_app.apps.chat.proc.rest.integrations.application_site_readiness import (
+    browser_wait_response,
+)
 from kdcube_ai_app.infra.plugin.bundle_store import (
     load_registry as load_bundle_runtime_registry,
     resolve_bundle_spec_from_store,
@@ -427,10 +434,7 @@ async def lifespan(app: FastAPI):
         Entry-point invoked by the processor.
         """
         import inspect
-        from kdcube_ai_app.infra.plugin.bundle_loader import (
-            discover_bundle_interface_manifest,
-            get_workflow_instance_async,
-        )
+        from kdcube_ai_app.infra.plugin.bundle_loader import get_workflow_instance_async, run_background_job
         from kdcube_ai_app.infra.jobs.stream import BACKGROUND_JOB_OPERATION
         from kdcube_ai_app.infra.service_hub.inventory import (
             ConfigRequest,
@@ -552,13 +556,9 @@ async def lifespan(app: FastAPI):
         hook_reason = None
         try:
             if command == BACKGROUND_JOB_OPERATION:
-                manifest = discover_bundle_interface_manifest(workflow, bundle_id=bundle_id)
-                if manifest.on_job is None:
-                    raise RuntimeError(f"Bundle {bundle_id!r} does not implement @on_job")
-                fn = getattr(workflow, manifest.on_job.method_name)
-                if not inspect.iscoroutinefunction(fn):
-                    raise RuntimeError(f"Bundle {bundle_id!r} @on_job handler must be async")
-                result = await fn(**params)
+                result = await run_background_job(
+                    workflow, bundle_id=bundle_id, tenant=tenant_id, project=project_id, params=params,
+                )
             else:
                 fn = getattr(workflow, command) if (command and hasattr(workflow, command)) else workflow.run
                 if inspect.iscoroutinefunction(fn):
@@ -578,9 +578,9 @@ async def lifespan(app: FastAPI):
             hook_status = "error"
             hook_error = e
             hook_reason = type(e).__name__
-            logger.error(traceback.format_exc())
+            logger.exception("The app's work failed: bundle=%s command=%s", bundle_id, command)
             if not isinstance(e, EconomicsLimitException):
-                result = {"error_message": str(e), "final_answer": "An error occurred."}
+                result = {"error_message": told_to_caller(e, "This work"), "final_answer": "An error occurred."}
                 return result
         finally:
             await _call_turn_completed_hook(
@@ -810,6 +810,7 @@ async def lifespan(app: FastAPI):
         await _safe_shutdown_step("pg_pool.close", app.state.pg_pool.close(), timeout=10.0)
     if hasattr(app.state, "redis_async"):
         await _safe_shutdown_step("redis_clients.close", close_redis_clients(), timeout=5.0)
+    await _safe_shutdown_step("aws_clients.close", close_shared_async_clients(), timeout=5.0)
     await close_shared_link_preview()
     await close_shared_browser()
     logger.info("Chat processor service stopped")
@@ -827,12 +828,22 @@ async def application_not_ready_handler(
     request: Request,
     exc: ApplicationNotReadyError,
 ):
-    del request
+    page = browser_wait_response(request, exc.public_payload)
+    if page is not None:
+        page.headers.update(_proc_debug_headers())
+        return page
     return JSONResponse(
         status_code=503,
         content=exc.public_payload,
         headers={"Retry-After": "2", **_proc_debug_headers()},
     )
+
+
+@app.exception_handler(HTTPException)
+async def http_error_handler(request: Request, exc: HTTPException):
+    """A route may say itself that its app is not ready (a widget's outdated build): the same page for a person."""
+    page = browser_wait_response(request, exc.detail) if exc.status_code == 503 else None
+    return page if page is not None else await http_exception_handler(request, exc)
 
 
 def _proc_debug_headers() -> dict[str, str]:
@@ -886,6 +897,15 @@ async def gateway_middleware(request: Request, call_next):
         if isinstance(asset_route, AssetRoute):
             return await _serve_asset_route(request, asset_route, gateway_config)
 
+        # What a person presses (gateway pressed_routes): the policy reads this, and the gateway then has a
+        # small reserve for the call when background reads have used up the ordinary budget. The path is the
+        # router's own: request.url.path ends at an encoded "?", which the router keeps in the path.
+        pressed_routes = getattr(gateway_config, "pressed_routes", None)
+        if pressed_routes is not None and pressed_routes.names(
+            request.method, request.scope["path"], tenant=gateway_config.tenant_id, project=gateway_config.project_id,
+        ):
+            setattr(request.state, STATE_PRESSED_ROUTE, True)
+
         mcp_route = _is_bundle_mcp_route(request.url.path)
 
         # Inject auth tokens from query params if needed.
@@ -924,7 +944,10 @@ async def gateway_middleware(request: Request, call_next):
         setattr(request.state, STATE_FLAG, True)
         setattr(request.state, STATE_AUTH_MODE, "headers_only" if mcp_route else "default")
 
-        response = await call_next(request)
+        try:
+            response = await call_next(request)
+        finally:
+            await count_if_not_counted(request)
         if shared_cacheable(response.headers.raw):
             # A shared cache may store this response and replay it to anyone (a public site or public
             # widget file): no header about this caller, its session or this process goes on it.
@@ -985,6 +1008,10 @@ async def _serve_asset_route(request: Request, asset_route: AssetRoute, gateway_
             max_in_flight=gateway_config.asset_routes.max_in_flight_per_process,
         )
     except ApplicationNotReadyError as exc:
+        page = browser_wait_response(request, exc.public_payload)
+        if page is not None:
+            page.headers.update(_proc_debug_headers())
+            return page
         return JSONResponse(
             status_code=503,
             content=exc.public_payload,
@@ -1032,6 +1059,7 @@ async def health():
                 "readiness": snapshot.readiness.value,
                 "state": snapshot.state.value,
                 "ready": snapshot.ready,
+                "available": snapshot.available,
             }
             for application_id, snapshot in snapshots.items()
         },
@@ -1070,6 +1098,7 @@ async def monitoring_applications():
                 "readiness": snapshot.readiness.value,
                 "state": snapshot.state.value,
                 "ready": snapshot.ready,
+                "available": snapshot.available,
             }
             for application_id, snapshot in snapshots.items()
         },

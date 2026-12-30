@@ -142,6 +142,9 @@ bundles:
               scene_application_id: workspace@2026-03-31-13-36
               discovery:
                 mcp_endpoint: <mcp alias>
+              paths:
+                welcome: <public operation alias>
+              path_aliases: [hi]
 ```
 
 Every enabled site is reachable at `/sites/{alias}`. A site that declares
@@ -150,8 +153,14 @@ with the tenant, project, app id and that public MCP endpoint's same-origin path
 so a client given only the site's address can find the app. `<mcp alias>` must
 name a public MCP endpoint the app declares; the route does not check that it
 exists, and a client checks the endpoint's own sign-in challenge before using it
-([application sites](../sdk/solutions/sites/application-sites-README.md#discovery-sitesaliaswell-knownapplication)). Many apps may register
-sites, but aliases must be unique. Root `/` resolves the single matching
+([application sites](../sdk/solutions/sites/application-sites-README.md#discovery-sitesaliaswell-knownapplication)). `paths` gives public `GET` operations of the app a
+short address on the site, here `/welcome` and `/sites/{alias}/welcome`;
+`path_aliases` adds further names for these short paths only, here `/sites/hi/welcome`
+([short paths](../sdk/solutions/sites/application-sites-README.md#short-paths-for-the-apps-public-pages)).
+`enabled: paths` serves these short paths only, and no page of the site
+([paths only](../sdk/solutions/sites/application-sites-README.md#a-site-that-answers-its-short-paths-only)).
+Many apps may register
+sites, but aliases must be unique, those in `path_aliases` included. Root `/` resolves the single matching
 `hosts` declaration first and otherwise the single site with `default: true`.
 Multiple defaults or ambiguous host matches are configuration errors.
 `auth.mode` names the browser authentication owner. `public` is the default
@@ -980,6 +989,10 @@ is exported from the repository's object store into the managed bundles root
 (`<managed root>/<bundle id>/snapshots/<sha>/`), verified file by file
 against the commit's trees, and the process imports that directory. The
 mounted tree is not read for the import and is not written.
+
+A minute after an app's new version answers, its old exported folders are
+removed. The two newest stay, and so does every folder a process has run in
+the last hour (`bundle_ref_ttl_seconds`).
 
 Two ways to name it:
 

@@ -25,7 +25,7 @@ The proxy runs every inbound request through six phases in sequence:
 4. **Auth cookie handling** — for protected routes, either accepts already-present real token cookies or internally calls `proxylogin /v1/unmask`, extracts real session cookies, and injects them into the upstream request.
 5. **Path-based routing** — preserves explicit services, mounts the control
    plane at `proxy.route_prefix`, and forwards application-site paths to proc.
-6. **Protocol handling** — SSE (buffering off, 600 s timeout), WebSocket
+6. **Protocol handling** — SSE (buffering off, 600 s timeout, packed with gzip: about a third of the bytes, each event still sent at once, about 55 KiB more memory for each open stream), WebSocket
    upgrade, mounted control-plane SPA routing, and proc-backed site delivery.
 
 ```text

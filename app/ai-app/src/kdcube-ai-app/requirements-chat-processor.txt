@@ -35,7 +35,7 @@ python-dotenv==1.1.1
 PyYAML==6.0.2
 ruamel.yaml==0.18.15
 python-engineio>=4.12.0
-python-socketio==5.13.0
+python-socketio==5.16.4
 redis==6.2.0
 requests==2.32.5
 uvicorn==0.37.0
@@ -49,9 +49,9 @@ psycopg2-binary==2.9.10
 # shared pool); only these framework stores need psycopg v3.
 psycopg[binary]>=3.1
 # Delegated-access authority shared with the Connection Hub application.
-connection-hub>=2026.12.20.1945,<2027
+connection-hub>=2026.12.30.1800,<2027
 # Host-neutral MCP client construction and result normalization.
-app-foundation[mcp]>=2026.12.20.1340,<2027
+app-foundation[mcp]>=2026.12.30.1800,<2027
 
 ddgs
 semantic-kernel

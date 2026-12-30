@@ -4,12 +4,14 @@
 # infra/gateway/safe_preflight.py
 
 from __future__ import annotations
-import io, re, asyncio, zipfile, time, os
+import io, re, asyncio, logging, zipfile, os, weakref
 from dataclasses import dataclass, field
 from typing import Optional, Dict, Any, List
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
 
 from kdcube_ai_app.infra.service_hub.multimodality import MODALITY_IMAGE_MIME, MODALITY_DOC_MIME
+
+logger = logging.getLogger(__name__)
 
 # Text-like formats we allow even when mime is not text/*
 TEXT_LIKE_MIME = {
@@ -128,38 +130,92 @@ def sniff_magic(data: bytes, filename: str = "") -> str:
 
 # ---------- AV (async) ----------
 
+AV_CLEAN = "clean"
+AV_INFECTED = "infected"
+AV_NOT_CHECKED = "not_checked"
+
+
+@dataclass(frozen=True)
+class AVCheck:
+    """What a scan says about some bytes: ``AV_CLEAN``, ``AV_INFECTED`` (with the signature) or ``AV_NOT_CHECKED``
+    (with why: the scanner didn't answer, was too slow, or refused the bytes)."""
+
+    state: str
+    detail: str = ""
+
+
+#: Scans one process has under way at once. The others wait their turn: they would only wait in the scanner instead.
+AV_SCANS_AT_ONCE = 4
+_AV_UNIX_SOCKET = "/var/run/clamav/clamd.ctl"
+_AV_CHUNK = 64 * 1024
+_av_turns: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
+
+
+async def _av_connect() -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    if os.path.exists(_AV_UNIX_SOCKET):
+        try:
+            return await asyncio.open_unix_connection(_AV_UNIX_SOCKET)
+        except OSError:
+            pass
+    av = get_settings().PLATFORM.HOSTED_SERVICES.AV
+    return await asyncio.open_connection(av.CLAMAV_HOST, av.CLAMAV_PORT)
+
+
+async def _av_scan(data: bytes) -> AVCheck:
+    """One scan in clamd's INSTREAM protocol. No thread is held, so a scanner that hangs keeps nobody else waiting."""
+    reader, writer = await _av_connect()
+    try:
+        writer.write(b"nINSTREAM\n")
+        for start in range(0, len(data), _AV_CHUNK):
+            chunk = data[start:start + _AV_CHUNK]
+            writer.write(len(chunk).to_bytes(4, "big") + chunk)
+            await writer.drain()
+        writer.write(bytes(4))
+        await writer.drain()
+        answer = (await reader.readline()).decode("utf-8", "replace").strip()
+    finally:
+        writer.transport.abort()
+    if answer == "stream: OK":
+        return AVCheck(AV_CLEAN)
+    if answer.startswith("stream: ") and answer.endswith(" FOUND"):
+        signature = answer[len("stream: "):-len(" FOUND")]
+        if signature.startswith("Heuristics.Limits.Exceeded"):  # skipped for its size, not judged
+            return AVCheck(AV_NOT_CHECKED, "over the scanner's own limits")
+        return AVCheck(AV_INFECTED, signature)
+    return AVCheck(AV_NOT_CHECKED, f"scanner answered {answer[:80] or 'nothing'}")
+
+
+async def av_check_bytes_async(data: bytes, timeout_s: float) -> AVCheck:
+    """
+    Scan with ClamAV. Never raises: bytes that no scanner judged are ``AV_NOT_CHECKED``, with one line in the log.
+    ``timeout_s`` bounds the wait for a turn, and then the whole scan, its connection included.
+    """
+    turns = _av_turns.setdefault(asyncio.get_running_loop(), asyncio.Semaphore(AV_SCANS_AT_ONCE))
+    try:
+        await asyncio.wait_for(turns.acquire(), timeout_s)
+    except asyncio.TimeoutError:
+        check = AVCheck(AV_NOT_CHECKED, "too many scans at once")
+    else:
+        try:
+            check = await asyncio.wait_for(_av_scan(data), timeout_s)
+        except asyncio.TimeoutError:
+            check = AVCheck(AV_NOT_CHECKED, "timeout")
+        except Exception as exc:
+            check = AVCheck(AV_NOT_CHECKED, type(exc).__name__)
+        finally:
+            turns.release()
+    if check.state == AV_NOT_CHECKED:
+        logger.warning("Upload not checked by the virus scanner: %s (%d bytes)", check.detail, len(data))
+    return check
+
+
 async def av_scan_bytes_async(data: bytes, timeout_s: float) -> tuple[bool, str]:
     """
-    Async ClamAV scan via thread executor. Fail-open on errors/timeout.
-    Returns (infected, signature_desc).
+    Returns (infected, signature_desc). Bytes that were not checked count as not infected here; a caller that must
+    know uses ``av_check_bytes_async``.
     """
-    loop = asyncio.get_running_loop()
-
-    def _scan_blocking() -> tuple[bool, str]:
-        try:
-            import clamd  # type: ignore
-            _av = get_settings().PLATFORM.HOSTED_SERVICES.AV
-            host = _av.CLAMAV_HOST
-            port = _av.CLAMAV_PORT
-            try:
-                cd = clamd.ClamdUnixSocket()
-                cd.ping()
-            except Exception:
-                cd = clamd.ClamdNetworkSocket(host=host, port=port)
-                cd.ping()
-            start = time.time()
-            res = cd.instream(io.BytesIO(data))
-            if (time.time() - start) > timeout_s:
-                return (False, "")
-            status, desc = res.get("stream", ("UNKNOWN", ""))
-            return (status == "FOUND"), (desc or "")
-        except Exception:
-            return (False, "")
-
-    try:
-        return await asyncio.wait_for(loop.run_in_executor(None, _scan_blocking), timeout=timeout_s + 0.5)
-    except Exception:
-        return (False, "")
+    check = await av_check_bytes_async(data, timeout_s)
+    return (True, check.detail) if check.state == AV_INFECTED else (False, "")
 
 # ---------- PDF preflight ----------
 
@@ -529,9 +585,11 @@ async def preflight_async(
     res = PreflightResult(allowed=True, meta={"mime": mime, "filename": filename})
 
     if cfg.av_scan:
-        infected, sig = await av_scan_bytes_async(data, cfg.av_timeout_s)
-        if infected:
-            return res.deny(f"AV detected malware: {sig}")
+        check = await av_check_bytes_async(data, cfg.av_timeout_s)
+        # The caller decides about AV_NOT_CHECKED: it doesn't refuse the upload here.
+        res.meta["av"] = check.state
+        if check.state == AV_INFECTED:
+            return res.deny(f"AV detected malware: {check.detail}")
 
     # Audio first, by its bytes or its declared type: a recording's leading bytes
     # never look like a PDF, ZIP or image, and an audio claim whose bytes are not

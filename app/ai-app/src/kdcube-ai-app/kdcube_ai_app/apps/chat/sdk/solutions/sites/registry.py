@@ -10,6 +10,16 @@ from typing import Any, Iterable, Mapping, Optional, Sequence
 _ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 # An MCP endpoint alias as the public MCP route takes it: one path segment.
 _MCP_ENDPOINT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+# A site's short path: one plain, lower-case segment. No dot, so it can never be a file name or
+# one of the platform's own dotted addresses.
+_SHORT_PATH_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+_OPERATION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+# First segments the web server keeps for the platform (deployment/**/nginx*.conf). A request for
+# them never reaches a site, so a short path of that name would be silently dead.
+_PLATFORM_SEGMENTS = frozenset({"admin", "api", "auth", "cb", "health", "profile", "sites", "sse"})
+# The web server takes every address that begins with one of these, whatever follows.
+_PLATFORM_PREFIXES = ("monitoring",)
+_DEFAULT_ROUTE_PREFIX = "/platform"
 SITE_AUTH_PUBLIC = "public"
 SITE_AUTH_PLATFORM_SESSION = "platform_session"
 _SITE_AUTH_MODES = frozenset({SITE_AUTH_PUBLIC, SITE_AUTH_PLATFORM_SESSION})
@@ -53,6 +63,16 @@ class ApplicationSite:
     # the app's public MCP endpoint alias a client connects to. Empty means the
     # site is not discoverable.
     discovery_mcp_endpoint: str = ""
+    # Short paths of the site: (name, alias of a public operation of the same application).
+    paths: tuple[tuple[str, str], ...] = ()
+    # Further names under /sites/ that answer the short paths, and nothing else of the site.
+    path_aliases: tuple[str, ...] = ()
+    # ``enabled: paths``: the site answers its short paths, and nothing else of it.
+    paths_only: bool = False
+
+    def operation_for(self, path: str) -> str:
+        """The public operation a site path names, or "" when it is no short path. Exact match only."""
+        return next((operation for name, operation in self.paths if name == path), "")
 
     def to_dict(self) -> dict[str, Any]:
         value = {
@@ -69,6 +89,12 @@ class ApplicationSite:
         # Likewise omitted when off, so catalogs without discovery keep their revision.
         if self.discovery_mcp_endpoint:
             value["discovery"] = {"mcp_endpoint": self.discovery_mcp_endpoint}
+        if self.paths:
+            value["paths"] = dict(self.paths)
+        if self.path_aliases:
+            value["path_aliases"] = list(self.path_aliases)
+        if self.paths_only:
+            value["paths_only"] = True
         return value
 
     @classmethod
@@ -93,6 +119,9 @@ class ApplicationSite:
             ),
             auth_mode=_site_auth_mode(value.get("auth")),
             discovery_mcp_endpoint=_site_discovery_mcp_endpoint(value.get("discovery")),
+            paths=_site_paths(value.get("paths")),
+            path_aliases=_site_path_aliases(value.get("path_aliases")),
+            paths_only=_enabled(value.get("paths_only")),
         )
 
 
@@ -108,9 +137,10 @@ class ApplicationSiteCatalog:
     schema_version: int = 1
 
     def resolve(self, *, alias: str = "", host: str = "") -> Optional[ApplicationSite]:
+        """The site whose pages answer here. One that is on for its short paths only has none, so it is never the answer."""
         requested_alias = str(alias or "").strip().lower()
         if requested_alias:
-            return next((site for site in self.sites if site.alias == requested_alias), None)
+            return next((site for site in self.sites if site.alias == requested_alias and not site.paths_only), None)
 
         normalized_host = _normalize_host(host)
         host_matches = [
@@ -123,6 +153,20 @@ class ApplicationSiteCatalog:
         if host_matches:
             return host_matches[0]
         return next((site for site in self.sites if site.default), None)
+
+    def resolve_path_alias(self, *, alias: str, path: str) -> Optional[ApplicationSite]:
+        """The site that answers ``path`` with a short path only: under a further name, and a site that is on for
+        its short paths only under its own name too. Otherwise None."""
+        requested = str(alias or "").strip().lower()
+        return next(
+            (
+                site
+                for site in self.sites
+                if (requested in site.path_aliases or (site.paths_only and requested == site.alias))
+                and site.operation_for(path)
+            ),
+            None,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -173,6 +217,11 @@ def _enabled(value: Any) -> bool:
     return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _short_paths_only(value: Any) -> bool:
+    """``enabled: paths``. A word, not a second switch: a version that doesn't know it reads it as off."""
+    return isinstance(value, str) and value.strip().lower() == "paths"
+
+
 def _site_auth_mode(value: Any) -> str:
     raw_mode = value.get("mode") if isinstance(value, Mapping) else value
     mode = str(raw_mode or SITE_AUTH_PUBLIC).strip().lower()
@@ -196,6 +245,57 @@ def _site_discovery_mcp_endpoint(value: Any) -> str:
             f"application site discovery.mcp_endpoint must be one path segment: {endpoint!r}"
         )
     return endpoint
+
+
+def _site_paths(value: Any) -> tuple[tuple[str, str], ...]:
+    """The short paths a site declares under ``paths``: ``{name: public operation alias}``."""
+    if value is None:
+        return ()
+    if not isinstance(value, Mapping):
+        raise SiteRegistryError(
+            "application site paths must be a mapping of a short name to a public operation alias"
+        )
+    paths: dict[str, str] = {}
+    for name, operation in value.items():
+        if not isinstance(name, str) or not _SHORT_PATH_RE.fullmatch(name):
+            raise SiteRegistryError(
+                "application site paths: a name is one segment of lower-case letters, digits, "
+                f"'-' or '_': {name!r}"
+            )
+        if name in _PLATFORM_SEGMENTS or name.startswith(_PLATFORM_PREFIXES):
+            raise SiteRegistryError(f"application site paths: {name!r} is an address of the platform")
+        if not isinstance(operation, str) or not _OPERATION_RE.fullmatch(operation):
+            raise SiteRegistryError(
+                f"application site paths: {name!r} must name one public operation alias: {operation!r}"
+            )
+        paths[name] = operation
+    return tuple(sorted(paths.items()))
+
+
+def _site_path_aliases(value: Any) -> tuple[str, ...]:
+    """The further names a site declares under ``path_aliases``, checked like ``alias``."""
+    if value is None:
+        return ()
+    if isinstance(value, (str, bytes, Mapping)) or not isinstance(value, Iterable):
+        raise SiteRegistryError("application site path_aliases must be a list of names")
+    names: list[str] = []
+    for item in value:
+        name = item.strip().lower() if isinstance(item, str) else ""
+        if not _ALIAS_RE.fullmatch(name) or name == "_root":
+            raise SiteRegistryError(f"application site path_aliases: not a valid site name: {item!r}")
+        names.append(name)
+    return tuple(sorted(set(names)))
+
+
+def _refuse_paths_at_the_control_plane(sites: Iterable[ApplicationSite], route_prefix: Any) -> None:
+    mount = str(route_prefix or "").strip() or _DEFAULT_ROUTE_PREFIX
+    segment = mount.strip("/").split("/", 1)[0]
+    for site in sites:
+        if segment and site.operation_for(segment):
+            raise SiteRegistryError(
+                f"application site {site.alias!r}: the short path {segment!r} is the mount of the "
+                "control plane (proxy.route_prefix)"
+            )
 
 
 def _normalize_host(value: Any) -> str:
@@ -250,7 +350,8 @@ def application_site_from_props(
 
     main_view = _mapping(_mapping(_mapping(props).get("ui")).get("main_view"))
     site = _mapping(main_view.get("site"))
-    if not _enabled(site.get("enabled")):
+    paths_only = _short_paths_only(site.get("enabled"))
+    if not paths_only and not _enabled(site.get("enabled")):
         return None
 
     alias = str(site.get("alias") or "").strip().lower()
@@ -280,6 +381,9 @@ def application_site_from_props(
         ),
         auth_mode=_site_auth_mode(site.get("auth")),
         discovery_mcp_endpoint=_site_discovery_mcp_endpoint(site.get("discovery")),
+        paths=_site_paths(site.get("paths")),
+        path_aliases=_site_path_aliases(site.get("path_aliases")),
+        paths_only=paths_only,
     )
 
 
@@ -344,6 +448,11 @@ def compile_application_site_catalog(
             raise SiteRegistryError(
                 f"application site {site.alias!r} has unsupported auth mode: {site.auth_mode}"
             )
+        if site.paths_only and (not site.paths or site.hosts or site.default or site.discovery_mcp_endpoint):
+            raise SiteRegistryError(
+                f"application site {site.alias!r} is on for its short paths only: it needs paths, "
+                "and can have no hosts, default or discovery"
+            )
         if site.alias in aliases:
             raise SiteRegistryError(f"duplicate application site alias: {site.alias}")
         aliases[site.alias] = site
@@ -360,6 +469,17 @@ def compile_application_site_catalog(
                         f"{existing_pattern}, {pattern}"
                     )
             host_patterns[pattern] = site
+
+    # After every site's own name is known, so the order of the applications decides nothing.
+    for site in catalog:
+        for name in site.path_aliases:
+            owner = aliases.get(name)
+            if owner is not None:
+                raise SiteRegistryError(
+                    f"application site {site.alias!r}: the name {name!r} in path_aliases is already "
+                    f"a name of the site {owner.alias!r}"
+                )
+            aliases[name] = site
 
     if len(defaults) > 1:
         raise SiteRegistryError("multiple default application sites are configured")
@@ -399,6 +519,7 @@ def build_application_site_catalog(
         )
         if site is not None:
             sites.append(site)
+    _refuse_paths_at_the_control_plane(sites, route_prefix)
     return compile_application_site_catalog(
         tenant=tenant,
         project=project,

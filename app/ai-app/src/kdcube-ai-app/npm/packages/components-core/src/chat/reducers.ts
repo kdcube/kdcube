@@ -62,6 +62,7 @@ import { canonicalObjectRef, durableHistoricalObjectRef } from './refs.ts'
 import { messageWithContextChips } from './contextChips.ts'
 import { connectionsConsentOpen, agentGrantConsentOpen } from './connectionsConsent.ts'
 import type { ConnectionsConsentOpen } from '../shared/index.ts'
+import { webAddress } from '../shared/webAddress.ts'
 
 export function addBanner(
   state: ChatState,
@@ -147,6 +148,12 @@ function agentPersonaFromInput(
     }
   }
   return null
+}
+
+/** A source's address and title as they are kept: only a web address stays an address, all else is text. */
+function citationTarget(raw: string, title: unknown): { url: string; title: string | null } {
+  const named = typeof title === 'string' ? title : null
+  return webAddress(raw) ? { url: raw, title: named } : { url: '', title: named || raw }
 }
 
 function consentActionUrl(value: unknown): string {
@@ -1131,14 +1138,15 @@ export function hydrateHistoricalConversation(conversation: ConversationDTO): Ch
           for (const item of items) {
             if (!item || typeof item !== 'object') continue
             const row = item as Record<string, unknown>
-            const url = typeof row.url === 'string' ? row.url : ''
-            if (!url) continue
-            artifacts = upsertArtifact(artifacts, (artifactItem) => artifactItem.kind === 'citation' && artifactItem.url === url, {
+            const raw = typeof row.url === 'string' ? row.url : ''
+            if (!raw) continue
+            const { url, title } = citationTarget(raw, row.title)
+            artifacts = upsertArtifact(artifacts, (artifactItem) => artifactItem.kind === 'citation' && artifactItem.url === url && (Boolean(url) || artifactItem.title === title), {
               kind: 'citation',
               surface: 'links',
               timestamp: ts,
               url,
-              title: typeof row.title === 'string' ? row.title : null,
+              title,
               body: typeof row.text === 'string' ? row.text : null,
               favicon: typeof row.favicon === 'string' ? row.favicon : null,
             })
@@ -1502,14 +1510,15 @@ export function applyChatStep(state: ChatState, env: ChatStepEnvelope): ChatStat
     if (env.event.status === 'completed') {
       if (env.event.step === 'citations' && Array.isArray(env.data?.items)) {
         for (const item of env.data.items as Array<Record<string, unknown>>) {
-          const url = typeof item.url === 'string' ? item.url : ''
-          if (!url) continue
-          artifacts = upsertArtifact(artifacts, (artifact) => artifact.kind === 'citation' && artifact.url === url, {
+          const raw = typeof item.url === 'string' ? item.url : ''
+          if (!raw) continue
+          const { url, title } = citationTarget(raw, item.title)
+          artifacts = upsertArtifact(artifacts, (artifact) => artifact.kind === 'citation' && artifact.url === url && (Boolean(url) || artifact.title === title), {
             kind: 'citation',
             surface: 'links',
             timestamp,
             url,
-            title: typeof item.title === 'string' ? item.title : null,
+            title,
             body: typeof item.body === 'string' ? item.body : null,
             favicon: typeof item.favicon === 'string' ? item.favicon : null,
             placement: item.placement === 'chat' ? 'chat' : undefined,

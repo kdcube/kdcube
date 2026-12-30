@@ -174,6 +174,8 @@ async def reset_throttling_state(
             deleted = 0
             deleted += await redis.delete(f"{rate_prefix}:{session_id}:burst")
             deleted += await _scan_delete(redis, f"{rate_prefix}:{session_id}:hour:*")
+            deleted += await redis.delete(f"{rate_prefix}:{session_id}:pressed:burst")
+            deleted += await _scan_delete(redis, f"{rate_prefix}:{session_id}:pressed:hour:*")
             results["deleted"]["rate_limits_session"] = deleted
 
     # Backpressure counters (namespaced)

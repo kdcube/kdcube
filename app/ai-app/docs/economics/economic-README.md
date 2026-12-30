@@ -127,7 +127,7 @@ authority/grant requirements. This keeps Telegram, delegated-client, browser,
 and background-job executions on the same authority model.
 
 Admin UI role resolution:
-- The admin endpoints auto‑resolve role from the user’s cached session in Redis.
+- The admin endpoints read the role from the user’s active platform session, wherever the deployment keeps it (PostgreSQL or Redis), and the billing widget from the caller’s own session. Both decide from the session’s authority, as a turn does (`session_role.py`): platform privilege gives the `admin` plan.
 - If the user has never logged in (no session), role falls back to subscription/wallet detection (paid) or `registered`.
 
 ### Plan (quota policy identity)

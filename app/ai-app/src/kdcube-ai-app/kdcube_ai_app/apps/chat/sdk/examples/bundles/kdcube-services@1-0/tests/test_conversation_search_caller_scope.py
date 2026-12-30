@@ -36,6 +36,9 @@ from kdcube_ai_app.apps.chat.sdk.infra.bundle_operations import (
     BundleNamedServiceResult,
     bind_bundle_named_service_caller,
 )
+from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.oauth.current_grantor import (
+    CurrentGrantorAuthority,
+)
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.oauth.surface_guard import (
     delegated_mcp_runtime_projection,
 )
@@ -965,6 +968,15 @@ async def test_managed_card_removal_survives_grantor_runtime_projection(
         operation="object.list",
         claims=("conversations:read",),
         grantor_permissions=("conversations:read:any_user",),
+    )
+    # What the person who granted the Card may do now, as the host establishes it at admission.
+    request_context.state._delegated_current_grantor_authority = CurrentGrantorAuthority(
+        tenant="t", project="p", subject=USER,
+        source_authority="delegated_client", actor=f"integration:{AGENT_CLIENT}:{USER}",
+        target_authority="platform", edge_id="oauth-5aa44826664a0bdd", edge_revision=3,
+        roles=("kdcube:role:registered",), permissions=("conversations:read:any_user",),
+        source="bundle_session_native_user", updated_at=100,
+        freshness="last_native_sign_in_or_admin_write",
     )
     runtime = delegated_mcp_runtime_projection(request_context)
     assert "conversations:read:any_user" in runtime["permissions"]

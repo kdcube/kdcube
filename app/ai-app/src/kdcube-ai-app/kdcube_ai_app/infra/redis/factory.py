@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Dict, Iterable, Optional, Tuple
 
+from redis.exceptions import TimeoutError as RedisTimeoutError
+
 from kdcube_ai_app.infra.redis.pool import open_async_redis_client
 
 logger = logging.getLogger(__name__)
@@ -142,6 +144,24 @@ def _request_cache_key(request: RedisClientRequest) -> Tuple[Any, ...]:
     )
 
 
+def _bounded_first_exchange(limit: float) -> Callable[[Any], Any]:
+    """Limit what redis-py sends and reads right after a connection opened (AUTH, CLIENT SETNAME, SELECT).
+
+    ``socket_connect_timeout`` ends with the TCP handshake. A server that accepts and never answers held that first
+    exchange without end, and in a pool without a cap every other caller with it, because redis-py keeps the pool's
+    lock meanwhile. Later reads keep having no limit of their own: blocking commands need long ones.
+    """
+
+    async def connect(connection: Any) -> None:
+        try:
+            await asyncio.wait_for(connection.on_connect(), limit)
+        except asyncio.TimeoutError as error:
+            # A RedisError, so redis-py closes the connection and its retry policy applies.
+            raise RedisTimeoutError("Timeout in the first exchange with the server") from error
+
+    return connect
+
+
 def _set_shared_marker(client: Any, shared: bool) -> None:
     with contextlib.suppress(Exception):
         setattr(client, "_kdcube_shared", shared)
@@ -240,6 +260,8 @@ class RedisClientFactory:
         if request.max_connections is not None:
             options["max_connections"] = request.max_connections
         options.setdefault("socket_connect_timeout", DEFAULT_REDIS_CONNECT_TIMEOUT_SEC)
+        if options["socket_connect_timeout"] is not None:
+            options.setdefault("redis_connect_func", _bounded_first_exchange(options["socket_connect_timeout"]))
         options.setdefault("health_check_interval", DEFAULT_REDIS_HEALTH_CHECK_INTERVAL_SEC)
         options.setdefault("socket_keepalive", DEFAULT_REDIS_SOCKET_KEEPALIVE)
         options.setdefault("retry_on_timeout", True)

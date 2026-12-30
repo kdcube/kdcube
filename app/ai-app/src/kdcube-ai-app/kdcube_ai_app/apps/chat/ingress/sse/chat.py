@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -18,6 +19,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
 
 from kdcube_ai_app.apps.utils.request_trace import request_id_or_new
+from kdcube_ai_app.apps.chat.ingress.person_traffic import PageRefused
 from kdcube_ai_app.apps.chat.ingress.resolvers import require_auth
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
 from kdcube_ai_app.apps.chat.sdk.util import _iso
@@ -46,6 +48,7 @@ from kdcube_ai_app.apps.chat.sdk.protocol import external_event_attachment_paylo
 logger = logging.getLogger(__name__)
 
 KEEPALIVE_SECONDS = 3
+KEEPALIVE = ": keepalive\n\n"
 
 def _sse_frame(event: str, data: Dict[str, Any], *, event_id: Optional[str] = None) -> str:
     payload = json.dumps(data, ensure_ascii=False)
@@ -532,6 +535,32 @@ class SSEHub:
                 pass
 
 
+class _PageStream(StreamingResponse):
+    """Gives the page's place back however the answer ends, also when its first frame was never asked for."""
+
+    def __init__(self, *args: Any, close_page=None, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._close_page = close_page
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            if self._close_page is not None:
+                _close_soon(self._close_page)
+
+
+_CLOSING: set[asyncio.Task] = set()
+
+
+def _close_soon(close_page) -> asyncio.Task:
+    """In a task of its own: what ends the answer may cancel everything that is awaited there."""
+    closing = asyncio.get_running_loop().create_task(close_page())
+    _CLOSING.add(closing)
+    closing.add_done_callback(_CLOSING.discard)
+    return closing
+
+
 def create_sse_router(
     *,
     app,
@@ -696,12 +725,29 @@ def create_sse_router(
                         project=project,
                         project_events=bool(project_events),)
 
+        # What is sent to this person is added up, and an application may limit their open pages (person_traffic.py).
+        traffic = getattr(app.state, "person_traffic", None)
+        person = session.user_id if session.user_type is not UserType.ANONYMOUS else None
+        close_page = None
+        if traffic is not None:
+            try:
+                close_page = await traffic.open_page(tenant, project, person, stream_id)
+            except PageRefused as refused:
+                logger.info("[sse_stream] page refused code=%s", refused.code)
+                raise HTTPException(status_code=429, detail=refused.detail()) from None
+
         # Register client
         try:
             await app.state.sse_hub.register(client)
-        except SSECapacityError as e:
+        except BaseException as e:
+            if close_page is not None:
+                closing = _close_soon(close_page)
+                if not isinstance(e, asyncio.CancelledError):
+                    await asyncio.shield(closing)     # a page that tries again at once finds its place free
+            if not isinstance(e, SSECapacityError):
+                raise
             logger.warning("[sse_stream] SSE capacity reached: %s", e)
-            raise HTTPException(status_code=429, detail="SSE instance capacity reached. Try again later.")
+            raise HTTPException(status_code=429, detail="SSE instance capacity reached. Try again later.") from e
 
         # Diagnostic: verify relay wiring after register
         relay_comm = app.state.sse_hub.chat_comm
@@ -783,7 +829,7 @@ def create_sse_router(
                             logger.info(f"[sse_stream] Timeout during shutdown; closing SSE for session={session.session_id} stream_id={stream_id}")
                             break
                         # No frames in this window → send keepalive
-                        yield ": keepalive\n\n"
+                        yield KEEPALIVE
 
             except asyncio.CancelledError:
                 # Uvicorn/gunicorn is cancelling us as part of shutdown
@@ -794,8 +840,19 @@ def create_sse_router(
                 await app.state.sse_hub.unregister(client)
                 logger.info(f"[sse_stream] Cleaned up: for session={session.session_id} stream_id={stream_id}")
 
-        return StreamingResponse(
-            gen(),
+        async def counted():
+            try:
+                async with contextlib.aclosing(gen()) as frames:
+                    async for frame in frames:
+                        traffic.sent(tenant, project, person, len(frame) if frame.isascii() else len(frame.encode("utf-8")),
+                                     keepalive=frame is KEEPALIVE)
+                        yield frame
+            finally:
+                traffic.ended(tenant, project, person)
+
+        return _PageStream(
+            gen() if traffic is None else counted(),
+            close_page=close_page,
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache, no-transform",

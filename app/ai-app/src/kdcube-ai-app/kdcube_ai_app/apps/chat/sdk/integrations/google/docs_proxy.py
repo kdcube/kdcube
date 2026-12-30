@@ -23,8 +23,10 @@ from __future__ import annotations
 
 import base64
 import copy
+import json
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 import httpx
@@ -44,6 +46,7 @@ from kdcube_ai_app.apps.chat.sdk.integrations.docs.tables import (
     resolve_table,
     spread_table_selector,
 )
+from kdcube_ai_app.apps.chat.sdk.integrations.file_staging import MAX_STAGED_FILE_BYTES
 from kdcube_ai_app.apps.chat.sdk.integrations.google.docs_structure import (
     OBJECT_KINDS,
     body_tables,
@@ -76,6 +79,28 @@ RTF_MIME_TYPE = "application/rtf"
 _PROVIDER_ID = "google"
 _SERVICE = "google_docs"
 _TIMEOUT = httpx.Timeout(30.0, connect=10.0)
+_MAX_DRIVE_REPLY_BYTES = 64 * 1024
+_DRIVE_ERROR_CODES = frozenset({
+    "ABORTED", "DEADLINE_EXCEEDED", "FAILED_PRECONDITION", "INTERNAL", "INVALID_ARGUMENT",
+    "NOT_FOUND", "PERMISSION_DENIED", "RESOURCE_EXHAUSTED", "UNAUTHENTICATED", "UNAVAILABLE",
+})
+_DRIVE_QUOTA_REASONS = frozenset({
+    "RATE_LIMIT_EXCEEDED", "downloadQuotaExceeded", "quotaExceeded", "rateLimitExceeded", "userRateLimitExceeded",
+})
+_DRIVE_ERROR_REASONS = _DRIVE_QUOTA_REASONS | {
+    "ACCESS_TOKEN_SCOPE_INSUFFICIENT", "SERVICE_DISABLED", "accessNotConfigured", "authError", "backendError",
+    "cannotDownloadAbusiveFile", "forbidden", "insufficientFilePermissions", "insufficientPermissions",
+    "invalidCredentials", "notFound",
+}
+_DRIVE_ERROR_MESSAGES = {
+    "access_denied": "The connected account cannot download this Drive file.",
+    "authorization_failed": "Google Drive needs you to reconnect the Google account.",
+    "not_found": "Google Drive could not find this file.",
+    "provider_configuration_error": "Google Drive is unavailable for this connection.",
+    "provider_unavailable": "Google Drive is temporarily unavailable. Try again later.",
+    "rate_limited": "Google Drive is limiting requests. Try again later.",
+    "scope_insufficient": "The connected Google account needs permission to read Drive files.",
+}
 
 MAX_SEARCH_RESULTS = 50
 MAX_TEXT_CHARS = 200_000
@@ -313,12 +338,21 @@ async def _drive_file_metadata(
     access_token: str,
     file_id: str,
     operation: str,
+    fields: str = _DRIVE_FILE_FIELDS,
 ) -> dict[str, Any]:
-    response = await client.get(
-        f"{DRIVE_API}/files/{file_id}",
-        headers=_headers(access_token),
-        params={"supportsAllDrives": "true", "fields": _DRIVE_FILE_FIELDS},
-    )
+    url = f"{DRIVE_API}/files/{file_id}"
+    headers = _headers(access_token)
+    params = {"supportsAllDrives": "true", "fields": fields}
+    if operation == "drive_download_metadata":
+        async with client.stream("GET", url, headers={**headers, "Accept-Encoding": "identity"}, params=params) as response:
+            metadata = await _drive_download_json(response)
+            if response.status_code >= 400:
+                raise _drive_download_error(response, operation, metadata)
+            if response.status_code != 200 or metadata is None:
+                raise DocsValidationError("drive_file_response_invalid", "Google Drive did not return valid file details.")
+            return dict(metadata)
+
+    response = await client.get(url, headers=headers, params=params)
     _raise_for_status(response, operation=operation, mutating=False)
     value = response.json()
     return dict(value) if isinstance(value, Mapping) else {}
@@ -350,7 +384,7 @@ def _refuse_unsupported_rich_link(response: httpx.Response) -> None:
 
 
 def _raise_for_status(
-    response: httpx.Response, *, operation: str, mutating: bool
+    response: httpx.Response, *, operation: str, mutating: bool,
 ) -> None:
     if response.status_code < 400:
         return
@@ -3239,8 +3273,11 @@ async def _import_document(
             f"source_format must be one of: {', '.join(sorted(_IMPORT_FORMATS))}.",
         )
     source_mime = _IMPORT_FORMATS[fmt]
+    staged = payload.get("staged_content")
     content_b64 = _clean(payload.get("content_base64"))
-    if content_b64:
+    if isinstance(staged, bytes):
+        raw = staged
+    elif content_b64:
         try:
             raw = base64.b64decode(content_b64, validate=True)
         except Exception as exc:  # noqa: BLE001
@@ -3258,7 +3295,8 @@ async def _import_document(
     if len(raw) > MAX_IMPORT_BYTES:
         raise DocsValidationError(
             "import_too_large",
-            f"Import payload is {len(raw)} bytes; the limit is {MAX_IMPORT_BYTES}.",
+            f"Import payload is {len(raw)} bytes; the limit is {MAX_IMPORT_BYTES}. "
+            "Use a smaller source file. For a file above the inline limit, use productivity_docs_request_upload and files.",
         )
     metadata: dict[str, Any] = {"name": title, "mimeType": DOCS_MIME_TYPE}
     parent_id = _clean(payload.get("parent_id"))
@@ -3303,6 +3341,122 @@ async def _import_document(
 # --------------------------------------------------------------------------- #
 
 
+async def _drive_download_json(response: httpx.Response) -> Mapping[str, Any] | None:
+    """Read a bounded metadata or error object, separately from the original file bytes."""
+    if response.headers.get("content-encoding", "identity").lower() != "identity":
+        return None
+    try:
+        if response.is_stream_consumed:
+            body: bytes | bytearray = response.content
+            if len(body) > _MAX_DRIVE_REPLY_BYTES:
+                return None
+        else:
+            body = bytearray()
+            async for chunk in response.aiter_raw():
+                if len(body) + len(chunk) > _MAX_DRIVE_REPLY_BYTES:
+                    return None
+                body.extend(chunk)
+        parsed = json.loads(body)
+    except (ValueError, RecursionError, httpx.HTTPError, httpx.StreamError):
+        return None
+    return parsed if isinstance(parsed, Mapping) else None
+
+
+def _drive_download_error(
+    response: httpx.Response, operation: str, body: Mapping[str, Any] | None,
+) -> _DocsApiError:
+    """Only recognized structured values cross from Drive into tool results or service logs."""
+    status = response.status_code
+    error = (body or {}).get("error")
+    code = reason = ""
+    if isinstance(error, Mapping):
+        word = error.get("status")
+        if isinstance(word, str) and word in _DRIVE_ERROR_CODES:
+            code = word
+        elif type(error.get("code")) is int and error["code"] == status:
+            code = str(status)
+        for group in ("details", "errors"):
+            rows = error.get(group)
+            if isinstance(rows, list):
+                reason = next((
+                    row["reason"] for row in rows
+                    if isinstance(row, Mapping) and isinstance(row.get("reason"), str)
+                    and row["reason"] in _DRIVE_ERROR_REASONS
+                ), "")
+                if reason:
+                    break
+    failure = provider_failure_from_payload(
+        {"error": {"status": code, "errors": [{"reason": reason}]}},
+        provider_status=status, provider=_PROVIDER_ID, service=_SERVICE, operation=operation,
+        fallback="Google Drive could not return this file.",
+    )
+    category, retryable = failure.category, failure.retryable
+    if status == 403 and reason in _DRIVE_QUOTA_REASONS:
+        category, retryable = "rate_limited", True
+    message = _DRIVE_ERROR_MESSAGES.get(category, failure.message)
+    if status == 403 and reason == "cannotDownloadAbusiveFile":
+        message = "Google Drive blocked the download because it flagged the file as harmful."
+    retry_after = response.headers.get("retry-after", "").strip()
+    if retryable and re.fullmatch(r"[0-9]{1,5}", retry_after) and int(retry_after) <= 86_400:
+        retry_after = str(int(retry_after))
+    else:
+        retry_after = ""
+    return _DocsApiError(replace(failure, message=message, category=category, retryable=retryable, retry_after=retry_after))
+
+
+async def _drive_download_file(
+    client: httpx.AsyncClient, *, access_token: str, payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    file_id = _clean(payload.get("file_id"))
+    if not _ID_RE.fullmatch(file_id) or len(file_id) > 512:
+        raise DocsValidationError("invalid_drive_file_id", "Give a Drive file id from the folder listing.")
+    metadata = await _drive_file_metadata(
+        client, access_token=access_token, file_id=file_id,
+        operation="drive_download_metadata", fields="id,name,mimeType,size,capabilities(canDownload)",
+    )
+    mime_type = _clean(metadata.get("mimeType"))
+    if mime_type.startswith("application/vnd.google-apps."):
+        hint = {
+            "application/vnd.google-apps.folder": "Use List Drive folder to see the files in this folder.",
+            DOCS_MIME_TYPE: "Use Read Google Doc or Export Google Doc for this document.",
+            "application/vnd.google-apps.spreadsheet": "Use Read Google Sheet for this spreadsheet.",
+        }.get(mime_type, "Open this item in Google Drive to see its available read or export options.")
+        raise DocsValidationError("drive_file_not_binary", hint)
+    capabilities = metadata.get("capabilities")
+    if isinstance(capabilities, Mapping) and capabilities.get("canDownload") is False:
+        raise DocsValidationError("drive_file_download_denied", "The connected account cannot download this Drive file.")
+
+    def too_large() -> DocsValidationError:
+        limit_mb = MAX_STAGED_FILE_BYTES // (1024 * 1024)
+        return DocsValidationError("drive_file_too_large", f"This Drive file exceeds the {limit_mb} MiB limit.")
+
+    if _int(metadata.get("size")) > MAX_STAGED_FILE_BYTES:
+        raise too_large()
+    data = bytearray()
+    async with client.stream(
+        "GET", f"{DRIVE_API}/files/{file_id}",
+        headers={**_headers(access_token), "Accept-Encoding": "identity"},
+        params={"alt": "media", "supportsAllDrives": "true"},
+    ) as response:
+        if response.status_code >= 400:
+            raise _drive_download_error(response, "drive_download", await _drive_download_json(response))
+        if response.status_code != 200 or response.headers.get("content-encoding", "identity").lower() != "identity":
+            raise DocsValidationError("drive_file_response_invalid", "Drive did not return the original file bytes.")
+        if _int(response.headers.get("content-length")) > MAX_STAGED_FILE_BYTES:
+            raise too_large()
+        async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+            if len(data) + len(chunk) > MAX_STAGED_FILE_BYTES:
+                raise too_large()
+            data.extend(chunk)
+    return {
+        "file_id": file_id,
+        "filename": _clean(metadata.get("name")) or "drive-file.bin",
+        "mime_type": mime_type or "application/octet-stream",
+        "size_bytes": len(data),
+        "data": bytes(data),
+    }
+
+
 async def _drive_upload_file(
     client: httpx.AsyncClient, *, access_token: str, payload: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -3316,21 +3470,26 @@ async def _drive_upload_file(
             "invalid_name",
             f"name is required and must be at most {MAX_TITLE_CHARS} characters.",
         )
-    content_b64 = _clean(payload.get("content_base64"))
-    if not content_b64:
-        raise DocsValidationError(
-            "content_required", "Provide content_base64 (the file bytes)."
-        )
-    try:
-        raw = base64.b64decode(content_b64, validate=True)
-    except Exception as exc:  # noqa: BLE001
-        raise DocsValidationError(
-            "invalid_content_base64", "content_base64 is not valid base64."
-        ) from exc
+    staged = payload.get("staged_content")
+    if isinstance(staged, bytes):
+        raw = staged
+    else:
+        content_b64 = _clean(payload.get("content_base64"))
+        if not content_b64:
+            raise DocsValidationError(
+                "content_required", "Upload a file with productivity_drive_request_upload and pass it in files, or provide content_base64."
+            )
+        try:
+            raw = base64.b64decode(content_b64, validate=True)
+        except Exception as exc:  # noqa: BLE001
+            raise DocsValidationError(
+                "invalid_content_base64", "content_base64 is not valid base64."
+            ) from exc
     if len(raw) > MAX_UPLOAD_BYTES:
         raise DocsValidationError(
             "upload_too_large",
-            f"Upload payload is {len(raw)} bytes; the limit is {MAX_UPLOAD_BYTES}.",
+            f"Upload payload is {len(raw)} bytes; the limit is {MAX_UPLOAD_BYTES}. "
+            "Use a smaller file. For a file above the inline limit, use productivity_drive_request_upload and files.",
         )
     mime_type = _clean(payload.get("mime_type")) or "application/octet-stream"
     metadata: dict[str, Any] = {"name": name, "mimeType": mime_type}
@@ -4141,6 +4300,22 @@ async def execute_google_docs_operation(
     service layer can decide whether to refresh/reconnect.
     """
     op = _clean(operation)
+    return await _execute_provider_operation(op, access_token, payload, _OPERATIONS.get(op))
+
+
+async def fetch_google_drive_file(
+    *, access_token: str, payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Fetch bounded original bytes for the trusted, server-side delivery path."""
+    return await _execute_provider_operation("drive_download", access_token, payload, _drive_download_file)
+
+
+async def _execute_provider_operation(
+    op: str,
+    access_token: str,
+    payload: Mapping[str, Any] | None,
+    handler: Callable[..., Awaitable[dict[str, Any]]] | None,
+) -> dict[str, Any]:
     token = _clean(access_token)
     body = dict(payload or {})
     where = f"google_docs.{op or 'unknown'}"
@@ -4155,7 +4330,6 @@ async def execute_google_docs_operation(
             },
             "ret": {"outcome_unknown": False},
         }
-    handler = _OPERATIONS.get(op)
     if handler is None:
         return {
             "ok": False,
@@ -4189,7 +4363,8 @@ async def execute_google_docs_operation(
     except _DocsApiError as exc:
         return exc.failure.error_result(where=where)
     except httpx.HTTPError as exc:
-        fallback = "Google Docs did not return a response."
+        fallback = ("Google Drive did not return a response. Try again later."
+                    if op == "drive_download" else "Google Docs did not return a response.")
         if op == "set_cells" and _clean(body.get("mode")).lower() in ("append", "prepend"):
             # A lost answer can still have reached Google; repeating an append
             # would write the text twice.
@@ -4205,11 +4380,14 @@ async def execute_google_docs_operation(
             fallback=fallback,
             mutating=op in MUTATING_OPERATIONS,
         )
+        if op == "drive_download":
+            failure = replace(failure, provider_code="", provider_reason="")
         return failure.error_result(where=where)
 
 
 __all__ = [
     "execute_google_docs_operation",
+    "fetch_google_drive_file",
     "MUTATING_OPERATIONS",
     "MAX_SEARCH_RESULTS",
     "MAX_TEXT_CHARS",

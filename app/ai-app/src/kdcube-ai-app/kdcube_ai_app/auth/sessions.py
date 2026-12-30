@@ -493,6 +493,10 @@ def session_user_data(
     return data
 
 
+#: How long a session without a signed-in person lasts after its last use, unless ``session_ttl`` is shorter.
+ANONYMOUS_SESSION_TTL = 3600
+
+
 class SessionManager:
     """Simple session management"""
 
@@ -526,6 +530,11 @@ class SessionManager:
 
     def ns(self, base: str) -> str:
         return ns_key(base, tenant=self.tenant, project=self.project)
+
+    def _ttl_for(self, session: UserSession) -> int:
+        if session.user_type == UserType.ANONYMOUS and not session.user_id:
+            return min(self.SESSION_TTL, ANONYMOUS_SESSION_TTL)
+        return self.SESSION_TTL
 
     async def init_redis(self):
         if not self.redis:
@@ -584,7 +593,7 @@ class SessionManager:
                 user_data=dict(user_data or {}),
                 request_context=request_context_storage_record(context) or {},
                 user_type=user_type.value,
-                ttl_seconds=self.SESSION_TTL,
+                ttl_seconds=self._ttl_for(session),
                 now=time.time(),
             )
             stored = UserSession(**result.record)
@@ -606,7 +615,7 @@ class SessionManager:
             1,
             session_key,
             payload,
-            str(self.SESSION_TTL),
+            str(self._ttl_for(session)),
             self.SESSION_INDEX_PREFIX,
             "1",
             user_data_json,
@@ -638,12 +647,12 @@ class SessionManager:
         await self.init_redis()
         session_data = json.dumps(session.serialize_to_dict(), ensure_ascii=False)
         # Store session JSON with TTL
-        await self.redis.setex(session_key, self.SESSION_TTL, session_data)
+        await self.redis.setex(session_key, self._ttl_for(session), session_data)
 
         if write_index:
             # Store index: session_id -> session_key
             index_key = f"{self.SESSION_INDEX_PREFIX}:{session.session_id}"
-            await self.redis.setex(index_key, self.SESSION_TTL, session_key)
+            await self.redis.setex(index_key, self._ttl_for(session), session_key)
 
     async def update_session(self, session: UserSession) -> None:
         """
@@ -653,7 +662,7 @@ class SessionManager:
         if self.authority_store is not None:
             await self.authority_store.update_session(
                 session.serialize_to_dict(),
-                ttl_seconds=self.SESSION_TTL,
+                ttl_seconds=self._ttl_for(session),
                 now=time.time(),
             )
             return

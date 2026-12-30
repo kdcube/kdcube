@@ -4,7 +4,7 @@ title: "Run Platform Source Tests"
 summary: "Contributor procedure for selecting the correct checkout, Python environment, extracted package sources, bundle fixture, and verification depth when testing KDCube platform code."
 tags: ["procedures", "contributors", "testing", "pytest", "frontend", "pull-requests"]
 keywords: ["platform source tests", "python interpreter", "PYTHONPATH", "app foundation source overlay", "connection hub source overlay", "real Redis", "REDIS_URL", "KDCUBE_TEST_REDIS_URL", "bundle under test", "bundle path", "regression test", "pull request head"]
-updated_at: 2026-09-24
+updated_at: 2026-12-23
 see_also:
   - repo:kdcube-ai-app/AGENTS.md
   - repo:kdcube-ai-app/app/ai-app/docs/sdk/bundle/build/how-to-test-bundle-README.md
@@ -328,6 +328,55 @@ Some integration tests use Redis, Postgres, Docker, browser, or provider
 fixtures. Bring up the required local service before interpreting those
 failures. Name unavailable integration layers and skipped tests in the final
 verification report.
+
+### Run the whole tree on GitHub
+
+The checks of a pull request run a fixed list of files, `BACKEND_SUITES` in
+`.github/ci/check.sh`. The workflow
+[Whole backend test tree](../../../../.github/workflows/whole-backend-test-tree.yml)
+runs every backend test file, each in a process of its own, in about ten
+minutes on GitHub's machines. Start it by hand before a release, and for a
+change that many parts of the platform import:
+
+```bash
+# one commit: every failure is named, and the run fails when there is one
+gh workflow run whole-backend-test-tree.yml -f commit=<commit or branch>
+
+# two commits: only what fails at the new one alone fails the run
+gh workflow run whole-backend-test-tree.yml -f commit=<new> -f compare_with=<old>
+```
+
+`connection_hub=<app-ecosystem commit>` tests the new commit with
+that Connection Hub in place of the released one.
+
+The run starts PostgreSQL and Redis and throws them away at its end. Every file
+gets a database of its own, and a Redis that is emptied before it and that no
+other file uses at that time. The tests find them in these variables, each of
+them empty or missing in a run without services:
+
+| Variable | What it names |
+| --- | --- |
+| `KDCUBE_TEST_POSTGRES_DSN` | the file's own database, with the `vector` extension |
+| `REDIS_URL`, `KDCUBE_TEST_REDIS_URL`, `DATA_BUS_TEST_REDIS_URL` | the file's Redis, database 0 |
+| `W812_LEASE_TEST_REDIS_PORT` | the port of the same Redis, for tests that use its database 15 |
+| `CONNECTION_HUB_TEST_DISPOSABLE_REDIS=1` | that this Redis may be emptied |
+
+A new test takes one of these; a variable of its own is set nowhere, so its test
+would never run. A test that can't run without a service has to skip itself with
+the reason, never fail. The report of the run counts the skipped tests by their
+reason: read it, because a green run says nothing about a skipped test. The
+frontend checks, and everything only a running KDCube shows, are not in this run.
+
+The same on a machine with Docker, one file or a folder of them, from the folder
+that holds `kdcube_ai_app`:
+
+```bash
+TEST_SERVICES=1 TEST_ROOTS=kdcube_ai_app/apps/chat/sdk/runtime/tests/data_bus \
+  python "$KDCUBE_REPO/.github/ci/whole_test_tree.py" run "$TMPDIR/results.json"
+```
+
+It removes its containers at the end. A run that is killed leaves them; `docker
+ps` shows them by the images `pgvector/pgvector:pg16` and `redis:7-alpine`.
 
 ## 6. Run frontend checks for every changed UI
 

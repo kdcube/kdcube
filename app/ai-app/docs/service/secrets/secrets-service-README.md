@@ -696,6 +696,12 @@ Behavior:
 - `SECRETS_AWS_SM_PREFIX` or `SECRETS_SM_PREFIX` defines the namespace root
 - if no explicit prefix is set, runtime derives:
   - `kdcube/<tenant>/<project>`
+- one client per process and event loop is kept and reused
+  ([shared_clients.py](../../../src/kdcube-ai-app/kdcube_ai_app/infra/aws/shared_clients.py)); building one takes tens of
+  milliseconds during which the event loop serves nobody
+- lookups of the same secret document that are under way at the same moment share one request; its answer isn't kept by
+  this manager, a lookup that begins after a write never joins a request from before it, and a read that a change is built
+  on is always its own request
 
 Secret id mapping examples:
 

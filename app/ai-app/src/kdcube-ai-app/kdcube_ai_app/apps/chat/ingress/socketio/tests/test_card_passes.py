@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 from connection_hub.delegated_credentials.change_signal import AuthorityChange, ChangeBatch
-from connection_hub.delegated_credentials.live_grant import AUTHORITY_UPDATE_REASONS
+from connection_hub.delegated_credentials.live_grant import AUTHORITY_UPDATE_REASONS, AUTHORITY_UPDATE_RETRY_SECONDS
 
 from kdcube_ai_app.apps.chat.ingress.socketio import card_passes as passes_module
 from kdcube_ai_app.apps.chat.ingress.socketio.card_passes import SESSION_PASS, SESSION_PASS_NUMBER, CardPasses
@@ -270,16 +270,17 @@ async def test_a_change_that_gives_two_entries_reads_each_card_once(monkeypatch,
     assert passes._renewals == {}
 
 
-def _in_a_change(monkeypatch, times: int | None, reason: str = "card_updating") -> list[int]:
-    """The Card answers ``reason`` ``times`` times (always when None), then as it is."""
-    monkeypatch.setattr(passes_module, "UPDATING_RETRY_SECONDS", 0.01)
+def _in_a_change(monkeypatch, times: int | None, reason: str = "card_updating",
+                 error: Exception | None = None) -> list[int]:
+    """The Card answers ``reason`` (or fails with ``error``) ``times`` times (always when None), then as it is."""
+    monkeypatch.setattr(passes_module, "_retry_delay", lambda attempt: 0.001)
     read = passes_module.resolve_live_grant_composition
     asked = [0]
 
     async def updating(*args, **kwargs):
         asked[0] += 1
         if times is None or asked[0] <= times:
-            raise passes_module.LiveGrantCardError(reason)
+            raise error or passes_module.LiveGrantCardError(reason)
         return await read(*args, **kwargs)
 
     monkeypatch.setattr(passes_module, "resolve_live_grant_composition", updating)
@@ -327,19 +328,78 @@ async def test_a_card_that_does_not_fit_is_not_asked_again(monkeypatch, keys, ca
     assert SESSION_PASS not in sio.sessions["socket-1"]
 
 
-async def test_a_card_that_stays_in_a_change_leaves_the_socket_on_the_card_after_a_few_tries(
-        monkeypatch, keys, card_reads):
-    """A change that stopped before its last step writes no last entry: the socket is asked a few times, then stays
-    on the Card (every command checked on it) until the next change."""
+def test_the_waits_are_short_first_then_a_marker_s_lifetime_then_a_minute():
+    waits = [passes_module._retry_delay(attempt) for attempt in range(14)]
+    assert waits == [1, 2, 4, 8, 15, 15, 15, 15, 15, 15, 15, 60, 60, 60]
+    assert sum(passes_module.UPDATING_RETRY_DELAYS) == AUTHORITY_UPDATE_RETRY_SECONDS
+
+
+async def test_a_card_that_stays_in_a_change_is_asked_until_it_answers(monkeypatch, keys, card_reads, caplog):
+    """A change that stopped before its last step writes no last entry. The socket stays on the Card (every command
+    checked on it), asks on after the planned waits, says so once, and gets its pass when the Card answers."""
+    sio = _Sio()
+    passes = _passes(sio, keys)
+    await _connect(passes, sio, "socket-1")
+    tries = 2 * len(passes_module.UPDATING_RETRY_DELAYS)
+    asked = _in_a_change(monkeypatch, tries)
+    await passes.apply(SCOPE, ChangeBatch((AuthorityChange(card=CARD),)))
+    assert SESSION_PASS not in sio.sessions["socket-1"]
+    await _renewals_done(passes)
+    assert asked == [tries + 1]
+    assert sio.sessions["socket-1"][SESSION_PASS_NUMBER] == 2
+    assert sio.closed == []
+    assert len([record for record in caplog.records if "still no pass" in record.getMessage()]) == 1
+
+
+async def test_a_closed_socket_is_not_asked_again(monkeypatch, keys, card_reads):
     sio = _Sio()
     passes = _passes(sio, keys)
     await _connect(passes, sio, "socket-1")
     asked = _in_a_change(monkeypatch, None)
     await passes.apply(SCOPE, ChangeBatch((AuthorityChange(card=CARD),)))
+    while asked[0] < 3:
+        await asyncio.sleep(0)
+    passes.disconnected("socket-1")
+    before = asked[0]
+    await asyncio.sleep(0.02)
+    assert asked == [before] and passes._renewals == {}
+
+
+@pytest.mark.parametrize("way", ["command", "change"])
+async def test_a_socket_that_closes_while_its_renewal_is_planned_is_asked_once_at_most(
+        monkeypatch, keys, card_reads, way):
+    """A command, or a change, waits for the keys before it plans the renewal. The socket closes in that wait."""
+    sio = _Sio()
+    passes = _passes(sio, keys)
+    await _connect(passes, sio, "socket-1")
+    asked = _in_a_change(monkeypatch, None)
+    session = {**sio.sessions["socket-1"], SESSION_PASS: "an ended pass"}
+
+    async def closed_meanwhile():
+        passes.disconnected("socket-1")
+        return keys
+
+    monkeypatch.setattr(passes, "_keys", closed_meanwhile)
+    if way == "command":
+        await passes.pass_for_command("socket-1", socket_session=session, data_bus_scope=_scope())
+    else:
+        await passes.apply(SCOPE, ChangeBatch((AuthorityChange(card=CARD),)))
+    planned = list(passes._renewals.values())
+    assert planned, "the renewal was planned for the closed socket"
+    await asyncio.gather(*planned)
+    await asyncio.sleep(0.02)
+    assert asked == [1] and passes._renewals == {}
+
+
+async def test_a_read_that_fails_is_asked_again(monkeypatch, keys, card_reads):
+    sio = _Sio()
+    passes = _passes(sio, keys)
+    await _connect(passes, sio, "socket-1")
+    asked = _in_a_change(monkeypatch, 2, error=ConnectionError("no store"))
+    await passes.apply(SCOPE, ChangeBatch((AuthorityChange(card=CARD),)))
     await _renewals_done(passes)
-    assert asked == [1 + passes_module.UPDATING_RETRIES]
-    assert SESSION_PASS not in sio.sessions["socket-1"]
-    assert sio.closed == []
+    assert asked == [3]
+    assert sio.sessions["socket-1"][SESSION_PASS_NUMBER] == 2
 
 
 async def test_a_socket_that_connects_while_its_card_is_in_a_change_gets_its_pass_after_it(
@@ -395,7 +455,7 @@ async def test_a_connect_in_a_change_does_not_push_back_a_sooner_renewal_nor_pla
     sio = _Sio()
     passes = _passes(sio, keys)
     _in_a_change(monkeypatch, None)
-    monkeypatch.setattr(passes_module, "UPDATING_RETRY_SECONDS", 30.0)
+    monkeypatch.setattr(passes_module, "_retry_delay", lambda attempt: 30.0)
     issue = passes._issue
 
     heard = []
@@ -404,7 +464,7 @@ async def test_a_connect_in_a_change_does_not_push_back_a_sooner_renewal_nor_pla
         got = await issue(sid, **kwargs)
         if not heard:  # an entry of the change came meanwhile, once
             heard.append(sid)
-            passes._renew_later(sid, delay=5.0, retries=0, **kwargs)
+            passes._renew_later(sid, delay=5.0, **kwargs)
         return got
 
     monkeypatch.setattr(passes, "_issue", while_a_change_is_heard)

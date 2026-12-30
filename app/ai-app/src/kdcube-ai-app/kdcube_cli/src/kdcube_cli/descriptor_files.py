@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import os
-import shutil
 import tempfile
+import uuid
 from pathlib import Path
 
 
@@ -40,17 +40,41 @@ def _write_owner_only_bytes(path: Path, payload: bytes) -> None:
         temp_path.unlink(missing_ok=True)
 
 
-def write_descriptor_text(path: Path, text: str, *, encoding: str = "utf-8") -> None:
-    if is_secret_descriptor(path):
-        _write_owner_only_bytes(path, text.encode(encoding))
-        return
+def _replace_plain_bytes(path: Path, payload: bytes) -> None:
+    """Exchange the file in one step: a running KDCube reads it at any moment, and a file cut off in the middle
+    would name no app. The file keeps its rights and its owner; a link stays a link."""
+    path = path.resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding=encoding)
+    present = path.stat() if path.exists() else None
+    temp_path = path.with_name(f".{path.name}.tmp-{uuid.uuid4().hex}")
+    try:
+        with temp_path.open("xb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+            if present is not None and os.name == "posix":
+                made = os.fstat(handle.fileno())
+                if (made.st_uid, made.st_gid) != (present.st_uid, present.st_gid):
+                    os.fchown(handle.fileno(), present.st_uid, present.st_gid)
+                os.fchmod(handle.fileno(), present.st_mode & 0o7777)
+        temp_path.replace(path)
+    except PermissionError:
+        # Somebody else's file or folder that this user may write but not exchange: as before, in place.
+        path.write_bytes(payload)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def _write_descriptor_bytes(path: Path, payload: bytes) -> None:
+    if is_secret_descriptor(path):
+        _write_owner_only_bytes(path, payload)
+    else:
+        _replace_plain_bytes(path, payload)
+
+
+def write_descriptor_text(path: Path, text: str, *, encoding: str = "utf-8") -> None:
+    _write_descriptor_bytes(path, text.encode(encoding))
 
 
 def copy_descriptor_file(source: Path, target: Path) -> None:
-    if is_secret_descriptor(target):
-        _write_owner_only_bytes(target, source.read_bytes())
-        return
-    target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(source, target)
+    _write_descriptor_bytes(target, source.read_bytes())

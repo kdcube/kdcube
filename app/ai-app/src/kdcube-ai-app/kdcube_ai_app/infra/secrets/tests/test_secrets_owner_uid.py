@@ -183,7 +183,8 @@ def test_the_exec_supervisor_owns_the_materialized_secrets_and_the_executor_cann
     assert store.get_app(bundle_id=HUB, key="k") == "synthetic-app"
     for path in (runtime_dir / "secrets").rglob("*"):
         assert path.stat().st_mode & 0o077 == 0  # no group/other bits: uid 1001 has no OS access
-    monkeypatch.setattr(runtime_file.os, "geteuid", lambda: 1001)  # the executor
+    # The executor: anybody but the owner (on GitHub's machines this test itself runs as 1001).
+    monkeypatch.setattr(runtime_file.os, "geteuid", lambda: ME + 1)
     with pytest.raises(Exception, match="user_secret_storage_unavailable"):
         store.get_app(bundle_id=HUB, key="k")
     with pytest.raises(Exception, match="user_secret_storage_unavailable"):

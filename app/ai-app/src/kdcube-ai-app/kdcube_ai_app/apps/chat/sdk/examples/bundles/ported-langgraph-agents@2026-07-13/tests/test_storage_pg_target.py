@@ -174,10 +174,14 @@ def test_deps_read_resolved_config() -> None:
 # -- statelessness: nothing per-user/per-conversation lives on the instance ----
 
 def _make_entrypoint():
+    from kdcube_ai_app.infra.plugin.bundle_registry import BundleSpec
     from kdcube_ai_app.infra.service_hub.inventory import Config as InvConfig
 
     ep_mod = _module("entrypoint.py")
-    inst = ep_mod.LGPortedAgentsBundle(config=InvConfig(), pg_pool=None, redis=None)
+    config = InvConfig()
+    # A served app always has its id; without one no capability can be decided, or denied.
+    config.ai_bundle_spec = BundleSpec(id=BUNDLE_ROOT.name, path=str(BUNDLE_ROOT))
+    inst = ep_mod.LGPortedAgentsBundle(config=config, pg_pool=None, redis=None)
     return ep_mod, inst
 
 

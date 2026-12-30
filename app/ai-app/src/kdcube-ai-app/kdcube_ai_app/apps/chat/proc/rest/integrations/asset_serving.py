@@ -229,7 +229,6 @@ async def _site_assets_dir(request: Request, route: AssetRoute, session: UserSes
     from kdcube_ai_app.apps.chat.proc.rest.integrations import integrations as rest
     from kdcube_ai_app.apps.chat.sdk.solutions.sites.registry import SiteRegistryError
     from kdcube_ai_app.infra.plugin.bundle_storage import storage_for_spec
-    from kdcube_ai_app.infra.plugin.bundle_loader import BundleSpec
 
     target = route.target
     try:
@@ -259,12 +258,7 @@ async def _site_assets_dir(request: Request, route: AssetRoute, session: UserSes
         project=catalog.project,
         application_id=site.application_id,
     )
-    spec = BundleSpec(
-        id=site.application_id,
-        path=site.target.path,
-        module=site.target.module,
-        singleton=site.target.singleton,
-    )
+    spec = rest.running_site_spec(catalog, site)
     storage_root = await anyio.to_thread.run_sync(
         lambda: storage_for_spec(spec=spec, tenant=catalog.tenant, project=catalog.project, ensure=False)
     )

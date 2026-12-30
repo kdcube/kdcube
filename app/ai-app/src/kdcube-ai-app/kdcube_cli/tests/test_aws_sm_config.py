@@ -163,7 +163,7 @@ def _runtime(data: dict[str, str]) -> AwsSecretsManagerSecretsManager:
     manager = AwsSecretsManagerSecretsManager(
         SecretsManagerConfig(provider="aws-sm", component="proc", aws_sm_prefix=PREFIX)
     )
-    manager._session = _SdkSession(_SdkClient(data))
+    manager._client_cm = _SdkSession(_SdkClient(data)).client
     return manager
 
 

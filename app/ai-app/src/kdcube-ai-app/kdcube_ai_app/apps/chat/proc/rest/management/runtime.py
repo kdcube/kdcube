@@ -18,6 +18,7 @@ from kdcube_ai_app.apps.chat.sdk.config import get_settings
 from kdcube_ai_app.auth.sessions import UserSession, UserType
 from kdcube_ai_app.infra.plugin.app_readiness import application_readiness_registry
 from kdcube_ai_app.infra.plugin.bundle_loader import BundleSpec, load_bundle_manifest
+from kdcube_ai_app.infra.plugin.bundle_snapshot import running_entry
 from kdcube_ai_app.infra.plugin.bundle_store import load_registry
 
 
@@ -92,11 +93,18 @@ class KDCubeManagementRuntime:
         if entry is None:
             raise ManagementApplicationNotFound(application_id)
 
+        # The surfaces that answer now: those of the version that serves while a new one is prepared.
+        running = running_entry(
+            {"id": application_id, "path": entry.path, "module": entry.module,
+             "singleton": bool(getattr(entry, "singleton", False))},
+            tenant=self._tenant,
+            project=self._project,
+        )
         spec = BundleSpec(
             id=application_id,
-            path=entry.path,
-            module=entry.module,
-            singleton=bool(entry.singleton),
+            path=running["path"],
+            module=running.get("module"),
+            singleton=bool(running.get("singleton")),
         )
         try:
             manifest = load_bundle_manifest(spec, bundle_id=application_id)

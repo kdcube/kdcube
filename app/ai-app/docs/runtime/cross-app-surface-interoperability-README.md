@@ -209,6 +209,41 @@ target's responsibility and run normally inside its method.
 Use `call_bundle_operation_stream(...)` for a target operation that returns
 bytes or a streamed result. The same identity and target-context rules apply.
 
+#### What An MCP Endpoint Says About Its Tools
+
+An app that lets a person choose among another app's tools can ask the
+endpoint itself, instead of keeping a copy of its list:
+
+```python
+from kdcube_ai_app.apps.chat.sdk.infra.bundle_operations import call_bundle_tool_list
+
+tools = await call_bundle_tool_list(bundle_id="library@1-0", endpoint_alias="books")
+```
+
+The asked endpoint has to declare it:
+
+```python
+@mcp(alias="books", route="public", tells_apps_its_tools=True)
+def books_mcp(self, request=None, **kwargs): ...
+```
+
+- The answer is that of `tools/list`: `name`, `title`, `description`,
+  `inputSchema`, `outputSchema`, `annotations` and `_meta` of each tool. No tool
+  runs.
+- It gives no right. The endpoint's door still checks each call of a tool, and
+  the texts are data, never an instruction.
+- The app is made, gets its settings and runs the method in an empty context,
+  with nobody's identity and with `request=None`: nothing of the caller's
+  request, session, headers or rights reaches it or its hooks, and it can't
+  call a further app. Declare it only where the list is the same for everybody.
+- Tenant and project are always the caller's own and can't be named.
+- It works only while a request runs, not in a job, and has no address of its
+  own. Nothing is kept: each call asks again.
+- `BundleToolListUnavailable.code` says why there is no list:
+  `tool_list_not_offered` (unknown, switched off or not declared, which look the
+  same), `tool_list_too_slow` (5 seconds), `tool_list_too_large` (512 tools,
+  1 MiB) or `tool_list_unreadable`. A part of a list is never returned.
+
 #### Peer Caller Identity And `peer_callers`
 
 On every platform peer call the target can read which app called it:
@@ -268,6 +303,42 @@ application's props can also change who may call the operation. That is the
 deployment's own configuration authority, the same authority that already
 sets the operation's `user_types` and `roles`. Shared-secret checks between apps (for example an
 HMAC) remain until the operator decides to retire them for a runtime.
+
+#### Calls An App Makes As Itself
+
+By default a peer call carries the surrounding request's identity, and when
+that request came with a Card, the call is checked against the Card again.
+An operation declared with `caller_proof="service"` is different: its caller
+is an app that proves itself with a signature in the body.
+
+| | An ordinary operation | `caller_proof="service"` |
+| --- | --- | --- |
+| Surrounding Card checked again at the call | yes | no |
+| User, roles, permissions, session in the target | the surrounding request's | none (anonymous) |
+| `request` in the target | the surrounding request | `None` |
+| Query parameters of the surrounding request | visible on a `GET` | not visible; only the call's own arguments |
+| `current_peer_caller_bundle_id()` | the calling app | the calling app |
+| `peer_callers`, enabled state, managed sign-in on the endpoint | enforced | enforced |
+| Who authenticates the caller | the platform | the operation, by the signature |
+
+Calls the operation makes in turn, and streams and named services it opens,
+follow the ordinary rule with the identity that surrounded the first call. One
+declared operation therefore never frees the operations behind it.
+
+**Why it exists.** A change to a Card reserves that Card until the change is
+decided, and a reserved Card is refused everywhere. When the change runs
+inside a request made with that same Card, the two apps that carry it out
+still have to talk to each other. Checking the surrounding Card at those calls
+would make the change refuse itself.
+
+**What withdrawing a Card does meanwhile.** The Card is checked when the
+request arrives, and every later request is refused at once. A change that is
+already being carried out is not re-checked at the calls between the apps. So
+when an agent's Card is withdrawn in the very moment that agent is adding
+another agent, the addition may still finish. This is accepted and deliberate:
+the withdrawn Card can do nothing further, and a person can remove the added
+agent.
+
 
 ### 2. Named Services
 
@@ -353,6 +424,14 @@ Jobs are headless by default. A job acting for a user persists and rebinds
 explicit identity and authority metadata. A queue label selects scheduling
 and fairness; it is not user authority. The target handler is async and owns
 idempotency because pending work can be reclaimed after worker loss.
+
+A job that runs for a user leaves its conversation's state (`idle` or `error`)
+at its end. A job without a user has no conversation, so it leaves none.
+
+The app's saved settings (`bundle_props`) are loaded before the handler runs. If
+they can't be loaded, the job fails and the handler doesn't run. The platform
+doesn't deliver a failed job again; an app that must not lose work keeps its own
+record of it and enqueues it again.
 
 Use Data Bus for durable domain messages addressed by subject and partition.
 Use background jobs for ready work addressed to the target app's job

@@ -149,6 +149,9 @@ class _StreamingBody:
     def __init__(self, failure):
         self.failure, self.sent = failure, False
 
+    def close(self):
+        pass
+
     async def read(self, size=-1):
         if not self.sent:
             self.sent = True

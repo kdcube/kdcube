@@ -324,7 +324,7 @@ async def test_aws_adapter_repeated_create_refuses_without_storage_mutation(monk
         runtime_secret_namespaces=(NAMESPACE,) if enrolled else (),
     ))
     client = _FakeAwsSecretsClient()
-    manager._session = _FakeAwsSession(client)
+    manager._client_cm = _FakeAwsSession(client).client
     store = issuance_secret_custody(namespace=NAMESPACE, manager=manager)
     assert store.namespace == NAMESPACE and store.effective_backend == "aws-sm"
     for _ in range(2):
@@ -345,7 +345,7 @@ async def test_aws_adapter_concurrent_creates_refuse_without_storage_mutation(mo
         runtime_secret_namespaces=(NAMESPACE,) if enrolled else (),
     ))
     client = _FakeAwsSecretsClient()
-    manager._session = _FakeAwsSession(client)
+    manager._client_cm = _FakeAwsSession(client).client
     store = issuance_secret_custody(namespace=NAMESPACE, manager=manager)
     values = [CANARY, CANARY + "-different"]
     results = await asyncio.gather(*[
@@ -369,7 +369,7 @@ def _enrolled_aws_custody(monkeypatch):
         runtime_secret_namespaces=(NAMESPACE,),
     ))
     client = _FakeAwsSecretsClient()
-    manager._session = _FakeAwsSession(client)
+    manager._client_cm = _FakeAwsSession(client).client
     return issuance_secret_custody(namespace=NAMESPACE, manager=manager), client
 
 

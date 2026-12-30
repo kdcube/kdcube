@@ -35,6 +35,7 @@ from kdcube_ai_app.apps.chat.sdk.solutions.react.timeline import (
     parse_sources_pool_ref,
     resolve_sources_pool_selector,
 )
+from kdcube_ai_app.apps.chat.sdk.solutions.react.workspace import _is_text_mime
 from kdcube_ai_app.apps.chat.sdk.solutions.react.tools.common import (
     tool_call_block,
     notice_block,
@@ -262,12 +263,7 @@ def _count_tokens(text: str) -> int:
 
 def _is_textual_mime(mime: str) -> bool:
     media_type = str(mime or "").split(";", 1)[0].strip().lower()
-    return (
-        media_type.startswith("text/")
-        or media_type in {"application/json", "application/xml", "application/yaml"}
-        or media_type.endswith("+json")
-        or media_type.endswith("+xml")
-    )
+    return _is_text_mime(media_type)
 
 
 def _skill_read_event_item(

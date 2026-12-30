@@ -587,6 +587,25 @@ Cognito lane, or hosts a site with its own OIDC client, registers per origin:
 [What the identity provider must know](browser-sign-in-situations-README.md#what-the-identity-provider-must-know),
 and as a procedure, [Register KDCube On Your Identity Provider](../../recipes/connections/platform-authority/identity-provider-urls-README.md).
 
+### Who may sign in for the first time
+
+An identity provider proves who somebody is, not that this deployment wants them. The selected provider's entry may say:
+
+```yaml
+first_sign_in:
+  known_only: true
+  addresses: ["ana@example.com"]
+```
+
+- **A person this deployment has a record of** (an identity edge in Connection Hub's storage, or a row in the user registry) signs in as before, whatever the list says.
+- **A new person** comes in only with a listed address that the identity provider calls verified. The whole address counts, in any case.
+- **Everybody else** is refused with `FirstSignInRefused` (reason `not_invited`), an `AuthenticationError`, before an edge, a user, a role or a session is made. Their account at the identity provider is not touched.
+- **Both doors of the selected provider ask the rule:** the sign-in page, and a token of an accepted pool shown directly. A directly shown token doesn't say whether the address is verified, so a new person signs in on the page first.
+- **Each entry has a rule of its own.** The Google and Telegram sign-ins an app hosts read it from their own provider entry, not from the selected one: whoever has such entries sets it there too. Telegram has no address, so only known people come in; its own row about the person is written before the refusal.
+- **Left out,** everybody who proves who they are may sign in. An entry that can't be read is an error, never an open door.
+- **`places: <number>`** (only with `known_only: true`): a new verified person who is not listed takes one of that many places, counted and taken under the sign-in lock, and marked on the edge they get. Listed people and known people take no place; the sign-in page refuses a full deployment with `no_place_left` before anything is written; the bundle sign-in door lets nobody in who is not listed. A full answer is kept for 30 seconds per process. Server cost: per agent per minute nothing; per user, one read of the edge file, under the lock, once for each new person who is not listed (and at most once per 30 seconds for a stranger who is refused as full); per change nothing; per piece of work, one edge write.
+- A sign-in on the page reads the entry as it stands then. The check of directly shown tokens is built when the service starts, so switching `known_only` on or off needs a restart.
+
 ### Routes
 
 | Route | What it does |
@@ -625,7 +644,10 @@ same session cookie, the same platform user for the same person. The default is
   throttling: per client address (30 in 10 minutes), per account (10 in 15
   minutes, counted by a hash of the email) and per account for the reset (5 an
   hour), in Redis when configured, else in memory. Past a limit the step answers
-  `try_later` without asking Cognito and keeps its `state`. The client address
+  `try_later` without asking Cognito and keeps its `state`. A password or
+  challenge step that Cognito accepts gives its own count back to the address,
+  so an office or a class can sign in behind one address; its account keeps the
+  count, and refused steps stay counted. The client address
   is read from the right of `X-Forwarded-For`: the platform's nginx appends the
   peer it saw, which no client can forge, and every entry left of it may be
   invented. `issuer.sign_in.trusted_proxy_hops` (default 0) says how many
@@ -666,7 +688,8 @@ steps (the attempt, the password, challenge and reset steps, the throttle and
 the session). The platform then carries no look for it.
 
 - **Where the login route sends the browser:** `issuer.sign_in.page_url`, a
-  path on this origin, for example an app's public sign-in operation. With
+  path on this origin, for example an app's public sign-in operation or its
+  [short path](../../sdk/solutions/sites/application-sites-README.md#short-paths-for-the-apps-public-pages). With
   `issuer.login_page: own` the login route redirects there instead of to
   `/api/platform/session/sign-in`, keeping `next` (added with `&` when the path
   already has a query). This covers the links the server sends to a signed-out
@@ -675,6 +698,14 @@ the session). The platform then carries no look for it.
   straight to that provider. Without the key nothing changes. A value that isn't
   a same-origin path (a scheme, a host, `//`, a backslash, a control character)
   is refused when the lane's descriptor is read.
+- **When a sign-in is refused**, the callback returns to the configured page
+  with the original `next` and a `refused` code. Show the matching notice for
+  `no_place_left`, `taken_off`, `not_invited`, `has_account`,
+  `email_not_confirmed`, `now_linked`, `unavailable`, or `failed` and offer a fresh
+  attempt. For `now_linked`, ask the person to sign in again. For
+  `unavailable`, the person can retry with the same provider session. `failed`
+  covers a provider rejection or cancellation without a single recognized code
+  and returns directly to the configured page.
 - **Starting the attempt from the app's page:** `GET
   /api/platform/session/sign-in?next=` with `Accept: application/json` (and not
   `text/html`) starts the same attempt as the platform's page and sets the same

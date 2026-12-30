@@ -25,6 +25,31 @@ def _fixture_version() -> str:
     return str(os.getenv("REMOTE_MCP_FIXTURE_VERSION") or "1").strip() or "1"
 
 
+def _calls_a_tool(body: bytes) -> bool:
+    """Whatever isn't clearly something else counts as a call."""
+    if not body:
+        return False
+    try:
+        message = json.loads(body)
+    except ValueError:
+        return True
+    return not isinstance(message, dict) or message.get("method") == "tools/call"
+
+
+def _once_more(body: bytes, receive: Any) -> Any:
+    """The request again, for whoever reads it after us."""
+    given = False
+
+    async def again() -> dict[str, Any]:
+        nonlocal given
+        if given:
+            return await receive()
+        given = True
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    return again
+
+
 def build_app() -> Any:
     version = _fixture_version()
     bearer = str(os.getenv("REMOTE_MCP_FIXTURE_BEARER") or "").strip()
@@ -35,9 +60,17 @@ def build_app() -> Any:
         os.getenv("REMOTE_MCP_FIXTURE_PUBLIC_BASE")
         or "http://host.docker.internal:8765"
     ).strip().rstrip("/")
+    # Where people sign in, when that is another address than the server's own.
+    sign_in_base = str(
+        os.getenv("REMOTE_MCP_FIXTURE_SIGN_IN_BASE") or public_base
+    ).strip().rstrip("/")
     registration_mode = str(
         os.getenv("REMOTE_MCP_FIXTURE_CLIENT_REGISTRATION") or "dcr"
     ).strip().lower()
+    # Shows its tools to everybody and refuses only the calls without a sign-in.
+    open_list = str(
+        os.getenv("REMOTE_MCP_FIXTURE_OPEN_LIST") or ""
+    ).strip().lower() in {"1", "true", "yes"}
     access_ttl = max(
         1, int(os.getenv("REMOTE_MCP_FIXTURE_ACCESS_TTL") or "2")
     )
@@ -97,10 +130,10 @@ def build_app() -> Any:
 
     def oauth_metadata() -> dict[str, Any]:
         metadata: dict[str, Any] = {
-            "issuer": public_base,
-            "authorization_endpoint": f"{public_base}/authorize",
-            "token_endpoint": f"{public_base}/token",
-            "revocation_endpoint": f"{public_base}/revoke",
+            "issuer": sign_in_base,
+            "authorization_endpoint": f"{sign_in_base}/authorize",
+            "token_endpoint": f"{sign_in_base}/token",
+            "revocation_endpoint": f"{sign_in_base}/revoke",
             "scopes_supported": ["records.read", "offline_access"],
             "response_types_supported": ["code"],
             "grant_types_supported": ["authorization_code", "refresh_token"],
@@ -114,7 +147,7 @@ def build_app() -> Any:
         if registration_mode == "cimd":
             metadata["client_id_metadata_document_supported"] = True
         elif registration_mode == "dcr":
-            metadata["registration_endpoint"] = f"{public_base}/register"
+            metadata["registration_endpoint"] = f"{sign_in_base}/register"
         return metadata
 
     async def request_data(scope: Any, receive: Any) -> dict[str, str]:
@@ -179,7 +212,7 @@ def build_app() -> Any:
                 response = JSONResponse(
                     {
                         "resource": f"{public_base}/mcp",
-                        "authorization_servers": [public_base],
+                        "authorization_servers": [sign_in_base],
                         "scopes_supported": ["records.read"],
                     }
                 )
@@ -258,7 +291,7 @@ def build_app() -> Any:
                     "code_challenge": query.get("code_challenge") or "",
                 }
                 oauth_counts["authorize"] += 1
-                location = f"{redirect_uri}?{urlencode({'code': code, 'state': query['state'], 'iss': public_base})}"
+                location = f"{redirect_uri}?{urlencode({'code': code, 'state': query['state'], 'iss': sign_in_base})}"
                 response = RedirectResponse(location, status_code=302)
                 await response(scope, receive, send)
                 return
@@ -329,6 +362,17 @@ def build_app() -> Any:
             and access_tokens.get(supplied.removeprefix("Bearer "), 0)
             > time.time()
         )
+        if (
+            not authorized
+            and not supplied
+            and open_list
+            and auth_mode == "oauth"
+            and scope.get("type") == "http"
+        ):
+            body = await Request(scope, receive=receive).body()
+            if not _calls_a_tool(body):
+                await mcp_app(scope, _once_more(body, receive), send)
+                return
         if not authorized:
             response = JSONResponse(
                 {"ok": False, "error": "fixture_credential_required"},

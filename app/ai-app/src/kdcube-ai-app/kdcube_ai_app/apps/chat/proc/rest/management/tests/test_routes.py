@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from kdcube_ai_app.apps.chat.proc.rest.management import routes, secret_export_routes
@@ -204,14 +205,18 @@ def test_metadata_publishes_the_public_origin_behind_a_terminating_proxy(
     ) == PUBLIC_AUTHORIZATION_SERVER
 
 
-def test_metadata_reads_rfc_7239_forwarded_when_it_is_the_only_provenance(
-    monkeypatch,
+@pytest.mark.parametrize("forwarded", [
+    {"forwarded": "proto=https;host=elsewhere.example.test"},
+    {"x-forwarded-host": "elsewhere.example.test"},
+])
+def test_metadata_never_takes_its_host_from_a_forwarded_header(
+    monkeypatch, forwarded,
 ) -> None:
-    """A proxy that speaks RFC 7239 instead of X-Forwarded-* must not leave the
-    internal host in a document external callers act on."""
+    """Any client can send these headers, and the deployment's proxy sets Host
+    to the host the caller used: only Host names the published origin."""
     assert _published_authorization_server(
         monkeypatch,
-        {"host": "chat-proc:8020", "forwarded": f"proto=https;host={PUBLIC_HOST}"},
+        {"host": PUBLIC_HOST, "x-forwarded-proto": "https", **forwarded},
     ) == PUBLIC_AUTHORIZATION_SERVER
 
 
@@ -288,8 +293,7 @@ def test_metadata_uses_public_https_origin_behind_tunnel(monkeypatch) -> None:
     response = _client(monkeypatch).get(
         "/api/integrations/management/v1/.well-known/oauth-protected-resource",
         headers={
-            "Host": "runtime.example.test",
-            "X-Forwarded-Host": "public.example.test",
+            "Host": "public.example.test",
             "X-Forwarded-Proto": "http",
         },
     )

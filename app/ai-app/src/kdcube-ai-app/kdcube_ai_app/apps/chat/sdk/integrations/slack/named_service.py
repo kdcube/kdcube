@@ -16,6 +16,7 @@ import asyncio
 import logging
 from typing import Any, Mapping
 
+from kdcube_ai_app.apps.chat.sdk.integrations.connected_accounts import accounts_of_caller
 from kdcube_ai_app.apps.chat.sdk.integrations.file_delivery import fetch_slack_file
 from kdcube_ai_app.apps.chat.sdk.integrations.slack.tools import (
     SLACK_ASSISTANT_SEARCH_CLAIM,
@@ -281,6 +282,7 @@ SLACK_SCHEMA = {
     "search": {"filters": SLACK_SEARCH_FILTERS},
     "actions": {
         ACTION_POST_MESSAGE: {
+            "kind": "sends",
             "description": (
                 "Post a message to a Slack conversation. channel takes a conversation id "
                 "(C/G/D…) or a person's user id (U…) — a user id opens the direct "
@@ -291,6 +293,7 @@ SLACK_SCHEMA = {
             "payload": ["channel", "text", "thread_ts", "account_id"],
         },
         ACTION_DISCARD_UPLOAD: {
+            "kind": "changes",
             "description": (
                 "Remove one staged upload before it is used (idempotent). Unused staged "
                 "files also expire on their own within about an hour."
@@ -298,6 +301,7 @@ SLACK_SCHEMA = {
             "payload": ["staged_ref"],
         },
         ACTION_REQUEST_UPLOAD: {
+            "kind": "changes",
             "description": (
                 "Reserve an upload slot for one file destined for Slack. Returns "
                 "{upload_url, staged_ref, expires_at}: PUT/POST the raw file bytes to "
@@ -308,6 +312,7 @@ SLACK_SCHEMA = {
             "payload": ["filename", "mime"],
         },
         ACTION_UPLOAD_FILE: {
+            "kind": "sends",
             "description": (
                 "Upload a file to Slack. In chat pass a KDCube artifact file_path; "
                 "elsewhere pass staged_ref from request_upload (preferred) or, as a "
@@ -321,11 +326,13 @@ SLACK_SCHEMA = {
             "payload": ["channel", "file_path", "staged_ref", "content_base64", "title", "initial_comment", "thread_ts", "filename", "account_id"],
         },
         ACTION_DOWNLOAD_FILE: {
+            "kind": "reads",
             "description": "Download a Slack file into KDCube artifacts.",
             "object_ref": "slack:<account_id>:file:<file_id>",
             "payload": ["save", "max_bytes", "account_id"],
         },
         ACTION_ASSISTANT_SEARCH_INFO: {
+            "kind": "reads",
             "description": "Check whether Slack AI assistant search is enabled for the connected workspace.",
             "object_ref": "slack:<account_id> or omit and pass payload.account_id",
             "payload": ["account_id"],
@@ -958,7 +965,7 @@ class SlackNamedServiceProvider(NamedServiceProvider):
             return []
         accounts = await client.list_accounts(provider_id=SLACK_PROVIDER_ID)
         return [
-            account for account in accounts
+            account for account in accounts_of_caller(SLACK_PROVIDER_ID, accounts, claim=claim)
             if account.connected
             and (not claim or account.allows(claim))
         ]

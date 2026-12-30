@@ -3,11 +3,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from threading import RLock
-from typing import Mapping
+from typing import Any, Mapping
 
 
 class ApplicationReadinessMode(str, Enum):
@@ -44,6 +45,23 @@ class DesiredApplicationState:
 
 
 @dataclass(frozen=True)
+class ServingVersion:
+    """A prepared version of an app whose source stays as it is: a Git ref's folder or a commit's snapshot.
+
+    ``entry`` is the resolved registry entry this process imported. ``source_key`` names the source, so that a change
+    can tell a new folder from new content in the same one.
+    """
+
+    generation: str
+    source_key: tuple[str, ...]
+    entry: Mapping[str, Any]
+
+    @property
+    def path(self) -> str:
+        return str(self.entry.get("path") or "")
+
+
+@dataclass(frozen=True)
 class ApplicationReadinessSnapshot:
     tenant: str
     project: str
@@ -67,13 +85,22 @@ class ApplicationReadinessSnapshot:
     # the app is prepared again.
     notice_code: str | None = None
     notice_message: str | None = None
+    # The version that answers calls. While another one is being prepared it is
+    # not the desired one; None when nothing fixed is loaded.
+    serving_generation: str | None = None
 
     @property
     def ready(self) -> bool:
+        """The desired version is prepared."""
         return (
             self.state is ApplicationLifecycleState.READY
             and self.ready_generation == self.desired_generation
         )
+
+    @property
+    def available(self) -> bool:
+        """Calls are answered: by the desired version, or by the one before it until that is prepared."""
+        return self.ready or self.serving_generation is not None
 
     def public_unavailable_payload(self) -> dict[str, object]:
         state = self.state.value
@@ -96,8 +123,10 @@ class ApplicationReadinessSnapshot:
             "readiness": self.readiness.value,
             "state": self.state.value,
             "ready": self.ready,
+            "available": self.available,
             "desired_generation": self.desired_generation,
             "ready_generation": self.ready_generation,
+            "serving_generation": self.serving_generation,
             "attempt": self.attempt,
             "error_code": self.error_code,
             "error_message": self.error_message,
@@ -146,9 +175,19 @@ class _ApplicationReadinessRecord:
     prepared_source_commit: str | None = None
     notice_code: str | None = None
     notice_message: str | None = None
+    # Prepared for the desired generation, not switched to yet.
+    prepared: ServingVersion | None = None
+    # What calls run now.
+    serving: ServingVersion | None = None
 
     def snapshot(self) -> ApplicationReadinessSnapshot:
-        return ApplicationReadinessSnapshot(**vars(self))
+        values = dict(vars(self))
+        values.pop("prepared")
+        serving = values.pop("serving")
+        return ApplicationReadinessSnapshot(
+            **values,
+            serving_generation=serving.generation if serving is not None else None,
+        )
 
 
 class ApplicationNotReadyError(RuntimeError):
@@ -200,7 +239,13 @@ class ApplicationReadinessRegistry:
         tenant: str,
         project: str,
         applications: Mapping[str, DesiredApplicationState],
+        keep_serving: Collection[str] = (),
     ) -> dict[str, ApplicationReadinessSnapshot]:
+        """Publish what each app should run.
+
+        An app whose generation changes is unavailable until the new one is prepared, unless ``keep_serving`` names it:
+        then the version it serves goes on answering until the switch.
+        """
         scope = self._scope(tenant, project)
         now = _utc_iso()
         desired_ids = {str(application_id).strip() for application_id in applications}
@@ -246,6 +291,9 @@ class ApplicationReadinessRegistry:
                     current.retry_at = None
                     current.started_at = None
                     current.finished_at = None
+                    current.prepared = None
+                    if normalized_id not in keep_serving:
+                        current.serving = None
                 current.updated_at = now
             return self._scope_snapshots_locked(scope)
 
@@ -276,6 +324,9 @@ class ApplicationReadinessRegistry:
                 # A new preparation replaces what this process had imported.
                 current.prepared_source_path = None
                 current.prepared_source_commit = None
+                current.prepared = None
+            if state in (ApplicationLifecycleState.DEPROVISIONING, ApplicationLifecycleState.DEPROVISION_FAILED):
+                current.serving = None
             if state is ApplicationLifecycleState.PREPARING:
                 current.notice_code = None
                 current.notice_message = None
@@ -292,6 +343,9 @@ class ApplicationReadinessRegistry:
                 current.error_message = None
             elif state is ApplicationLifecycleState.READY:
                 current.ready_generation = generation
+                # The switch: from here on calls run the version just prepared.
+                current.serving = current.prepared
+                current.prepared = None
                 current.finished_at = now
                 current.error_code = None
                 current.error_message = None
@@ -337,6 +391,37 @@ class ApplicationReadinessRegistry:
             current.prepared_source_path = path or None
             current.prepared_source_commit = commit or None
             return True
+
+    def record_prepared_version(
+        self,
+        *,
+        tenant: str,
+        project: str,
+        application_id: str,
+        version: ServingVersion,
+    ) -> bool:
+        """What a preparation imported from a fixed source. It serves calls once the app is READY."""
+        with self._lock:
+            current = self._records.get(self._key(tenant, project, application_id))
+            if current is None or current.desired_generation != version.generation:
+                return False
+            current.prepared = version
+            return True
+
+    def serving_version(self, *, tenant: str, project: str, application_id: str) -> ServingVersion | None:
+        """The fixed version calls run now, or None: the app is not prepared, or runs a folder that can change."""
+        with self._lock:
+            current = self._records.get(self._key(tenant, project, application_id))
+            return current.serving if current is not None else None
+
+    def release_serving(self, *, tenant: str, project: str, application_id: str) -> ServingVersion | None:
+        """Stop serving the current version now, before a new one is prepared. Returns what was released."""
+        with self._lock:
+            current = self._records.get(self._key(tenant, project, application_id))
+            if current is None:
+                return None
+            released, current.serving = current.serving, None
+            return released
 
     def record_notice(
         self,
@@ -408,7 +493,7 @@ class ApplicationReadinessRegistry:
             item for item in snapshots.values()
             if item.readiness is ApplicationReadinessMode.REQUIRED
         )
-        blocking = tuple(item for item in required if not item.ready)
+        blocking = tuple(item for item in required if not item.available)
         return AggregateApplicationReadiness(
             tenant=str(tenant).strip(),
             project=str(project).strip(),
@@ -452,7 +537,7 @@ class ApplicationReadinessRegistry:
                 finished_at=None,
                 updated_at=now,
             )
-        if not snapshot.ready:
+        if not snapshot.available:
             raise ApplicationNotReadyError(snapshot)
         return snapshot
 

@@ -21,7 +21,7 @@ import {
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent as ReactClipboardEvent, type CSSProperties, type DragEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import type { CanvasObjectActionName, CanvasObjectActionResponse, CanvasPatchInput, CanvasPatchOp, CanvasPatchResponse, CanvasReadInput, CanvasReadResponse, CanvasSearchInput, CanvasSearchItem, CanvasSearchResponse } from '@kdcube/components-core/canvas'
 import { boardViewAfterUpdate, namespacePresentationCandidates, namespaceStyleForKey, normalizeContext, normalizeContextMessage, type CanvasContextItem } from '@kdcube/components-core/canvas'
-import { parseIngressMessage, type CanvasIngressMessage } from '@kdcube/components-core/canvas'
+import { parseIngressMessage, webAddress, type CanvasIngressMessage } from '@kdcube/components-core/canvas'
 import {
   canvasContext,
   cardsFromProjection,
@@ -319,7 +319,7 @@ function imageFilesFromTransfer(data: DataTransfer | null): File[] {
 function LinkPreview({ url }: { url: string }) {
   let host = ''
   try { host = new URL(url).hostname } catch { /* not a URL after all */ }
-  if (!host) return <a href={url} target="_blank" rel="noopener noreferrer">{url}</a>
+  if (!host || !webAddress(url)) return <>{url}</>
   return (
     <a className="canvas-link-preview" href={url} target="_blank" rel="noopener noreferrer" title={url}>
       <img
@@ -369,7 +369,8 @@ function renderInlineMarkdown(text: string): ReactNode[] {
     }
     else if (tok.startsWith('[')) {
       const lm = /\[([^\]]+)\]\(([^)\s]+)\)/.exec(tok)
-      if (lm) out.push(<a key={key++} href={lm[2]} target="_blank" rel="noopener noreferrer">{lm[1]}</a>)
+      const address = webAddress(lm?.[2])
+      if (lm && address) out.push(<a key={key++} href={address} target="_blank" rel="noopener noreferrer">{lm[1]}</a>)
       else out.push(<Fragment key={key++}>{tok}</Fragment>)
     } else if (/^https?:\/\//i.test(tok)) {
       // Bare URL — autolink (a lone-URL paragraph gets the richer preview).

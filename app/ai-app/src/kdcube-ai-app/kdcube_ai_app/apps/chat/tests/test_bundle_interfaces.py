@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import ast
 import json
+import re
 import os
 import hashlib
 import sys
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -15,6 +18,7 @@ from starlette.requests import Request
 from starlette.routing import Route
 
 from kdcube_ai_app.apps.chat.proc.rest.integrations import integrations
+from kdcube_ai_app.apps.utils.request_trace import bind_trace
 from kdcube_ai_app.auth.sessions import UserType
 from kdcube_ai_app.apps.chat.sdk.runtime.http_ops import BundleBinaryResponse
 from kdcube_ai_app.apps.chat.sdk.infra.bundle_operations import (
@@ -1828,6 +1832,11 @@ async def test_call_bundle_mcp_inner_enforces_auth_from_code_defaults(monkeypatc
         return JSONResponse({"error": "authorization_required"}, status_code=401)
 
     monkeypatch.setattr(integrations, "_load_bundle_workflow", _load_bundle_workflow)
+
+    async def _count_on_card(_request, **kwargs):
+        captured["counted"] = kwargs
+
+    monkeypatch.setattr(integrations, "count_on_card", _count_on_card)
     monkeypatch.setattr(
         integrations,
         "authorize_delegated_mcp_request",
@@ -1853,6 +1862,7 @@ async def test_call_bundle_mcp_inner_enforces_auth_from_code_defaults(monkeypatc
     )
 
     assert response.status_code == 401
+    assert captured["counted"] == {}  # a refused call is counted too: on the Card the guard found, or on the visitor
     assert captured["auth"] == _ManagedDefaultsWorkflow.bundle_props_defaults[
         "surfaces"
     ]["as_provider"]["mcp"]["worker_stream"]["auth"]
@@ -2149,7 +2159,7 @@ async def test_call_bundle_mcp_inner_binds_authenticated_peer_mcp_dispatch(monke
 
 
 @pytest.mark.asyncio
-async def test_call_bundle_mcp_inner_rejects_peer_dispatch_cycles(monkeypatch):
+async def test_call_bundle_mcp_inner_rejects_peer_dispatch_cycles(monkeypatch, caplog):
     class _PeerAWorkflow:
         @mcp(alias="peer_a", route="public")
         async def peer_a_mcp(self, **kwargs):
@@ -2197,7 +2207,7 @@ async def test_call_bundle_mcp_inner_rejects_peer_dispatch_cycles(monkeypatch):
         )
 
     assert exc_info.value.status_code == 500
-    assert "Peer bundle MCP call cycle detected" in str(exc_info.value.detail)
+    assert "cycle" not in str(exc_info.value.detail) and "Peer bundle MCP call cycle detected" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -2946,6 +2956,42 @@ async def test_call_bundle_op_public_uses_anonymous_request_session(monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_an_answer_the_app_means_for_its_caller_passes_word_for_word(monkeypatch):
+    class _Workflow:
+        @api(method="POST", alias="refuse", route="operations")
+        async def refuse(self, **kwargs):
+            del kwargs
+            raise integrations.HTTPException(status_code=409, detail={"code": "taken", "message": "Someone was first."})
+
+    async def _load_bundle_workflow(**kwargs):
+        del kwargs
+        return _Workflow(), SimpleNamespace(id="bundle.demo"), "tenant-a", "project-a"
+
+    monkeypatch.setattr(integrations, "_load_bundle_workflow", _load_bundle_workflow)
+    with pytest.raises(integrations.HTTPException) as exc:
+        await integrations._call_bundle_op_inner(
+            tenant="tenant-a", project="project-a", bundle_id="bundle.demo", payload=integrations.BundleSuggestionsRequest(),
+            request=_request(method="POST", path="/api/integrations/bundles/tenant-a/project-a/bundle.demo/operations/refuse"),
+            operation="refuse", route="operations", session=_session(),
+        )
+    assert (exc.value.status_code, exc.value.detail) == (409, {"code": "taken", "message": "Someone was first."})
+
+
+@pytest.mark.parametrize("name", ["proc/rest/integrations/integrations.py", "ingress/economics/me.py",
+                                  "ingress/resources/resources.py", "ingress/conversations/conversations.py"])
+def test_no_answer_every_signed_in_person_reaches_carries_the_text_of_an_unexpected_error(name):
+    source = (Path(integrations.__file__).parents[3] / name).read_text()
+    asked = [{word.arg: word.value for word in call.keywords} for call in ast.walk(ast.parse(source)) if isinstance(call, ast.Call)]
+    told = [ast.unparse(words["detail"]) for words in asked if "detail" in words
+            and isinstance(words.get("status_code"), ast.Constant) and words["status_code"].value == 500]
+    assert len(told) >= 3
+    # One fixed sentence of our own, or the plain answer with the request's number. Removing an app is asked only by the
+    # machine itself, and its operator needs the reason.
+    assert [text for text in told if not text.startswith("failed_answer(") and "app_deprovision_failed" not in text
+            and not isinstance(ast.parse(text).body[0].value, ast.Constant)] == []
+
+
+@pytest.mark.asyncio
 async def test_call_bundle_op_inner_logs_bundle_api_exceptions(monkeypatch):
     captured: dict[str, object] = {}
 
@@ -2967,7 +3013,7 @@ async def test_call_bundle_op_inner_logs_bundle_api_exceptions(monkeypatch):
     monkeypatch.setattr(integrations, "_load_bundle_workflow", _load_bundle_workflow)
     monkeypatch.setattr(integrations.logger, "exception", _logger_exception)
 
-    with pytest.raises(integrations.HTTPException) as exc:
+    with pytest.raises(integrations.HTTPException) as exc, bind_trace(request_id="req-1"):
         await integrations._call_bundle_op_inner(
             tenant="tenant-a",
             project="project-a",
@@ -2983,7 +3029,7 @@ async def test_call_bundle_op_inner_logs_bundle_api_exceptions(monkeypatch):
         )
 
     assert exc.value.status_code == 500
-    assert exc.value.detail == "explode() failed: boom"
+    assert exc.value.detail == "explode() failed. Request req-1"
     assert captured["msg"] == (
         "Bundle operation failed tenant=%s project=%s bundle=%s route=%s method=%s operation=%s endpoint=%s"
     )

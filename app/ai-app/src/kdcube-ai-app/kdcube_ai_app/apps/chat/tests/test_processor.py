@@ -3,6 +3,7 @@ import json
 import os
 import time
 from contextlib import asynccontextmanager
+from contextvars import copy_context
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -27,8 +28,6 @@ from kdcube_ai_app.apps.chat.sdk.runtime.comm_ctx import (
     get_current_comm,
     get_current_request_context,
     restore_ctxvars as restore_comm_ctxvars,
-    set_current_bundle_call_context,
-    set_current_request_context,
     snapshot_ctxvars as snapshot_comm_ctxvars,
     touch_current_task_activity,
     update_current_bundle_call_context,
@@ -406,13 +405,10 @@ def test_comm_ctx_snapshots_bundle_call_context():
     with bind_current_request_context(payload):
         snapshot = snapshot_comm_ctxvars()
 
-    try:
-        restore_comm_ctxvars(snapshot)
-        assert get_current_bundle_call_context() == {"automation_id": "task-a", "execution_id": "exec-a"}
-        assert get_current_request_context().bundle_call_context["execution_id"] == "exec-a"
-    finally:
-        set_current_request_context(None)
-        set_current_bundle_call_context({})
+    restored = copy_context()
+    restored.run(restore_comm_ctxvars, snapshot)
+    assert restored.run(get_current_bundle_call_context) == {"automation_id": "task-a", "execution_id": "exec-a"}
+    assert restored.run(get_current_request_context).bundle_call_context["execution_id"] == "exec-a"
 
 
 def test_comm_ctx_update_syncs_request_context_and_snapshots():
@@ -426,13 +422,10 @@ def test_comm_ctx_update_syncs_request_context_and_snapshots():
         }
         snapshot = snapshot_comm_ctxvars()
 
-    try:
-        restore_comm_ctxvars(snapshot)
-        assert get_current_bundle_call_context() == {"automation_id": "task-a", "execution_id": "exec-b"}
-        assert get_current_request_context().bundle_call_context["execution_id"] == "exec-b"
-    finally:
-        set_current_request_context(None)
-        set_current_bundle_call_context({})
+    restored = copy_context()
+    restored.run(restore_comm_ctxvars, snapshot)
+    assert restored.run(get_current_bundle_call_context) == {"automation_id": "task-a", "execution_id": "exec-b"}
+    assert restored.run(get_current_request_context).bundle_call_context["execution_id"] == "exec-b"
 
 
 def test_comm_ctx_patch_binding_restores_request_context():
@@ -652,6 +645,7 @@ async def test_config_listener_secrets_update_invalidates_config_secret_cache(mo
         pytest.param("remove", "removed@1-0", False, id="peer-remove"),
         pytest.param("remove", "removed@1-0", True, id="same-process-remove"),
         pytest.param("replace", "stable@1-0", True, id="same-process-reload"),
+        pytest.param("replace", "stable@1-0", False, id="peer-reload"),
     ],
 )
 async def test_config_listener_does_not_repeat_same_process_bundle_mutation(
@@ -698,6 +692,7 @@ async def test_config_listener_does_not_repeat_same_process_bundle_mutation(
         },
     }
     lifecycle_reconciles = []
+    kept = []
     lifecycle_retires = []
     scheduler_reconciles = []
     scheduler_removes = []
@@ -716,8 +711,15 @@ async def test_config_listener_does_not_repeat_same_process_bundle_mutation(
         return None
 
     class _Lifecycle:
-        async def reconcile(self, registry, *, force=None):
+        async def versions_kept_serving(self, registry, bundle_ids, **_):
+            return {"stable@1-0"} & set(bundle_ids)
+
+        def evict_unless_serving(self, spec):
+            return {}
+
+        async def reconcile(self, registry, *, force=None, keep_serving=()):
             lifecycle_reconciles.append((registry, force))
+            kept.append(set(keep_serving))
 
         async def retire(self, bundle_id, registry):
             lifecycle_retires.append((bundle_id, registry))
@@ -782,16 +784,21 @@ async def test_config_listener_does_not_repeat_same_process_bundle_mutation(
 
     await processor._config_listener_loop()
 
-    assert len(lifecycle_reconciles) == 1
+    # A changed app goes on answering with its present version: nothing of it is removed or stopped here.
+    goes_on = event_op == "replace" and not same_origin
+    # The first is the look at the registry after subscribing.
+    assert kept == ([set(), {changed_bundle_id}] if goes_on else [set()])
+    assert len(lifecycle_reconciles) == len(kept)
     expected_reconciles = 3 if event_op == "replace" else 2
     assert len(scheduler_reconciles) == expected_reconciles
     assert len(data_bus_reconciles) == expected_reconciles
     expected_removed = [changed_bundle_id] if event_op == "remove" else []
-    assert lifecycle_retires == ([] if same_origin else [(changed_bundle_id, current)])
+    removed_here = not same_origin and not goes_on
+    assert lifecycle_retires == ([(changed_bundle_id, current)] if removed_here else [])
     assert scheduler_removes == expected_removed
     assert data_bus_removes == expected_removed
-    assert evictions == ([] if same_origin else [changed_bundle_id])
-    assert targeted_sidecar_stops == ([] if same_origin else [{changed_bundle_id}])
+    assert evictions == ([changed_bundle_id] if removed_here else [])
+    assert targeted_sidecar_stops == ([] if same_origin else [set() if goes_on else {changed_bundle_id}])
 
 
 def test_processor_defaults_to_legacy_lists_scheduler_backend():
@@ -878,6 +885,79 @@ def test_background_job_chat_task_carries_accounting_context(_patch_processor_de
     assert envelope["app_bundle_id"] == "task-and-memo-app@1-0"
     assert envelope["metadata"]["conversation_id"] == "automation_job_abc"
     assert envelope["metadata"]["turn_id"] == "turn_exec_1"
+
+
+def _job_task(processor, *, user_id):
+    """A claimed job as the processor starts it."""
+    claim = BackgroundJobClaim(
+        stream_key="jobs:registered",
+        stream_id="1-0",
+        consumer_name="proc-test",
+        fields={},
+        job=BackgroundJob(
+            job_id="job_exec_1",
+            work_kind="news.generation.scheduled",
+            tenant="demo-tenant",
+            project="demo-project",
+            queue_label="registered",
+            bundle_id="bundle.demo",
+            user_id=user_id,
+            payload={"channel": "news"},
+        ),
+    )
+    return processor._background_job_to_chat_task(claim)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["done", "failed", "interrupted"])
+@pytest.mark.parametrize("user_id", [None, "user-123"])
+async def test_only_a_job_that_runs_for_a_person_leaves_a_conversation_state(
+    monkeypatch, _patch_processor_dependencies, caplog, outcome, user_id
+):
+    """A job nobody stands behind has no conversation: its state would be a file and a refused row."""
+
+    class _Conversations(_NoopConversationCtx):
+        async def set_conversation_state(self, **kwargs):
+            answer = await super().set_conversation_state(**kwargs)
+            if not kwargs.get("user_id"):
+                raise ValueError("null value in column user_id")
+            return answer
+
+    async def _handler(_payload):
+        if outcome == "failed":
+            raise RuntimeError("the job's own fault")
+        return {}
+
+    conversations, relay = _Conversations(), _NoopRelay()
+    processor = _build_processor(_MinimalRedis(), handler=_handler, conversation_ctx=conversations, relay=relay)
+    task = _job_task(processor, user_id=user_id)
+    if outcome == "interrupted":
+        await processor._mark_task_interrupted(task, reason="lost worker")
+        assert _patch_processor_dependencies.error_calls[-1]["data"]["error_type"] == "turn_interrupted"
+    else:
+        processor._current_load = 1
+        await processor._process_task(task)
+
+    wanted = [] if user_id is None else ["idle" if outcome == "done" else "error"]
+    assert [call["new_state"] for call in conversations.calls] == wanted
+    assert [call["kwargs"]["state"] for call in relay.conv_status_calls] == wanted
+    assert "null value in column" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["done", "failed"])
+async def test_a_chat_turn_goes_from_in_progress_to_idle_or_error(_patch_processor_dependencies, outcome):
+    async def _handler(_payload):
+        if outcome == "failed":
+            raise RuntimeError("the turn's own fault")
+        return {}
+
+    conversations = _NoopConversationCtx()
+    processor = _build_processor(_MinimalRedis(), handler=_handler, conversation_ctx=conversations)
+    processor._current_load = 1
+    await processor._process_task(_build_task_payload("chat-task"))
+    assert [call["new_state"] for call in conversations.calls] == [
+        "in_progress", "idle" if outcome == "done" else "error"]
 
 
 @pytest.mark.asyncio

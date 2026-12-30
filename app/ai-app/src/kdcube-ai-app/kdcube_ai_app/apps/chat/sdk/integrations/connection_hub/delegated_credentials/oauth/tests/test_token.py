@@ -1099,3 +1099,34 @@ async def test_refresh_passes_a_retry_fingerprint_only_when_the_client_sends_an_
     })
     assert again.status_code == 200
     assert seen == [("state", {}), ("rotate", {})]
+
+
+@pytest.mark.asyncio
+async def test_a_renewal_is_counted_on_its_card_and_a_refused_one_on_the_visitor(ctx, monkeypatch):
+    """Many computers renew behind one network address: a visitor's budget is only for what proves nothing."""
+    client, store = ctx
+    counted = []
+
+    async def on_card(_request, access_id="", **_kwargs):
+        counted.append(access_id)
+
+    async def on_visitor(_request):
+        counted.append("visitor")
+
+    monkeypatch.setattr(oauth_routes, "count_on_card", on_card)
+    monkeypatch.setattr(oauth_routes, "count_on_visitor", on_visitor)
+    first = client.post("/oauth/token", data={
+        "grant_type": "authorization_code", "code": await _seed_code(store),
+        "redirect_uri": "http://127.0.0.1:9000/callback", "client_id": "claude", "code_verifier": VERIFIER,
+    }).json()
+    assert counted == ["visitor"]
+
+    counted.clear()
+    card = _seed_live_card(store, await store.validate_refresh_token(first["refresh_token"]))
+    renewal = {"grant_type": "refresh_token", "refresh_token": first["refresh_token"], "client_id": "claude"}
+    assert client.post("/oauth/token", data=renewal).status_code == 200
+    assert counted == [card]
+
+    counted.clear()
+    assert client.post("/oauth/token", data={**renewal, "refresh_token": "made-up"}).status_code == 400
+    assert counted == ["visitor"]

@@ -64,13 +64,14 @@ except Exception:
 
 from kdcube_ai_app.apps.chat.sdk.infra.economics.policy import EconomicsLimitException
 
+from kdcube_ai_app.infra.aws.shared_clients import close_shared_async_clients
 from kdcube_ai_app.infra.rendering.link_preview import close_shared_link_preview
 from kdcube_ai_app.infra.rendering.shared_browser import close_shared_browser
 
 from kdcube_ai_app.apps.chat.emitters import ChatRelayCommunicator
 
 from kdcube_ai_app.apps.middleware.request_trace import RequestTraceMiddleware, shared_cacheable
-from kdcube_ai_app.apps.utils.request_trace import update_trace
+from kdcube_ai_app.apps.utils.request_trace import FILE_CAPABILITY_PATH, logged_request_path, update_trace
 from kdcube_ai_app.apps.middleware.gateway import (
     STATE_FLAG,
     STATE_SESSION,
@@ -116,6 +117,7 @@ from kdcube_ai_app.apps.chat.sdk.config import get_settings
 from kdcube_ai_app.infra.service_hub.inventory import ConfigRequest
 
 from kdcube_ai_app.apps.chat.ingress.socketio.chat import create_socketio_chat_handler
+from kdcube_ai_app.apps.chat.ingress.person_traffic import PersonTraffic
 from kdcube_ai_app.apps.chat.ingress.sse.chat import create_sse_router, SSEHub
 
 logger = logging.getLogger(__name__)
@@ -393,6 +395,14 @@ async def lifespan(app: FastAPI):
         logger.exception("Failed to setup Socket.IO chat handler: %s", e)
         app.state.socketio_handler = None
 
+    # What is sent to each person, and the pages they may keep open; off unless limits.ingress.person_traffic is true.
+    app.state.person_traffic = None
+    if get_gateway_config().limits.person_traffic and getattr(app.state, "redis_async", None) is not None:
+        app.state.person_traffic = PersonTraffic(app.state.redis_async)
+        if app.state.socketio_handler is not None:
+            app.state.person_traffic.watch(app.state.socketio_handler.sio.eio)
+        app.state.person_traffic.start()
+
     app.state.sse_hub = SSEHub(
         app.state.chat_comm,
         redis=getattr(app.state, "redis_async", None),
@@ -537,6 +547,8 @@ async def lifespan(app: FastAPI):
         await _safe_shutdown_step("socketio_handler.stop", app.state.socketio_handler.stop(), timeout=5.0)
     if hasattr(app.state, "sse_hub"):
         await _safe_shutdown_step("sse_hub.stop", app.state.sse_hub.stop(), timeout=5.0)
+    if getattr(app.state, "person_traffic", None) is not None:
+        await _safe_shutdown_step("person_traffic.stop", app.state.person_traffic.stop(), timeout=5.0)
     if hasattr(app.state, 'heartbeat_manager'):
         await _safe_shutdown_step("heartbeat_manager.stop_heartbeat", app.state.heartbeat_manager.stop_heartbeat(), timeout=5.0)
     if hasattr(app.state, 'processor'):
@@ -551,6 +563,7 @@ async def lifespan(app: FastAPI):
         await _safe_shutdown_step("redis_monitor.stop", app.state.redis_monitor.stop(), timeout=5.0)
 
     await _safe_shutdown_step("redis.close_all", close_redis_clients(), timeout=5.0)
+    await _safe_shutdown_step("aws_clients.close", close_shared_async_clients(), timeout=5.0)
     await _safe_shutdown_step("link_preview.close", close_shared_link_preview(), timeout=5.0)
     await _safe_shutdown_step("shared_browser.close", close_shared_browser(), timeout=5.0)
 
@@ -621,7 +634,10 @@ async def gateway_middleware(request: Request, call_next):
                 headers[get_settings().RUNTIME_CONFIG.USER_UTC_OFFSET_MIN_HEADER_NAME] = user_utc_offset_min
 
         # session = await app.state.gateway_adapter.process_request(request, [])
-        session = await app.state.gateway_adapter.process_by_policy(request)
+        # A file address authorizes its own operation. The Hub's generic
+        # authentication adapter can read a text or JSON body into its envelope.
+        gateway_options = {"connection_hub": False} if request.url.path.startswith(FILE_CAPABILITY_PATH) else {}
+        session = await app.state.gateway_adapter.process_by_policy(request, **gateway_options)
         setattr(request.state, STATE_SESSION, session)
         update_trace(user_id=session.user_id, session_id=session.session_id)
         setattr(request.state, STATE_USER_TYPE, session.user_type.value)
@@ -852,7 +868,7 @@ async def debug_session(session: UserSession = Depends(require_auth(RequireUser(
 @app.exception_handler(Exception)
 async def exception_handler(request: Request, exc: Exception):
     """Enhanced exception handler that records circuit breaker failures"""
-    logger.exception(f"Unhandled exception in {request.url.path}: {exc}")
+    logger.exception("Unhandled exception in %s: %s", logged_request_path(request.url.path), exc)
 
     # Record failure in appropriate circuit breakers if it's a service error
     if hasattr(app.state, 'gateway_adapter'):
@@ -872,7 +888,7 @@ async def exception_handler(request: Request, exc: Exception):
 @app.exception_handler(CircuitBreakerError)
 async def circuit_breaker_exception_handler(request: Request, exc: CircuitBreakerError):
     """Handle circuit breaker errors gracefully"""
-    logger.warning(f"Circuit breaker '{exc.circuit_name}' blocked request to {request.url.path}")
+    logger.warning("Circuit breaker %r blocked request to %s", exc.circuit_name, logged_request_path(request.url.path))
 
     return JSONResponse(
         status_code=503,

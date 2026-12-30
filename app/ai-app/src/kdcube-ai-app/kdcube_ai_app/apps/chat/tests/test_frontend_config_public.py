@@ -78,8 +78,9 @@ def _request() -> Request:
             "raw_path": b"/api/cp-frontend-config",
             "query_string": b"",
             "headers": [
-                (b"host", b"ingress.internal:8010"),
-                (b"x-forwarded-host", b"runtime.example.test"),
+                # The proxy passes the host the browser used; a forwarded host is only the client's word.
+                (b"host", b"runtime.example.test"),
+                (b"x-forwarded-host", b"elsewhere.example.test"),
                 (b"x-forwarded-proto", b"https"),
             ],
             "client": ("127.0.0.1", 12345),

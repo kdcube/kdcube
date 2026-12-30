@@ -4,21 +4,23 @@
 # chat/ingress/resources/resources.py
 from typing import List, Dict, Any, Optional
 import logging
-import json, io, mimetypes, re
+import json, io, mimetypes
 from pathlib import PurePosixPath
-from urllib.parse import unquote, quote
+from urllib.parse import unquote
 
 from pydantic import BaseModel
 from fastapi import Depends, HTTPException, APIRouter, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, Response
 
 from kdcube_ai_app.apps.chat.ingress.resolvers import require_auth, get_project, get_tenant_dep
 from kdcube_ai_app.apps.chat.sdk.storage.conversation_store import ConversationStore
 from kdcube_ai_app.apps.chat.sdk.storage.rn import rn_unescape
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
+from kdcube_ai_app.apps.utils.request_trace import failed_answer
 from kdcube_ai_app.auth.AuthManager import PRIVILEGED_ROLES, RequireUser
 from kdcube_ai_app.auth.sessions import UserSession
 from kdcube_ai_app.tools.content_type import get_mime_type_enhanced
+from kdcube_ai_app.tools.stored_file_answer import CLOSED, stored_file_headers
 
 """
 Resources API
@@ -41,24 +43,6 @@ class RNContentResponse(BaseModel):
     content: Any
     metadata: Dict[str, Any]
 
-def _ok_headers(filename: str, mime: str, as_attachment: bool) -> dict:
-    disp = "attachment" if as_attachment else "inline"
-    def _ascii_fallback(name: str) -> str:
-        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name or "").strip("._")
-        return safe or "file"
-    def _content_disposition(name: str) -> str:
-        try:
-            name.encode("latin-1")
-            return f'{disp}; filename="{name}"'
-        except Exception:
-            ascii_name = _ascii_fallback(name)
-            encoded = quote(name or "", safe="")
-            return f"{disp}; filename=\"{ascii_name}\"; filename*=UTF-8''{encoded}"
-    return {
-        "Content-Disposition": _content_disposition(filename),
-        "Content-Type": mime,
-    }
-
 def _is_text_mime(mt: str) -> bool:
     return (mt or "").startswith("text/") or mt in ("application/json","application/xml")
 
@@ -68,10 +52,10 @@ def _safe_resource_relpath(value: str, *, label: str = "path", url_encoded: bool
         rel = unquote(rel)
     rel = rel.replace("\\", "/")
     if not rel or "\x00" in rel or rel.startswith("/") or rel.endswith("/"):
-        raise HTTPException(status_code=400, detail=f"Invalid {label}")
+        raise HTTPException(status_code=400, detail=f"Invalid {label}", headers=CLOSED)
     parts = rel.split("/")
     if any(part in ("", ".", "..") for part in parts):
-        raise HTTPException(status_code=400, detail=f"Invalid {label}")
+        raise HTTPException(status_code=400, detail=f"Invalid {label}", headers=CLOSED)
     return str(PurePosixPath(rel))
 
 def _parse_chatbot_rn(rn: str) -> Dict[str, Any]:
@@ -243,9 +227,9 @@ async def chatbot_content_by_rn(req: RNContentRequest,
         raise HTTPException(status_code=400, detail=f"Unsupported stage: {stage}")
     except HTTPException:
         raise
-    except Exception as e:
+    except Exception:
         logger.exception("RN resolve error")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=failed_answer("Reading this"))
 
 
 # --------------------- ATTACHMENTS ---------------------
@@ -263,7 +247,7 @@ async def preview_cb_attachment(
 ):
     try:
         if not _is_owner_or_privileged(owner_id, session):
-            raise HTTPException(status_code=403, detail="Forbidden")
+            raise HTTPException(status_code=403, detail="Forbidden", headers=CLOSED)
 
         store = ConversationStore(get_settings().STORAGE_PATH)
         filename = _safe_resource_relpath(filename, label="filename")
@@ -277,18 +261,18 @@ async def preview_cb_attachment(
         ]
         rel = _pick_existing_rel(store, rels)
         if not rel:
-            raise HTTPException(status_code=404, detail="Attachment not found")
+            raise HTTPException(status_code=404, detail="Attachment not found", headers=CLOSED)
 
         raw = store.backend.read_bytes(rel)
         mime = get_mime_type_enhanced(filename, raw) or (mimetypes.guess_type(filename)[0] or "application/octet-stream")
-        headers = _ok_headers(filename, mime, as_attachment=bool(attached))
+        headers = stored_file_headers(filename, raw, mime, download=bool(attached))
 
-        return StreamingResponse(io.BytesIO(raw), media_type=mime, headers=headers)
+        return StreamingResponse(io.BytesIO(raw), headers=headers)
     except HTTPException:
         raise
-    except Exception as e:
+    except Exception:
         logger.exception("preview_cb_attachment error")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=failed_answer("Reading the file"), headers=CLOSED)
 
 @router.get("/{tenant}/{project}/conv/{owner_id}/{conversation_id}/turn/{turn_id}/attachment/{filename:path}/download")
 async def download_cb_attachment(
@@ -318,7 +302,7 @@ async def preview_cb_exec_file(
 ):
     try:
         if not _is_owner_or_privileged(owner_id, session):
-            raise HTTPException(status_code=403, detail="Forbidden")
+            raise HTTPException(status_code=403, detail="Forbidden", headers=CLOSED)
 
         store = ConversationStore(get_settings().STORAGE_PATH)
         rel_path = _safe_resource_relpath(path, label="execution path")
@@ -331,18 +315,18 @@ async def preview_cb_exec_file(
         ]
         rel = _pick_existing_rel(store, rels)
         if not rel:
-            raise HTTPException(status_code=404, detail="Execution file not found")
+            raise HTTPException(status_code=404, detail="Execution file not found", headers=CLOSED)
 
         raw = store.backend.read_bytes(rel)
         filename = rel_path.split("/")[-1] or kind
         mime = get_mime_type_enhanced(filename, raw) or (mimetypes.guess_type(filename)[0] or "application/octet-stream")
-        headers = _ok_headers(filename, mime, as_attachment=bool(attached))
-        return StreamingResponse(io.BytesIO(raw), media_type=mime, headers=headers)
+        headers = stored_file_headers(filename, raw, mime, download=bool(attached))
+        return StreamingResponse(io.BytesIO(raw), headers=headers)
     except HTTPException:
         raise
-    except Exception as e:
+    except Exception:
         logger.exception("preview_cb_exec_file error")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=failed_answer("Reading the file"), headers=CLOSED)
 
 @router.get("/{tenant}/{project}/conv/{owner_id}/{conversation_id}/turn/{turn_id}/exec/{kind}/{path:path}/download")
 async def download_cb_exec_file(
@@ -357,5 +341,84 @@ async def download_cb_exec_file(
 ):
     # owner or privileged only
     if not _is_owner_or_privileged(owner_id, session):
-        raise HTTPException(status_code=403, detail="Forbidden")
+        raise HTTPException(status_code=403, detail="Forbidden", headers=CLOSED)
     return await preview_cb_exec_file(tenant, project, owner_id, conversation_id, turn_id, kind, path, True, session)
+
+# --------------------- FILES BY OUR LINK ---------------------
+#
+# A service fetches a file by a link we made (`/file/get/{name}`). It holds no session, so
+# the route takes no sign-in: the 43-character name is the key and the Hub decides every
+# fetch (yes or "Always", the Card, the limits). A sign-in or cookie that arrives is ignored
+# and never passed on. Every refusal and every error is the same 404 with no reason, and
+# nothing of the link is logged: only the kind of the error.
+
+import re as _re_link
+from urllib.parse import quote as _quote
+
+_FILE_LINK_NAME = _re_link.compile(r"[A-Za-z0-9_-]{43}")
+
+
+def _file_link_404() -> HTTPException:
+    return HTTPException(status_code=404, detail="not found", headers={"Cache-Control": "no-store"})
+
+
+def _file_link_headers(name: str, media_type: str, size: int, disposition: str = "attachment") -> Dict[str, str]:
+    plain = _re_link.sub(r'[^A-Za-z0-9._ -]', "_", str(name or "file"))[:200] or "file"
+    return {
+        "Content-Type": media_type or "application/octet-stream",
+        "Content-Length": str(size),
+        "Content-Disposition": f'{disposition}; filename="{plain}"; filename*=UTF-8\'\'{_quote(str(name or "file"), safe="")}',
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "no-store",
+        "Content-Security-Policy": "sandbox",
+        "Referrer-Policy": "no-referrer",
+    }
+
+
+async def _file_link_serve(name: str, request: Request, *, head_only: bool):
+    """One stored attachment, by a link that a person's application made. The entry in Redis says which one and until when."""
+    from kdcube_ai_app.apps.chat.sdk.solutions.conversation import attachment_links
+    if not _FILE_LINK_NAME.fullmatch(name or ""):
+        raise _file_link_404()
+    settings = get_settings()
+    tenant = str(getattr(settings, "TENANT", "") or "").strip()
+    project = str(getattr(settings, "PROJECT", "") or "").strip()
+    try:
+        rec = await attachment_links.read_link(
+            request.app.state.redis_async, tenant=tenant, project=project, link_name=name, count=not head_only,
+        )
+    except Exception as exc:
+        logger.info("file link refused: %s", type(exc).__name__)
+        raise _file_link_404()
+    headers = _file_link_headers(
+        rec["file_name"], rec["media_type"], rec["size"], attachment_links.disposition(rec["media_type"]),
+    )
+    if head_only:
+        return Response(status_code=200, headers=headers)
+    store = getattr(request.app.state, "conversation_store", None)
+    if store is None:
+        logger.info("file link refused: no conversation store")
+        raise _file_link_404()
+    try:
+        data = await store.backend.read_bytes_a(rec["rel_path"])
+    except Exception as exc:
+        logger.info("file link attachment not read: %s", type(exc).__name__)
+        raise _file_link_404()
+    if len(data) != rec["size"]:
+        logger.info("file link attachment changed")
+        raise _file_link_404()
+    try:
+        request.app.state.person_traffic.sent(tenant, project, rec["owner"], len(data))
+    except Exception:  # counting never refuses a file
+        logger.info("file link traffic not counted")
+    return Response(content=data, status_code=200, headers=headers)
+
+
+@router.get("/file/get/{name}")
+async def file_link_get(name: str, request: Request):
+    return await _file_link_serve(name, request, head_only=False)
+
+
+@router.head("/file/get/{name}")
+async def file_link_head(name: str, request: Request):
+    return await _file_link_serve(name, request, head_only=True)

@@ -36,7 +36,7 @@ class _RecordingGateway:
 
     async def process_by_policy(self, request: Request, **_options):
         self.resolved.append(request.url.path)
-        return SimpleNamespace(user_type=UserType.ANONYMOUS, session_id="control-session")
+        return SimpleNamespace(user_type=UserType.ANONYMOUS, session_id="control-session", user_id="control-user")
 
 
 def _request(app, path: str) -> Request:
@@ -169,6 +169,7 @@ async def test_the_spy_does_catch_a_dispatched_request_that_creates_a_session(se
 
     monkeypatch.setattr(ingress.app.state, "gateway_adapter", _CreatingGateway(), raising=False)
 
-    with pytest.raises(_SessionCreationForbidden):
-        await _get(ingress.app, "/api/platform/require-session")
+    # The app answers what a handler raises with a 500, so the spy's record is the evidence.
+    response = await _get(ingress.app, "/api/platform/require-session")
+    assert response.status_code == 500
     assert session_creation_spy == ["get_or_create_session"]

@@ -34,7 +34,7 @@ CATALOG = {
             "label": "NestLogic Mail",
             "claims": {"email:read": {}, "email:send": {}},
             "connector_apps": {"app_password": {"enabled": True}},
-            "adapter_config": {"imap_host": "mail.nestlogic.com"},
+            "adapter_config": {"imap_host": "mail.company.example"},
         },
         "slack": {"adapter": "slack.oauth_user_token", "claims": {"slack:search": {}}, "connector_apps": {}},
         "disabled_mail": {"adapter": "email.imap_smtp_app_password", "enabled": False, "claims": {"email:read": {}}},
@@ -72,13 +72,13 @@ class _Client:
 
 
 def _gmail(**kw) -> _Account:
-    base = dict(account_id="google_1", provider_id="google", email="lena@nestlogic.com",
+    base = dict(account_id="google_1", provider_id="google", email="writer@company.example",
                 claims=("gmail:read", "gmail:send", "docs:read"))
     return _Account(**{**base, **kw})
 
 
 def _icloud(**kw) -> _Account:
-    base = dict(account_id="icloud_1", provider_id="icloud_mail", email="elena.viter@icloud.com",
+    base = dict(account_id="icloud_1", provider_id="icloud_mail", email="reader@icloud.example",
                 claims=("email:read", "email:send"))
     return _Account(**{**base, **kw})
 

@@ -496,7 +496,12 @@ async def _invoke_job(
     """Load the bundle entrypoint instance and invoke the scheduled method."""
     from kdcube_ai_app.apps.chat.sdk.infra.auth_context import AuthContext
     from kdcube_ai_app.apps.chat.sdk.runtime.bundle_job_context import bind_bundle_job_context
-    from kdcube_ai_app.infra.plugin.bundle_loader import get_workflow_instance_async
+    from kdcube_ai_app.apps.utils.private_errors import ERRORS_LOGGED, app_errors
+    from kdcube_ai_app.infra.plugin.bundle_loader import (
+        CRON_JOB_ATTR,
+        get_workflow_instance_async,
+        load_saved_bundle_props,
+    )
 
     # Resolve pg_pool lazily — same singleton used by the rest of the proc process.
     pg_pool = None
@@ -533,34 +538,19 @@ async def _invoke_job(
             # Ensure the instance has Redis-loaded bundle props overrides, not just
             # hardcoded defaults from configuration_defaults(). refresh_bundle_props
             # is normally called during execute(), but scheduled jobs bypass that path.
-            refresh_fn = getattr(instance, "refresh_bundle_props", None)
-            if callable(refresh_fn):
-                try:
-                    refresh_kwargs = {
-                        "state": {
-                            "tenant": getattr(bundle_config, "tenant", None),
-                            "project": getattr(bundle_config, "project", None),
-                        },
-                    }
-                    try:
-                        refresh_params = inspect.signature(refresh_fn).parameters
-                    except (TypeError, ValueError):
-                        refresh_params = {}
-                    accepts_kwargs = any(
-                        param.kind == inspect.Parameter.VAR_KEYWORD
-                        for param in refresh_params.values()
-                    )
-                    if accepts_kwargs or "notify" in refresh_params:
-                        refresh_kwargs["notify"] = False
-                    if accepts_kwargs or "reason" in refresh_params:
-                        refresh_kwargs["reason"] = "scheduled_job"
-                    await refresh_fn(**refresh_kwargs)
-                except Exception:
-                    _log.warning(
-                        "[scheduler] refresh_bundle_props failed for bundle=%s; "
-                        "proceeding with defaults",
-                        bundle_id, exc_info=True,
-                    )
+            try:
+                await load_saved_bundle_props(
+                    instance,
+                    tenant=getattr(bundle_config, "tenant", None),
+                    project=getattr(bundle_config, "project", None),
+                    reason="scheduled_job",
+                )
+            except Exception:
+                _log.warning(
+                    "[scheduler] refresh_bundle_props failed for bundle=%s; "
+                    "proceeding with defaults",
+                    bundle_id, exc_info=True,
+                )
 
             fn = getattr(instance, method_name, None)
             if fn is None:
@@ -569,10 +559,11 @@ async def _invoke_job(
                     bundle_id, method_name,
                 )
                 return
-            if asyncio.iscoroutinefunction(fn):
-                await fn()
-            else:
-                await asyncio.to_thread(fn)
+            with app_errors(getattr(getattr(fn, CRON_JOB_ATTR, None), "errors", ERRORS_LOGGED)):
+                if asyncio.iscoroutinefunction(fn):
+                    await fn()
+                else:
+                    await asyncio.to_thread(fn)
         # One INFO line per run, with its elapsed time, so an operator can read tick durations at the default level.
         _log.info("[scheduler] Job completed: bundle=%s alias=%s method=%s elapsed_ms=%d",
                   bundle_id, job_alias, method_name, int((time.monotonic() - started) * 1000))
@@ -650,6 +641,7 @@ class BundleSchedulerManager:
             BundleSpec,
             load_bundle_manifest,
         )
+        from kdcube_ai_app.infra.plugin.bundle_snapshot import running_entry
         from kdcube_ai_app.infra.plugin.bundle_store import ADMIN_BUNDLE_ID, get_bundle_props
         from kdcube_ai_app.infra.plugin.app_readiness import (
             ApplicationNotReadyError,
@@ -677,6 +669,7 @@ class BundleSchedulerManager:
                     bundle_id,
                 )
                 continue
+            entry = running_entry(entry, tenant=self._tenant, project=self._project)
             path = entry.path if hasattr(entry, "path") else entry.get("path", "")
             module = entry.module if hasattr(entry, "module") else entry.get("module")
             singleton = (
@@ -775,7 +768,8 @@ class BundleSchedulerManager:
                     bundle_id, job_spec.alias, effective, effective_tz, job_spec.span,
                 )
                 desired[key] = (
-                    f"{effective} @ {effective_tz}",
+                    # With the folder, so that another version of the app gets its own job loop.
+                    f"{effective} @ {effective_tz} @ {path}",
                     effective,
                     effective_tz,
                     job_spec.method_name,

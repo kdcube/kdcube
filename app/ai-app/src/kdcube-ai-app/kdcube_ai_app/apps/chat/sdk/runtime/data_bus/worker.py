@@ -62,9 +62,11 @@ from kdcube_ai_app.apps.chat.sdk.infra.bundle_operations import (
     bind_bundle_operation_caller,
     bind_bundle_operation_stream_caller,
     bind_bundle_named_service_caller,
+    bind_bundle_tool_list_caller,
     make_local_bundle_operation_caller,
     make_local_bundle_operation_stream_caller,
     make_local_bundle_named_service_caller,
+    make_local_bundle_tool_list_caller,
 )
 from kdcube_ai_app.apps.chat.sdk.runtime.comm_ctx import bind_current_request_context
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.actor_compaction import OPERATIONS_ASKED
@@ -109,7 +111,8 @@ from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.types import (
     data_bus_live_run_key,
     now_ms,
 )
-from kdcube_ai_app.infra.plugin.bundle_snapshot import pinned_snapshot_path
+from kdcube_ai_app.apps.utils.private_errors import app_errors, error_kinds, is_private, told_to_caller
+from kdcube_ai_app.infra.plugin.bundle_snapshot import pinned_snapshot_path, running_entry
 from kdcube_ai_app.infra.plugin.bundle_loader import (
     BundleSpec,
     apply_bundle_overrides,
@@ -673,23 +676,10 @@ async def _refresh_bundle_props(
     project: str,
     bundle_id: str,
 ) -> None:
-    refresh_fn = getattr(instance, "refresh_bundle_props", None)
-    if not callable(refresh_fn):
-        return
+    from kdcube_ai_app.infra.plugin.bundle_loader import load_saved_bundle_props
+
     try:
-        refresh_kwargs = {"state": {"tenant": tenant, "project": project}}
-        try:
-            refresh_params = inspect.signature(refresh_fn).parameters
-        except (TypeError, ValueError):
-            refresh_params = {}
-        accepts_kwargs = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in refresh_params.values())
-        if accepts_kwargs or "notify" in refresh_params:
-            refresh_kwargs["notify"] = False
-        if accepts_kwargs or "reason" in refresh_params:
-            refresh_kwargs["reason"] = "data_bus"
-        result = refresh_fn(**refresh_kwargs)
-        if inspect.isawaitable(result):
-            await result
+        await load_saved_bundle_props(instance, tenant=tenant, project=project, reason="data_bus")
     except Exception:
         _log.warning(
             "[data_bus] refresh_bundle_props failed for bundle=%s; proceeding with current props",
@@ -1517,14 +1507,15 @@ class DataBusBundleWorker:
         result = DataBusResult.error_result(
             message,
             code="handler_error",
-            message_text=str(exc),
+            message_text=told_to_caller(exc, message.subject),
             details={"stream_id": claim.stream_id, "retry_count": retry_count},
         )
         await self._complete_terminal_result(
             claim,
             result,
             dlq_reason="handler_error",
-            dlq_details={"retry_count": retry_count, "error": str(exc)},
+            dlq_details={"retry_count": retry_count,
+                         "error": error_kinds(exc) if is_private(exc) else str(exc)},
         )
 
     async def _complete_terminal_result(
@@ -1655,6 +1646,11 @@ class DataBusBundleWorker:
             pg_pool=pg_pool,
             comm_context=comm_context,
         )
+        # Asking another app for its tools: as in an HTTP request, only for a message with a sender who is known.
+        tool_list_caller = make_local_bundle_tool_list_caller(
+            tenant=message.tenant, project=message.project, caller_bundle_id=message.bundle_id,
+            redis=self.redis, pg_pool=pg_pool,
+        ) if (message.actor or {}).get("user_id") else None
         with (
             bind_auth_context(auth_context),
             bind_current_request_context(
@@ -1665,6 +1661,8 @@ class DataBusBundleWorker:
             bind_bundle_operation_caller(operation_caller),
             bind_bundle_operation_stream_caller(operation_stream_caller),
             bind_bundle_named_service_caller(named_service_caller),
+            bind_bundle_tool_list_caller(tool_list_caller),
+            app_errors(handler_spec.errors),
         ):
             observe(Phase.PREPARATION_END)
             observe(Phase.HANDLER_START)
@@ -1811,6 +1809,7 @@ class DataBusRuntimeManager:
                     bundle_id,
                 )
                 continue
+            entry = running_entry(entry, tenant=self._tenant, project=self._project)
             path = entry.path if hasattr(entry, "path") else entry.get("path", "")
             # A pinned app's consumers run its prepared snapshot; when it is not
             # ready they stay inactive with a log line, never on the mounted folder.
@@ -1873,6 +1872,8 @@ class DataBusRuntimeManager:
             if handler_admitted:
                 signature = f"{signature}|handler_admitted={','.join(sorted(handler_admitted))}"
             handler_timeout = _application_handler_timeout(bundle_id, props)
+            # Another version of the app loads from another folder: its worker must be a new one.
+            signature = f"{signature}|path={path}"
             if handler_timeout is not None:
                 # A changed timeout restarts this application's worker with it.
                 signature = f"{signature}|handler_timeout={handler_timeout}"

@@ -120,12 +120,16 @@ from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentia
 )
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_roles import platform_role_grants
 from kdcube_ai_app.apps.utils.public_origin import request_proto, trusted_request_host
+from kdcube_ai_app.infra.log_values import FixedFormValues
 
 
 MANAGED_MCP_AUTH_MODE = MANAGED_AUTH_MODE
 DELEGATED_PROXY_MCP_AUTH_MODE = DELEGATED_PROXY_AUTH_MODE
 LOGGER = logging.getLogger("kdcube.connection_hub.oauth.mcp_guard")
 REST_LOGGER = logging.getLogger("kdcube.connection_hub.oauth.rest_guard")
+# A filter on a logger is not asked for the loggers below it, so each guard has its own.
+for _guard_logger in (LOGGER, REST_LOGGER):
+    _guard_logger.addFilter(FixedFormValues(limit=256))
 
 
 @dataclass(frozen=True)

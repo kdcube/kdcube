@@ -365,6 +365,11 @@ async def test_capability_catalog_uses_same_current_projection(monkeypatch):
     )
     catalog = {"schema": "agent-capabilities.v1", "mcp": []}
 
+    async def _nothing_disabled(**_kwargs):
+        return {}
+
+    entrypoint._stored_conversation_capability_disabled = _nothing_disabled
+
     result = await BaseEntrypoint._attach_resident_resource_catalog(
         entrypoint,
         catalog,

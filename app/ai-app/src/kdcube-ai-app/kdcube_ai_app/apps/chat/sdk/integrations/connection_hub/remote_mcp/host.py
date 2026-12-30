@@ -10,8 +10,8 @@ import json
 import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from typing import Any, Mapping
-from urllib.parse import quote_plus
+from typing import Any, Callable, Mapping
+from urllib.parse import quote_plus, urlsplit
 
 from connection_hub.remote_mcp import (
     AUTH_OAUTH,
@@ -21,12 +21,19 @@ from connection_hub.remote_mcp import (
     RemoteMCPDiscovery,
     RemoteMCPEndpointPolicy,
     RemoteMCPOAuthCredential,
+    RemoteMCPSecretStore,
 )
+from connection_hub.remote_mcp.address import host_of
 from connection_hub.remote_mcp.store import owner_hash_for
+from mcp_types.version import LATEST_MODERN_VERSION
 from kdcube_ai_app.apps.chat.sdk.config import (
     delete_user_secret,
     get_secret,
     set_user_secret,
+)
+from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.remote_mcp.sign_in_addresses import (
+    may_go_on_using,
+    own_hosts_of,
 )
 from kdcube_ai_app.apps.chat.sdk.runtime.mcp.client import (
     mcp_tool_schema,
@@ -39,9 +46,58 @@ from kdcube_ai_app.storage.observed_file_locks import (
 )
 
 DEFAULT_MAX_RESULT_BYTES = 2 * 1024 * 1024
+# On its way a result can be larger than what is kept of it: letters written as \uXXXX, a text sent as text and as
+# structure, progress messages before it. Three times the kept size leaves room for these.
+ANSWER_ROOM = 3
 DEFAULT_READ_TIMEOUT_SECONDS = 60.0
 DEFAULT_OAUTH_EXPIRY_LEEWAY_SECONDS = 60
 OAUTH_REFRESH_LOCK_FILENAME = ".oauth-refresh.lock"
+_DISCOVERY_REFUSAL_STATUSES = frozenset({400, 401, 403, 422})
+_DISCOVERY_RPC_CODES = frozenset({-32700, -32600, -32601, -32602, -32603})
+
+
+class RemoteMCPDiscoveryRefused(RuntimeError):
+    """The service rejected a request while opening its connector."""
+
+    def __init__(self, *, phase: str, host: str, port: int, status: int, rpc_code: int | None):
+        super().__init__("remote_mcp_discovery_refused")
+        self.phase, self.host, self.port = phase, host, port
+        self.status_code, self.rpc_code = status, rpc_code
+
+
+def _observe_discovery_http(inner, started, observe):
+    import httpx2
+
+    class DiscoveryTransport(httpx2.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            if request.method != "POST":
+                return await inner.handle_async_request(request)
+            started()
+            response = await inner.handle_async_request(request)
+            await observe(response)
+            return response
+
+        async def aclose(self):
+            await inner.aclose()
+
+    return DiscoveryTransport()
+
+
+async def _discovery_rpc_code(response) -> int | None:
+    if response.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+        return None
+    size = response.headers.get("content-length", "")
+    if not size.isascii() or not size.isdecimal() or len(size) > 4 or int(size) > 4096:
+        return None
+    try:
+        if len(await response.aread()) > 4096:
+            return None
+        payload = response.json()
+    except (ValueError, RecursionError):
+        return None
+    error = payload.get("error") if isinstance(payload, Mapping) and payload.get("jsonrpc") == "2.0" else None
+    code = error.get("code") if isinstance(error, Mapping) else None
+    return code if type(code) is int and code in _DISCOVERY_RPC_CODES else None
 
 
 def _bool(value: Any, default: bool = False) -> bool:
@@ -172,18 +228,72 @@ class GuardedRemoteMCPNetworkBackend:
         await self._inner.sleep(seconds)
 
 
+def limited_transport(inner: Any, *, limit: int, refuse: Callable[[str], Exception]) -> Any:
+    """Answers of a server a person added are read up to ``limit`` bytes, not to the end, and arrive unpacked.
+
+    The limit counts what arrives, for good answers and errors alike. A packed answer could unfold to far more, so
+    none is asked for, and one that comes all the same is refused. ``refuse`` makes the error from
+    ``response_too_large`` or ``response_encoding_unsupported``.
+    """
+    import httpx2
+
+    class _Limited(httpx2.AsyncByteStream):
+        def __init__(self, stream: Any) -> None:
+            self._stream = stream
+
+        async def __aiter__(self):
+            size = 0
+            async for chunk in self._stream:
+                size += len(chunk)
+                if size > limit:
+                    raise refuse("response_too_large")
+                yield chunk
+
+        async def aclose(self) -> None:
+            await self._stream.aclose()
+
+    class _Transport(httpx2.AsyncBaseTransport):
+        async def handle_async_request(self, request: Any) -> Any:
+            request.headers["Accept-Encoding"] = "identity"
+            response = await inner.handle_async_request(request)
+            encoding = str(response.headers.get("content-encoding") or "").strip().lower()
+            if encoding not in {"", "identity"}:
+                await response.stream.aclose()
+                raise refuse("response_encoding_unsupported")
+            return httpx2.Response(
+                response.status_code,
+                headers=response.headers,
+                stream=_Limited(response.stream),
+                extensions=response.extensions,
+            )
+
+        async def aclose(self) -> None:
+            await inner.aclose()
+
+    return _Transport()
+
+
 class KDCubeRemoteMCPTransport:
     def __init__(
         self,
         *,
         endpoint_policy: RemoteMCPEndpointPolicy,
-        secret_store: KDCubeRemoteMCPSecretStore | None = None,
+        secret_store: RemoteMCPSecretStore | None = None,
         connector_store: BundleStorageRemoteMCPConnectorStore | None = None,
         read_timeout_seconds: float = DEFAULT_READ_TIMEOUT_SECONDS,
         max_result_bytes: int = DEFAULT_MAX_RESULT_BYTES,
         oauth_expiry_leeway_seconds: int = DEFAULT_OAUTH_EXPIRY_LEEWAY_SECONDS,
+        server_of_this_release: bool = False,
+        own_hosts: frozenset[str] = frozenset(),
     ) -> None:
+        """``server_of_this_release`` is for a server that runs on this same release, such as another app's
+        MCP address of this deployment. Both ends then speak the newest protocol version, so the question
+        which one the server speaks (``server/discover``) is left out: one tool call is one request, and
+        counts once on the budget of the Card that makes it. Any other server is asked first."""
+
         self._endpoint_policy = endpoint_policy
+        self._own_hosts = own_hosts
+        self._protocol = {"mode": LATEST_MODERN_VERSION} if server_of_this_release else {}
         self._secret_store = secret_store
         self._connector_store = connector_store
         self._read_timeout_seconds = float(read_timeout_seconds)
@@ -191,6 +301,14 @@ class KDCubeRemoteMCPTransport:
         self._oauth_expiry_leeway_seconds = int(oauth_expiry_leeway_seconds)
 
     def _http_transport(self) -> Any:
+        """For every request to a server a person added: only allowed addresses, and no answer without a limit."""
+        return limited_transport(
+            self._guarded_transport(),
+            limit=ANSWER_ROOM * self._max_result_bytes,
+            refuse=lambda reason: ValueError(f"remote_mcp_{reason}"),
+        )
+
+    def _guarded_transport(self) -> Any:
         import httpx2
 
         transport = httpx2.AsyncHTTPTransport(trust_env=False, retries=0)
@@ -212,25 +330,52 @@ class KDCubeRemoteMCPTransport:
         transport: str,
         headers: Mapping[str, str],
     ) -> RemoteMCPDiscovery:
-        async with open_mcp_client(
-            transport=transport,
-            endpoint=endpoint,
-            headers=headers,
-            read_timeout_seconds=self._read_timeout_seconds,
-            follow_redirects=False,
-            http_transport=self._http_transport(),
-            trust_env=False,
-        ) as client:
-            response = await client.list_tools()
-            tools = [mcp_tool_schema(tool) for tool in (response.tools or ())]
-            server_info = getattr(client, "server_info", None)
-            return RemoteMCPDiscovery.build(
-                connector_id=connector_id,
-                tools=tools,
-                server_name=getattr(server_info, "name", "") or "",
-                server_version=getattr(server_info, "version", "") or "",
-                protocol_version=getattr(client, "protocol_version", "") or "",
-            )
+        phase = "initialize"
+        evidence: tuple[int, int | None] | None = None
+        address = urlsplit(host_of(endpoint))
+        host = address.hostname or ""
+
+        def started() -> None:
+            nonlocal evidence
+            evidence = None
+
+        async def observe(response) -> None:
+            nonlocal evidence
+            status = response.status_code
+            if status in _DISCOVERY_REFUSAL_STATUSES:
+                evidence = (status, await _discovery_rpc_code(response))
+
+        try:
+            async with open_mcp_client(
+                transport=transport,
+                endpoint=endpoint,
+                headers=headers,
+                read_timeout_seconds=self._read_timeout_seconds,
+                follow_redirects=False,
+                http_transport=_observe_discovery_http(self._http_transport(), started, observe),
+                trust_env=False,
+                **self._protocol,
+            ) as client:
+                phase = "tools"
+                evidence = None
+                response = await client.list_tools()
+                tools = [mcp_tool_schema(tool) for tool in (response.tools or ())]
+                server_info = getattr(client, "server_info", None)
+                return RemoteMCPDiscovery.build(
+                    connector_id=connector_id,
+                    tools=tools,
+                    server_name=getattr(server_info, "name", "") or "",
+                    server_version=getattr(server_info, "version", "") or "",
+                    protocol_version=getattr(client, "protocol_version", "") or "",
+                )
+        except Exception as exc:
+            if evidence is not None:
+                status, rpc_code = evidence
+                raise RemoteMCPDiscoveryRefused(
+                    phase=phase, host=host, port=address.port or 443,
+                    status=status, rpc_code=rpc_code,
+                ) from exc
+            raise
 
     async def call_tool(
         self,
@@ -251,6 +396,7 @@ class KDCubeRemoteMCPTransport:
             follow_redirects=False,
             http_transport=self._http_transport(),
             trust_env=False,
+            **self._protocol,
         ) as client:
             result = normalize_mcp_tool_result(
                 await client.call_tool(tool_name, dict(arguments or {}))
@@ -353,7 +499,9 @@ class KDCubeRemoteMCPTransport:
         oauth = RemoteMCPOAuthCredential.from_json(
             latest_raw or str(getattr(credential, "value", "") or "")
         )
-        if not oauth.revocation_endpoint:
+        if not oauth.revocation_endpoint or not self._may_go_on_using(
+            oauth, oauth.revocation_endpoint
+        ):
             return False
         import httpx2
 
@@ -403,12 +551,25 @@ class KDCubeRemoteMCPTransport:
                     )
         return attempted
 
+    def _may_go_on_using(
+        self, credential: RemoteMCPOAuthCredential, address: str
+    ) -> bool:
+        # The resource stands at the server's own origin: checked at the sign-in.
+        return may_go_on_using(
+            address,
+            service=credential.resource,
+            agreed=credential.agreed_sign_in_origins,
+            own_hosts=self._own_hosts,
+        )
+
     async def _refresh_oauth(
         self, credential: RemoteMCPOAuthCredential
     ) -> RemoteMCPOAuthCredential:
         import httpx2
 
-        if not credential.refresh_token:
+        if not credential.refresh_token or not self._may_go_on_using(
+            credential, credential.token_endpoint
+        ):
             raise RemoteMCPConnectorConflict(
                 "connector_oauth_reauthorization_required"
             )
@@ -503,11 +664,14 @@ def build_remote_mcp_connector_service(
     storage_root: Any,
     bundle_id: str,
     connections: Mapping[str, Any] | None,
+    secret_store: RemoteMCPSecretStore | None = None,
 ) -> RemoteMCPConnectorService:
+    """``secret_store`` is one the host puts in front of its own, if any."""
     config = _remote_mcp_config(connections)
     endpoint_policy = remote_mcp_endpoint_policy(connections)
     connector_store = BundleStorageRemoteMCPConnectorStore(storage_root)
-    secret_store = KDCubeRemoteMCPSecretStore(bundle_id=bundle_id)
+    if secret_store is None:
+        secret_store = KDCubeRemoteMCPSecretStore(bundle_id=bundle_id)
     return RemoteMCPConnectorService(
         store=connector_store,
         secret_store=secret_store,
@@ -525,6 +689,7 @@ def build_remote_mcp_connector_service(
                 _mapping(config.get("oauth")).get("expiry_leeway_seconds"),
                 DEFAULT_OAUTH_EXPIRY_LEEWAY_SECONDS,
             ),
+            own_hosts=own_hosts_of(connections),
         ),
         endpoint_policy=endpoint_policy,
         mutation_lock=_kdcube_remote_mcp_mutation_lock,

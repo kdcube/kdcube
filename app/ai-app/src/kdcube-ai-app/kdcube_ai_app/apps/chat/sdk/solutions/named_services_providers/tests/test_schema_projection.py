@@ -369,7 +369,7 @@ def test_unknown_operation_and_invalid_provider_index_return_specific_errors() -
 @pytest.mark.parametrize(
     ("schema", "index", "expected_kinds"),
     [
-        (DOCS_SCHEMA, DOCS_SCHEMA_PROJECTION, 3),
+        (DOCS_SCHEMA, DOCS_SCHEMA_PROJECTION, 4),
         (SHEETS_SCHEMA, SHEETS_SCHEMA_PROJECTION, 2),
         (MAIL_SCHEMA, MAIL_SCHEMA_PROJECTION, 3),
         (SLACK_SCHEMA, SLACK_SCHEMA_PROJECTION, 5),

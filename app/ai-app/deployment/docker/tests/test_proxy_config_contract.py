@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 import unittest
@@ -239,6 +240,19 @@ class ProxyConfigContractTest(unittest.TestCase):
             "location ^~ /.well-known/oauth-protected-resource/ {", 1
         )[1].split("}", 1)[0]
         self.assertIn("proxy_pass http://chat_proc;", metadata_route)
+
+    def test_every_proxy_packs_the_event_stream_and_sends_each_event_at_once(self) -> None:
+        chart = AI_APP_ROOT / "deployment/kubernetes/local/charts/kdcube-platform/templates/runtime-configmaps.yaml"
+        for template in (*PROXY_ROUTE_TEMPLATES, chart):
+            with self.subTest(template=template.relative_to(AI_APP_ROOT)):
+                config = template.read_text(encoding="utf-8")
+                self.assertEqual(config.count("location /sse/ {"), 1)
+                stream = config.split("location /sse/ {", 1)[1].split("location ", 1)[0]
+                for line in (
+                    "proxy_buffering off;", "gzip on;", "gzip_vary on;", "gzip_proxied any;", "gzip_types text/event-stream;",
+                    "gzip_comp_level 1;", "gzip_window 8k;", "gzip_hash 16k;",
+                ):
+                    self.assertIn(line, re.sub(r" +", " ", stream))
 
     def test_helm_proxy_uses_the_same_generated_route_contract(self) -> None:
         chart = (
