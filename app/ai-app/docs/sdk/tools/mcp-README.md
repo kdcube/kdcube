@@ -179,6 +179,9 @@ Minimum checklist:
 - stdio commands and their dependencies exist in the process that starts them
 - bundle-served streamable HTTP apps return `KDCubeMCPServer`, whose default is
   stateless HTTP and whose server accepts modern and legacy clients
+- an app builds its `KDCubeMCPServer` anew for every request, but each tool function
+  is described (signature, schemas) only once for each loaded version of its module;
+  the function itself, its `meta`, annotations and icons are always the request's own
 - a bundle-served call is answered as **JSON, not as an event stream**: the
   platform builds the sub-app with `json_response=True` and re-frames a
   single-message stream it did not build. Streamable-HTTP permits both, and a
