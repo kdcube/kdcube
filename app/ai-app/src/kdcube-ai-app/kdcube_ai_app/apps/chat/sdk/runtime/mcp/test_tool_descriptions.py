@@ -25,6 +25,7 @@ from kdcube_ai_app.apps.chat.sdk.runtime.mcp.server import KDCubeMCPServer
 @pytest.fixture(autouse=True)
 def nothing_kept(monkeypatch):
     globals().pop(module._KEPT, None)
+    globals().pop(module._KEPT_NAMES, None)
     made = []
     plain = Tool.from_function.__func__
     monkeypatch.setattr(Tool, "from_function", classmethod(
@@ -184,7 +185,31 @@ def test_a_value_of_a_request_in_a_default_or_a_type_is_said_and_not_kept():
                 for tool in _said(_with_values_of_a_request(value, 70001 + turn, words))}
         assert said["ask"]["text"]["default"] == value and said["count"]["many"]["default"] == 70001 + turn
         assert said["named"]["text"]["description"] == words
-    assert not globals().get(module._KEPT)
+    assert not globals().get(module._KEPT) and not globals().get(module._KEPT_NAMES)
+    assert not [one for one in vars(module).values() if hasattr(one, "cache_info")]  # no second place that keeps
+
+
+def test_a_field_that_is_changed_is_said_anew(nothing_kept):
+    text = ("from typing import Annotated\nfrom pydantic import Field\n"
+            "extra = {'unit': 'cm'}\nplain = Field(description='first')\n"
+            "Wide = Annotated[int, Field(json_schema_extra=extra)]\nHigh = Annotated[int, plain]\n"
+            "def build():\n    def wide(a: 'Wide'): ...\n    def high(a: 'High | None'): ...\n    return wide, high\n")
+    loaded = types.ModuleType("app")
+    exec(compile(text, "app", "exec", dont_inherit=True), loaded.__dict__)
+
+    def said(kind):
+        server = kind("one request")
+        for fn in loaded.build():
+            server.add_tool(fn)
+        return [tool["inputSchema"] for tool in _said(server)]
+
+    first = said(KDCubeMCPServer)
+    assert first == said(MCPServer) == said(KDCubeMCPServer)
+    # the one with a dictionary in it isn't kept
+    assert [look[0][1] for look in loaded.__dict__[module._KEPT]] == [(("a", "High | None"),)]
+    loaded.extra["unit"] = "m"
+    loaded.plain.description = "second"
+    assert said(KDCubeMCPServer) == said(MCPServer) != first
 
 
 def test_add_tool_takes_what_the_sdks_takes_in_the_same_order():

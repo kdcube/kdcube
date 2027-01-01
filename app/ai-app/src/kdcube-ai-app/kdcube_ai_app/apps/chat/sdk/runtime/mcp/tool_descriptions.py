@@ -25,7 +25,6 @@ import inspect
 import types
 import typing
 from collections.abc import Callable, Iterator
-from functools import lru_cache
 from typing import Any
 
 from mcp.server.mcpserver.tools.base import Tool
@@ -34,6 +33,7 @@ from pydantic import Field
 from pydantic.fields import FieldInfo
 
 _KEPT = "__kdcube_tool_descriptions__"
+_KEPT_NAMES = "__kdcube_tool_type_names__"  # text of a type -> the names in it, for texts proven to be the program's
 # Each function of a module in its few variants; a module that makes more than this gains nothing from keeping them.
 _MOST_PER_MODULE = 1000
 _PLAIN = (type(None), bool, int, float, str)
@@ -65,6 +65,8 @@ def described(
                 "parameters": copy.deepcopy(tool.parameters)})
     tool = Tool.from_function(fn, name=name, description=description, structured_output=structured_output, **given)
     if look is not None and not tool.resolved_params and _from_the_program(fn):
+        names = fn.__globals__.setdefault(_KEPT_NAMES, {})
+        names.update((text, _names_in(text)) for text in fn.__annotations__.values())
         if len(kept) >= _MOST_PER_MODULE:
             kept.clear()
         kept[look, structured_output] = (
@@ -86,13 +88,15 @@ def _look_of(fn: Any) -> tuple[Any, ...] | None:
     if (type(fn) is not types.FunctionType or hasattr(fn, "__wrapped__") or hasattr(fn, "__signature__")
             or getattr(fn, "__type_params__", ()) or fn.__name__ != fn.__code__.co_name or fn.__name__ == "<lambda>"):
         return None
-    types_of, stand_for = [], []
+    types_of, stand_for, known = [], [], fn.__globals__.get(_KEPT_NAMES, {})
     for parameter, text in fn.__annotations__.items():
-        names = _names_in(text) if isinstance(text, str) else None
+        names = None
+        if isinstance(text, str):
+            names = known[text] if text in known else _names_in(text)
         if names is None:
             return None
         types_of.append((parameter, text))
-        stand_for += [id(_stands_for(fn, one)) for one in names]
+        stand_for += [_told_by(_stands_for(fn, one)) for one in names]
     defaults = [*enumerate(fn.__defaults__ or ()), *(fn.__kwdefaults__ or {}).items()]
     if any(type(value) not in _PLAIN for _, value in defaults):
         return None
@@ -100,7 +104,11 @@ def _look_of(fn: Any) -> tuple[Any, ...] | None:
             tuple((where, type(value), repr(value)) for where, value in defaults))
 
 
-@lru_cache(maxsize=4096)
+def _told_by(value: Any) -> tuple[int, str]:
+    """Which object it is, and for a type put together of others what it says now: a ``Field`` in it can be changed."""
+    return id(value), "" if typing.get_origin(value) is None else repr(value)
+
+
 def _names_in(text: str) -> tuple[str, ...] | None:
     """The names in the text of a type, or ``None`` when it has more than names, constants and ``Field(...)``.
 
@@ -164,8 +172,8 @@ def _is_plain(value: Any) -> bool:
         return True
     if origin is typing.Annotated:
         return _is_plain(value.__origin__) and all(
-            type(one) is str or (type(one) is FieldInfo and one.default_factory is None
-                                 and one.annotation is None and not callable(one.json_schema_extra))
+            type(one) is str or (type(one) is FieldInfo and one.annotation is None
+                                 and all(type(said) in _PLAIN for said in _given_to(one)))
             for one in value.__metadata__)
     if origin is not None:
         return _is_plain(origin) and all(one is Ellipsis or _is_plain(one) for one in typing.get_args(value))
@@ -173,6 +181,12 @@ def _is_plain(value: Any) -> bool:
         return value.__module__ in ("builtins", "datetime", "decimal", "uuid") or value is types.UnionType \
             or value.__module__ == "collections.abc"
     return False
+
+
+def _given_to(field: FieldInfo) -> list[Any]:
+    """What a ``Field(...)`` was made with: no dictionary, list or function may be in it, as they can change inside."""
+    given = getattr(field, "_attributes_set", None)
+    return [field] if given is None else list(given.values())
 
 
 def _names_a_type_in_quotes(text: str) -> bool:
