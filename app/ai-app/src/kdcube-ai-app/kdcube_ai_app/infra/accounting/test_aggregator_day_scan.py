@@ -11,7 +11,7 @@ from datetime import date
 import pytest
 
 from kdcube_ai_app.infra.accounting.aggregator import AccountingAggregator
-from kdcube_ai_app.storage.storage import create_storage_backend
+from kdcube_ai_app.storage.storage import StorageUnavailableError, create_storage_backend
 
 
 def _event(user, model, inp, out, ts):
@@ -175,3 +175,70 @@ def test_cost_estimate_uses_reported_cost_without_price_entry():
     assert by_model["unknown"] == 0.305
     assert by_model["no-price-no-cost"] == 0.0
     assert abs(est["total_cost_usd"] - 0.305) < 1e-9
+
+
+@pytest.mark.parametrize("failure", [StorageUnavailableError("x", retryable=True, code="SlowDown"), PermissionError("x"), OSError("x")],
+                         ids=["store", "right", "disk"])
+@pytest.mark.parametrize("folder", ["2026.07.21", "llm", "grp"])
+def test_a_day_is_not_written_when_its_events_could_not_be_listed(storage, folder, failure):
+    root, backend = storage
+    _write_raw(root, "t", "p", "2026.07.21", [_event("alice", "claude-sonnet-4-5", 100, 10, "2026-07-21T01:00:00Z")])
+    real = backend.list_dir_a
+
+    async def list_dir_a(path):
+        if path.endswith(folder):
+            raise failure
+        return await real(path)
+
+    backend.list_dir_a = list_dir_a
+    agg = AccountingAggregator(backend)
+    with pytest.raises(type(failure)):
+        asyncio.run(agg.aggregate_daily_for_project(tenant_id="t", project_id="p", day=date(2026, 7, 21)))
+    assert not (root / "analytics").exists()
+
+
+@pytest.mark.parametrize("failure, written", [
+    (StorageUnavailableError("x", retryable=True, code="SlowDown"), False), (PermissionError("x"), False),
+    (FileNotFoundError("x"), True), (UnicodeDecodeError("utf-8", b"x", 0, 1, "x"), True)], ids=["store", "right", "gone", "no text"])
+def test_an_event_the_store_cannot_hand_over_leaves_the_day_unwritten_and_a_broken_one_is_left_out(storage, failure, written):
+    root, backend = storage
+    events = [_event(who, "claude-sonnet-4-5", 100, 10, f"2026-07-21T0{n}:00:00Z") for n, who in enumerate(("alice", "bob"), 1)]
+    _write_raw(root, "t", "p", "2026.07.21", events)
+    real, seen = backend.read_text_a, []
+
+    async def read_text_a(path, *rest):
+        if path.startswith("accounting/"):
+            seen.append(path)
+            if len(seen) == 1:
+                raise failure
+        return await real(path, *rest)
+
+    backend.read_text_a = read_text_a
+    day = AccountingAggregator(backend).aggregate_daily_for_project(tenant_id="t", project_id="p", day=date(2026, 7, 21))
+    if written:
+        asyncio.run(day)
+    else:
+        with pytest.raises(type(failure)):
+            asyncio.run(day)
+    assert seen and (root / "analytics").exists() is written
+
+
+def test_a_turns_cost_is_still_answered_when_its_events_could_not_be_listed(storage, caplog):
+    """The turn goes on; the log says that its usage is too low."""
+    from kdcube_ai_app.infra.accounting.calculator import AccountingCalculator, AccountingQuery
+
+    _, backend = storage
+
+    async def unavailable(*_args):
+        raise StorageUnavailableError("accounting", retryable=True, code="SlowDown")
+
+    backend.list_dir_a = backend.list_with_prefix_a = unavailable
+    calc = AccountingCalculator(backend, base_path="accounting")
+
+    async def paths():
+        query = AccountingQuery(tenant_id="t", project_id="p", user_id="u", conversation_id="c", turn_id="t1")
+        return [p async for p in calc._iter_event_paths(query)] + [p async for p in calc._iter_files_in_group("g", query)]
+
+    with caplog.at_level("ERROR"):
+        assert asyncio.run(paths()) == []
+    assert "usage is reported too low" in caplog.text

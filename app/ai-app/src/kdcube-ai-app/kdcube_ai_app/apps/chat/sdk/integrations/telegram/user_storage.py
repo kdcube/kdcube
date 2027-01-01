@@ -14,6 +14,12 @@ from kdcube_ai_app.apps.chat.sdk.integrations.telegram.topics import (
     telegram_topic_conversation_id,
 )
 
+# The answer when files of a conversation could not be deleted; its entry in the list stays.
+CONVERSATION_DELETE_INCOMPLETE = {
+    "code": "conversation_delete_incomplete",
+    "message": "Not everything of this conversation could be deleted. Please try again.",
+}
+
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -587,6 +593,16 @@ class TelegramUserAdminStorage:
         data["users"] = users
         self._write(data)
         return self.list_conversations(telegram_user_id=telegram_id)
+
+    def has_conversation(self, *, telegram_user_id: str, conversation_id: str) -> bool:
+        """Whether this Telegram user's list holds the conversation; changes nothing."""
+        telegram_id = str(telegram_user_id or "").strip()
+        conv_id = str(conversation_id or "").strip()
+        users = [item for item in self._read().get("users") or [] if isinstance(item, dict)]
+        user = next((item for item in users if str(item.get("telegram_user_id") or "") == telegram_id), None)
+        return bool(user and conv_id) and any(
+            str(item.get("conversation_id") or "") == conv_id for item in self._normalize_conversations(user)
+        )
 
     def delete_conversation(
         self,

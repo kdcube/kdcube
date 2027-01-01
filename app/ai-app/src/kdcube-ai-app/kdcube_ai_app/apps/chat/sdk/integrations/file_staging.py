@@ -346,7 +346,7 @@ def delete_staged(root: pathlib.Path, staged_ref: str, *, owner) -> None:
         staged_id, _filename = parse_staged_ref(staged_ref)
         if isinstance(root, SharedStagingArea):
             _shared_owner(root, staged_id, owner)
-            root.backend.delete_tree(root.key(staged_id))
+            root.backend.delete_tree(root.key(staged_id) + "/")
             return
         with _open_slot(root, staged_id) as (slot, slot_fd):
             _slot_owner(slot_fd, owner)

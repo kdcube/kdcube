@@ -25,7 +25,7 @@ import os
 from dataclasses import dataclass, asdict
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
 from datetime import datetime, date, timedelta
-from typing import Any, Dict, Iterable, List, Optional, Tuple, AsyncIterator
+from typing import Any, Awaitable, Dict, Iterable, List, Optional, Tuple, AsyncIterator
 
 from kdcube_ai_app.infra.accounting import get_turn_events
 from kdcube_ai_app.infra.accounting.usage import price_table, _USAGE_KEYS, _BUCKETS, _find_llm_price, _find_emb_price, \
@@ -507,7 +507,7 @@ class AccountingCalculator:
 
         if prefix:
             # OPTIMIZED: Use prefix filtering
-            filenames = await self.fs.list_with_prefix_a(group_path, prefix)
+            filenames = await self._safe_list(self.fs.list_with_prefix_a(group_path, prefix))
         else:
             # Fallback: List all files
             filenames = [
@@ -519,9 +519,15 @@ class AccountingCalculator:
             yield f"{group_path}/{fname}"
 
     async def _safe_listdir(self, path: str) -> List[str]:
+        return await self._safe_list(self.fs.list_dir_a(path))
+
+    @staticmethod
+    async def _safe_list(listing: Awaitable[List[str]]) -> List[str]:
+        """An empty list when the store does not answer: the usage is then reported too low, and the log says so."""
         try:
-            return await self.fs.list_dir_a(path)
-        except Exception:
+            return await listing
+        except Exception as exc:
+            logger.error("usage events not listed, so usage is reported too low (%s)", type(exc).__name__)
             return []
 
     # ---------- Filter helpers ----------
