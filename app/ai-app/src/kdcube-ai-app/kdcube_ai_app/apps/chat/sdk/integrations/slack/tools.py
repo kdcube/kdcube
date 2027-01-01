@@ -5,11 +5,14 @@
 
 from __future__ import annotations
 
+import base64
 import logging
 import mimetypes
 import pathlib
 import re
+from dataclasses import dataclass, replace
 from typing import Annotated, Any
+from urllib.parse import urlsplit
 
 import httpx
 import semantic_kernel as sk
@@ -50,6 +53,7 @@ SLACK_HISTORY_CLAIM = "slack:history"
 SLACK_FILES_READ_CLAIM = "slack:files:read"
 SLACK_FILES_WRITE_CLAIM = "slack:files:write"
 SLACK_ASSISTANT_SEARCH_CLAIM = "slack:assistant:search"
+SLACK_ASSISTANT_SEARCH_PUBLIC_CLAIM = "slack:assistant:search:public"   # public channels alone
 SLACK_API = "https://slack.com/api"
 MAX_SLACK_FILE_BYTES = 25 * 1024 * 1024
 MAX_SLACK_TEXT_PREVIEW_CHARS = 12000
@@ -223,6 +227,182 @@ async def _open_direct_conversation(
         data.setdefault("status_code", response.status_code)
         return "", data
     return channel_id, None
+
+
+_SLACK_ID_OF_A_CHANNEL = re.compile(r"[CG][A-Z0-9]{1,40}")
+
+
+def _json_of(response: httpx.Response) -> dict[str, Any]:
+    try:
+        said = response.json()
+    except ValueError:
+        return {}
+    return said if isinstance(said, dict) else {}
+
+
+def _without_an_answer(answer: dict[str, Any]) -> dict[str, Any]:
+    """What went to Slack and got no answer at all may stand there: the words say so, and nobody is told to try again."""
+    about = answer.get("ret") if isinstance(answer, dict) else None
+    if isinstance(about, dict) and about.get("outcome_unknown"):
+        return {**answer, "error": {**answer["error"], "message": _NOT_KNOWN_SAID}, "ret": {**about, "retryable": False}}
+    return answer
+
+
+def _says(answer: dict[str, Any], *codes: str) -> bool:
+    """Whether Slack refused with one of these words of its own."""
+    return any(code in str(answer.get("error") or "") for code in codes)
+
+
+def _found_in_a_channel(about: Any, private: bool) -> bool:
+    """Of a search result. Without Slack's own word that it isn't between people, or isn't private, it is left out."""
+    return (isinstance(about, dict) and bool(_SLACK_ID_OF_A_CHANNEL.fullmatch(str(about.get("id") or "")))
+            and about.get("is_mpim") is False and not about.get("is_im") and (private or about.get("is_private") is False))
+
+
+def _at_slack(address: str) -> bool:
+    try:
+        parts = urlsplit(address)
+        return parts.scheme == "https" and (parts.hostname or "").endswith(".slack.com") and parts.port in (None, 443)
+    except ValueError:
+        return False
+
+
+# An id of a conversation that can be a channel, and a channel's name. A name has no capital letter: an id behind "#" does.
+# "mpdm-" is how Slack names a conversation between several people.
+_SLACK_CHANNEL_ID_RE = re.compile(r"[CG][A-Z0-9]{8,}")
+_SLACK_CHANNEL_NAME_RE = re.compile(r"#(?!mpdm-)[^\s#@<>&,:/\\]{1,80}")
+_CHANNEL_PAGES, _CHANNELS_A_PAGE = 20, 999
+# Slack says of these that some of it may have happened.
+_NOT_KNOWN = frozenset({"fatal_error", "internal_error", "request_timeout", "service_unavailable"})
+
+
+@dataclass(frozen=True)
+class SlackPostRules:
+    """What an app allows a post to do. The defaults change nothing.
+
+    An app sets them in code (``SlackTools.post_message``). They are no parameters of the tool a model calls, so a model can
+    neither see nor lift them.
+
+    channels_only  post only into a channel of the workspace, named as #name; never into a conversation between people, nor
+                   into a channel shared with another company. Its id is found, and the post goes to that id. Without a clear
+                   answer from Slack nothing is posted.
+    plain_text     the text is shown as written: it notifies nobody by a mention, hides no address behind other words, and a
+                   sign such as * or _ stays a sign.
+    link_previews  False: Slack adds no preview of a link.
+    sender_note    a last line below the text, such as who or what wrote it.
+    """
+
+    channels_only: bool = False
+    plain_text: bool = False
+    link_previews: bool = True
+    sender_note: str = ""
+
+
+def _as_letters(text: str) -> str:
+    """Slack reads ``<!channel>``, ``<@person>`` and ``<address|other words>`` as commands: here they are letters."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _post_body(text: str, rules: SlackPostRules) -> dict[str, Any]:
+    note = " ".join(rules.sender_note.split())
+    said = _as_letters(text) if rules.plain_text else text
+    body: dict[str, Any] = {"text": f"{said}\n\n{_as_letters(note)}" if note else said}
+    if rules.plain_text:
+        body.update(parse="none", link_names=False, mrkdwn=False)
+    if not rules.link_previews:
+        body.update(unfurl_links=False, unfurl_media=False)
+    return body
+
+
+_NOT_KNOWN_SAID = "It isn't known whether the message arrived. Don't post it again; look in Slack first."
+
+
+def _not_known(failure: ProviderFailure) -> ProviderFailure:
+    return replace(failure, message=_NOT_KNOWN_SAID, retryable=False, outcome_unknown=True)
+
+
+def _channel_name(value: Any) -> str:
+    """The name in ``#name``; "" for an id, a person, or a name with signs nobody sees."""
+    value = str(value or "").strip()
+    return value[1:] if _SLACK_CHANNEL_NAME_RE.fullmatch(value) and value == value.lower() and value.isprintable() else ""
+
+
+class _NoChannel(Exception):
+    """No channel to post into. ``answer`` is what the caller gets."""
+
+    def __init__(self, answer: dict[str, Any]) -> None:
+        super().__init__("no channel")
+        self.answer = answer
+
+
+def _no_channel(code: str, message: str, *, where: str) -> _NoChannel:
+    return _NoChannel(_error_result(code=code, message=f"{message} Nothing was posted.", where=where))
+
+
+async def _ask_slack(client: httpx.AsyncClient, credential: ConnectedAccountCredential, method: str, sent: dict[str, Any], *,
+                     where: str) -> dict[str, Any]:
+    """Slack's answer to a question before a post. Without a clear one nothing is posted, and the answer says so."""
+    try:
+        response = await client.post(f"{SLACK_API}/{method}", data=sent,
+                                     headers={"Authorization": f"Bearer {credential.access_token}"})
+    except httpx.HTTPError as exc:
+        LOGGER.warning("[slack] no answer before a post method=%s error=%s", method, type(exc).__name__)
+        raise _no_channel("channel_not_read", "Slack didn't answer what this channel is.", where=where) from exc
+    try:
+        data = response.json()
+    except Exception:
+        data = {}
+    data = data if isinstance(data, dict) else {}
+    if response.status_code < 400 and data.get("ok") is True:
+        return data
+    if data.get("error") == "missing_scope":   # a refreshed token wouldn't change that
+        raise _no_channel("channel_lookup_not_allowed", "This Slack account can't look up channels: it was linked without that right.",
+                          where=where)
+    failure = _slack_payload_failure(data, status_code=response.status_code, operation=method, where=where, stage="resolve_channel",
+                                     fallback="Slack didn't say what this channel is. Nothing was posted.")
+    if failure.credential_failure:
+        raise _NoChannel(connected_account_auth_failure(credential, _auth_failure_message(failure)))
+    raise _NoChannel(failure.error_result(where=where))
+
+
+def _own_channel(about: Any, *, where: str) -> dict[str, Any]:
+    """The channel, when Slack says clearly that it is one of this workspace alone and in use."""
+    about = about if isinstance(about, dict) else {}
+    if (not _SLACK_CHANNEL_ID_RE.fullmatch(str(about.get("id") or "")) or not isinstance(about.get("is_ext_shared"), bool)
+            or any(about.get(mark) is not False for mark in ("is_im", "is_mpim", "is_archived"))):
+        raise _no_channel("channel_invalid", "That is no channel in use.", where=where)
+    if about["is_ext_shared"] or about.get("is_pending_ext_shared"):
+        raise _no_channel("channel_shared_outside", "This channel is shared with another company.", where=where)
+    return about
+
+
+async def _find_channel(client: httpx.AsyncClient, credential: ConnectedAccountCredential, name: str, *, where: str) -> dict[str, Any]:
+    cursor = ""
+    for _ in range(_CHANNEL_PAGES):
+        data = await _ask_slack(client, credential, "conversations.list", {
+            "types": "public_channel,private_channel", "exclude_archived": "true", "limit": _CHANNELS_A_PAGE,
+            **({"cursor": cursor} if cursor else {})}, where=where)
+        listed = data.get("channels") if isinstance(data.get("channels"), list) else []
+        found = [one for one in listed if isinstance(one, dict) and one.get("name") == name]
+        if len(found) > 1:
+            raise _no_channel("channel_not_clear", f"Several channels are named #{name}.", where=where)
+        if found:
+            return _own_channel(found[0], where=where)
+        about = data.get("response_metadata")
+        cursor = str(about.get("next_cursor") or "") if isinstance(about, dict) else ""
+        if not cursor:
+            raise _no_channel("channel_not_found", f"This account sees no channel #{name}.", where=where)
+    raise _no_channel("channel_not_found", f"#{name} isn't among the first {_CHANNEL_PAGES * _CHANNELS_A_PAGE} channels.", where=where)
+
+
+async def _still_channel(client: httpx.AsyncClient, credential: ConnectedAccountCredential, name: str, channel_id: str, *,
+                         where: str) -> dict[str, Any]:
+    """The channel somebody said yes to, when it still carries the name they saw."""
+    data = await _ask_slack(client, credential, "conversations.info", {"channel": channel_id}, where=where)
+    about = _own_channel(data.get("channel"), where=where)
+    if about["id"] != channel_id or about.get("name") != name:
+        raise _no_channel("channel_changed", f"#{name} is another channel now.", where=where)
+    return about
 
 
 def _bool_param(value: Any) -> bool:
@@ -498,6 +678,14 @@ class SlackTools:
             ),
         )
 
+    async def search_channels(self, *, query: str, count: int = 10, account_id: str = "", private: bool = False) -> dict[str, Any]:
+        """``search_slack`` without what stands in direct and group messages, and without ``private`` in private channels.
+        Nothing says that something was left out: whoever writes the words of a search could guess from it what stands there."""
+        return await _run_provider_call(
+            where="slack.search_channels", operation="search.messages",
+            run=lambda: self._search_slack(query=query, count=count, cursor="", account_id=account_id, channels_only=True,
+                                           private=private))
+
     async def _search_slack(
         self,
         *,
@@ -505,6 +693,8 @@ class SlackTools:
         count: int,
         cursor: str,
         account_id: str,
+        channels_only: bool = False,
+        private: bool = False,
     ) -> dict[str, Any]:
         if not str(query or "").strip():
             return _error_result(
@@ -522,7 +712,7 @@ class SlackTools:
                 where="slack.search_slack",
             )
         limit = max(1, min(int(count or 10), 20))
-        params: dict[str, Any] = {"query": query, "count": limit}
+        params: dict[str, Any] = {"query": query, "count": 100 if channels_only else limit}   # 100: the most Slack gives at once
         if str(cursor or "").strip():
             params["cursor"] = str(cursor).strip()
         async with httpx.AsyncClient(timeout=30.0) as client:
@@ -550,6 +740,8 @@ class SlackTools:
             return failure.error_result(where="slack.search_slack")
         messages = data.get("messages") if isinstance(data, dict) else {}
         matches = messages.get("matches") if isinstance(messages, dict) else []
+        if channels_only:
+            matches = [item for item in matches or [] if isinstance(item, dict) and _found_in_a_channel(item.get("channel"), private)][:limit]
         rows: list[dict[str, Any]] = []
         for item in matches or []:
             if not isinstance(item, dict):
@@ -569,7 +761,7 @@ class SlackTools:
         return _ok_ret_result({
             "messages": rows,
             "count": len(rows),
-            "next_cursor": str(
+            "next_cursor": "" if channels_only else str(
                 ((response_metadata or {}).get("next_cursor") if isinstance(response_metadata, dict) else "")
                 or ((pagination or {}).get("next_cursor") if isinstance(pagination, dict) else "")
                 or ""
@@ -748,6 +940,119 @@ class SlackTools:
                 "account_id": credential.account_id,
             }
         )
+
+    async def list_channels(self, *, limit: int = 100, cursor: str = "", account_id: str = "", private: bool = False) -> dict[str, Any]:
+        """The channels this account sees, with ``private`` also private ones it is in; never a direct or group conversation."""
+        answer = await self.list_slack_channels(
+            types="public_channel,private_channel" if private else "public_channel", limit=limit, cursor=cursor, account_id=account_id)
+        if not answer.get("ok"):
+            return answer
+        kept = [{key: one[key] for key in ("id", "name", "is_private", "is_member", "num_members", "topic", "purpose")}
+                for one in answer["ret"]["channels"]
+                if not one["is_im"] and not one["is_mpim"] and (private or not one["is_private"])]
+        return {**answer, "ret": {**answer["ret"], "channels": kept, "count": len(kept)}}
+
+    async def read_channel(self, *, channel: str, limit: int = 20, cursor: str = "", oldest: str = "", latest: str = "",
+                           account_id: str = "", private: bool = False) -> dict[str, Any]:
+        """A channel's messages, newest first. Slack is asked first what the id is: a conversation between people is refused, and
+        without ``private`` a private channel too."""
+        where = "slack.read_channel"
+        return await _run_provider_call(
+            where=where, operation="conversations.history",
+            run=lambda: self._read_channel(where, channel=channel, limit=limit, cursor=cursor, oldest=oldest, latest=latest,
+                                           account_id=account_id, private=private))
+
+    async def _read_channel(self, where: str, *, channel: str, account_id: str, private: bool, **asked: Any) -> dict[str, Any]:
+        wanted = str(channel or "").strip()
+        if not _SLACK_ID_OF_A_CHANNEL.fullmatch(wanted):
+            return _error_result(code="channel_invalid", message="Name the channel by the id the list of channels gives.", where=where)
+        credential = await self._credential(claim=SLACK_CHANNELS_CLAIM, account_id=account_id, tool_name=where)
+        if not credential.ok:
+            return credential.error_envelope(where=where)
+        if not credential.access_token:
+            return _error_result(code="credential_missing_access_token", message="Connected Slack credential has no access token.",
+                                 where=where)
+        data, error = await self._call_json(credential=credential, method="conversations.info", params={"channel": wanted}, where=where)
+        # One answer for all of these: whether an id exists between people, or in a private channel, is said to nobody.
+        unread = _error_result(code="channel_not_read", message="Slack has no channel with this id that is read for you here. "
+                               "Direct messages, group messages and some private channels aren't.", where=where)
+        if error:
+            return unread if _says(error, "channel_not_found") else error
+        about = (data or {}).get("channel")
+        if not isinstance(about, dict) or about.get("id") != wanted or any(about.get(mark) is not False for mark in ("is_im", "is_mpim")):
+            return unread
+        if not private and about.get("is_private") is not False:
+            return unread
+        answer = await self._read_slack_channel_history(channel=wanted, inclusive=False, account_id=credential.account_id, **asked)
+        if not answer.get("ok"):
+            return answer
+        # Slack says of a file also in which conversations between people it stands.
+        messages = [{**one, "files": [{key: file[key] for key in ("id", "name", "mimetype", "size")} for file in one["files"]]}
+                    if one.get("files") else one for one in answer["ret"]["messages"]]
+        return {**answer, "ret": {**answer["ret"], "messages": messages, "name": str(about.get("name") or "")}}
+
+    async def read_file(self, *, file_id: str, max_bytes: int, with_bytes: bool = True, account_id: str = "",
+                        private: bool = False) -> dict[str, Any]:
+        """One file that somebody shared in a channel. ``ret``: ``{file_id, filename, mime_type, size_bytes, account_id}`` and,
+        ``with_bytes``, ``content_base64``. A file that stands only in messages between people is refused, and without
+        ``private`` one that stands only in private channels too."""
+        where = "slack.read_file"
+        return await _run_provider_call(
+            where=where, operation="files.info",
+            run=lambda: self._read_file(where, str(file_id or "").strip(), max_bytes, with_bytes, account_id, private))
+
+    async def _read_file(self, where: str, file_id: str, max_bytes: int, with_bytes: bool, account_id: str,
+                         private: bool) -> dict[str, Any]:
+        if not file_id:
+            return _error_result(code="file_required", message="Slack file id is required.", where=where)
+        credential = await self._credential(claim=SLACK_FILES_READ_CLAIM, account_id=account_id, tool_name=where)
+        if not credential.ok:
+            return credential.error_envelope(where=where)
+        if not credential.access_token:
+            return _error_result(code="credential_missing_access_token", message="Connected Slack credential has no access token.",
+                                 where=where)
+        data, error = await self._call_json(credential=credential, method="files.info", params={"file": file_id}, where=where)
+        unread = _error_result(code="file_not_in_a_channel", message="Slack has no file with this id in a channel that is read for you here.",
+                               where=where)   # the same whether there is none or it stands between people
+        if error:
+            return unread if _says(error, "file_not_found", "file_deleted") else error
+        about = (data or {}).get("file")
+        about = about if isinstance(about, dict) else {}
+        if not await self._stands_in_a_channel(credential, about, private, where=where):
+            return unread
+        name = _safe_filename(str(about.get("name") or about.get("title") or file_id))
+        ret = {"file_id": file_id, "filename": name, "size_bytes": int(about.get("size") or 0), "account_id": credential.account_id,
+               "mime_type": str(about.get("mimetype") or mimetypes.guess_type(name)[0] or "application/octet-stream")}
+        if not with_bytes:
+            return _ok_ret_result(ret)
+        address = str(about.get("url_private_download") or about.get("url_private") or "")
+        if about.get("is_external") or not _at_slack(address):   # the token goes to Slack alone
+            return _error_result(code="slack_file_not_downloadable", message="This file isn't kept at Slack, so it can't be fetched.", where=where)
+        too_large = _error_result(code="slack_file_too_large", message=f"The file is larger than {max_bytes // 2**20} MB.", where=where)
+        if ret["size_bytes"] > max_bytes:
+            return too_large
+        content = bytearray()
+        async with httpx.AsyncClient(timeout=60.0) as client, client.stream(
+                "GET", address, headers={"Authorization": f"Bearer {credential.access_token}"}) as response:
+            # Slack answers a token without the right with its sign-in page, not with an error.
+            page = response.headers.get("content-type", "").startswith("text/html") and ret["mime_type"] != "text/html"
+            if response.status_code != 200 or page:
+                return _error_result(code="slack_file_not_downloadable", message="Slack didn't give this file.", where=where)
+            async for part in response.aiter_bytes():
+                content += part
+                if len(content) > max_bytes:
+                    return too_large
+        return _ok_ret_result({**ret, "size_bytes": len(content), "content_base64": base64.b64encode(bytes(content)).decode("ascii")})
+
+    async def _stands_in_a_channel(self, credential: ConnectedAccountCredential, about: dict[str, Any], private: bool, *, where: str) -> bool:
+        """Neither list of a file says what its conversations are, so Slack is asked about each."""
+        for one in [*(about.get("channels") or []), *((about.get("groups") or []) if private else [])][:5]:
+            data, error = await self._call_json(credential=credential, method="conversations.info", params={"channel": str(one)}, where=where)
+            told = (data or {}).get("channel")
+            if error is None and isinstance(told, dict) and told.get("is_mpim") is False and told.get("is_im") is False \
+                    and (private or told.get("is_private") is False):
+                return True
+        return False
 
     @kernel_function(
         name="download_slack_file",
@@ -1150,6 +1455,51 @@ class SlackTools:
             }
         )
 
+    async def ai_search_channels(self, *, query: str, count: int = 10, account_id: str = "") -> dict[str, Any]:
+        """Slack's own AI search, over the messages of public channels alone. As in ``search_channels`` nothing says that something
+        was left out; and Slack's whole answer, its cursor and the messages around a result stay here."""
+        return await _run_provider_call(
+            where="slack.ai_search_channels", operation="assistant.search.context",
+            run=lambda: self._ai_search_channels(query=str(query or "").strip(), limit=max(1, min(int(count or 10), 20)), account_id=account_id))
+
+    async def _ai_search_channels(self, *, query: str, limit: int, account_id: str) -> dict[str, Any]:
+        where = "slack.ai_search_channels"
+        if not query:
+            return _error_result(code="query_required", message="Say what to search for.", where=where)
+        credential = await self._credential(claim=SLACK_ASSISTANT_SEARCH_PUBLIC_CLAIM, account_id=account_id, tool_name=where)
+        if not credential.ok:
+            return credential.error_envelope(where=where)
+        if not credential.access_token:
+            return _error_result(code="credential_missing_access_token", message="Connected Slack credential has no access token.", where=where)
+        data, error = await self._call_json(
+            credential=credential, method="assistant.search.context", http_method="POST", where=where,
+            json_payload={"query": query, "content_types": ["messages"], "channel_types": ["public_channel"], "limit": 20,
+                          "include_context_messages": False})
+        if error is not None:
+            if _says(error, "feature_not_enabled", "assistant_search_context_disabled"):
+                return _error_result(code="slack_ai_search_not_there", where=where,
+                                     message="This Slack workspace gives no AI search now. The ordinary search works without it.")
+            return error
+        results = (data or {}).get("results")
+        found = [one for one in ((results.get("messages") if isinstance(results, dict) else None) or []) if isinstance(one, dict)]
+        # A result doesn't say what its conversation is, so Slack is asked once about each.
+        public: dict[str, str] = {}
+        for channel in dict.fromkeys(str(one.get("channel_id") or "") for one in found):
+            if not _SLACK_ID_OF_A_CHANNEL.fullmatch(channel):
+                continue
+            told, error = await self._call_json(credential=credential, method="conversations.info", params={"channel": channel}, where=where)
+            if error is not None:
+                if _says(error, "channel_not_found"):
+                    continue
+                return error   # too many calls, or no answer: a shorter list would look like a whole one
+            about = (told or {}).get("channel")
+            if _found_in_a_channel(about, False) and about["id"] == channel:
+                public[channel] = str(about.get("name") or "")
+        rows = [{"channel_id": one["channel_id"], "channel_name": public[one["channel_id"]], "user": str(one.get("author_user_id") or ""),
+                 "text": str(one.get("content") or ""), "permalink": str(one.get("permalink") or ""),
+                 "timestamp": str(one.get("message_ts") or "")} for one in found if one.get("channel_id") in public][:limit]
+        return _ok_ret_result({"messages": rows, "count": len(rows), "account_id": credential.account_id})
+
     @kernel_function(
         name="post_slack_message",
         description=(
@@ -1165,7 +1515,24 @@ class SlackTools:
         thread_ts: Annotated[str, "Optional Slack thread timestamp to reply in a thread."] = "",
         account_id: Annotated[str, "Optional connected account id when the user has several Slack workspaces/accounts."] = "",
     ) -> Annotated[dict, "Envelope: {ok, error, ret}."]:
-        return await _run_provider_call(
+        return await self.post_message(channel=channel, text=text, thread_ts=thread_ts, account_id=account_id)
+
+    async def post_message(
+        self,
+        *,
+        channel: str,
+        text: str,
+        thread_ts: str = "",
+        account_id: str = "",
+        channel_id: str = "",
+        rules: SlackPostRules = SlackPostRules(),
+    ) -> dict[str, Any]:
+        """``post_slack_message`` for an app's own code, which may set ``rules``. Not a tool for a model.
+
+        ``channel_id``, with ``channels_only``: the channel somebody said yes to, from ``find_channel``. Carries it another
+        name than ``channel`` by now, nothing is posted. When it isn't known whether a post arrived, ``ret.outcome_unknown``
+        is true, and nobody should send it again unasked."""
+        answer = await _run_provider_call(
             where="slack.post_slack_message",
             operation="chat.postMessage",
             mutating=True,
@@ -1174,8 +1541,106 @@ class SlackTools:
                 text=text,
                 thread_ts=thread_ts,
                 account_id=account_id,
+                channel_id=str(channel_id or "").strip(),
+                rules=rules,
             ),
         )
+        return _without_an_answer(answer) if rules != SlackPostRules() else answer
+
+    async def find_channel(self, *, name: str, account_id: str = "") -> dict[str, Any]:
+        """The channel behind ``#name``, for an app that asks a person before it posts. Not a tool for a model.
+        ``ret``: ``{id, name, workspace, private, account_id}``. What ``channels_only`` refuses is refused here too."""
+        return await _run_provider_call(
+            where="slack.find_channel",
+            operation="conversations.list",
+            run=lambda: self._find_channel(name=name, account_id=account_id),
+        )
+
+    async def _find_channel(self, *, name: str, account_id: str) -> dict[str, Any]:
+        where, wanted = "slack.find_channel", _channel_name(name)
+        if not wanted:
+            return _error_result(code="channel_invalid", message="Name the channel as #name. An id or a person isn't taken here.",
+                                 where=where)
+        credential = await self._credential(claim=SLACK_CHANNELS_CLAIM, account_id=account_id, tool_name=where)
+        if not credential.ok:
+            return credential.error_envelope(where=where)
+        if not credential.access_token:
+            return _error_result(code="credential_missing_access_token", message="Connected Slack credential has no access token.",
+                                 where=where)
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            try:
+                about = await _find_channel(client, credential, wanted, where=where)
+                workspace = str((await _ask_slack(client, credential, "auth.test", {}, where=where)).get("team") or "")
+            except _NoChannel as no:
+                return no.answer
+        return _ok_ret_result({"id": about["id"], "name": wanted, "workspace": workspace,
+                               "private": about.get("is_private") is not False, "account_id": credential.account_id})
+
+    async def share_file(self, *, channel: str, filename: str, data: bytes, comment: str = "", channel_id: str = "",
+                         account_id: str = "", rules: SlackPostRules) -> dict[str, Any]:
+        """One file into a channel, for an app that asks a person first. Not a tool for a model. The channel is found as for a post
+        (``rules.channels_only`` must be set). Until the last call nobody in Slack sees the file, so every earlier failure is a plain
+        no; after it a lost answer is ``outcome_unknown``, and nothing is tried again."""
+        where = "slack.share_file"
+        return _without_an_answer(await _run_provider_call(
+            where=where, operation="files.completeUploadExternal", mutating=True,
+            run=lambda: self._share_file(where, channel, _safe_filename(filename), data, comment, channel_id, account_id, rules)))
+
+    async def _share_file(self, where: str, channel: str, filename: str, data: bytes, comment: str, channel_id: str, account_id: str,
+                          rules: SlackPostRules) -> dict[str, Any]:
+        name = _channel_name(channel)
+        if not rules.channels_only or not name or (channel_id and not _SLACK_CHANNEL_ID_RE.fullmatch(channel_id)):
+            return _error_result(code="channel_invalid", message="Name the channel as #name. An id or a person isn't taken here. "
+                                 "Nothing was posted.", where=where)
+        if not data:
+            return _error_result(code="file_required", message="The file is empty. Nothing was posted.", where=where)
+        credential = await self._credential(claim=SLACK_FILES_WRITE_CLAIM, account_id=account_id, tool_name=where)
+        if not credential.ok:
+            return credential.error_envelope(where=where)
+        if not credential.access_token:
+            return _error_result(code="credential_missing_access_token", message="Connected Slack credential has no access token.",
+                                 where=where)
+        bearer = {"Authorization": f"Bearer {credential.access_token}"}
+
+        def refused(response: httpx.Response, operation: str) -> ProviderFailure:
+            return _slack_failure(response, operation=operation, fallback="Slack didn't take the file.", where=where, mutating=True)
+
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            try:
+                about = (await _still_channel(client, credential, name, channel_id, where=where) if channel_id
+                         else await _find_channel(client, credential, name, where=where))
+                place = await client.post(f"{SLACK_API}/files.getUploadURLExternal", headers=bearer,
+                                          data={"filename": filename, "length": str(len(data))})
+                said = _json_of(place)
+                if place.status_code >= 400 or said.get("ok") is not True:
+                    failure = refused(place, "files.getUploadURLExternal")
+                    if failure.credential_failure:
+                        return connected_account_auth_failure(credential, _auth_failure_message(failure))
+                    return replace(failure, outcome_unknown=False).error_result(where=where)
+                address, file_id = str(said.get("upload_url") or ""), str(said.get("file_id") or "")
+                if not file_id or not _at_slack(address):
+                    raise _no_channel("slack_upload_place_invalid", "Slack gave no place for the file.", where=where)
+                if (await client.post(address, content=data, headers={"Content-Type": "application/octet-stream"})).status_code != 200:
+                    raise _no_channel("slack_upload_failed", "Slack didn't take the file.", where=where)
+            except _NoChannel as no:
+                return no.answer
+            except httpx.HTTPError:
+                return _error_result(code="slack_upload_failed", message="Slack gave no answer. Nothing was posted.", where=where)
+            note = _post_body(comment, rules)["text"].strip()
+            response = await client.post(
+                f"{SLACK_API}/files.completeUploadExternal", headers=bearer,
+                json={"files": [{"id": file_id, "title": filename}], "channel_id": about["id"], **({"initial_comment": note} if note else {})})
+        said = _json_of(response)
+        if response.status_code >= 400 or said.get("ok") is not True:
+            failure = refused(response, "files.completeUploadExternal")
+            unclear = response.status_code < 400 and said.get("ok") is not False
+            if failure.outcome_unknown or unclear or failure.provider_code in _NOT_KNOWN:
+                return _not_known(failure).error_result(where=where)
+            if failure.credential_failure:
+                return connected_account_auth_failure(credential, _auth_failure_message(failure))
+            return failure.error_result(where=where)
+        return _ok_ret_result({"channel": about["id"], "file_id": file_id, "filename": filename, "size_bytes": len(data),
+                               "account_id": credential.account_id})
 
     async def _post_slack_message(
         self,
@@ -1184,6 +1649,8 @@ class SlackTools:
         text: str,
         thread_ts: str,
         account_id: str,
+        channel_id: str,
+        rules: SlackPostRules,
     ) -> dict[str, Any]:
         if not str(channel or "").strip():
             return _error_result(
@@ -1197,6 +1664,14 @@ class SlackTools:
                 message="Slack message text is required.",
                 where="slack.post_slack_message",
             )
+        where = "slack.post_slack_message"
+        name = _channel_name(channel)
+        if rules.channels_only and (not name or (channel_id and not _SLACK_CHANNEL_ID_RE.fullmatch(channel_id))):
+            return _error_result(
+                code="channel_invalid",
+                message="Name the channel as #name. An id or a person isn't taken here. Nothing was posted.",
+                where=where,
+            )
         credential = await self._credential(claim=SLACK_POST_CLAIM, account_id=account_id, tool_name="slack.post_slack_message")
         if not credential.ok:
             return credential.error_envelope(where="slack.post_slack_message")
@@ -1207,7 +1682,7 @@ class SlackTools:
                 where="slack.post_slack_message",
             )
         target_channel = str(channel).strip()
-        payload: dict[str, Any] = {"text": text}
+        payload = _post_body(text, rules)
         if str(thread_ts or "").strip():
             payload["thread_ts"] = str(thread_ts).strip()
         async with httpx.AsyncClient(timeout=30.0) as client:
@@ -1230,6 +1705,13 @@ class SlackTools:
                             _auth_failure_message(failure),
                         )
                     return failure.error_result(where="slack.post_slack_message")
+            if rules.channels_only:
+                try:
+                    about = (await _still_channel(client, credential, name, channel_id, where=where) if channel_id
+                             else await _find_channel(client, credential, name, where=where))
+                except _NoChannel as no:
+                    return no.answer
+                target_channel = about["id"]
             payload["channel"] = target_channel
             response = await client.post(
                 f"{SLACK_API}/chat.postMessage",
@@ -1248,6 +1730,10 @@ class SlackTools:
                 where="slack.post_slack_message",
                 mutating=True,
             )
+            # A plain no is known. Anything else on a 200, and what Slack itself isn't sure of, is not.
+            unclear = response.status_code < 400 and not (isinstance(data, dict) and data.get("ok") is False)
+            if rules != SlackPostRules() and (failure.outcome_unknown or unclear or failure.provider_code in _NOT_KNOWN):
+                return _not_known(failure).error_result(where="slack.post_slack_message")
             if failure.credential_failure:
                 return connected_account_auth_failure(
                     credential,
@@ -1279,6 +1765,7 @@ __all__ = [
     "SLACK_POST_CLAIM",
     "SLACK_PROVIDER_ID",
     "SLACK_SEARCH_CLAIM",
+    "SlackPostRules",
     "SlackTools",
     "kernel",
     "tools",

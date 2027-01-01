@@ -4,11 +4,14 @@
 # logging_config.py
 import logging
 import os
+import re
 import errno
 from logging.handlers import RotatingFileHandler
 from datetime import datetime
 from pathlib import Path
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
+from kdcube_ai_app.apps.utils.outgoing_addresses import keep_addresses_out_of_logs
+from kdcube_ai_app.apps.utils.private_errors import PrivateErrorFilter
 
 
 # The default line: time, logger, level, then the app (when inside one) and
@@ -156,6 +159,38 @@ class BundleContextFilter(logging.Filter):
         return context
 
 
+class HttpxQueryFilter(logging.Filter):
+    """httpx logs each request with its whole address. What stands behind the ``?`` can be somebody's search words or a
+    key, so the line keeps method, host, path and status only."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) > 1 and "?" in str(args[1]):
+            record.args = (args[0], str(args[1]).split("?", 1)[0], *args[2:])
+        return True
+
+
+class FileLinkAccessFilter(logging.Filter):
+    """Uvicorn's access line carries each address. A link to a stored file keeps its name in the address; the line
+    keeps the route only (the path goes through logged_request_path)."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        from kdcube_ai_app.apps.utils.request_trace import FILE_CAPABILITY_PATH, logged_request_path
+
+        def hide(value):
+            if not isinstance(value, str) or FILE_CAPABILITY_PATH not in value:
+                return value
+            if value.startswith(FILE_CAPABILITY_PATH):
+                return logged_request_path(value)
+            return re.sub(re.escape(FILE_CAPABILITY_PATH) + r"[^\s?]*", FILE_CAPABILITY_PATH + "{address}", value)
+
+        if isinstance(record.args, tuple):
+            record.args = tuple(hide(a) for a in record.args)
+        if isinstance(getattr(record, "request_line", None), str):
+            record.request_line = hide(record.request_line)
+        return True
+
+
 class SafeRotatingFileHandler(RotatingFileHandler):
     """RotatingFileHandler variant that tolerates concurrent rollover races."""
 
@@ -200,6 +235,7 @@ def configure_logging():
     console_handler = logging.StreamHandler()
     console_handler.setLevel(level)
     console_handler.addFilter(context_filter)
+    console_handler.addFilter(PrivateErrorFilter())
     console_handler.setFormatter(logging.Formatter(log_format))
 
     # ---- File handler with rotation ----
@@ -220,6 +256,7 @@ def configure_logging():
     )
     file_handler.setLevel(level)
     file_handler.addFilter(context_filter)
+    file_handler.addFilter(PrivateErrorFilter())
     file_handler.setFormatter(logging.Formatter(log_format))
 
     # ---- Root logger as single source of truth ----
@@ -274,12 +311,23 @@ def configure_logging():
         lg.propagate = True                 # bubble up to root only
         lg.setLevel(_to_level(lvl_name, level))
 
+    access_logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(existing, FileLinkAccessFilter) for existing in access_logger.filters):
+        access_logger.addFilter(FileLinkAccessFilter())
+
+    httpx_logger = logging.getLogger("httpx")
+    if not any(isinstance(existing, HttpxQueryFilter) for existing in httpx_logger.filters):
+        httpx_logger.addFilter(HttpxQueryFilter())
+
     # Mute noisy socket.io chatter
     logging.getLogger("socketio").setLevel(logging.WARNING)
     logging.getLogger("socketio.server").setLevel(logging.WARNING)
     # (optional) also quiet engineio ping/pong
     logging.getLogger("engineio").setLevel(logging.WARNING)
     logging.getLogger("engineio.server").setLevel(logging.WARNING)
+
+    # An address can hold a secret: the network libraries' lines keep its host only
+    keep_addresses_out_of_logs()
 
 
 def _ensure_exec_banner(handler: logging.Handler) -> None:

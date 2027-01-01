@@ -28,6 +28,7 @@ except Exception:
 
 from kdcube_ai_app.apps.chat.sdk.integrations.connected_accounts import (
     ConnectedAccountCredential,
+    accounts_of_caller,
     connected_account_auth_failure,
     resolve_connected_account_claim,
     run_with_connected_account_retry,
@@ -120,11 +121,13 @@ async def _accounts_client(*, tenant: str = "", project: str = "", hub_bundle_id
 async def connected_linkedin_accounts(
     *, tenant: str = "", project: str = "", hub_bundle_id: str = ""
 ) -> list[Any]:
-    """Connected LinkedIn accounts for the current user."""
+    """Connected LinkedIn accounts of the current user; for an agent, those its access names."""
     client = await _accounts_client(tenant=tenant, project=project, hub_bundle_id=hub_bundle_id)
     if client is None:
         return []
-    return await client.list_accounts(provider_id=LINKEDIN_PROVIDER_ID)
+    return accounts_of_caller(
+        LINKEDIN_PROVIDER_ID, await client.list_accounts(provider_id=LINKEDIN_PROVIDER_ID)
+    )
 
 
 def _ok_ret_result(ret: Any) -> dict[str, Any]:
@@ -194,8 +197,16 @@ async def _run_provider_call(
     run: Any,
     mutating: bool = False,
 ) -> dict[str, Any]:
+    def said(answer: dict[str, Any]) -> dict[str, Any]:
+        about = answer.get("ret")
+        if not mutating or answer.get("ok") or not isinstance(about, dict) or not about.get("outcome_unknown"):
+            return answer
+        # It may stand there, whether no answer came or one with 5xx: nobody is told to try again.
+        return {**answer, "error": {**(answer.get("error") or {}), "message": "LinkedIn didn't say whether this was done. Look on "
+                                    "LinkedIn before you try again."}, "ret": {**about, "retryable": False}}
+
     try:
-        return await run_with_connected_account_retry(globals(), where=where, run=run)
+        return said(await run_with_connected_account_retry(globals(), where=where, run=run))
     except rest_api.LinkedInPayloadError as exc:
         return _error_result(code="invalid_payload", message=str(exc), where=where)
     except httpx.HTTPError as exc:
@@ -208,7 +219,7 @@ async def _run_provider_call(
             mutating=mutating,
         )
         log_provider_failure(LOGGER, failure, where=where, exc=exc)
-        return failure.error_result(where=where)
+        return said(failure.error_result(where=where))
 
 
 def _safe_filename(raw: str, *, fallback: str = "linkedin-image.bin") -> str:
@@ -849,7 +860,9 @@ class LinkedInTools:
                     rest_api.person_urn(account.external_subject) if account.external_subject else ""
                 ),
             }
-            for account in await client.list_accounts(provider_id=LINKEDIN_PROVIDER_ID)
+            for account in accounts_of_caller(
+                LINKEDIN_PROVIDER_ID, await client.list_accounts(provider_id=LINKEDIN_PROVIDER_ID)
+            )
         ]
         return _ok_ret_result({"accounts": rows, "count": len(rows)})
 

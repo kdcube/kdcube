@@ -15,6 +15,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+from kdcube_ai_app.apps.utils.outgoing_addresses import cut_addresses
 from kdcube_ai_app.apps.chat.sdk.integrations.telegram.topics import (
     normalize_message_thread_id,
 )
@@ -430,7 +431,7 @@ async def send_telegram_messages(
                     "[telegram.send] using public file url method=%s filename=%s url=%s",
                     "sendPhoto" if message.kind == "photo" else "sendDocument",
                     file_item.get("filename"),
-                    file_url,
+                    cut_addresses(file_url),
                 )
                 method = "sendPhoto" if message.kind == "photo" else "sendDocument"
                 data = {
@@ -1001,11 +1002,11 @@ async def _file_item_bytes(file_item: Mapping[str, Any]) -> bytes | None:
             log.info(
                 "[telegram.file] resolved storage candidate filename=%s candidate=%s bytes=%s",
                 file_item.get("filename"),
-                candidate,
+                _place(candidate),
                 len(data),
             )
             return data
-        log.debug("[telegram.file] candidate unresolved filename=%s candidate=%s", file_item.get("filename"), candidate)
+        log.debug("[telegram.file] candidate unresolved filename=%s candidate=%s", file_item.get("filename"), _place(candidate))
     return None
 
 
@@ -1029,6 +1030,11 @@ def _read_local_file_candidate(candidate: str) -> bytes | None:
         return path.read_bytes()
     except Exception:
         return None
+
+
+def _place(candidate: str) -> str:
+    """For the log: a path as it is, and an address without what follows its host, which can open the file."""
+    return cut_addresses(candidate) if "://" in candidate else candidate
 
 
 async def _read_storage_blob_candidate(candidate: str) -> bytes | None:

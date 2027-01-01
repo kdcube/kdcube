@@ -924,7 +924,7 @@ async def _federated_handler(monkeypatch, *, identity_authority=None):
     handler._sid_to_tenant_project = {}
     handler._session_refcounts = {}
     handler._live_leases = SimpleNamespace(lease_seconds=75, start=_async_noop(), stop=_async_noop(),
-                                          registration_id=lambda sid: None)
+                                          registration_id=lambda sid: None, session=lambda sid: None)
     return handler, grant
 
 

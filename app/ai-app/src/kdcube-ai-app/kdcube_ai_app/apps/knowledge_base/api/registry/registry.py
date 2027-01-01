@@ -17,6 +17,7 @@ from kdcube_ai_app.apps.knowledge_base.api.resolvers import (get_project,
                                                              get_kb_read_with_acct_dep, get_tenant)
 from kdcube_ai_app.auth.sessions import UserSession
 from kdcube_ai_app.tools.content_type import get_mime_type_enhanced, is_text_mime_type
+from kdcube_ai_app.tools.stored_file_answer import CLOSED, stored_file_headers
 from kdcube_ai_app.tools.datasource import URLDataElement, FileDataElement, IngestModifiers
 
 """
@@ -183,7 +184,7 @@ async def preview_kb_resource(
         # Get resource metadata
         resource = kb.get_resource(decoded_resource_id)
         if not resource:
-            raise HTTPException(status_code=404, detail="Resource not found")
+            raise HTTPException(status_code=404, detail="Resource not found", headers=CLOSED)
 
         if not version:
             version = resource.version
@@ -191,7 +192,7 @@ async def preview_kb_resource(
         # Get raw content
         content = kb.get_resource_content(decoded_resource_id, version, as_text=False)
         if content is None:
-            raise HTTPException(status_code=404, detail="Resource content not found")
+            raise HTTPException(status_code=404, detail="Resource content not found", headers=CLOSED)
 
         # Ensure content is bytes
         if isinstance(content, str):
@@ -205,32 +206,18 @@ async def preview_kb_resource(
         logger.info(f"Using MIME type: {mime_type}; user: {session.username}")
         as_attachment = attached == "true" if attached else False
 
-        if as_attachment:
-            headers = {
-                "Content-Disposition": f"attachment; filename={resource.filename}",
-                "Content-Type": mime_type,
-                "Content-Length": str(len(content))
-            }
-        else:
-            headers = {
-                "Content-Disposition": f"inline; filename={resource.filename}",
-                "Content-Type": mime_type,
-                "Content-Length": str(len(content))
-            }
+        headers = {**stored_file_headers(resource.filename or "file", content, mime_type, download=as_attachment),
+                   "Content-Length": str(len(content))}
 
         logger.info(f"Response headers: {headers}; user: {session.username}")
 
-        return StreamingResponse(
-            io.BytesIO(content),
-            media_type=mime_type,
-            headers=headers
-        )
+        return StreamingResponse(io.BytesIO(content), headers=headers)
 
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"Error previewing KB resource: {e}; user: {session.username}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=str(e), headers=CLOSED)
 
 @router.options("/{project}/resource/{resource_id}/preview")
 async def preview_kb_resource_options(resource_id: str,

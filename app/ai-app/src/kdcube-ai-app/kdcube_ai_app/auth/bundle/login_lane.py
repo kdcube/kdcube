@@ -52,6 +52,7 @@ from connection_hub.one_time_state import (
     SecretBackedOneTimeStateStore,
 )
 
+from kdcube_ai_app.auth.AuthManager import AuthenticationError
 from kdcube_ai_app.auth.bundle.sign_in_look import SignInLook, sign_in_look
 from kdcube_ai_app.auth.bundle.sessions import (
     BundleSessionAuthority,
@@ -65,6 +66,7 @@ from kdcube_ai_app.infra.redis.one_time_state import (
     RedisOneTimeStatePayloadStore,
     is_custody_failure,
 )
+from kdcube_ai_app.auth.bundle.first_sign_in import FirstSignIn, first_sign_in
 from kdcube_ai_app.auth.bundle.platform_principal import (
     PlatformPrincipalResolution,
     PlatformPrincipalResolver,
@@ -167,14 +169,30 @@ class PlatformSessionBackend:
         principal_resolver: PrincipalResolver | None = None,
         policy: SessionPolicy,
         issued_by: str = "kdcube.platform.session",
+        never_kept_out: frozenset[str] = frozenset(),
     ) -> None:
         self._authority = authority
+        self._never_kept_out = frozenset(str(one).strip().lower() for one in never_kept_out)
         self._grants = grants
         self._principal_resolver = principal_resolver or _default_principal_resolver
         self._policy = policy
         self._issued_by = issued_by
 
     async def login_or_register(
+        self,
+        identity: VerifiedIdentity,
+        *,
+        expires_at: int,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> IssuedSession:
+        try:
+            return await self._issue_session(identity, expires_at=expires_at, metadata=metadata)
+        except BundleSessionInvalid:
+            # Switched off between the check and the session: the check again says why. Never a server error.
+            await self._principal_resolver(identity)
+            raise AuthenticationError("Platform identity mapping is unavailable") from None
+
+    async def _issue_session(
         self,
         identity: VerifiedIdentity,
         *,
@@ -189,7 +207,10 @@ class PlatformSessionBackend:
         email = identity.email.lower()
         username = email or f"{identity.provider}_{identity.subject}"
         roles, permissions, binding_source = self._grants(identity, sub)
+        # A protected verified address is switched on at every sign-in; any other sign-in leaves the switch as it is.
+        protected = identity.email_verified is True and bool(email) and email in self._never_kept_out
         login = self._authority.login_or_register(
+            disabled=False if protected else None,
             sub=sub,
             username=username,
             email=email or None,
@@ -220,6 +241,19 @@ class PlatformSessionBackend:
             grant = await login
         except BundleSessionUserRemoved as exc:
             raise PlatformSignInRemoved("This account was deleted") from exc
+        try:
+            # The second look, after the session is made: taken off in the meantime ends it at once.
+            await self._principal_resolver(identity)
+        except AuthenticationError as exc:
+            from kdcube_ai_app.auth.bundle.first_sign_in_store import REASON_TAKEN_OFF
+
+            if getattr(exc, "reason", None) == REASON_TAKEN_OFF:
+                # Taken off in the meantime: every session of the person ends.
+                await self._authority.invalidate_user(sub)
+            else:
+                # Refused for any other reason, or the list could not answer: only the session just made ends.
+                await self._authority.logout(session_id=grant.session_id)
+            raise
         claims = dict(grant.claims or {})
         return IssuedSession(
             token=grant.token,
@@ -293,8 +327,11 @@ class RedisLoginAttemptStore:
     payload is never written to the deployment's secret manager.
     """
 
-    def __init__(self, authority: BundleSessionAuthority) -> None:
+    def __init__(
+        self, authority: BundleSessionAuthority, *, on_attempt_taken: Callable[[str], None] | None = None,
+    ) -> None:
         self._authority = authority
+        self._on_attempt_taken = on_attempt_taken
 
     async def _store(self) -> SecretBackedOneTimeStateStore:
         redis = await self._authority._redis_client()
@@ -351,7 +388,7 @@ class RedisLoginAttemptStore:
             return None
         if int(data.get("expires_at") or 0) <= int(time.time()):
             return None
-        return LoginAttempt(
+        attempt = LoginAttempt(
             state=_str(data.get("state")),
             binding=_str(data.get("binding")),
             nonce=_str(data.get("nonce")),
@@ -365,6 +402,9 @@ class RedisLoginAttemptStore:
                 SIGN_IN_STARTED_AT: int(data.get("created_at") or 0),
             },
         )
+        if self._on_attempt_taken is not None:
+            self._on_attempt_taken(attempt.next_path)
+        return attempt
 
 
 # ---- configuration from the deployment's descriptors --------------------------
@@ -419,6 +459,8 @@ class BundleLoginConfig:
     # issuer.sign_in.name, .logo and .colors: the application's name, logo and
     # colours on the own sign-in page and the signed-out page (auth/bundle/sign_in_look.py).
     look: SignInLook = field(default_factory=SignInLook)
+    # first_sign_in.*: who may sign in here for the first time (auth/bundle/first_sign_in.py).
+    first_sign_in: FirstSignIn = field(default_factory=FirstSignIn)
 
     @property
     def authenticator_kind(self) -> str:
@@ -446,6 +488,20 @@ def login_authenticator_is_oidc(platform_auth: Mapping[str, Any] | None) -> bool
     return bool(provider) and provider_type in {t.replace("-", "_") for t in OIDC_AUTHENTICATOR_TYPES}
 
 
+_LANE_WARNING_EVERY_SECONDS = 60.0
+_last_lane_warning: list[float | None] = [None]
+
+
+def _warn_lane_unreadable() -> None:
+    """The sign-in setting could not be read. Logged at warning, at most once a minute, without its details."""
+    now = time.monotonic()
+    last = _last_lane_warning[0]
+    if last is not None and now - last < _LANE_WARNING_EVERY_SECONDS:
+        return
+    _last_lane_warning[0] = now
+    logger.warning("Connection Hub platform provider lookup failed; pool tokens are refused until it reads again")
+
+
 def bundle_login_config(settings: Any | None = None) -> BundleLoginConfig | None:
     """The lane's configuration, or ``None`` when this deployment does not
     select a bundle lane with an OIDC or Cognito authenticator."""
@@ -454,8 +510,8 @@ def bundle_login_config(settings: Any | None = None) -> BundleLoginConfig | None
     settings = settings or get_settings()
     try:
         platform_auth = settings.connection_hub_platform_auth_config()
-    except Exception:  # noqa: BLE001 - no registry, no lane
-        logger.debug("Connection Hub platform provider lookup failed", exc_info=True)
+    except Exception:  # noqa: BLE001 - unreadable: no lane, and the refusal of pool tokens is the same
+        _warn_lane_unreadable()
         return None
     if not login_authenticator_is_oidc(platform_auth):
         return None
@@ -543,6 +599,7 @@ def bundle_login_config(settings: Any | None = None) -> BundleLoginConfig | None
         trusted_proxy_hops=hops,
         sign_in_page_url=page_url,
         look=sign_in_look(sign_in_cfg),
+        first_sign_in=first_sign_in(provider),
     )
 
 
@@ -615,6 +672,8 @@ def platform_principal_resolver(
 
     tenant = _str(getattr(settings, "TENANT", "")) or "default"
     project = _str(getattr(settings, "PROJECT", "")) or "default"
+    from kdcube_ai_app.auth.session_authority_runtime import BoundFirstSignInList
+
     return PlatformPrincipalResolver(
         authority=authority,
         edge_store=ConnectionEdgeStore(
@@ -628,6 +687,13 @@ def platform_principal_resolver(
         tenant=tenant,
         project=project,
         configured_authority_id=config.issuer_url,
+        sign_in_list=(
+            BoundFirstSignInList(tenant=tenant, project=project)
+            if config.first_sign_in.known_only
+            else None
+        ),
+        open_sign_in=not config.first_sign_in.known_only,
+        never_kept_out=config.first_sign_in.never_kept_out,
     )
 
 
@@ -729,7 +795,9 @@ def public_origin(request: Any) -> str:
     return trusted_public_origin(request)
 
 
-async def platform_login_flow(*, origin: str, settings: Any | None = None) -> BrowserSessionFlow | None:
+async def platform_login_flow(
+    *, origin: str, settings: Any | None = None, on_attempt_taken: Callable[[str], None] | None = None,
+) -> BrowserSessionFlow | None:
     """The flow for one request origin, or ``None`` when the lane is not
     configured. The redirect URI is the registry's when set, else this
     origin's callback route (the Cognito app client must list it)."""
@@ -758,6 +826,7 @@ async def platform_login_flow(*, origin: str, settings: Any | None = None) -> Br
         grants=grants_resolver(config),
         principal_resolver=principal_resolver.resolve,
         policy=config.policy,
+        never_kept_out=config.first_sign_in.never_kept_out,
     )
     password = None
     if config.login_page == "own":
@@ -777,7 +846,7 @@ async def platform_login_flow(*, origin: str, settings: Any | None = None) -> Br
         )
     return BrowserSessionFlow(
         backend=backend,
-        attempts=RedisLoginAttemptStore(authority),
+        attempts=RedisLoginAttemptStore(authority, on_attempt_taken=on_attempt_taken),
         upstream=upstream,
         cookies=cookies,
         policy=config.policy,

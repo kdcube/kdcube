@@ -650,6 +650,7 @@ DOCS_SCHEMA = {
     },
     "actions": {
         ACTION_COPY: {
+            "kind": "changes",
             "description": (
                 "Copy a document under a new title. Native Google Docs use "
                 "provider-native copy. A compatible import source such as DOCX "
@@ -662,6 +663,7 @@ DOCS_SCHEMA = {
             "claim": "docs:write",
         },
         ACTION_INSERT_TEXT: {
+            "kind": "changes",
             "description": (
                 "Insert text at an index (defaults to the selected tab's end). "
                 "Choose a multi-tab target with tab_id or tab_selector. With "
@@ -696,6 +698,7 @@ DOCS_SCHEMA = {
             "claim": "docs:write",
         },
         ACTION_APPEND_TEXT: {
+            "kind": "changes",
             "description": (
                 "Append text at the selected tab's body end, or pieces, items, "
                 "style and list to append whole paragraphs, in the shapes "
@@ -715,6 +718,7 @@ DOCS_SCHEMA = {
             "claim": "docs:write",
         },
         ACTION_REPLACE_TEXT: {
+            "kind": "changes",
             "description": (
                 "Replace matches in selected tab_ids/tab_selectors, or in every "
                 "tab only when all_tabs=true is explicit. Every match changes, "
@@ -734,6 +738,7 @@ DOCS_SCHEMA = {
             "claim": "docs:write",
         },
         ACTION_APPLY_TEXT_STYLE: {
+            "kind": "changes",
             "description": (
                 "Apply bounded character styling to a text range in one tab. "
                 "Choose a multi-tab target with tab_id or tab_selector. With "
@@ -757,6 +762,7 @@ DOCS_SCHEMA = {
             "claim": "docs:write",
         },
         ACTION_INSERT_PAGE_BREAK: {
+            "kind": "changes",
             "description": (
                 "Insert a page break (defaults to the selected tab's body end)."
             ),
@@ -765,6 +771,7 @@ DOCS_SCHEMA = {
             "claim": "docs:write",
         },
         ACTION_EMBED_IMAGE: {
+            "kind": "changes",
             "description": (
                 "Embed an image from a public http(s) URL that Google fetches "
                 "once at insert time (PNG/JPEG/GIF, <=25MB, <=2000px per side). "
@@ -805,6 +812,7 @@ DOCS_SCHEMA = {
             "claim": "docs:write",
         },
         ACTION_ADD_ROW: {
+            "kind": "changes",
             "description": (
                 "Add one row to a table and, with cells, fill it in the same "
                 "call. Name the table the way set_cells does, with selector or "
@@ -828,6 +836,7 @@ DOCS_SCHEMA = {
             ],
         },
         ACTION_ADD_TAB: {
+            "kind": "changes",
             "description": (
                 "Add a tab to the document. Without title Google names it; "
                 "index places it among its siblings, zero-based, and "
@@ -838,6 +847,7 @@ DOCS_SCHEMA = {
             "payload": ["title", "index", "parent_tab_id"],
         },
         ACTION_UPDATE_TAB: {
+            "kind": "changes",
             "description": (
                 "Rename a tab or move it among its siblings. Name the tab with "
                 "tab_id or tab_selector, and pass title, index, or both."
@@ -846,6 +856,7 @@ DOCS_SCHEMA = {
             "payload": ["tab_id", "tab_selector", "title", "index"],
         },
         ACTION_DELETE_TAB: {
+            "kind": "deletes",
             "description": (
                 "Delete one tab and everything in it. Google deletes its child "
                 "tabs with it, and the result lists them. A document keeps at "
@@ -855,6 +866,7 @@ DOCS_SCHEMA = {
             "payload": ["tab_id", "tab_selector"],
         },
         ACTION_TRASH: {
+            "kind": "deletes",
             "description": (
                 "Move the document to the Drive trash, where it stays "
                 "recoverable until Drive empties it. The document keeps its id, "
@@ -865,6 +877,7 @@ DOCS_SCHEMA = {
             "payload": [],
         },
         ACTION_RESTORE: {
+            "kind": "changes",
             "description": (
                 "Bring a trashed document back out of the Drive trash. The "
                 "counterpart of trash, under the same docs:delete claim."
@@ -873,6 +886,7 @@ DOCS_SCHEMA = {
             "payload": [],
         },
         ACTION_SET_CELLS: {
+            "kind": "changes",
             "description": (
                 "Write text into cells of one table row. Name the table by "
                 "passing a tables[].selector from object.get as selector, or by "
@@ -926,6 +940,7 @@ DOCS_SCHEMA = {
             "claim": "docs:write",
         },
         ACTION_EXPORT: {
+            "kind": "reads",
             "description": (
                 "Produce a portable file ref and deliver it as a chat file "
                 "when a chat lane is active. A materializing client can stream "
@@ -937,6 +952,7 @@ DOCS_SCHEMA = {
             "claim": "docs:read",
         },
         ACTION_IMPORT: {
+            "kind": "changes",
             "description": (
                 "Create a document by importing source content. An optional "
                 "parent_id places the new document into a Drive folder and "
@@ -953,6 +969,7 @@ DOCS_SCHEMA = {
             "claim": "docs:write",
         },
         ACTION_UPLOAD_FILE: {
+            "kind": "changes",
             "description": (
                 "Upload one file to Drive WITHOUT conversion: a DOCX stays a "
                 "DOCX, a PDF a PDF, a zip a zip. Optional parent_id places it "
@@ -964,6 +981,7 @@ DOCS_SCHEMA = {
             "claim": "drive:write",
         },
         ACTION_LIST_FOLDER: {
+            "kind": "reads",
             "description": (
                 "List one Drive folder's direct children with ids, names, "
                 "MIME types, sizes, and links - the verification read behind "
@@ -974,6 +992,7 @@ DOCS_SCHEMA = {
             "claim": "drive:read",
         },
         ACTION_LIST_COMMENTS: {
+            "kind": "reads",
             "description": (
                 "List comments on the document. Each comment says what it is "
                 "attached to: scope text, cell or document, the tab, where "
@@ -986,12 +1005,14 @@ DOCS_SCHEMA = {
             "claim": "docs:read",
         },
         ACTION_GET_COMMENT: {
+            "kind": "reads",
             "description": "Read one comment by id or selector, with what it is attached to.",
             "object_ref": "document ref",
             "payload": ["comment_id", "comment_selector"],
             "claim": "docs:read",
         },
         ACTION_CREATE_COMMENT: {
+            "kind": "changes",
             "description": (
                 "Comment on text the document holds. quoted_text attaches the "
                 "comment to that literal text, copied exactly from the document; "
@@ -1023,12 +1044,14 @@ DOCS_SCHEMA = {
             "claim": "docs:comment",
         },
         ACTION_REPLY_COMMENT: {
+            "kind": "changes",
             "description": "Reply to one comment by id or selector.",
             "object_ref": "document ref",
             "payload": ["comment_id", "comment_selector", "content"],
             "claim": "docs:comment",
         },
         ACTION_UPDATE_COMMENT: {
+            "kind": "changes",
             "description": (
                 "Rewrite the text of one comment, named by id or selector. With "
                 "reply_id, rewrite that reply instead of the "
@@ -1039,12 +1062,14 @@ DOCS_SCHEMA = {
             "claim": "docs:comment",
         },
         ACTION_RESOLVE_COMMENT: {
+            "kind": "changes",
             "description": "Resolve one comment by id or selector.",
             "object_ref": "document ref",
             "payload": ["comment_id", "comment_selector", "content"],
             "claim": "docs:comment",
         },
         ACTION_DELETE_COMMENT: {
+            "kind": "deletes",
             "description": "Delete one comment by id or selector.",
             "object_ref": "document ref",
             "payload": ["comment_id", "comment_selector"],

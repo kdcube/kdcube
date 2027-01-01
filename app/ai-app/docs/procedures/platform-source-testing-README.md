@@ -346,7 +346,7 @@ gh workflow run whole-backend-test-tree.yml -f commit=<commit or branch>
 gh workflow run whole-backend-test-tree.yml -f commit=<new> -f compare_with=<old>
 ```
 
-`connection_hub=<commit of elenaviter/app-ecosystem>` tests the new commit with
+`connection_hub=<app-ecosystem commit>` tests the new commit with
 that Connection Hub in place of the released one.
 
 The run starts PostgreSQL and Redis and throws them away at its end. Every file

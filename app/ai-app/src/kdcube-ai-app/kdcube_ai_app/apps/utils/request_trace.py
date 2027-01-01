@@ -27,6 +27,7 @@ Public surface for platform code and app writers:
 - ``update_trace(**fields)``: add fields to the current binding in place.
 - ``current_trace()`` / ``current_request_id()``: read what is bound.
 - ``request_id_or_new()``: the bound id, or a fresh one.
+- ``failed_answer(what)``: the plain answer for an unexpected error, with the id.
 - ``trace_headers()``: headers to send on an outgoing call so the callee joins
   the same trace.
 - ``trace_env()`` / ``bind_trace_from_env()``: carry the trace into a child
@@ -42,6 +43,14 @@ from contextvars import ContextVar
 from typing import Dict, Iterator, Mapping, Optional
 
 REQUEST_ID_HEADER = "X-Request-ID"
+FILE_CAPABILITY_PATH = "/api/cb/resources/file/"
+
+
+def logged_request_path(path: str) -> str:
+    """Keep bearer file addresses out of request diagnostics."""
+    if path.startswith(FILE_CAPABILITY_PATH):
+        return FILE_CAPABILITY_PATH + "{address}"
+    return path
 
 # The trace fields, in the order the default log format prints them.
 TRACE_FIELDS = (
@@ -139,6 +148,15 @@ def current_request_id() -> Optional[str]:
 def request_id_or_new() -> str:
     """The bound request id, or a fresh one when nothing is bound."""
     return current_request_id() or new_request_id()
+
+
+def failed_answer(what: str) -> str:
+    """What a caller hears of an error nobody expected.
+
+    The error's own text can hold a path, an address or a piece of a query, so it stands only in the log, where every line
+    carries this id. An answer meant for the caller, such as a refusal with its reason, never goes through here.
+    """
+    return f"{what} failed. Request {request_id_or_new()}"
 
 
 @contextmanager

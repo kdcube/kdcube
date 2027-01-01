@@ -12,7 +12,7 @@ from kdcube_ai_app.apps.chat.sdk.runtime.mcp.mcp_adapter import (
     MCPToolSchema,
     PythonSDKMCPAdapter,
 )
-from kdcube_ai_app.apps.chat.sdk.runtime.mcp.mcp_tools_subsystem import MCPToolsSubsystem
+from kdcube_ai_app.apps.chat.sdk.runtime.mcp.mcp_tools_subsystem import MCPToolsSubsystem, _said
 
 
 class _DummyAdapter:
@@ -238,6 +238,42 @@ async def test_trusted_process_transport_errors_are_secret_safe(caplog):
     assert marker not in caplog.text
     assert "runtime-only-token" not in caplog.text
     assert marker not in repr(result)
+
+
+def test_an_error_of_a_server_names_its_host_and_never_the_rest_of_its_address(caplog):
+    class _Refused(_DummyAdapter):
+        async def list_tools(self):
+            raise RuntimeError("401 for url 'https://mcp.example.com/s/made-up-key/mcp'")
+
+        async def call_tool(self, *_, **__):
+            raise RuntimeError("401 for url 'https://mcp.example.com/s/made-up-key/mcp'")
+
+    ss = MCPToolsSubsystem(
+        bundle_id="b1",
+        mcp_tool_specs=[{"server_id": "docs", "alias": "docs"}],
+        adapter_factory=_Refused,
+        services_config={
+            "mcpServers": {"docs": {"transport": "http", "url": "https://mcp.example.com/s/made-up-key/mcp"}}
+        },
+    )
+    answer = asyncio.run(ss.call_tool(alias="docs", tool_id="read", params={}))
+    assert asyncio.run(ss._tools_for_server(ss._server_spec("docs"))) == []
+    assert "RuntimeError: 401 for url 'https://mcp.example.com/..." in answer["error"]
+    assert caplog.text.count("RuntimeError: 401 for url 'https://mcp.example.com/...") == 2
+    assert "made-up-key" not in caplog.text + str(answer)
+
+
+def test_the_error_inside_a_task_group_is_named_with_its_address_cut():
+    def refused(host):
+        return RuntimeError(f"401 for url 'https://{host}/s/made-up-key/mcp'")
+
+    outer = ConnectionError("no session")
+    outer.__cause__ = refused("two.example.com")
+    said = _said(ExceptionGroup("unhandled errors in a TaskGroup", [ExceptionGroup("again", [refused("one.example.com")]), outer]))
+    assert said == (
+        "RuntimeError: 401 for url 'https://one.example.com/...; "
+        "ConnectionError: no session (from RuntimeError: 401 for url 'https://two.example.com/...)"
+    )
 
 
 def test_export_services_config_round_trips_server_map():

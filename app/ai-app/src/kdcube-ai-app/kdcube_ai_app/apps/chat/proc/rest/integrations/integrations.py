@@ -29,7 +29,13 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect
 
 from kdcube_ai_app.infra.secrets import records as secret_records
-from kdcube_ai_app.apps.utils.request_trace import request_id_or_new
+from kdcube_ai_app.apps.utils.private_errors import (
+    ERRORS_PRIVATE,
+    app_errors,
+    keep_server_errors_private,
+    keep_stream_errors_private,
+)
+from kdcube_ai_app.apps.utils.request_trace import failed_answer, request_id_or_new
 from kdcube_ai_app.apps.chat.emitters import build_comm_from_comm_context
 from kdcube_ai_app.apps.chat.ingress.resolvers import (
     require_auth,
@@ -89,6 +95,8 @@ from kdcube_ai_app.apps.chat.sdk.infra.bundle_operations import (
     BundleOperationStreamCall,
     BundleOperationStreamResult,
     bind_bundle_mcp_caller,
+    bind_bundle_tool_list_caller,
+    make_local_bundle_tool_list_caller,
     bind_bundle_named_service_caller,
     bind_bundle_operation_caller,
     bind_bundle_operation_stream_caller,
@@ -5072,7 +5080,7 @@ async def _fetch_bundle_widget_payload(
             extra.setdefault("widget_path", cleaned_widget_path)
             extra.setdefault("path", cleaned_widget_path)
         runtime_comm = _resolve_bound_runtime_comm(workflow=workflow, comm_context=comm_context)
-        with bind_current_request_context(comm_context, comm=runtime_comm):
+        with bind_current_request_context(comm_context, comm=runtime_comm), app_errors(widget_spec.errors):
             result = await _invoke_bundle_callable(fn, **extra)
     except HTTPException:
         raise
@@ -5093,7 +5101,7 @@ async def _fetch_bundle_widget_payload(
             widget_alias,
             widget_spec.method_name,
         )
-        raise HTTPException(status_code=500, detail=f"{widget_alias}() failed: {e}")
+        raise HTTPException(status_code=500, detail=failed_answer(f"{widget_alias}()"))
     return {
         "status": "ok",
         "tenant": tenant_id,
@@ -6038,6 +6046,42 @@ def _apply_delegated_rest_runtime_projection(
     )
 
 
+# Calls that by their nature never get an answer. Each one takes a place of the
+# concurrency limit and keeps it, also after the client has gone: refused before
+# a place is taken.
+_MCP_NEVER_ENDING_METHODS = frozenset({"subscriptions/listen"})
+
+
+async def _mcp_refusal_before_a_place(request: Request) -> Response | None:
+    """Answer the MCP calls that would hold a place for ever; None for every other call.
+
+    ``subscriptions/listen`` is answered with JSON-RPC "method not found". A POST
+    without a JSON-RPC method, and a GET that asks for an event stream, are
+    answered with 405: this server offers no such stream. An ordinary GET of the
+    address (a browser's page) goes on as before.
+    """
+    if request.method == "POST":
+        body = await request.body()  # a client that went away raises here, and is recorded as gone
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (ValueError, RecursionError):
+            payload = None
+        items = payload if isinstance(payload, list) else [payload]
+        methods = [str(item.get("method") or "") for item in items if isinstance(item, Mapping)]
+        methods = [m for m in methods if m]
+        if any(m in _MCP_NEVER_ENDING_METHODS for m in methods):
+            call_id = payload.get("id") if isinstance(payload, Mapping) else None
+            return JSONResponse(
+                {"jsonrpc": "2.0", "id": call_id, "error": {"code": -32601, "message": "Method not found"}},
+            )
+        if not methods:
+            return Response(status_code=405, headers={"Allow": "POST"})
+        return None
+    if request.method == "GET" and "text/event-stream" in request.headers.get("accept", ""):
+        return Response(status_code=405, headers={"Allow": "POST"})
+    return None
+
+
 async def _call_bundle_mcp_limited(
         *,
         tenant: str,
@@ -6049,6 +6093,9 @@ async def _call_bundle_mcp_limited(
         mcp_path: str,
         session: UserSession | None = None,
 ):
+    refusal = await _mcp_refusal_before_a_place(request)
+    if refusal is not None:
+        return refusal
     resolved_session = session or _build_mcp_request_session(request)
     sem = _get_integrations_semaphore()
     try:
@@ -6342,10 +6389,16 @@ async def _call_bundle_mcp_inner(
             ),
             bind_bundle_named_service_caller(_call_peer_bundle_named_service),
             bind_bundle_mcp_caller(_call_peer_bundle_mcp),
+            bind_bundle_tool_list_caller(make_local_bundle_tool_list_caller(
+                tenant=tenant_id, project=project_id, caller_bundle_id=spec_resolved.id,
+                redis=peer_redis, pg_pool=getattr(request.app.state, "pg_pool", None))),
             bind_bundle_operation_caller(_call_peer_bundle_operation),
             bind_bundle_operation_stream_caller(_call_peer_bundle_operation_stream),
+            app_errors(endpoint_spec.errors),
         ):
             result = await _invoke_bundle_callable(fn, **extra)
+            if endpoint_spec.errors == ERRORS_PRIVATE:
+                keep_server_errors_private(result)
             mcp_app = _coerce_bundle_mcp_asgi_app(result, transport=endpoint_spec.transport)
             return await _dispatch_bundle_mcp_request(
                 request=request,
@@ -6374,7 +6427,7 @@ async def _call_bundle_mcp_inner(
             endpoint_alias,
             endpoint_spec.method_name,
         )
-        raise HTTPException(status_code=500, detail=f"mcp/{endpoint_alias} failed: {e}")
+        raise HTTPException(status_code=500, detail=failed_answer(f"mcp/{endpoint_alias}"))
 
 
 @router.api_route(
@@ -6705,7 +6758,7 @@ async def _load_bundle_workflow(
             spec_resolved.id,
             asdict(spec),
         )
-        raise HTTPException(status_code=500, detail=f"Failed to load bundle {spec_resolved.id}: {e}") from e
+        raise HTTPException(status_code=500, detail=failed_answer(f"Loading {spec_resolved.id}")) from e
 
     _bind_proc_runtime_services_to_workflow(workflow=workflow, request=request)
     _mark_peer_phase(phases, "instance")
@@ -7200,6 +7253,9 @@ async def _call_bundle_op_phases(
             ),
             bind_bundle_named_service_caller(_call_peer_bundle_named_service),
             bind_bundle_mcp_caller(_call_peer_bundle_mcp),
+            bind_bundle_tool_list_caller(make_local_bundle_tool_list_caller(
+                tenant=tenant_id, project=project_id, caller_bundle_id=spec_resolved.id,
+                redis=peer_redis, pg_pool=getattr(request.app.state, "pg_pool", None))),
             bind_bundle_operation_caller(_call_peer_bundle_operation),
             bind_bundle_operation_stream_caller(_call_peer_bundle_operation_stream),
             bind_peer_caller_bundle_id(peer_caller_bundle_id),
@@ -7211,10 +7267,13 @@ async def _call_bundle_op_phases(
                     pg_pool=lambda: _get_app_pg_pool(request))
                 if spec_resolved.id == CONNECTION_HUB_BUNDLE_ID else None
             ),
+            app_errors(endpoint_spec.errors),
         ):
             _mark_peer_phase(phases, "prep")
             result = await _invoke_bundle_callable(fn, **extra)
             _mark_peer_phase(phases, "handler")
+            if endpoint_spec.errors == ERRORS_PRIVATE:
+                result = keep_stream_errors_private(result)
     except HTTPException:
         raise
     except Exception as e:
@@ -7234,7 +7293,7 @@ async def _call_bundle_op_phases(
             operation,
             endpoint_spec.method_name,
         )
-        raise HTTPException(status_code=500, detail=f"{operation}() failed: {e}")
+        raise HTTPException(status_code=500, detail=failed_answer(f"{operation}()"))
 
     http_response = _coerce_bundle_http_response(result)
     if http_response is not None:

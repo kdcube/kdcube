@@ -3,6 +3,7 @@
 
 # chat/sdk/tools/with_llm_backends.py
 
+import asyncio
 import json
 import re
 from typing import Annotated, Optional, List, Dict, Any, Set
@@ -34,6 +35,20 @@ from kdcube_ai_app.infra.service_hub.multimodality import (
 from kdcube_ai_app.apps.chat.sdk.util import estimate_b64_size
 
 logger = logging.getLogger("with_llm_backends")
+
+async def _check_against_schema(value: Any, schema_json: str, citation_container_path: str) -> tuple[bool, str]:
+    """Check an answer, and once more without its citations when only they may be what the schema doesn't know.
+
+    In a thread: a long answer takes seconds, and other people's turns run in this process meanwhile.
+    """
+    ok, reason = await asyncio.to_thread(_validate_json_schema, value, schema_json)
+    if ok or not citation_container_path or reason.startswith("schema_check_too_long"):
+        return ok, reason
+    pruned = _json_pointer_delete(value, citation_container_path)
+    if pruned is not value and (await asyncio.to_thread(_validate_json_schema, pruned, schema_json))[0]:
+        return True, "schema_ok_without_sidecar"
+    return ok, reason
+
 
 async def generate_content_llm(
         _SERVICE,
@@ -1275,14 +1290,7 @@ async def generate_content_llm(
             fmt_ok = False
             fmt_reason = parse_err
         if schema_json and payload_obj is not None:
-            schema_ok, schema_reason = _validate_json_schema(payload_obj, schema_json)
-            if not schema_ok and citation_container_path:
-                pruned = _json_pointer_delete(payload_obj, citation_container_path)
-                if pruned is not payload_obj:
-                    schema_ok2, schema_reason2 = _validate_json_schema(pruned, schema_json)
-                    if schema_ok2:
-                        schema_ok = True
-                        schema_reason = "schema_ok_without_sidecar"
+            schema_ok, schema_reason = await _check_against_schema(payload_obj, schema_json, citation_container_path)
     elif tgt == "yaml":
         payload_obj, parse_err = _parse_yaml(content_clean)
         if parse_err:
@@ -1291,14 +1299,7 @@ async def generate_content_llm(
         if schema_json and payload_obj is not None:
             try:
                 as_json = json.loads(json.dumps(payload_obj, ensure_ascii=False))
-                schema_ok, schema_reason = _validate_json_schema(as_json, schema_json)
-                if not schema_ok and citation_container_path:
-                    pruned = _json_pointer_delete(as_json, citation_container_path)
-                    if pruned is not as_json:
-                        schema_ok2, schema_reason2 = _validate_json_schema(pruned, schema_json)
-                        if schema_ok2:
-                            schema_ok = True
-                            schema_reason = "schema_ok_without_sidecar"
+                schema_ok, schema_reason = await _check_against_schema(as_json, schema_json, citation_container_path)
             except Exception as e:
                 schema_ok, schema_reason = False, f"yaml_to_json_coercion_failed: {e}"
 
@@ -1469,14 +1470,7 @@ async def generate_content_llm(
                     fmt_ok = False
                     fmt_reason = parse_err
                 if schema_json and payload_obj is not None:
-                    schema_ok, schema_reason = _validate_json_schema(payload_obj, schema_json)
-                    if not schema_ok and citation_container_path:
-                        pruned = _json_pointer_delete(payload_obj, citation_container_path)
-                        if pruned is not payload_obj:
-                            schema_ok2, schema_reason2 = _validate_json_schema(pruned, schema_json)
-                            if schema_ok2:
-                                schema_ok = True
-                                schema_reason = "schema_ok_without_sidecar"
+                    schema_ok, schema_reason = await _check_against_schema(payload_obj, schema_json, citation_container_path)
             elif tgt == "yaml":
                 payload_obj, parse_err = _parse_yaml(content_clean)
                 if parse_err:
@@ -1485,14 +1479,7 @@ async def generate_content_llm(
                 if schema_json and payload_obj is not None:
                     try:
                         as_json = json.loads(json.dumps(payload_obj, ensure_ascii=False))
-                        schema_ok, schema_reason = _validate_json_schema(as_json, schema_json)
-                        if not schema_ok and citation_container_path:
-                            pruned = _json_pointer_delete(as_json, citation_container_path)
-                            if pruned is not as_json:
-                                schema_ok2, schema_reason2 = _validate_json_schema(pruned, schema_json)
-                                if schema_ok2:
-                                    schema_ok = True
-                                    schema_reason = "schema_ok_without_sidecar"
+                        schema_ok, schema_reason = await _check_against_schema(as_json, schema_json, citation_container_path)
                     except Exception as e:
                         schema_ok, schema_reason = False, f"yaml_to_json_coercion_failed: {e}"
 

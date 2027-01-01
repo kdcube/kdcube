@@ -16,6 +16,42 @@ from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.remote_mcp import h
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("later_response", [None, 200])
+async def test_previous_discovery_refusal_does_not_replace_later_connection_failure(
+    monkeypatch, later_response,
+):
+    import httpx2
+
+    sends = 0
+
+    def send(request):
+        nonlocal sends
+        sends += 1
+        if sends == 1:
+            return httpx2.Response(400, json={"jsonrpc": "2.0", "error": {"code": -32600}})
+        if later_response is None:
+            raise httpx2.ReadTimeout("simulated failure", request=request)
+        return httpx2.Response(later_response)
+
+    @asynccontextmanager
+    async def open_client(endpoint, http_transport, **_kwargs):
+        async with httpx2.AsyncClient(transport=http_transport) as client:
+            assert (await client.post(endpoint)).status_code == 400
+            await client.post(endpoint)
+        raise httpx2.ReadTimeout("simulated failure after acceptance")
+        yield
+
+    target = host.KDCubeRemoteMCPTransport(endpoint_policy=host.remote_mcp_endpoint_policy({}))
+    monkeypatch.setattr(host, "open_mcp_client", open_client)
+    monkeypatch.setattr(target, "_http_transport", lambda: httpx2.MockTransport(send))
+    with pytest.raises(httpx2.ReadTimeout):
+        await target.discover(
+            connector_id="fixture", endpoint="https://mcp.example.test/mcp", transport="streamable-http", headers={},
+        )
+    assert sends == 2
+
+
+@pytest.mark.asyncio
 async def test_transport_discovery_disables_redirects(monkeypatch):
     calls: list[dict] = []
 
@@ -46,6 +82,7 @@ async def test_transport_discovery_disables_redirects(monkeypatch):
         read_timeout_seconds=17,
     )
     monkeypatch.setattr(transport, "_http_transport", lambda: http_transport)
+    monkeypatch.setattr(host, "_observe_discovery_http", lambda inner, _started, _observe: inner)
     discovery = await transport.discover(
         connector_id="mcp_0123456789abcdef01234567",
         endpoint="https://mcp.example.test/mcp",
@@ -261,7 +298,7 @@ async def test_transport_installs_guarded_backend_on_httpx2_pool():
     policy = RemoteMCPEndpointPolicy(resolver=resolver)
     transport = host.KDCubeRemoteMCPTransport(endpoint_policy=policy)
 
-    http_transport = transport._http_transport()
+    http_transport = transport._guarded_transport()
     try:
         assert isinstance(
             http_transport._pool._network_backend,
@@ -441,3 +478,71 @@ async def test_oauth_transport_revokes_refresh_and_access_tokens(monkeypatch):
             "client_secret": "dynamic-secret",
         },
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("same_release", "requests"),
+    [(True, ["tools/call"]), (False, ["server/discover", "tools/call"])],
+)
+async def test_a_call_to_a_server_of_this_release_is_one_request(same_release, requests):
+    """A real client and a real server: what is sent for one tool call, in its order."""
+
+    import asyncio
+    import json
+    import socket
+
+    import uvicorn
+    from kdcube_ai_app.apps.chat.sdk.runtime.mcp.server import KDCubeMCPServer
+
+    server = KDCubeMCPServer("counted", json_response=True)
+
+    @server.tool()
+    def echo(value: str) -> dict:
+        return {"value": value}
+
+    served = server.streamable_http_app()
+    seen: list[str] = []
+
+    async def counted(scope, receive, send):
+        if scope["type"] != "http":
+            return await served(scope, receive, send)
+        parts = []
+
+        async def read():
+            message = await receive()
+            if message["type"] == "http.request":
+                parts.append(message.get("body", b""))
+                if not message.get("more_body"):
+                    seen.append(json.loads(b"".join(parts))["method"])
+            return message
+
+        await served(scope, read, send)
+
+    with socket.socket() as listening:
+        listening.bind(("127.0.0.1", 0))
+        http = uvicorn.Server(uvicorn.Config(counted, log_level="error"))
+        running = asyncio.create_task(http.serve(sockets=[listening]))
+        try:
+            async with asyncio.timeout(20):
+                while not http.started:
+                    await asyncio.sleep(0.02)
+                transport = host.KDCubeRemoteMCPTransport(
+                    endpoint_policy=host.RemoteMCPEndpointPolicy(
+                        allow_http=True, allowed_hosts=frozenset({"127.0.0.1"})
+                    ),
+                    server_of_this_release=same_release,
+                )
+                answer = await transport.call_tool(
+                    connector_id="unused",
+                    endpoint=f"http://127.0.0.1:{listening.getsockname()[1]}/mcp",
+                    transport="streamable-http",
+                    headers={},
+                    tool_name="echo",
+                    arguments={"value": "a"},
+                )
+        finally:
+            http.should_exit = True
+            await running
+    assert "a" in json.dumps(answer)
+    assert seen == requests

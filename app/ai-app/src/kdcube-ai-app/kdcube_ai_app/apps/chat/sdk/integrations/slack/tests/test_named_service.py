@@ -242,6 +242,37 @@ async def test_object_list_returns_connected_slack_accounts():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scope", "expected"),
+    [
+        ({"slack": {"acc-1": ["slack:search"]}}, ["slack:acc-1"]),
+        ({"slack": {"*": ["*"]}}, ["slack:acc-1", "slack:acc-2"]),
+        ({"mail": {"acc-1": ["*"]}}, []),
+        ({}, []),
+    ],
+)
+async def test_an_agent_is_shown_the_accounts_its_access_names(scope, expected):
+    from connection_hub.agent_account_scope import bind_agent_account_scope
+
+    class _Client:
+        async def list_accounts(self, *, provider_id: str) -> list[ConnectedAccount]:
+            return [_account("acc-1", "slack:search"), _account("acc-2", "slack:search")]
+
+    async def _client(_ctx: NamedServiceContext) -> _Client:
+        return _Client()
+
+    provider = SlackNamedServiceProvider(entrypoint=None, bundle_id="kdcube-services@1-0")
+    provider._client = _client
+
+    with bind_agent_account_scope(scope, client_id="agent-1"):
+        response = await provider.object_list(
+            _ctx(), NamedServiceRequest(operation=OBJECT_LIST, namespace=SLACK_NAMESPACE)
+        )
+
+    assert [item["ref"] for item in response.ret["items"]] == expected
+
+
+@pytest.mark.asyncio
 async def test_object_list_without_accounts_carries_connect_hint():
     provider = _Provider([])
 

@@ -34,3 +34,4 @@ export {
 } from './contextPin.ts'
 export * from './namespacePresentation.ts'
 export { objectActionExternalUrl } from './objectAction.ts'
+export { pictureMayOpenAlone, webAddress } from './webAddress.ts'

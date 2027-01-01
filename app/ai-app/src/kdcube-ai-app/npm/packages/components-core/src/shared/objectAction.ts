@@ -1,3 +1,5 @@
+import { webAddress } from './webAddress.ts'
+
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? value as Record<string, unknown>
@@ -27,11 +29,5 @@ export function objectActionExternalUrl(
     externalUrlField(uiEvent) ||
     externalUrlField(response) ||
     externalUrlField(extra)
-  if (!candidate) return ''
-  try {
-    const url = baseUrl ? new URL(candidate, baseUrl) : new URL(candidate)
-    return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : ''
-  } catch {
-    return ''
-  }
+  return webAddress(candidate, baseUrl)
 }

@@ -13,6 +13,7 @@ const WebSearchCanvasItem = ({item}: ArtifactComponentProps) => {
         if (!webSearchItem.content.reportContent) return null;
         return <div className={"w-full h-full overflow-hidden"}>
             <iframe
+                sandbox="allow-scripts"
                 srcDoc={webSearchItem.content.reportContent}
                 className={"w-full h-full border-0"}
             />

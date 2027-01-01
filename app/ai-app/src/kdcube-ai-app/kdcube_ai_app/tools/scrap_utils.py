@@ -161,7 +161,7 @@ def _parse_human_date(s: str) -> Optional[str]:
     Parse dates like 'September 19, 2025' -> ISO date '2025-09-19'.
     Returns None if parsing fails.
     """
-    s = (s or "").strip()
+    s = (s or "").strip()[:500]   # a date stands near the beginning; a page may give any length
     m = re.search(r"([A-Za-z]+)\s+(\d{1,2}),\s*(\d{4})", s)
     if not m:
         return None

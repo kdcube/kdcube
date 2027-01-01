@@ -153,6 +153,7 @@ The gateway/auth adapters accept tokens from multiple sources, so clients can ch
 - You can enforce a hard block for anonymous users via:
   - `CHAT_SSE_REJECT_ANONYMOUS=1`
   - `CHAT_WS_REJECT_ANONYMOUS=1`
+  - `CHAT_WS_REJECT_ANONYMOUS_MESSAGE=1` (default `1`; blocks anonymous chat messages only, not the WS connection)
 
 ### Session upgrade
 - If `bearer_token` and/or `id_token` are present, the session is upgraded to:

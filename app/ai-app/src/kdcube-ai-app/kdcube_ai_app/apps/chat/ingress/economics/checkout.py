@@ -15,6 +15,7 @@ from kdcube_ai_app.apps.chat.sdk.config import get_settings
 from kdcube_ai_app.apps.chat.sdk.config_scopes import economics_stripe_checkout
 from kdcube_ai_app.apps.chat.sdk.infra.economics.stripe import TOPUP_NET_AMOUNT_METADATA_KEY
 from kdcube_ai_app.apps.chat.sdk.infra.economics.subscription import PlanChangeNotAllowed
+from kdcube_ai_app.apps.utils.request_trace import failed_answer
 
 from kdcube_ai_app.apps.chat.sdk.infra.economics.stripe import stripe_customer_reference
 from kdcube_ai_app.apps.chat.ingress.economics.stripe_router import router, _get_stripe, _get_control_plane_manager, _resolve_stripe_customer
@@ -119,9 +120,9 @@ async def create_checkout_topup(
             payment_intent_data={"metadata": md},
         )
         return {"status": "ok", "session_id": checkout_session.id, "checkout_url": checkout_session.url}
-    except Exception as e:
+    except Exception:
         logger.exception("Failed to create Stripe checkout session (topup)")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=failed_answer("Opening the page to buy credit"))
 
 
 @checkout_router.post("/stripe/checkout/subscription", status_code=201)
@@ -177,6 +178,6 @@ async def create_checkout_subscription(
             subscription_data={"metadata": md},
         )
         return {"status": "ok", "session_id": checkout_session.id, "checkout_url": checkout_session.url}
-    except Exception as e:
+    except Exception:
         logger.exception("Failed to create Stripe checkout session (subscription)")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=failed_answer("Opening the page to subscribe"))

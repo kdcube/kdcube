@@ -62,9 +62,11 @@ from kdcube_ai_app.apps.chat.sdk.infra.bundle_operations import (
     bind_bundle_operation_caller,
     bind_bundle_operation_stream_caller,
     bind_bundle_named_service_caller,
+    bind_bundle_tool_list_caller,
     make_local_bundle_operation_caller,
     make_local_bundle_operation_stream_caller,
     make_local_bundle_named_service_caller,
+    make_local_bundle_tool_list_caller,
 )
 from kdcube_ai_app.apps.chat.sdk.runtime.comm_ctx import bind_current_request_context
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.actor_compaction import OPERATIONS_ASKED
@@ -109,6 +111,7 @@ from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.types import (
     data_bus_live_run_key,
     now_ms,
 )
+from kdcube_ai_app.apps.utils.private_errors import app_errors, error_kinds, is_private, told_to_caller
 from kdcube_ai_app.infra.plugin.bundle_snapshot import pinned_snapshot_path, running_entry
 from kdcube_ai_app.infra.plugin.bundle_loader import (
     BundleSpec,
@@ -1504,14 +1507,15 @@ class DataBusBundleWorker:
         result = DataBusResult.error_result(
             message,
             code="handler_error",
-            message_text=str(exc),
+            message_text=told_to_caller(exc, message.subject),
             details={"stream_id": claim.stream_id, "retry_count": retry_count},
         )
         await self._complete_terminal_result(
             claim,
             result,
             dlq_reason="handler_error",
-            dlq_details={"retry_count": retry_count, "error": str(exc)},
+            dlq_details={"retry_count": retry_count,
+                         "error": error_kinds(exc) if is_private(exc) else str(exc)},
         )
 
     async def _complete_terminal_result(
@@ -1642,6 +1646,11 @@ class DataBusBundleWorker:
             pg_pool=pg_pool,
             comm_context=comm_context,
         )
+        # Asking another app for its tools: as in an HTTP request, only for a message with a sender who is known.
+        tool_list_caller = make_local_bundle_tool_list_caller(
+            tenant=message.tenant, project=message.project, caller_bundle_id=message.bundle_id,
+            redis=self.redis, pg_pool=pg_pool,
+        ) if (message.actor or {}).get("user_id") else None
         with (
             bind_auth_context(auth_context),
             bind_current_request_context(
@@ -1652,6 +1661,8 @@ class DataBusBundleWorker:
             bind_bundle_operation_caller(operation_caller),
             bind_bundle_operation_stream_caller(operation_stream_caller),
             bind_bundle_named_service_caller(named_service_caller),
+            bind_bundle_tool_list_caller(tool_list_caller),
+            app_errors(handler_spec.errors),
         ):
             observe(Phase.PREPARATION_END)
             observe(Phase.HANDLER_START)

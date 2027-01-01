@@ -86,3 +86,33 @@ async def test_a_private_response_keeps_the_caller_headers(signed_in, component,
     assert response.headers["x-user-type"] == "registered"
     if component == "proc":
         assert "x-kdcube-proc-instance" in response.headers
+
+
+@pytest.mark.asyncio
+async def test_ingress_file_address_keeps_gateway_checks_without_forwarding_authentication(signed_in, monkeypatch):
+    gateway_calls = []
+
+    async def process(request, **options):
+        gateway_calls.append(options)
+        return await _SignedInGateway().process_by_policy(request)
+
+    state = ingress.app.state
+    had = "gateway_adapter" in state._state
+    previous = getattr(state, "gateway_adapter", None)
+    state.gateway_adapter = SimpleNamespace(process_by_policy=process)
+    try:
+        example = "/api/cb/resources/file/upload/example"
+        upload = Request({
+            **_request(ingress.app, example).scope,
+            "method": "POST",
+            "headers": [(b"content-type", b"text/plain"), (b"content-length", b"4")],
+        })
+        response = await ingress.gateway_middleware(upload, _handler("no-store"))
+        assert response.status_code == 200
+        await ingress.gateway_middleware(_request(ingress.app, APPS["ingress"][1]), _handler("no-store"))
+        assert gateway_calls == [{"connection_hub": False}, {}]
+    finally:
+        if had:
+            state.gateway_adapter = previous
+        else:
+            state._state.pop("gateway_adapter", None)

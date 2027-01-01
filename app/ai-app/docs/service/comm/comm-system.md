@@ -503,6 +503,7 @@ You can enforce hard blocking at transport boundary:
 
 * `CHAT_SSE_REJECT_ANONYMOUS`
 * `CHAT_WS_REJECT_ANONYMOUS`
+* `CHAT_WS_REJECT_ANONYMOUS_MESSAGE` (default `1`; anonymous chat messages only, not the connection)
 
 ### Token sources (transport parity)
 

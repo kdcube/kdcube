@@ -35,7 +35,7 @@ from kdcube_ai_app.infra.plugin import bundle_loader
 from kdcube_ai_app.infra.plugin.bundle_loader import API_METHOD_ATTR, api, discover_bundle_interface_manifest
 
 HUB = "connection-hub@1-0"
-BOARD = "problem-board@1-0"
+BOARD = "example-host@1-0"
 PERSON = {"authority_id": "delegated_client", "grantor_user_id": "person-1"}
 SECRETS = ("person-1", "person", "person@example.org", "fp-1", "session-1", "role:member", "chat.use",
            "delegated_client", "agent-token", "socket-1")
@@ -320,7 +320,7 @@ _SIGNED = """
 @pytest.mark.parametrize("singleton, signed, refused", [(True, True, True), (True, False, False), (False, True, False)],
                          ids=["shared-and-signed", "shared", "signed"])
 async def test_a_shared_app_that_declares_it_is_refused_when_it_loads(
-        rest, monkeypatch, tmp_path, request, path, singleton, signed, refused):
+        rest, monkeypatch, tmp_path, request, caplog, path, singleton, signed, refused):
     from kdcube_ai_app.infra.plugin import bundle_store
 
     load = bundle_loader.get_workflow_instance_async
@@ -348,7 +348,9 @@ async def test_a_shared_app_that_declares_it_is_refused_when_it_loads(
     for _again in range(2):  # and it is not kept, so the next call is refused too
         with pytest.raises((HTTPException, ValueError)) as error:
             await call()
-        assert "singleton" in str(error.value) and "signed" in str(error.value)
+        why = caplog.text if path == "rest" else str(error.value)  # over HTTP the reason stands only in the log
+        assert "singleton" in why and "signed" in why
+        caplog.clear()
 
 
 # ---- the declaration ----

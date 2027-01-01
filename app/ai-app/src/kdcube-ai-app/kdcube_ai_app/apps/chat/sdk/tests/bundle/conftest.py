@@ -165,7 +165,13 @@ def comm_context(bundle_id):
 
 
 @pytest.fixture
-def bundle(bundle_dir, bundle_id, redis_client, pg_pool, comm_context):
+def isolated_bundle_import_path(monkeypatch):
+    """Keep the bundle loader's import paths local to this test."""
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+
+
+@pytest.fixture
+def bundle(bundle_dir, bundle_id, redis_client, pg_pool, comm_context, isolated_bundle_import_path):
     """Load and initialize bundle for testing.
 
     Uses real infrastructure:
