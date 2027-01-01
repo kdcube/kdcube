@@ -103,17 +103,18 @@ class AccountingAggregator:
     # -------------------------------------------------------------------------
 
     async def _safe_listdir(self, path: str) -> List[str]:
+        """The names in a folder; one that is gone is empty. Any other failure raises: a day summed up without its
+        events would be written, and kept, as if it were complete."""
         try:
             return await self.fs.list_dir_a(path)
-        except Exception:
-            logger.debug("list_dir failed for %s", path, exc_info=True)
+        except (FileNotFoundError, NotADirectoryError):
             return []
 
     async def _iter_events_bounded(self, paths: List[str]):
         """Yield parsed raw events, reading files with bounded concurrency in
         chunks so memory stays bounded regardless of the day's event count.
-        Input order is preserved; unreadable/unparseable files are skipped
-        (logged at debug), matching the previous sequential behavior."""
+        Input order is preserved; files that are gone or hold no JSON are skipped
+        (logged at debug). One the store could not hand over raises, as in ``_safe_listdir``."""
         sem = asyncio.Semaphore(self.read_concurrency)
         chunk_size = max(self.read_concurrency * 8, 256)
 
@@ -122,7 +123,7 @@ class AccountingAggregator:
                 try:
                     raw = await self.fs.read_text_a(p)
                     return json.loads(raw)
-                except Exception:
+                except (FileNotFoundError, ValueError):
                     logger.debug("Skipping unreadable event %s", p, exc_info=True)
                     return None
 

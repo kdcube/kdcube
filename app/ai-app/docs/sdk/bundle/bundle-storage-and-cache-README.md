@@ -63,6 +63,10 @@ bounded operation must use one of them, place it behind an explicit thread
 boundary such as `await asyncio.to_thread(...)`; move unbounded work to an
 appropriate background or isolated execution boundary.
 
+`list(...)` and `delete(...)` raise when the store does not answer or a file
+could not be deleted; an empty list and a returned count can be relied on
+([listings and deletions that fail](../storage/sdk-store-README.md#listings-and-deletions-that-fail)).
+
 Storage path layout (logical):
 ```
 cb/tenants/{tenant}/projects/{project}/ai-bundle-storage/{bundle_id}/...

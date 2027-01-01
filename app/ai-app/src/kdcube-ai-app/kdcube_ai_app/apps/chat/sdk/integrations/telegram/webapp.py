@@ -10,6 +10,7 @@ from kdcube_ai_app.apps.chat.sdk.integrations.telegram.bundle_registry import (
     resolve_config,
 )
 from kdcube_ai_app.apps.chat.sdk.integrations.integration_config import select_integration
+from kdcube_ai_app.apps.chat.sdk.integrations.telegram.user_storage import CONVERSATION_DELETE_INCOMPLETE
 from kdcube_ai_app.apps.chat.sdk.runtime.comm_ctx import get_current_bundle_id, get_current_request_context
 
 BUNDLE_ID = ""
@@ -383,16 +384,17 @@ async def delete_conversation(
         result = _mapping_required(effective_user_id)
         result.update({"deleted": False, "deleted_conversation_id": "", "deleted_blobs": {}})
         return result
-    registry_result = admin.storage(entrypoint).delete_conversation(
-        telegram_user_id=str(user.get("telegram_user_id") or ""),
-        conversation_id=conversation_id,
-    )
-    registry_result.setdefault("ok", True)
+    registry = admin.storage(entrypoint)
+    telegram_user_id = str(user.get("telegram_user_id") or "")
     deleted_blobs: Dict[str, int] = {}
-    if registry_result.get("ok", True) and registry_result.get("deleted") and delete_history:
+    registry_result: Optional[Dict[str, Any]] = None
+    # The files go first: the entry in the list is what the person can delete again when some are left.
+    if delete_history and registry.has_conversation(telegram_user_id=telegram_user_id, conversation_id=conversation_id):
         tenant, project = _tenant_project(entrypoint)
         store = admin._conversation_store(entrypoint)
-        if tenant and project and store:
+        try:
+            if not (tenant and project and store):
+                raise RuntimeError("no store of conversations")
             deleted_blobs = await store.delete_conversation(
                 tenant=tenant,
                 project=project,
@@ -400,6 +402,21 @@ async def delete_conversation(
                 user_or_fp=effective_user_id or f"telegram_{user.get('telegram_user_id')}",
                 conversation_id=conversation_id,
             )
+        except Exception as exc:
+            logger.error("telegram conversation not deleted, its entry stays (%s)", type(exc).__name__)
+            registry_result = {
+                **registry.list_conversations(telegram_user_id=telegram_user_id),
+                "ok": False,
+                "deleted": False,
+                "deleted_conversation_id": "",
+                "error": dict(CONVERSATION_DELETE_INCOMPLETE),
+            }
+    if registry_result is None:
+        registry_result = registry.delete_conversation(
+            telegram_user_id=telegram_user_id,
+            conversation_id=conversation_id,
+        )
+        registry_result.setdefault("ok", True)
     registry_result["telegram_user_id"] = str(user.get("telegram_user_id") or "")
     registry_result["kdcube_user_id"] = effective_user_id
     registry_result["count"] = len(registry_result.get("conversations") or [])

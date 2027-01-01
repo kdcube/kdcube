@@ -15,6 +15,7 @@ from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.connection_edges im
     ConnectionEdgesClient,
     request_origin,
 )
+from kdcube_ai_app.apps.chat.sdk.integrations.telegram.user_storage import CONVERSATION_DELETE_INCOMPLETE
 from kdcube_ai_app.apps.chat.sdk.runtime.comm_ctx import get_current_bundle_id, get_current_request_context
 from kdcube_ai_app.apps.chat.sdk.runtime.http_ops import BundleBinaryResponse
 
@@ -361,10 +362,37 @@ async def delete_conversation(
 ) -> Dict[str, Any]:
     identity = await _identity(entrypoint, request=request, telegram_init_data=telegram_init_data)
     admin = _config(entrypoint)["telegram_user_admin"]
-    registry_result = admin.storage(entrypoint).delete_conversation(
-        telegram_user_id=identity.telegram_user_id,
-        conversation_id=conversation_id,
-    )
+    registry = admin.storage(entrypoint)
+    deleted_blobs: Dict[str, int] = {}
+    registry_result: Optional[Dict[str, Any]] = None
+    # The files go first: the entry in the list is what the person can delete again when some are left.
+    if delete_history and registry.has_conversation(
+        telegram_user_id=identity.telegram_user_id, conversation_id=conversation_id,
+    ):
+        tenant, project = _tenant_project(entrypoint)
+        store = admin._conversation_store(entrypoint)
+        try:
+            if not (tenant and project and store):
+                raise RuntimeError("no store of conversations")
+            deleted_blobs = await store.delete_conversation(
+                tenant=tenant,
+                project=project,
+                user_type=identity.role,
+                user_or_fp=identity.user_id,
+                conversation_id=conversation_id,
+            )
+        except Exception as exc:
+            LOGGER.error("telegram conversation not deleted, its entry stays (%s)", type(exc).__name__)
+            registry_result = {
+                **registry.list_conversations(telegram_user_id=identity.telegram_user_id),
+                "ok": False,
+                "error": dict(CONVERSATION_DELETE_INCOMPLETE),
+            }
+    if registry_result is None:
+        registry_result = registry.delete_conversation(
+            telegram_user_id=identity.telegram_user_id,
+            conversation_id=conversation_id,
+        )
     if not registry_result.get("ok", True):
         return {
             "ok": False,
@@ -377,18 +405,6 @@ async def delete_conversation(
             "telegram_user_id": identity.telegram_user_id,
             "error": registry_result.get("error") or {"code": "conversation_delete_failed", "message": "Conversation could not be deleted."},
         }
-    deleted_blobs: Dict[str, int] = {}
-    if registry_result.get("deleted") and delete_history:
-        tenant, project = _tenant_project(entrypoint)
-        store = admin._conversation_store(entrypoint)
-        if tenant and project and store:
-            deleted_blobs = await store.delete_conversation(
-                tenant=tenant,
-                project=project,
-                user_type=identity.role,
-                user_or_fp=identity.user_id,
-                conversation_id=conversation_id,
-            )
     return {
         "ok": True,
         "deleted": bool(registry_result.get("deleted")),

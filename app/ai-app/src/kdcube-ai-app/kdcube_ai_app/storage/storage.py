@@ -10,6 +10,7 @@ import asyncio
 import logging
 import mimetypes
 import shutil
+import sys
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from datetime import datetime, UTC
@@ -101,12 +102,46 @@ def _raise_s3_failure(path: str, exc: BaseException):
     raise failure from exc
 
 
+def _raise_undeleted(path: str, response: Any) -> None:
+    """S3 answers a deletion of many keys with success and names in ``Errors`` those that are still there."""
+    errors = (response or {}).get("Errors") or []
+    if errors:
+        code = str(errors[0].get("Code") or "")
+        logger.error("%s object(s) under %s not deleted from S3 (%s)", len(errors), path, code or "no code")
+        raise StorageUnavailableError(path, retryable=code in _S3_RETRYABLE_CODES, code=code)
+
+
+def _raise_walk_error(error: OSError) -> None:
+    """For os.walk, which leaves out a folder it cannot read without saying so."""
+    raise error
+
+
+def _remove_folder(folder: Path) -> None:
+    """Remove a folder with all it holds, as much of it as possible; raise the first failure at the end.
+
+    What another process removed meanwhile is gone, which is no failure.
+    """
+    failures: List[BaseException] = []
+
+    def failed(_function, _path, error) -> None:
+        error = error[1] if isinstance(error, tuple) else error
+        if not isinstance(error, FileNotFoundError):
+            failures.append(error)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(folder, onexc=failed)
+    else:
+        shutil.rmtree(folder, onerror=failed)
+    if failures:
+        raise failures[0]
+
+
 class IStorageBackend(ABC):
     """Interface for storage backends."""
 
     @abstractmethod
     def exists(self, path: str) -> bool:
-        """Check if a path exists in storage."""
+        """Whether a file or a folder is there. Raises when the store does not answer: False is only ever "not there"."""
         pass
 
     @abstractmethod
@@ -131,12 +166,15 @@ class IStorageBackend(ABC):
 
     @abstractmethod
     def list_dir(self, path: str) -> List[str]:
-        """List items in a directory."""
+        """The names directly under a folder; a folder that is not there is empty. Raises when the listing fails."""
         pass
 
     @abstractmethod
     def delete(self, path: str) -> None:
-        """Delete a file or directory."""
+        """Delete a file or a folder with all it holds; one that is not there is no failure.
+
+        Raises when anything could not be deleted, or when nothing is known about it.
+        """
         pass
 
     @abstractmethod
@@ -154,6 +192,9 @@ class IStorageBackend(ABC):
         """
         Recursively delete everything under `path` and return the number of
         deleted objects (files/blobs). `path` may be a file or a logical directory.
+        With a slash at its end it is only the directory: a file of the same name stays,
+        which an object store can hold beside it.
+        Raises as `delete` does: a returned number means that all of them are gone.
         """
         pass
 
@@ -208,7 +249,8 @@ class IStorageBackend(ABC):
             prefix: Filename prefix to filter by (e.g., "cb|user-123|")
 
         Returns:
-            List of filenames (not full paths) that match the prefix
+            List of filenames (not full paths) that match the prefix.
+            Raises when the listing fails.
         """
         pass
 
@@ -298,10 +340,9 @@ class LocalFileSystemBackend(IStorageBackend):
     def delete(self, path: str) -> None:
         resolved = self._resolve_path(path)
         if resolved.is_file():
-            resolved.unlink()
+            resolved.unlink(missing_ok=True)
         elif resolved.is_dir():
-            import shutil
-            shutil.rmtree(resolved)
+            _remove_folder(resolved)
 
     def get_size(self, path: str) -> int:
         return self._resolve_path(path).stat().st_size
@@ -318,16 +359,8 @@ class LocalFileSystemBackend(IStorageBackend):
         if not resolved.is_dir():
             return []
 
-        # Use glob for efficient prefix matching
-        # Convert prefix to a glob pattern
-        pattern = f"{prefix}*"
-
-        matching_files = []
-        for item in resolved.glob(pattern):
-            if item.is_file():
-                matching_files.append(item.name)
-
-        return matching_files
+        # Not glob: it leaves out a folder it cannot read without saying so.
+        return [item.name for item in resolved.iterdir() if item.name.startswith(prefix) and item.is_file()]
 
     def list_files(self, path: str) -> List[Tuple[str, int]]:
         resolved = self._resolve_path(path)
@@ -336,7 +369,7 @@ class LocalFileSystemBackend(IStorageBackend):
         if not resolved.is_dir():
             return []
         out = []
-        for root, _dirs, files in os.walk(resolved):
+        for root, _dirs, files in os.walk(resolved, onerror=_raise_walk_error):
             for name in files:
                 full = Path(root) / name
                 out.append((str(full.relative_to(self.base_path)), full.stat().st_size))
@@ -356,7 +389,9 @@ class LocalFileSystemBackend(IStorageBackend):
 
         # Single file: just delete and return 1
         if resolved.is_file():
-            resolved.unlink()
+            if path.endswith("/"):
+                return 0
+            resolved.unlink(missing_ok=True)
             return 1
 
         # Directory: count files first, then delete the whole tree
@@ -364,7 +399,7 @@ class LocalFileSystemBackend(IStorageBackend):
         for _root, _dirs, files in os.walk(resolved):
             count += len(files)
 
-        shutil.rmtree(resolved, ignore_errors=True)
+        _remove_folder(resolved)
         return count
 
 
@@ -445,7 +480,10 @@ class S3StorageBackend(IStorageBackend):
         return self.prefix + path.lstrip('/')
 
     def _prefix_exists(self, path: str) -> bool:
-        resp = self.s3_client.list_objects(Bucket=self.bucket_name, Prefix=path, Delimiter='/', MaxKeys=1)
+        try:
+            resp = self.s3_client.list_objects(Bucket=self.bucket_name, Prefix=path, Delimiter='/', MaxKeys=1)
+        except Exception as e:
+            _raise_s3_failure(path, e)
         return 'Contents' in resp or ('CommonPrefixes' in resp and len(resp['CommonPrefixes']) > 0)
 
     def exists(self, path: str) -> bool:
@@ -455,9 +493,11 @@ class S3StorageBackend(IStorageBackend):
         try:
             self.s3_client.head_object(Bucket=self.bucket_name, Key=self._get_s3_key(path))
             return True
-        except:
-            # try using path as prefix
-            return self._prefix_exists(s3_key + '/')
+        except Exception as e:
+            if not isinstance(_s3_failure(path, e), FileNotFoundError):
+                _raise_s3_failure(path, e)
+        # no such object: it may be a folder
+        return self._prefix_exists(s3_key + '/')
 
     def read_bytes(self, path: str) -> bytes:
         try:
@@ -587,8 +627,7 @@ class S3StorageBackend(IStorageBackend):
 
             return items
         except Exception as e:
-            logger.error(f"Cannot list directory {path} in S3: {e}")
-            return []
+            _raise_s3_failure(path, e)
 
     def delete(self, path: str) -> None:
         try:
@@ -625,20 +664,15 @@ class S3StorageBackend(IStorageBackend):
                 batch_size = 1000
                 for i in range(0, len(objects_to_delete), batch_size):
                     batch = objects_to_delete[i:i + batch_size]
-                    self.s3_client.delete_objects(
+                    _raise_undeleted(path, self.s3_client.delete_objects(
                         Bucket=self.bucket_name,
                         Delete={'Objects': batch}
-                    )
+                    ))
             else:
-                # Try to delete single object
-                try:
-                    self.s3_client.delete_object(Bucket=self.bucket_name, Key=s3_key)
-                except self.s3_client.exceptions.NoSuchKey:
-                    # Object doesn't exist, that's fine
-                    pass
+                self.s3_client.delete_object(Bucket=self.bucket_name, Key=s3_key)
         except Exception as e:
-            logger.error(f"Cannot delete {path} from S3: {e}")
-            raise
+            if not isinstance(_s3_failure(path, e), FileNotFoundError):
+                _raise_s3_failure(path, e)
 
     def get_size(self, path: str) -> int:
         try:
@@ -658,23 +692,22 @@ class S3StorageBackend(IStorageBackend):
     async def exists_a(self, path: str) -> bool:
         key = self._get_s3_key(path)
         async with (await self._get_async_client()) as s3:
-            if key.endswith("/"):
+            if not key.endswith("/"):
+                try:
+                    await s3.head_object(Bucket=self.bucket_name, Key=key)
+                    return True
+                except Exception as e:
+                    if not isinstance(_s3_failure(path, e), FileNotFoundError):
+                        _raise_s3_failure(path, e)
+                key += "/"  # no such object: it may be a folder
+            try:
                 paginator = s3.get_paginator("list_objects_v2")
                 async for page in paginator.paginate(Bucket=self.bucket_name, Prefix=key, Delimiter="/", PaginationConfig={"MaxItems": 1}):
                     if page.get("KeyCount", 0) > 0:
                         return True
                 return False
-            # try head_object, fallback to prefix
-            try:
-                await s3.head_object(Bucket=self.bucket_name, Key=key)
-                return True
-            except Exception:
-                prefix = key if key.endswith("/") else key + "/"
-                paginator = s3.get_paginator("list_objects_v2")
-                async for page in paginator.paginate(Bucket=self.bucket_name, Prefix=prefix, Delimiter="/", PaginationConfig={"MaxItems": 1}):
-                    if page.get("KeyCount", 0) > 0:
-                        return True
-                return False
+            except Exception as e:
+                _raise_s3_failure(path, e)
 
     async def read_bytes_a(self, path: str) -> bytes:
         key = self._get_s3_key(path)
@@ -811,8 +844,7 @@ class S3StorageBackend(IStorageBackend):
                             items.append(file_name)
                 return items
             except Exception as e:
-                logger.error(f"Cannot list directory {path} in S3: {e}")
-                return []
+                _raise_s3_failure(path, e)
 
     async def delete_a(self, path: str) -> None:
         key = self._get_s3_key(path)
@@ -830,17 +862,12 @@ class S3StorageBackend(IStorageBackend):
                     # Delete in batches of 1000
                     for i in range(0, len(to_delete), 1000):
                         batch = {"Objects": to_delete[i:i + 1000]}
-                        await s3.delete_objects(Bucket=self.bucket_name, Delete=batch)
+                        _raise_undeleted(path, await s3.delete_objects(Bucket=self.bucket_name, Delete=batch))
                 else:
-                    # Try single key
-                    try:
-                        await s3.delete_object(Bucket=self.bucket_name, Key=key)
-                    except Exception:
-                        # Best-effort; ignore missing
-                        pass
+                    await s3.delete_object(Bucket=self.bucket_name, Key=key)
             except Exception as e:
-                logger.error(f"Cannot delete {path} from S3: {e}")
-                raise
+                if not isinstance(_s3_failure(path, e), FileNotFoundError):
+                    _raise_s3_failure(path, e)
 
     async def get_size_a(self, path: str) -> int:
         key = self._get_s3_key(path)
@@ -886,10 +913,7 @@ class S3StorageBackend(IStorageBackend):
                             items.append(filename)
             return items
         except Exception as e:
-            import logging
-            logger = logging.getLogger("S3Storage")
-            logger.error(f"Cannot list files with prefix {prefix} in {path}: {e}")
-            return []
+            _raise_s3_failure(path, e)
 
 
     # =============================================================================
@@ -919,25 +943,27 @@ class S3StorageBackend(IStorageBackend):
                                 items.append(filename)
                 return items
             except Exception as e:
-                import logging
-                logger = logging.getLogger("S3Storage")
-                logger.error(f"Cannot list files with prefix {prefix} in {path}: {e}")
-                return []
+                _raise_s3_failure(path, e)
 
     def list_files(self, path: str) -> List[Tuple[str, int]]:
         # Raises on a failed page: an empty answer would read as "nothing to delete".
         prefix = self._get_s3_key(path).rstrip("/") + "/"
         out: List[Tuple[str, int]] = []
-        paginator = self.s3_client.get_paginator("list_objects_v2")
-        for page in paginator.paginate(Bucket=self.bucket_name, Prefix=prefix):
-            for obj in page.get("Contents", []):
-                out.append((obj["Key"][len(self.prefix):], int(obj.get("Size") or 0)))
+        try:
+            paginator = self.s3_client.get_paginator("list_objects_v2")
+            for page in paginator.paginate(Bucket=self.bucket_name, Prefix=prefix):
+                for obj in page.get("Contents", []):
+                    out.append((obj["Key"][len(self.prefix):], int(obj.get("Size") or 0)))
+        except Exception as e:
+            _raise_s3_failure(path, e)
         return sorted(out)
 
     def delete_tree(self, path: str) -> int:
         """
         Recursively delete all S3 objects whose key starts with the given path
         (treated as a logical 'directory') and return the number of objects deleted.
+
+        Without a slash at its end, the path may also be a single object, which goes too.
 
         We explicitly *count* the objects by listing before deleting.
         """
@@ -969,24 +995,30 @@ class S3StorageBackend(IStorageBackend):
                 else:
                     break
 
+            key = prefix[:-1]
+            if key and not path.endswith("/"):
+                try:
+                    self.s3_client.head_object(Bucket=self.bucket_name, Key=key)
+                except Exception as e:
+                    if not isinstance(_s3_failure(path, e), FileNotFoundError):
+                        raise
+                else:
+                    objects_to_delete.append({"Key": key})
+                    deleted_count += 1
+
             # Perform deletion in batches of 1000
             if objects_to_delete:
                 batch_size = 1000
                 for i in range(0, len(objects_to_delete), batch_size):
                     batch = {"Objects": objects_to_delete[i:i + batch_size]}
-                    self.s3_client.delete_objects(
+                    _raise_undeleted(path, self.s3_client.delete_objects(
                         Bucket=self.bucket_name,
                         Delete=batch,
-                    )
-
-            # We intentionally don't try to handle a possible single object
-            # exactly equal to `path` here, because for our layout we always
-            # use `path/…` keys (conversation, attachments, executions).
+                    ))
             return deleted_count
 
         except Exception as e:
-            logger.error(f"Cannot delete tree at {path} in S3: {e}")
-            return 0
+            _raise_s3_failure(path, e)
 
 def create_storage_backend(storage_uri: str, **kwargs) -> IStorageBackend:
     """Factory function to create storage backends from URI."""

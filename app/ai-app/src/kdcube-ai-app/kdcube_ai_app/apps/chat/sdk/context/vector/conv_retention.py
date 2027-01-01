@@ -22,7 +22,7 @@ import uuid
 from collections import defaultdict
 from contextlib import asynccontextmanager, nullcontext
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 
 from kdcube_ai_app.apps.chat.sdk.context.vector.conv_cold import (
     ConversationColdArchive,
@@ -675,6 +675,7 @@ class ConversationRetention:
         reason: str = "",
         lock_wait_s: float = DELETE_LOCK_WAIT_S,
         storage_owner: Optional[str] = None,
+        sweep: Optional[Callable[[], Awaitable[Dict[str, int]]]] = None,
     ) -> Dict[str, Any]:
         """Delete a scope of messages from the hot index, the cold tier, their bodies and attachments.
 
@@ -703,6 +704,11 @@ class ConversationRetention:
         `<project root>/attachments/<storage_owner>/<conversation_id>/`, and
         never anything wider. `storage_owner` is the folder's owner id
         (`ConversationStore._who_and_id`), the user id when not given.
+
+        `sweep` removes what else is stored for the conversation. It runs
+        last, only when the whole conversation is deleted, and before the
+        deletion is marked `completed`: when it fails, the deletion stays open
+        and is run again like any other. Its answer is returned as `swept`.
         """
 
         if not actor or not user_id or not conversation_id:
@@ -711,6 +717,7 @@ class ConversationRetention:
             return await self._delete_messages_locked(
                 actor=actor, user_id=user_id, conversation_id=conversation_id, bundle_id=bundle_id,
                 bundle_ids=bundle_ids, tags_all=tags_all, reason=reason, storage_owner=storage_owner,
+                sweep=sweep,
             )
 
     async def _delete_messages_locked(
@@ -724,6 +731,7 @@ class ConversationRetention:
         tags_all: Optional[Sequence[str]] = None,
         reason: str = "",
         storage_owner: Optional[str] = None,
+        sweep: Optional[Callable[[], Awaitable[Dict[str, int]]]] = None,
     ) -> Dict[str, Any]:
         tags = [str(t) for t in (tags_all or ()) if str(t)]
         bundles = None if bundle_id or bundle_ids is None else sorted({str(b).strip() for b in bundle_ids if str(b).strip()})
@@ -747,6 +755,7 @@ class ConversationRetention:
             )
         counts = {"hot_rows": 0, "body_objects": 0, "cold_rows": 0}
         attachments = 0
+        swept: Dict[str, int] = {}
         settled = {"finished": 0, "retired": 0}
         try:
             settled = await self._settle_unfinished(deletion_id, user_id=user_id, conversation_id=conversation_id)
@@ -820,6 +829,8 @@ class ConversationRetention:
             left = await self._planned_left(deletion_id)
             if left:
                 raise RuntimeError(f"{left} planned object(s) are not deleted yet; run the deletion again")
+            if sweep is not None and unfiltered:
+                swept = await sweep()
         except Exception as exc:
             await self._finish_deletion(deletion_id, "failed", counts, error=f"{type(exc).__name__}: {exc}")
             raise ConversationDeleteIncomplete(deletion_id, f"{type(exc).__name__}: {exc}") from exc
@@ -828,7 +839,7 @@ class ConversationRetention:
             await self._close_covered_deletions(deletion_id, user_id=user_id, conversation_id=conversation_id,
                                                 bundle_id=bundle_id, bundles=bundles)
         return {"deletion_id": deletion_id, **counts, "attachment_objects": attachments,
-                "whole_conversation": unfiltered, "unfinished_batches": settled}
+                "whole_conversation": unfiltered, "unfinished_batches": settled, "swept": swept}
 
     async def _close_covered_deletions(self, deletion_id: str, *, user_id: str, conversation_id: str,
                                        bundle_id: Optional[str], bundles: Optional[List[str]]) -> int:

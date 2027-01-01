@@ -162,7 +162,7 @@ class BundleArtifactStorage:
     def list(self, prefix: str = "") -> List[str]:
         """
         List immediate children (files and subdirectories) under the given bundle-relative prefix.
-        Returns names relative to that prefix (not full paths).
+        Returns names relative to that prefix (not full paths). Raises when the store does not answer.
         """
         rel_dir = self._join(self._bundle_root, self._normalize_prefix(prefix))
         return self.backend.list_dir(rel_dir)
@@ -181,9 +181,8 @@ class BundleArtifactStorage:
     def delete(self, key: str) -> int:
         """
         Delete a single file (e.g. 'foo/bar.txt') or an entire subtree if 'key' ends with '/'.
-        Returns a best-effort count of deleted items (files/objects).
-        - For backends that support recursive prefix deletion (S3, local), this will be efficient.
-        - For backends that don't, we fall back to recursive listing + deletion.
+        Returns how many files/objects were there to delete. Raises when any of them could not be deleted, or when the
+        store did not answer; what is not there is no failure.
         """
         # Detect intent: file vs prefix
         is_prefix = key.endswith("/")
@@ -197,7 +196,7 @@ class BundleArtifactStorage:
         # If it behaves like a directory (has children), treat it as a prefix
         children = self.backend.list_dir(rel_file)
         if children:
-            return self._delete_tree(rel_file if rel_file.endswith("/") else rel_file + "/")
+            return self._delete_tree(rel_file)
 
         # Otherwise, delete the single object
         self.backend.delete(rel_file)
@@ -206,50 +205,8 @@ class BundleArtifactStorage:
     # ------------------ helpers ------------------
 
     def _delete_tree(self, rel_prefix: str) -> int:
-        """
-        Robust recursive deletion that works across all backends.
-        Attempts a single-shot backend delete first; if the prefix still exists,
-        it falls back to manual traversal + deletes.
-        """
-        deleted = 0
-
-        # First try native backend recursive delete (works for S3/local)
-        try:
-            self.backend.delete(rel_prefix)
-        except Exception:
-            # Ignore and fall back
-            pass
-
-        # If anything remains (e.g., in-memory backend), purge manually
-        while True:
-            names = self.backend.list_dir(rel_prefix)
-            if not names:
-                break
-            for name in names:
-                child = self._join(rel_prefix, name)
-                # Try deleting child as subtree first (if it's a directory-like)
-                sub_names = self.backend.list_dir(child)
-                if sub_names:
-                    deleted += self._delete_tree(child if child.endswith("/") else child + "/")
-                    continue
-                # Otherwise treat as file/object
-                try:
-                    self.backend.delete(child)
-                    deleted += 1
-                except Exception:
-                    # As a fallback, try deleting as a subtree
-                    try:
-                        self.backend.delete(child if child.endswith("/") else child + "/")
-                    except Exception:
-                        pass
-
-        # Finally, attempt to remove the (now-empty) root directory (no-op for S3/in-memory)
-        try:
-            self.backend.delete(rel_prefix)
-        except Exception:
-            pass
-
-        return deleted
+        # The slash says that only the folder is meant, never a file of the same name.
+        return int(self.backend.delete_tree(rel_prefix.rstrip("/") + "/") or 0)
 
     def _join(self, *parts: str) -> str:
         return "/".join([p.strip("/").replace("//", "/") for p in parts if p])

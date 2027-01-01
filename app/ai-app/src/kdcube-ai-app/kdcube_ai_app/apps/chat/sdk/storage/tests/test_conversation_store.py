@@ -183,3 +183,33 @@ async def test_delete_attachments_deletes_exactly_the_keys_and_nothing_else(tmp_
     assert await store.delete_attachments([mine, "cb/tenants/t/projects/p/conversation/u1/c1/x.json", "../x"]) == 1
     assert not (tmp_path / mine).exists()
     assert (tmp_path / theirs).exists()
+
+
+@pytest.mark.parametrize("turn", [None, "t1"], ids=["conversation", "turn"])
+@pytest.mark.asyncio
+async def test_a_deletion_tries_every_folder_and_then_says_that_one_failed(tmp_path, turn):
+    store = ConversationStore(storage_uri=tmp_path.as_uri())
+    base = "cb/tenants/t/projects/p"
+    files = {name: f"{base}/{name}/u1/c1/t1/x.bin" for name in ("attachments", "executions")}
+    for key in files.values():
+        store.backend.write_bytes(key, b"x")
+    real, refused = store.backend.delete_tree_a, ["attachments"]
+
+    async def delete_tree_a(path):
+        if refused and f"/{refused[0]}/" in f"/{path}/":
+            raise PermissionError(path)
+        return await real(path)
+
+    store.backend.delete_tree_a = delete_tree_a
+    scope = dict(tenant="t", project="p", user_type="registered", user_or_fp="u1", conversation_id="c1")
+    delete = store.delete_conversation if turn is None else store.delete_turn
+    if turn:
+        scope["turn_id"] = turn
+    with pytest.raises(PermissionError):
+        await delete(**scope)
+    assert store.backend.exists(files["attachments"]) and not store.backend.exists(files["executions"])
+
+    refused.clear()
+    counts = await delete(**scope)
+    assert (counts["attachments"], counts["executions"]) == (1, 0)
+    assert not store.backend.exists(files["attachments"])
