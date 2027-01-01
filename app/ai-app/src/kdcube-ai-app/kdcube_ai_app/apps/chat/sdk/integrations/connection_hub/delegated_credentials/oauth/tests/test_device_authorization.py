@@ -553,18 +553,31 @@ def test_a_repeated_decision_whose_answer_was_lost_gets_the_same_answer(device_c
     assert f"result={'approved' if decision == 'approve' else 'denied'}" in again.json()["redirect_url"]
     assert device_store.decisions == 1
 
-    # The other decision, or other choices, are no repeat: they are told what stands, and change nothing.
-    for changes in ({"decision": "deny" if decision == "approve" else "approve"}, {"decision": decision, "label": "Another name"}):
-        other = _approve(client, draft, **changes)
-        assert other.status_code == 409, other.text
-        assert other.json()["error"] == "oauth_consent_already_decided"
-        assert other.json()["result"] == ("approved" if decision == "approve" else "denied")
-        assert "redirect_url" not in other.json()
+    # The other decision leads to the page that says what stands, and changes nothing.
+    other = _approve(client, draft, decision="deny" if decision == "approve" else "approve", label="Another name")
+    assert other.status_code == 200 and other.json() == first.json(), other.text
     assert device_store.decisions == 1
 
     kept = json.dumps(device_store.receipts)
     for secret in (draft["draft_id"], "admin@example.test", "device-secret-value", "BCDF", "http", ACCESS_ID):
         assert secret not in kept
+
+
+def test_an_approval_with_other_choices_is_never_answered_with_connected(device_client):
+    """The answer was lost, the person takes something out and presses again: the first choices count, so it can't say yes."""
+    client, device_store = device_client
+    draft = _read_draft(client, _open_draft(client, _start(client).json())).json()
+    first = _approve(client, draft)
+    stands = dict(device_store.authorization)
+    grants = draft["selection"]["resource_grants"]
+    assert any(grants.values()), grants
+    for changes in ({"resource_grants": {name: [] for name in grants}}, {"label": "Another name"}):
+        other = _approve(client, draft, **changes)
+        assert other.status_code == 403 and "redirect_url" not in other.json(), other.text
+        assert other.json()["error"] == "oauth_consent_draft_unavailable"
+        assert other.json()["error_description"].startswith("This authorization review expired")
+    assert device_store.decisions == 1 and device_store.authorization == stands
+    assert _approve(client, draft).json() == first.json()  # the same choices still get their answer
 
 
 @pytest.mark.parametrize("first, second", [("approve", "deny"), ("deny", "approve")])
@@ -578,7 +591,7 @@ def test_a_second_page_of_a_decided_request_never_claims_its_own_decision(device
     assert refused.status_code == 410, refused.text
     assert refused.json()["error"] == "oauth_device_decision_unavailable"
     assert refused.json()["reason"] == "not_found"
-    assert "answered on another page already" in refused.json()["error_description"]
+    assert refused.json()["error_description"].startswith("This authorization review expired")
     assert device_store.decisions == 1
     assert (device_store.authorization is not None) == (first == "approve")
 

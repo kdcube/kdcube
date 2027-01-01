@@ -19,6 +19,7 @@ from kdcube_ai_app.apps.chat.sdk.application_operations import (
 )
 from kdcube_ai_app.apps.chat.sdk.infra.bundle_operations import (
     call_bundle_operation,
+    call_bundle_tool_list,
     get_current_bundle_operation_caller,
     get_current_bundle_operation_stream_caller,
     get_current_bundle_named_service_caller,
@@ -1503,6 +1504,66 @@ async def test_handler_binds_local_bundle_callers_for_its_lifetime(
     assert get_current_bundle_operation_stream_caller() is None
     assert get_current_bundle_named_service_caller() is None
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("admits_late", [False, True])
+@pytest.mark.parametrize("actor, asks", [({"user_id": "user-1", "user_type": "registered"}, True), ({}, False)])
+async def test_a_message_with_a_known_sender_can_ask_another_app_for_its_tools(monkeypatch, actor, asks, admits_late) -> None:
+    """A read of a person's rights shows what another app says of its tools, by the Data Bus as by HTTP."""
+    made, asked = [], []
+
+    def _make(**scope):
+        made.append(scope)
+
+        async def _ask(call):
+            asked.append((call.bundle_id, call.endpoint_alias, call.route))
+            return ({"name": "shelves_list"},)
+        return _ask
+
+    class _Bundle:
+        async def handle(self, ctx, message):
+            tools = await call_bundle_tool_list(bundle_id="shelves@1-0", endpoint_alias="shelves")
+            if ctx.late_admission is not None:
+                ctx.late_admission.admitted = True
+            return {"status": "ok", "data": {"tools": [tool["name"] for tool in tools]}}
+
+    async def _workflow(*_args, **_kwargs):
+        return _Bundle(), None
+
+    async def _nothing(**_kwargs):
+        return None
+
+    pool = object()
+
+    async def _pg_pool():
+        return pool
+
+    monkeypatch.setattr(worker_module, "get_workflow_instance_async", _workflow)
+    monkeypatch.setattr(worker_module, "_refresh_bundle_props", _nothing)
+    monkeypatch.setattr(worker_module, "make_local_bundle_tool_list_caller", _make)
+    monkeypatch.setattr("kdcube_ai_app.apps.chat.ingress.resolvers.get_pg_pool", _pg_pool)
+    worker = object.__new__(DataBusBundleWorker)
+    worker.bundle_spec = worker.bundle_config = object()
+    worker.bundle_id, worker.redis, worker.relay = "board@1-0", object(), None
+    message = DataBusMessage(
+        message_id="message-tool-list", tenant="tenant-data-bus", project="project-data-bus",
+        bundle_id="board@1-0", subject="rights.read", actor=actor)
+    claim = DataBusClaim(stream_key="messages", stream_id="1-0", consumer_name="worker-a", fields={}, message=message)
+    handler = DataBusHandlerSpec(method_name="handle", subject=message.subject)
+
+    if asks:
+        result, _ = await worker._invoke_handler(claim, handler, admits_late=admits_late)
+        assert result.data == {"tools": ["shelves_list"]}
+        assert asked == [("shelves@1-0", "shelves", "public")]
+        assert made == [{"tenant": "tenant-data-bus", "project": "project-data-bus",
+                         "caller_bundle_id": "board@1-0", "redis": worker.redis, "pg_pool": pool}]
+    else:
+        with pytest.raises(RuntimeError, match="No request-bound tool list caller"):
+            await worker._invoke_handler(claim, handler, admits_late=admits_late)
+        assert not made
+    with pytest.raises(RuntimeError, match="No request-bound tool list caller"):   # nothing stays bound afterwards
+        await call_bundle_tool_list(bundle_id="shelves@1-0", endpoint_alias="shelves")
 
 
 @pytest.mark.asyncio

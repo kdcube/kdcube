@@ -3,8 +3,8 @@ id: repo:kdcube-ai-app/app/ai-app/docs/sdk/bundle/bundle-platform-integration-RE
 title: "Bundle Platform Integration"
 summary: "Declarative platform contract for exposing bundle capabilities through decorators, manifest metadata, REST operations, widgets, MCP routes, static UI, public routes, Data Bus handlers, scheduled jobs, and background job handlers."
 tags: ["sdk", "bundle", "integration", "decorators", "widgets", "operations", "mcp", "ui", "manifest", "cron", "scheduled-jobs", "background-jobs", "data-bus"]
-keywords: ["decorator based integration", "bundle manifest contract", "rest operations exposure", "application operation identity", "operation csrf protection", "widget exposure", "mcp route exposure", "static ui exposure", "public route exposure", "data bus handler", "scheduled job exposure", "on_job background job handler"]
-updated_at: 2026-09-16
+keywords: ["decorator based integration", "bundle manifest contract", "rest operations exposure", "application operation identity", "operation csrf protection", "widget exposure", "mcp route exposure", "static ui exposure", "public route exposure", "data bus handler", "scheduled job exposure", "on_job background job handler", "private errors", "error text in the log"]
+updated_at: 2026-12-26
 see_also:
   - repo:kdcube-ai-app/app/ai-app/docs/sdk/bundle/bundle-agent-integration-README.md
   - repo:kdcube-ai-app/app/ai-app/docs/sdk/bundle/bundle-entrypoint-classes-README.md
@@ -1237,6 +1237,51 @@ declaration/config gate). The app-surface contract is
 a hands-on walkthrough is the
 [Publish Discoverable Content recipe](../../recipes/resource_sharing/publish-discoverable-content-README.md).
 
+### 1.14 `errors="private"`: an error's text stays out of the log and the answer
+
+An unexpected error can carry what a person wrote, an address or a piece of a
+query. A method that handles such things says so where it is declared:
+
+```python
+@api(alias="note_save", errors="private")
+async def note_save(self, **kwargs):
+    ...
+
+@on_job(errors="private")
+async def on_job(self, job: dict, **kwargs) -> dict:
+    ...
+```
+
+`@api`, `@mcp`, `@ui_widget`, `@cron`, `@on_job` and `@data_bus_handler` take
+it. The default is `errors="logged"`. Any other value is refused when the app
+loads.
+
+| Where | `"logged"` (default) | `"private"` |
+| --- | --- | --- |
+| The log | the whole error with its text | the kinds of the errors, the places in the code and the request's id |
+| The answer of an operation or widget | `<operation>() failed. Request <id>` | the same |
+| The answer of an MCP tool or prompt | the error's text, as the MCP library writes it | `<name> failed. Request <id>` |
+| A durable Data Bus message after its last try | the error's text, in the result and in the store of failed messages | `<subject> failed. Request <id>`; the store keeps the kinds of the errors |
+| The result of a background job | the error's text | `This work failed. Request <id>` |
+
+It also holds for an error raised over a private one (`raise ... from error`,
+an error during its handling, an `ExceptionGroup`), for errors the method logs
+itself while it runs, for what it calls, and for an answer that fails while it
+is still being streamed.
+
+What you mean for your caller always arrives: an `HTTPException`, a `ToolError`
+or `MCPError` of a tool, an unknown tool or prompt, and what is wrong with their
+arguments. A tool's arguments are known by the library's name for them, which
+ends in `Arguments`, so give no data model of your own such a name.
+
+**What it can't do:** a line your code builds itself is only text. Write
+`logger.exception("Saving failed")` or `logger.warning("Saving failed: %s", error)`,
+never `logger.error(f"Saving failed: {error}")` or
+`logger.error(traceback.format_exc())`. An MCP endpoint that returns a bare ASGI
+app instead of a server object words its tools' answers itself. And wait for
+every task a private method starts: when nobody does, Python logs its error
+later on its own, with the text.
+
 ## 2) Metadata model
 
 The loader stores interface metadata as typed dataclasses.
@@ -1255,6 +1300,8 @@ class APIEndpointSpec:
     roles: tuple[str, ...] = ()
     roles_config: str | None = None
     csrf: bool = False
+    # "private" keeps the text of unexpected errors out of log and answer; see 1.14
+    errors: str = "logged"
 ```
 
 ### 2.2 `UIWidgetSpec`
@@ -1269,6 +1316,8 @@ class UIWidgetSpec:
     user_types_config: str | None = None
     roles: tuple[str, ...] = ()
     roles_config: str | None = None
+    # "private" keeps the text of unexpected errors out of log and answer; see 1.14
+    errors: str = "logged"
 ```
 
 ### 2.3 `MCPEndpointSpec`
@@ -1281,6 +1330,8 @@ class MCPEndpointSpec:
     route: str = "operations"
     transport: str = "streamable-http"
     transport_config: str | None = None
+    # "private" keeps the text of unexpected errors out of log and answer; see 1.14
+    errors: str = "logged"
 ```
 
 ### 2.4 `OnMessageSpec`
@@ -1297,6 +1348,8 @@ class OnMessageSpec:
 @dataclass(frozen=True)
 class OnJobSpec:
     method_name: str
+    # "private" keeps the text of unexpected errors out of log and answer; see 1.14
+    errors: str = "logged"
 ```
 
 ### 2.6 `UIMainSpec`
@@ -1319,6 +1372,8 @@ class CronJobSpec:
     timezone: str | None = None
     tz_config: str | None = None
     span: str = "system"
+    # "private" keeps the text of unexpected errors out of log and answer; see 1.14
+    errors: str = "logged"
 ```
 
 ### 2.8 `DataBusHandlerSpec`
@@ -1333,6 +1388,8 @@ class DataBusHandlerSpec:
     idempotency: str = "optional"
     user_types: tuple[str, ...] = ()
     roles: tuple[str, ...] = ()
+    # "private" keeps the text of unexpected errors out of log and answer; see 1.14
+    errors: str = "logged"
 ```
 
 ### 2.9 `BundleInterfaceManifest`

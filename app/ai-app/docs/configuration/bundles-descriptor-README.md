@@ -157,6 +157,8 @@ exists, and a client checks the endpoint's own sign-in challenge before using it
 short address on the site, here `/welcome` and `/sites/{alias}/welcome`;
 `path_aliases` adds further names for these short paths only, here `/sites/hi/welcome`
 ([short paths](../sdk/solutions/sites/application-sites-README.md#short-paths-for-the-apps-public-pages)).
+`enabled: paths` serves these short paths only, and no page of the site
+([paths only](../sdk/solutions/sites/application-sites-README.md#a-site-that-answers-its-short-paths-only)).
 Many apps may register
 sites, but aliases must be unique, those in `path_aliases` included. Root `/` resolves the single matching
 `hosts` declaration first and otherwise the single site with `default: true`.

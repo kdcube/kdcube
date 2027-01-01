@@ -14,9 +14,10 @@ from typing import Any, Mapping
 CATALOG_DECLARATION_KEY = "delegated_catalog"
 CATALOG_DECLARATION_VERSION = "1"
 CONNECTION_HUB_BUNDLE_ID = "connection-hub@1-0"
-# Which application may approve a waiting device is said by the deployment, in Connection Hub's own settings only. An
-# application can write its own settings while it runs, so here it could give that to itself.
-HUB_ONLY_KEYS = frozenset({"device_approvals"})
+# Which application may approve a waiting device, and which shows a request on its own page, is said by the deployment, in
+# Connection Hub's own settings only. An application can write its own settings while it runs, so here it could give that
+# to itself.
+HUB_ONLY_KEYS = frozenset({"approval_pages", "device_approvals"})
 LOGGER = logging.getLogger("kdcube.connection_hub.catalog")
 
 

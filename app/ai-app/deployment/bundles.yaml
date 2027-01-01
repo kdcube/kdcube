@@ -435,6 +435,11 @@ bundles:
               description: Post messages through connected Slack accounts.
               delegable_roles: [kdcube:role:registered, kdcube:role:paid, kdcube:role:privileged, kdcube:role:super-admin]
               delegable_permissions: [slack:post]
+            - grant: slack:assistant:search:public
+              label: Search public Slack channels by meaning
+              description: Use Slack AI search over public channels through connected Slack accounts.
+              delegable_roles: [kdcube:role:registered, kdcube:role:paid, kdcube:role:privileged, kdcube:role:super-admin]
+              delegable_permissions: [slack:assistant:search:public]
             - grant: slack:assistant:search
               label: Slack assistant search
               description: Inspect Slack assistant search availability through connected Slack accounts.
@@ -973,24 +978,28 @@ bundles:
                         description: Download attachments, send mail, or forward a message through a connected mail account.
                         operations:
                           object.action.download_attachments:
+                            sends: false
                             label: Download mail attachments
                             description: Download attachments from one mail message.
                             grants:
                             - named_services:use
                             - mail:read
                           object.action.draft:
+                            sends: false
                             label: Draft mail
                             description: Save a draft in a connected mailbox for the person to review and send; nothing is sent.
                             grants:
                             - named_services:use
                             - mail:draft
                           object.action.send:
+                            sends: true
                             label: Send mail
                             description: Send a new message from a connected mail account.
                             grants:
                             - named_services:use
                             - mail:send
                           object.action.forward:
+                            sends: true
                             label: Forward mail
                             description: Forward an existing message, optionally with its attachments.
                             grants:
@@ -998,12 +1007,14 @@ bundles:
                             - mail:read
                             - mail:send
                           object.action.request_upload:
+                            sends: false
                             label: Stage mail attachment
                             description: Reserve an upload slot for an outbound mail attachment.
                             grants:
                             - named_services:use
                             - mail:send
                           object.action.discard_upload:
+                            sends: false
                             label: Discard staged mail attachment
                             description: Discard one staged outbound attachment.
                             grants:
@@ -1047,24 +1058,28 @@ bundles:
                             - named_services:use
                             - mail:read
                           object.action.download_attachments:
+                            sends: false
                             label: Download mail attachments
                             description: Download attachments from one mail message.
                             grants:
                             - named_services:use
                             - mail:read
                           object.action.draft:
+                            sends: false
                             label: Draft mail
                             description: Save a draft in a connected mailbox for the person to review and send; nothing is sent.
                             grants:
                             - named_services:use
                             - mail:draft
                           object.action.send:
+                            sends: true
                             label: Send mail
                             description: Send a new message from a connected mail account.
                             grants:
                             - named_services:use
                             - mail:send
                           object.action.forward:
+                            sends: true
                             label: Forward mail
                             description: Forward an existing message, optionally with its attachments.
                             grants:
@@ -1072,12 +1087,14 @@ bundles:
                             - mail:read
                             - mail:send
                           object.action.request_upload:
+                            sends: false
                             label: Stage mail attachment
                             description: Reserve an upload slot for an outbound mail attachment.
                             grants:
                             - named_services:use
                             - mail:send
                           object.action.discard_upload:
+                            sends: false
                             label: Discard staged mail attachment
                             description: Discard one staged outbound attachment.
                             grants:
@@ -1744,36 +1761,45 @@ bundles:
                         description: Post messages, upload files, download files, or inspect Slack assistant search availability.
                         operations:
                           object.action.post_message:
+                            # Nobody is asked on this road, so a post doesn't go here. In a project it goes with an Approve.
+                            asked_only: true
+                            publishes: true
                             label: Post Slack message
                             description: Post a message to a Slack conversation.
                             grants:
                             - named_services:use
                             - slack:post
                           object.action.upload_file:
+                            asked_only: true
+                            publishes: true
                             label: Upload Slack file
                             description: Upload a file to a Slack conversation.
                             grants:
                             - named_services:use
                             - slack:files:write
                           object.action.download_file:
+                            sends: false
                             label: Download Slack file
                             description: Download one Slack file.
                             grants:
                             - named_services:use
                             - slack:files:read
                           object.action.assistant_search_info:
+                            sends: false
                             label: Read Slack assistant search status
                             description: Check whether Slack assistant search is available.
                             grants:
                             - named_services:use
                             - slack:assistant:search
                           object.action.request_upload:
+                            sends: false
                             label: Stage Slack upload
                             description: Reserve an upload slot for a future Slack file upload.
                             grants:
                             - named_services:use
                             - slack:files:write
                           object.action.discard_upload:
+                            sends: false
                             label: Discard staged Slack upload
                             description: Discard one staged Slack upload.
                             grants:
@@ -1819,36 +1845,45 @@ bundles:
                             - slack:history
                             - slack:files:read
                           object.action.post_message:
+                            # Nobody is asked on this road, so a post doesn't go here. In a project it goes with an Approve.
+                            asked_only: true
+                            publishes: true
                             label: Post Slack message
                             description: Post a message to a Slack conversation.
                             grants:
                             - named_services:use
                             - slack:post
                           object.action.upload_file:
+                            asked_only: true
+                            publishes: true
                             label: Upload Slack file
                             description: Upload a file to a Slack conversation.
                             grants:
                             - named_services:use
                             - slack:files:write
                           object.action.download_file:
+                            sends: false
                             label: Download Slack file
                             description: Download one Slack file.
                             grants:
                             - named_services:use
                             - slack:files:read
                           object.action.assistant_search_info:
+                            sends: false
                             label: Read Slack assistant search status
                             description: Check whether Slack assistant search is available.
                             grants:
                             - named_services:use
                             - slack:assistant:search
                           object.action.request_upload:
+                            sends: false
                             label: Stage Slack upload
                             description: Reserve an upload slot for a future Slack file upload.
                             grants:
                             - named_services:use
                             - slack:files:write
                           object.action.discard_upload:
+                            sends: false
                             label: Discard staged Slack upload
                             description: Discard one staged Slack upload.
                             grants:
@@ -1898,48 +1933,56 @@ bundles:
                         description: "Publish a post, publish a post with images, or comment on a post."
                         operations:
                           object.action.publish_post:
+                            publishes: true
                             label: "Publish LinkedIn post"
                             description: "Publish a text post as the connected member."
                             grants:
                             - "named_services:use"
                             - "linkedin:post"
                           object.action.publish_image_post:
+                            publishes: true
                             label: "Publish LinkedIn post with images"
                             description: "Publish a post carrying images as the connected member."
                             grants:
                             - "named_services:use"
                             - "linkedin:post"
                           object.action.publish_article_post:
+                            publishes: true
                             label: "Publish LinkedIn post with a link card"
                             description: "Publish a post carrying a link-preview card, with an optional thumbnail image."
                             grants:
                             - "named_services:use"
                             - "linkedin:post"
                           object.action.publish_poll:
+                            publishes: true
                             label: "Publish LinkedIn poll"
                             description: "Publish a poll post as the connected member."
                             grants:
                             - "named_services:use"
                             - "linkedin:post"
                           object.action.publish_document_post:
+                            publishes: true
                             label: "Publish LinkedIn document post"
                             description: "Publish a post carrying a PDF/DOC/PPT document as the connected member."
                             grants:
                             - "named_services:use"
                             - "linkedin:post"
                           object.action.publish_video_post:
+                            publishes: true
                             label: "Publish LinkedIn video post"
                             description: "Publish a post carrying an MP4 video as the connected member."
                             grants:
                             - "named_services:use"
                             - "linkedin:post"
                           object.action.add_comment:
+                            publishes: true
                             label: "Comment on LinkedIn post"
                             description: "Add a comment to a LinkedIn post as the connected member."
                             grants:
                             - "named_services:use"
                             - "linkedin:post"
                           object.action.update_post_text:
+                            publishes: true
                             label: "Edit LinkedIn post text"
                             description: "Replace the text of a post published by the connected member; the attached card or media never change."
                             grants:
@@ -1958,12 +2001,14 @@ bundles:
                             - "named_services:use"
                             - "linkedin:post"
                           object.action.request_upload:
+                            sends: false
                             label: "Stage LinkedIn image"
                             description: "Mint a signed slot so image bytes reach KDCube without passing through model context."
                             grants:
                             - "named_services:use"
                             - "linkedin:post"
                           object.action.discard_upload:
+                            sends: false
                             label: "Discard staged LinkedIn image"
                             description: "Remove a staged image before it is used."
                             grants:
@@ -1973,18 +2018,21 @@ bundles:
                           # Management API connector app (that product must be
                           # the ONLY one on its LinkedIn app).
                           object.action.publish_org_post:
+                            publishes: true
                             label: "Publish as the organization page"
                             description: "Publish a text post as the organization page the connected org-lane account administers."
                             grants:
                             - "named_services:use"
                             - "linkedin:org:post"
                           object.action.list_org_posts:
+                            sends: false
                             label: "List organization posts"
                             description: "List posts authored by the connected account's organization page."
                             grants:
                             - "named_services:use"
                             - "linkedin:org:read"
                           object.action.read_post_engagement:
+                            sends: false
                             label: "Read post engagement"
                             description: "Read comment and reaction counts, and comments, of an organization post."
                             grants:
@@ -2020,48 +2068,56 @@ bundles:
                             grants:
                             - "named_services:use"
                           object.action.publish_post:
+                            publishes: true
                             label: "Publish LinkedIn post"
                             description: "Publish a text post as the connected member."
                             grants:
                             - "named_services:use"
                             - "linkedin:post"
                           object.action.publish_image_post:
+                            publishes: true
                             label: "Publish LinkedIn post with images"
                             description: "Publish a post carrying images as the connected member."
                             grants:
                             - "named_services:use"
                             - "linkedin:post"
                           object.action.publish_article_post:
+                            publishes: true
                             label: "Publish LinkedIn post with a link card"
                             description: "Publish a post carrying a link-preview card, with an optional thumbnail image."
                             grants:
                             - "named_services:use"
                             - "linkedin:post"
                           object.action.publish_poll:
+                            publishes: true
                             label: "Publish LinkedIn poll"
                             description: "Publish a poll post as the connected member."
                             grants:
                             - "named_services:use"
                             - "linkedin:post"
                           object.action.publish_document_post:
+                            publishes: true
                             label: "Publish LinkedIn document post"
                             description: "Publish a post carrying a PDF/DOC/PPT document as the connected member."
                             grants:
                             - "named_services:use"
                             - "linkedin:post"
                           object.action.publish_video_post:
+                            publishes: true
                             label: "Publish LinkedIn video post"
                             description: "Publish a post carrying an MP4 video as the connected member."
                             grants:
                             - "named_services:use"
                             - "linkedin:post"
                           object.action.add_comment:
+                            publishes: true
                             label: "Comment on LinkedIn post"
                             description: "Add a comment to a LinkedIn post as the connected member."
                             grants:
                             - "named_services:use"
                             - "linkedin:post"
                           object.action.update_post_text:
+                            publishes: true
                             label: "Edit LinkedIn post text"
                             description: "Replace the text of a post published by the connected member; the attached card or media never change."
                             grants:
@@ -2080,30 +2136,35 @@ bundles:
                             - "named_services:use"
                             - "linkedin:post"
                           object.action.request_upload:
+                            sends: false
                             label: "Stage LinkedIn image"
                             description: "Mint a signed slot so image bytes reach KDCube without passing through model context."
                             grants:
                             - "named_services:use"
                             - "linkedin:post"
                           object.action.discard_upload:
+                            sends: false
                             label: "Discard staged LinkedIn image"
                             description: "Remove a staged image before it is used."
                             grants:
                             - "named_services:use"
                             - "linkedin:post"
                           object.action.publish_org_post:
+                            publishes: true
                             label: "Publish as the organization page"
                             description: "Publish a text post as the organization page the connected org-lane account administers."
                             grants:
                             - "named_services:use"
                             - "linkedin:org:post"
                           object.action.list_org_posts:
+                            sends: false
                             label: "List organization posts"
                             description: "List posts authored by the connected account's organization page."
                             grants:
                             - "named_services:use"
                             - "linkedin:org:read"
                           object.action.read_post_engagement:
+                            sends: false
                             label: "Read post engagement"
                             description: "Read comment and reaction counts, and comments, of an organization post."
                             grants:
@@ -2117,6 +2178,26 @@ bundles:
                   description: Search Slack messages through connected Slack accounts.
                   grants:
                   - slack:search
+                productivity_slack_ai_search:
+                  label: Search Slack by meaning
+                  description: Searches your public channels by what is meant, with Slack's own AI search.
+                  grants:
+                  - slack:assistant:search:public
+                productivity_slack_channels:
+                  label: List channels
+                  description: Lists your Slack channels. Private ones only for your own agents.
+                  grants:
+                  - slack:channels
+                productivity_slack_history:
+                  label: Read a channel
+                  description: Reads the messages of a channel. Private ones only for your own agents, direct messages never.
+                  grants:
+                  - slack:history
+                productivity_slack_file:
+                  label: Get a file from a channel
+                  description: Gets a file that was shared in a channel. Private ones only for your own agents.
+                  grants:
+                  - slack:files:read
                 productivity_mail_accounts:
                   label: List mail accounts
                   description: List connected mail accounts across providers to pick a mailbox.
@@ -2132,6 +2213,11 @@ bundles:
                   description: Read one message from connected mail accounts.
                   grants:
                   - mail:read
+                productivity_mail_prepare_forward:
+                  label: Get a mail ready to forward
+                  description: Puts the text and the files of a received mail together, so that they can be sent on. Sends nothing.
+                  grants:
+                  - mail:read
                 productivity_mail_attachment:
                   label: Read mail attachment
                   description: Read one attachment of a message from connected mail accounts.
@@ -2142,6 +2228,11 @@ bundles:
                   description: Create a draft in connected mail accounts without sending it.
                   grants:
                   - mail:draft
+                productivity_request_upload:
+                  label: Upload a file for a mail
+                  description: Get the address for one file that a mail will carry.
+                  grants:
+                  - mail:send
                 productivity_mail_send:
                   label: Send mail message
                   description: Send an email from connected mail accounts.
@@ -2344,6 +2435,46 @@ bundles:
                   description: Publish a post with staged images as the connected LinkedIn member.
                   grants:
                   - linkedin:post
+                productivity_linkedin_post_article:
+                  label: Publish a LinkedIn post with a link
+                  description: Publishes a post with a link and its preview on your LinkedIn profile.
+                  grants:
+                  - linkedin:post
+                productivity_linkedin_post_poll:
+                  label: Publish a LinkedIn poll
+                  description: Publishes a poll on your LinkedIn profile.
+                  grants:
+                  - linkedin:post
+                productivity_linkedin_post_document:
+                  label: Publish a document on LinkedIn
+                  description: Publishes a PDF, Word or PowerPoint file on your LinkedIn profile.
+                  grants:
+                  - linkedin:post
+                productivity_linkedin_post_video:
+                  label: Publish a video on LinkedIn
+                  description: Publishes a video on your LinkedIn profile.
+                  grants:
+                  - linkedin:post
+                productivity_linkedin_edit_post:
+                  label: Change the text of a LinkedIn post
+                  description: Replaces the text of one of your LinkedIn posts.
+                  grants:
+                  - linkedin:post
+                productivity_linkedin_delete_post:
+                  label: Delete a LinkedIn post
+                  description: Deletes one of your LinkedIn posts for good, with its comments and reactions.
+                  grants:
+                  - linkedin:post
+                productivity_linkedin_delete_comment:
+                  label: Delete a LinkedIn comment
+                  description: Deletes one of your LinkedIn comments for good.
+                  grants:
+                  - linkedin:post
+                productivity_linkedin_request_upload:
+                  label: Upload a file for LinkedIn
+                  description: Gets the address for one file that a LinkedIn post will carry.
+                  grants:
+                  - linkedin:post
                 productivity_linkedin_comment:
                   label: Comment on LinkedIn post
                   description: Add a comment to a LinkedIn post as the connected member.
@@ -2390,6 +2521,7 @@ bundles:
                   - sheets:read
                   - sheets:write
                   - docs:read
+                  - docs:open
                   - docs:write
                   - docs:comment
                   - docs:delete
@@ -2399,6 +2531,7 @@ bundles:
                 gmail:read:
                   label: Read Gmail
                   description: Search and read Gmail messages for the approving user.
+                  opens_mailbox: true
                   provider_scopes:
                   - openid
                   - email
@@ -2414,7 +2547,7 @@ bundles:
                   - https://www.googleapis.com/auth/gmail.send
                 gmail:compose:
                   label: Draft Gmail
-                  description: Create draft emails in the approving user's Gmail account without sending them.
+                  description: Create draft emails in the approving user's Gmail account without sending them. Google's own permission allows sending too.
                   provider_scopes:
                   - openid
                   - email
@@ -2452,6 +2585,16 @@ bundles:
                   - profile
                   - https://www.googleapis.com/auth/documents.readonly
                   - https://www.googleapis.com/auth/drive.readonly
+                # Enough for one document by its link or id. It lists, searches and exports nothing.
+                docs:open:
+                  label: Read Google documents by their link
+                  description: Read the text of a document whose link or id is known. Google's own permission covers reading all of the person's Google documents.
+                  first_sign_in: true
+                  provider_scopes:
+                  - openid
+                  - email
+                  - profile
+                  - https://www.googleapis.com/auth/documents.readonly
                 docs:write:
                   label: Edit Google Docs
                   description: Create, copy, edit, embed images into, and import Google documents.
@@ -2471,7 +2614,7 @@ bundles:
                   - https://www.googleapis.com/auth/drive.file
                 docs:comment:
                   label: Comment on Google Docs
-                  description: Read and write comments and replies on Google documents.
+                  description: Read and write comments and replies on Google documents. Google's own permission covers all files in the person's Drive, also changing and deleting them.
                   provider_scopes:
                   - openid
                   - email
@@ -2487,7 +2630,7 @@ bundles:
                   - https://www.googleapis.com/auth/drive.readonly
                 drive:write:
                   label: Upload files to Google Drive
-                  description: Upload files without conversion and place them into Drive folders.
+                  description: Upload files without conversion and place them into Drive folders. Google's own permission covers all files in the person's Drive, also changing and deleting them.
                   provider_scopes:
                   - openid
                   - email
@@ -2513,10 +2656,12 @@ bundles:
                   - slack:files:read
                   - slack:files:write
                   - slack:assistant:search
+                  - slack:assistant:search:public
               claims:
                 slack:search:
                   label: Search Slack
                   description: Search Slack content visible to the approving user.
+                  first_sign_in: true
                   provider_scopes:
                   - search:read
                 slack:post:
@@ -2528,6 +2673,7 @@ bundles:
                 slack:channels:
                   label: List Slack channels
                   description: List Slack conversations visible to the approving user.
+                  first_sign_in: true
                   provider_scopes:
                   - channels:read
                   - groups:read
@@ -2536,6 +2682,7 @@ bundles:
                 slack:history:
                   label: Read Slack history
                   description: Read Slack conversation history visible to the approving user.
+                  first_sign_in: true
                   provider_scopes:
                   - channels:history
                   - groups:history
@@ -2544,6 +2691,7 @@ bundles:
                 slack:files:read:
                   label: Read Slack files
                   description: Read and download Slack files visible to the approving user.
+                  first_sign_in: true
                   provider_scopes:
                   - files:read
                 slack:files:write:
@@ -2562,6 +2710,11 @@ bundles:
                   - search:read.mpim
                   - search:read.files
                   - search:read.users
+                slack:assistant:search:public:
+                  label: Search public Slack channels by meaning
+                  description: Use Slack AI search over the messages of public channels.
+                  provider_scopes:
+                  - search:read.public
             linkedin:
               label: "LinkedIn"
               adapter: "linkedin.oauth_member"
@@ -2595,6 +2748,7 @@ bundles:
                 linkedin:profile:
                   label: "Read your LinkedIn profile"
                   description: "Read the approving member's own LinkedIn name and email."
+                  first_sign_in: true
                   provider_scopes:
                   - "openid"
                   - "profile"
@@ -2645,6 +2799,7 @@ bundles:
                 email:read:
                   label: Read mail
                   description: Read mail through IMAP for the connected mailbox.
+                  first_sign_in: true
                 email:send:
                   label: Send mail
                   description: Send mail through SMTP for the connected mailbox.

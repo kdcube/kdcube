@@ -17,6 +17,7 @@ from kdcube_ai_app.apps.chat.sdk.infra.auth_context import (
 from kdcube_ai_app.apps.chat.sdk.infra.bundle_operations import (
     BundleOperationCall,
     bind_bundle_mcp_caller,
+    bind_bundle_tool_list_caller,
     bind_bundle_named_service_caller,
     bind_bundle_operation_caller,
     bind_bundle_operation_stream_caller,
@@ -94,6 +95,7 @@ def bind_bundle_job_context(
             bind_auth_context(auth_context),
             bind_current_request_context(comm_context, comm=None),
             bind_bundle_mcp_caller(None),
+            bind_bundle_tool_list_caller(None),
             bind_bundle_named_service_caller(None),
             bind_bundle_operation_stream_caller(None),
             bind_bundle_operation_caller(call),

@@ -23,6 +23,8 @@ import uuid
 from time import monotonic
 from typing import Any
 
+from engineio.packet import CLOSE, Packet
+
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.types import (
     DATA_BUS_PRESENCE_HEARD_SCHEMA,
@@ -47,6 +49,22 @@ PRESENCE_HEARD_SCHEMA = DATA_BUS_PRESENCE_HEARD_SCHEMA
 PRESENCE_HEARD_PROP = "data_bus.presence_heard"
 # A pong may arrive this long after the ping interval before renewal stops.
 PONG_GRACE_SECONDS = 1.0
+
+
+async def close_rights_transport(sio: Any, sid: str) -> None:
+    """Stop the Engine.IO transport and its pings even if disconnect hooks wait."""
+    eio = getattr(sio, "eio", None)
+    if eio is None:
+        await sio.disconnect(sid, ignore_queue=True)
+        return
+    eio_sid = sio.manager.eio_sid_from_sid(sid, "/")
+    socket = eio.sockets.get(eio_sid)
+    if socket is None or socket.closed:
+        return
+    # Engine.IO's writer is independent of Socket.IO's disconnect hooks. Send
+    # CLOSE before running them, and let close() set closing before they yield.
+    socket.queue.put_nowait(Packet(CLOSE))
+    await socket.close(wait=False, abort=True)
 
 
 class DataBusSocketLeases:
@@ -91,7 +109,8 @@ class DataBusSocketLeases:
         await self.stop(session.socket_id)
         self._sessions[session.socket_id] = session
         self._scopes[session.socket_id] = (str(tenant), str(project), str(bundle_id))
-        task = asyncio.create_task(self._renew(
+        renew = self._renew_rights if session.connection_rights else self._renew
+        task = asyncio.create_task(renew(
             registry=registry, session=session, tenant=tenant,
             project=project, bundle_id=bundle_id,
         ))
@@ -153,6 +172,39 @@ class DataBusSocketLeases:
 
     async def _healthy(self, sid: str) -> bool:
         return await self._transport_refusal_reason(sid) is None
+
+    async def _renew_rights(self, *, registry, session, tenant, project, bundle_id) -> None:
+        sid = session.socket_id
+        loop = asyncio.get_running_loop()
+        deadline = session.connection_rights_deadline
+        interval = max(1.0, min(self.sio.eio.ping_interval, self.sio.eio.ping_timeout, 25.0))
+        next_warning = float("-inf")
+        try:
+            while deadline is not None and loop.time() < deadline:
+                await asyncio.sleep(min(interval, max(0.0, deadline - loop.time())))
+                if loop.time() >= deadline:
+                    break
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        if await self._transport_refusal_reason(sid) is not None:
+                            break
+                        renewed_deadline = await registry.renew_deadline(
+                            tenant=tenant, project=project, bundle_id=bundle_id, session=session,
+                        )
+                except Exception as exc:
+                    if loop.time() >= next_warning:
+                        logger.warning("Connection-right transport renewal unavailable: %s", type(exc).__name__)
+                        next_warning = loop.time() + 60
+                    continue
+                if renewed_deadline is None or loop.time() >= deadline:
+                    break
+                deadline = renewed_deadline
+            await close_rights_transport(self.sio, sid)
+        finally:
+            if self._tasks.get(sid) is asyncio.current_task():
+                self._tasks.pop(sid, None)
+                self._sessions.pop(sid, None)
+                self._scopes.pop(sid, None)
 
     async def _renew(self, *, registry, session, tenant, project, bundle_id) -> None:
         sid = session.socket_id
@@ -224,6 +276,9 @@ class DataBusSocketLeases:
 
     async def stop_all(self) -> None:
         for sid in tuple(self._tasks):
+            session = self._sessions.get(sid)
+            if session is not None and session.connection_rights:
+                await close_rights_transport(self.sio, sid)
             await self.stop(sid)
 
     # ---------- presence batches ----------

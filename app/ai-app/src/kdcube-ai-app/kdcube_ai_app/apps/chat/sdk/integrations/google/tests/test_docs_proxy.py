@@ -938,3 +938,104 @@ def test_invalid_document_ref():
         "get", {"document_ref": "!!not an id!!"}, lambda r: _json_response(r, {})
     )
     assert out["ok"] is False and out["error"]["code"] == "invalid_document_ref"
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("metadata", "error", "hint", "reached_media"),
+    [
+        ({"size": "7", "mimeType": "application/octet-stream"}, "drive_file_too_large", None, False),
+        ({"mimeType": "application/vnd.google-apps.folder"}, "drive_file_not_binary", "List Drive folder", False),
+        ({"mimeType": "application/vnd.google-apps.document"}, "drive_file_not_binary", "Read Google Doc", False),
+        ({"mimeType": "application/vnd.google-apps.spreadsheet"}, "drive_file_not_binary", "Read Google Sheet", False),
+        ({"mimeType": "application/octet-stream", "capabilities": {"canDownload": False}},
+         "drive_file_download_denied", None, False),
+        ({"mimeType": "application/octet-stream"}, "drive_file_too_large", None, True),
+    ],
+)
+async def test_plain_drive_download_checks_metadata_and_caps_the_stream(monkeypatch, metadata, error, hint, reached_media):
+    class DownloadBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"abc"
+            yield b"def"
+            yield b"g"
+
+    def reply(request):
+        calls.append(request)
+        assert request.url.path == "/drive/v3/files/a-b"
+        if request.url.params.get("alt") == "media":
+            return httpx.Response(200, stream=DownloadBody())
+        return httpx.Response(200, json={"name": "sample.bin", **metadata})
+
+    calls = []
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(docs_proxy.httpx, "AsyncClient", lambda **kwargs: real_client(transport=httpx.MockTransport(reply), **kwargs))
+    monkeypatch.setattr(docs_proxy, "MAX_STAGED_FILE_BYTES", 6)
+
+    result = await docs_proxy.fetch_google_drive_file(access_token="synthetic", payload={"file_id": "a-b"})
+
+    assert result["error"]["code"] == error
+    if hint:
+        assert hint in result["error"]["message"]
+    assert len(calls) == (2 if reached_media else 1)
+    assert "data" not in result["ret"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reason", "category", "retryable"),
+    [
+        ("userRateLimitExceeded", "rate_limited", True),
+        ("cannotDownloadAbusiveFile", "access_denied", False),
+    ],
+)
+async def test_plain_drive_download_preserves_a_streamed_error_reason(monkeypatch, reason, category, retryable):
+    class DownloadError(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Drive refused the download",'
+            yield f'"errors":[{{"reason":"{reason}"}}]}}}}'.encode()
+
+    def reply(request):
+        if request.url.params.get("alt") == "media":
+            return httpx.Response(403, headers={"Retry-After": "12"}, stream=DownloadError())
+        return httpx.Response(200, json={"name": "sample.bin", "mimeType": "application/octet-stream"})
+
+    factory = httpx.AsyncClient
+    monkeypatch.setattr(docs_proxy.httpx, "AsyncClient", lambda **kwargs: factory(transport=httpx.MockTransport(reply), **kwargs))
+
+    result = await docs_proxy.fetch_google_drive_file(access_token="synthetic", payload={"file_id": "a-b"})
+
+    assert result["ok"] is False
+    assert result["ret"]["provider_status"] == 403
+    assert result["ret"]["provider_code"] == "PERMISSION_DENIED"
+    assert result["ret"]["provider_reason"] == reason
+    assert result["ret"]["category"] == category and result["ret"]["retryable"] is retryable
+    assert result["ret"].get("retry_after") == ("12" if retryable else None)
+    if retryable:
+        assert result["error"]["message"] == "Google Drive is limiting requests. Try again later."
+    else:
+        assert result["error"]["message"] == "Google Drive blocked the download because it flagged the file as harmful."
+    assert "Drive refused the download" not in repr(result)
+    assert "data" not in result["ret"]
+
+
+@pytest.mark.asyncio
+async def test_plain_drive_download_bounds_the_error_body(monkeypatch):
+    class LongError(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"x" * (64 * 1024)
+            yield b"x"
+            pytest.fail("The provider error stream should have been closed")
+
+    def reply(request):
+        if request.url.params.get("alt") == "media":
+            return httpx.Response(403, stream=LongError())
+        return httpx.Response(200, json={"name": "sample.bin", "mimeType": "application/octet-stream"})
+
+    factory = httpx.AsyncClient
+    monkeypatch.setattr(docs_proxy.httpx, "AsyncClient", lambda **kwargs: factory(transport=httpx.MockTransport(reply), **kwargs))
+
+    result = await docs_proxy.fetch_google_drive_file(access_token="synthetic", payload={"file_id": "a-b"})
+
+    assert result["ret"]["provider_status"] == 403
+    assert result["ret"]["category"] == "access_denied"
+    assert not result["ret"]["provider_reason"]

@@ -37,7 +37,7 @@ is not interpreted by the CLI.
 
 | Field | Contract |
 | --- | --- |
-| `enabled` | Registers the already-built main view as a site. |
+| `enabled` | `true` registers the already-built main view as a site. `paths` serves its short paths only, and no page of it ([below](#a-site-that-answers-its-short-paths-only)). Anything else is off. |
 | `alias` | Required unique route key. `_root` is reserved. |
 | `auth.mode` | Browser authentication owner: `public` (default) or `platform_session`. A signed-out document request for a `platform_session` site enters the configured sign-in lane before the shell loads. |
 | `default` | Optional root fallback. At most one enabled site may be default. |
@@ -231,6 +231,31 @@ then answer what `.../public/greeting_page?x=1` answers.
   `issuer.sign_in.page_url` first,** then `path_aliases` and `paths`. An earlier version serves the
   short path as an ordinary site page. On a `platform_session` site that page
   asks for a sign-in, and the browser goes in a circle: nobody can sign in.
+
+### A site that answers its short paths only
+
+An app can need one public address without publishing its pages, such as the
+address an outside provider returns the browser to:
+
+```yaml
+ui:
+  main_view:
+    site:
+      enabled: paths
+      alias: hello
+      path_aliases: [hi]
+      paths:
+        welcome: greeting_page
+```
+
+- **Answered:** `/sites/hello/welcome` and `/sites/hi/welcome`, on every host of
+  the deployment, exactly as above.
+- **Not answered, `404`:** the site's root, its pages and files, and its
+  discovery. It never answers for a host's root.
+- **Refused as a setting:** no `paths`, or `hosts`, `default` or
+  `discovery.mcp_endpoint` beside it.
+- **An earlier version reads `paths` as off:** the short path answers `404`
+  there, and the pages stay closed.
 
 ## Discovery: `/sites/{alias}/.well-known/application`
 

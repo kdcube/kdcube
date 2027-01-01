@@ -76,6 +76,7 @@ const CanvasItem = ({item, contentRef}: ArtifactComponentProps) => {
             case "srcdoc":
                 return <div className={"h-full w-full"} ref={contentRef}>
                     <iframe
+                        sandbox="allow-scripts"
                         srcDoc={canvasItem.content.content as string}
                         className={"w-full h-full border-0"}
                     />

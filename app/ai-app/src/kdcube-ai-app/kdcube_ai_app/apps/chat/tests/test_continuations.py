@@ -1,12 +1,23 @@
+import asyncio
 import json
+from contextlib import ExitStack
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import httpx
 import pytest
+from fastapi import FastAPI
 
 import kdcube_ai_app.apps.chat.ingress.ingress_core as ingress_core
-from kdcube_ai_app.apps.chat.ingress.ingress_core import IngressConfig, process_chat_message
+from kdcube_ai_app.apps.chat.ingress import attachment_scan
+from kdcube_ai_app.apps.chat.ingress.ingress_core import GatewayCheckResult, IngressConfig, process_chat_message
+from kdcube_ai_app.apps.chat.ingress.socketio import chat as socket_chat
+from kdcube_ai_app.apps.chat.ingress.sse import chat as sse_chat
+from kdcube_ai_app.apps.chat.sdk.config_scopes import AVConfig, ChatAttachmentScanConfig
+from kdcube_ai_app.infra.gateway import safe_preflight
+from kdcube_ai_app.infra.service_hub import multimodality
 from kdcube_ai_app.apps.chat.external_events import build_conversation_external_event_source
-from kdcube_ai_app.auth.sessions import UserType
+from kdcube_ai_app.auth.sessions import UserSession, UserType
 
 
 def _scoped_external_source(redis):
@@ -288,25 +299,225 @@ def _patch_ingress_dependencies(monkeypatch):
             default_bundle_id="bundle.demo",
             bundles={"bundle.demo": SimpleNamespace(id="bundle.demo")},
         )
-    monkeypatch.setattr(
-        ingress_core,
-        "get_settings",
-        lambda: SimpleNamespace(
-            TENANT="tenant-a",
-            PROJECT="project-a",
-            PLATFORM=SimpleNamespace(
-                HOSTED_SERVICES=SimpleNamespace(
-                    AV=SimpleNamespace(
-                        APP_AV_SCAN=False,
-                        APP_AV_TIMEOUT_S=5,
-                    )
-                )
-            ),
+    settings = SimpleNamespace(
+        TENANT="tenant-a",
+        PROJECT="project-a",
+        PLATFORM=SimpleNamespace(
+            HOSTED_SERVICES=SimpleNamespace(AV=AVConfig(APP_AV_SCAN=False, APP_AV_TIMEOUT_S=5)),
+            SERVICE=SimpleNamespace(CB_RELAY_IDENTITY="test"),
         ),
     )
+    monkeypatch.setattr(ingress_core, "get_settings", lambda: settings)
     monkeypatch.setattr(ingress_core, "_load_active_registry", _load_registry)
     monkeypatch.setattr(ingress_core, "build_envelope_from_session", lambda **_kwargs: _DummyEnvelope())
     monkeypatch.setattr(ingress_core, "ChatCommunicator", _DummyCommunicator)
+    return settings
+
+
+async def _submit_attachment_message(transport, monkeypatch, app, queue, settings, files, *, extra_events=()):
+    session_data = {
+        "session_id": "sess-1",
+        "user_type": UserType.REGISTERED.value,
+        "user_id": "user-1",
+        "username": "user",
+        "fingerprint": "fp-1",
+        "roles": [],
+        "permissions": [],
+        "timezone": "UTC",
+    }
+    events = [_attachment_event(filename=name, mime="text/plain") for name, _ in files]
+    events.extend(extra_events)
+    for event in events:
+        event["meta"] = {"av": "client_verdict"}
+        event["payload"]["av"] = "client_verdict"
+        event["payload"]["event"].update(av="client_verdict", meta={"av": "client_verdict", "custom": "keep"})
+    message = {"conversation_id": "conv-1", "external_events": events}
+    request_context = SimpleNamespace(user_utc_offset_min=None)
+    gateway = SimpleNamespace(gateway=SimpleNamespace(session_manager=None))
+
+    if transport == "sse":
+        async def authenticate():
+            return UserSession(**{**session_data, "user_type": UserType.REGISTERED})
+
+        app.state.sse_hub = SimpleNamespace(_by_session={})
+        monkeypatch.setattr(sse_chat, "ChatRelayCommunicator", lambda **_kwargs: _DummyRelay())
+        monkeypatch.setattr(sse_chat, "get_settings", lambda: settings)
+        monkeypatch.setattr(sse_chat, "require_auth", lambda *_args, **_kwargs: authenticate)
+        monkeypatch.setattr(sse_chat, "build_sse_request_context", lambda *_args, **_kwargs: request_context)
+        monkeypatch.setattr(sse_chat, "run_gateway_checks", AsyncMock(return_value=GatewayCheckResult(kind="ok")))
+        router = sse_chat.create_sse_router(
+            app=app,
+            gateway_adapter=gateway,
+            chat_queue_manager=queue,
+            instance_id="ingress-1",
+            redis_url="redis://unused",
+        )
+        router.state = app.state
+        app.include_router(router, prefix="/sse")
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+            content = {
+                "data": {"event_submission": json.dumps(message)},
+                "files": [("files", (name, data, "text/plain")) for name, data in files],
+            } if files else {"json": message}
+            response = await client.post("/sse/chat", params={"stream_id": "stream-1"}, **content)
+        return response.status_code, response.json()
+
+    monkeypatch.setattr(socket_chat, "build_ws_chat_request_context", lambda: request_context)
+    monkeypatch.setattr(socket_chat, "run_gateway_checks", AsyncMock(return_value=GatewayCheckResult(kind="ok")))
+    handler = socket_chat.SocketIOChatHandler.__new__(socket_chat.SocketIOChatHandler)
+    handler.app = app
+    handler.gateway_adapter = gateway
+    handler.chat_queue_manager = queue
+    handler.instance_id = "ingress-1"
+    handler._comm = _DummyRelay()
+    handler.sio = SimpleNamespace(get_session=AsyncMock(return_value={"user_session": session_data}))
+    ack = await handler._handle_chat_message("sid-1", message, *(data for _, data in files))
+    return (200 if ack["ok"] else ack["status"]), ack
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["sse", "socket"])
+@pytest.mark.parametrize(
+    ("policy", "bundle_policy", "verdict", "status", "stored_verdict"),
+    [
+        ("refuse", None, safe_preflight.AV_CLEAN, 200, safe_preflight.AV_CLEAN),
+        ("accept_and_mark", None, safe_preflight.AV_INFECTED, 400, None),
+        ("refuse", None, safe_preflight.AV_NOT_CHECKED, 400, None),
+        ("refuse", "accept_and_mark", safe_preflight.AV_NOT_CHECKED, 200, safe_preflight.AV_NOT_CHECKED),
+        (None, None, safe_preflight.AV_NOT_CHECKED, 200, None),
+        ("refuse", None, None, 400, None),
+        ("accept_and_mark", None, None, 200, safe_preflight.AV_NOT_CHECKED),
+    ],
+)
+async def test_attachment_scan_policy_through_chat_transports(
+    transport, policy, bundle_policy, verdict, status, stored_verdict, monkeypatch, _patch_ingress_dependencies,
+):
+    settings = _patch_ingress_dependencies
+    app = FastAPI()
+    redis = _MiniRedis()
+    store = _DummyConversationStore()
+    store.put_attachment = AsyncMock(wraps=store.put_attachment)
+    app.state.redis_async = redis
+    app.state.conversation_browser = _IdleConversationBrowser()
+    app.state.conversation_store = store
+    queue = _QueueManagerCaptures(redis)
+    settings.PLATFORM.HOSTED_SERVICES.AV = AVConfig(
+        APP_AV_SCAN=verdict is not None,
+        CHAT_ATTACHMENT_SCAN=ChatAttachmentScanConfig(
+            on_unchecked=policy,
+            by_bundle={"bundle.demo": bundle_policy} if bundle_policy else {},
+        ),
+    )
+    scan = AsyncMock(return_value=safe_preflight.AVCheck(verdict, "synthetic scanner result"))
+    monkeypatch.setattr(attachment_scan, "av_check_bytes_async", scan)
+    monkeypatch.setattr(safe_preflight, "av_check_bytes_async", scan)
+
+    actual_status, ack = await _submit_attachment_message(
+        transport, monkeypatch, app, queue, settings, [("notes.txt", b"sample attachment")],
+    )
+
+    assert actual_status == status
+    assert scan.await_count == int(verdict is not None)
+    events = await _scoped_external_source(redis).read_since(0)
+    if status == 400:
+        assert ack.get("detail", ack.get("error")) == "Attachment rejected; message not processed."
+        store.put_attachment.assert_not_awaited()
+        assert not queue.payloads
+        assert not events
+    else:
+        store.put_attachment.assert_awaited_once()
+        assert len(events) == len(queue.payloads) == 1
+        [accepted] = events[0].task_payload["request"]["external_events"]
+        assert "client_verdict" not in json.dumps(accepted)
+        assert accepted["payload"]["event"]["meta"].get("av") == stored_verdict
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["sse", "socket"])
+@pytest.mark.parametrize("policy", [None, "accept_and_mark"])
+async def test_chat_attachment_without_hosted_bytes_has_no_scan_verdict(
+    transport, policy, monkeypatch, _patch_ingress_dependencies,
+):
+    settings = _patch_ingress_dependencies
+    app = FastAPI()
+    redis = _MiniRedis()
+    app.state.redis_async = redis
+    app.state.conversation_browser = _IdleConversationBrowser()
+    app.state.conversation_store = _DummyConversationStore()
+    queue = _QueueManagerCaptures(redis)
+    settings.PLATFORM.HOSTED_SERVICES.AV = AVConfig(
+        CHAT_ATTACHMENT_SCAN=ChatAttachmentScanConfig(on_unchecked=policy),
+    )
+    scan = AsyncMock()
+    monkeypatch.setattr(attachment_scan, "av_check_bytes_async", scan)
+
+    status, _ = await _submit_attachment_message(
+        transport, monkeypatch, app, queue, settings, [],
+        extra_events=[_attachment_event(filename="reference.txt", mime="text/plain")],
+    )
+
+    assert status == 200
+    scan.assert_not_awaited()
+    [event] = await _scoped_external_source(redis).read_since(0)
+    [accepted] = event.task_payload["request"]["external_events"]
+    assert "client_verdict" not in json.dumps(accepted)
+    assert accepted["payload"]["event"]["meta"] == {"custom": "keep"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("oversize", "expected"), [(True, 400), (False, 503)])
+async def test_chat_scan_does_not_wait_after_message_size_or_admission_rejection(
+    oversize, expected, monkeypatch, _patch_ingress_dependencies,
+):
+    settings = _patch_ingress_dependencies
+    app = FastAPI()
+    redis = _MiniRedis()
+    app.state.redis_async = redis
+    app.state.conversation_browser = _IdleConversationBrowser()
+    app.state.conversation_store = _DummyConversationStore()
+    queue = _QueueManagerCaptures(redis)
+    settings.PLATFORM.HOSTED_SERVICES.AV = AVConfig(
+        CHAT_ATTACHMENT_SCAN=ChatAttachmentScanConfig(on_unchecked="refuse"),
+    )
+    scan = AsyncMock()
+    monkeypatch.setattr(attachment_scan, "av_check_bytes_async", scan)
+    if oversize:
+        monkeypatch.setattr(multimodality, "MESSAGE_MAX_BYTES", 10)
+
+    with ExitStack() as held:
+        if not oversize:
+            for _ in range(attachment_scan.MAX_CHAT_SCAN_MESSAGES):
+                assert held.enter_context(attachment_scan.chat_scan_admission())
+        status, _ = await _submit_attachment_message(
+            "sse", monkeypatch, app, queue, settings, [("a.txt", b"sample"), ("b.txt", b"sample")],
+        )
+
+    assert status == expected
+    scan.assert_not_awaited()
+    assert not queue.payloads
+    assert not await _scoped_external_source(redis).read_since(0)
+
+
+@pytest.mark.asyncio
+async def test_chat_attachment_scan_deadline_covers_scanner_wait_and_later_files(monkeypatch):
+    turns = asyncio.Semaphore(0)
+    monkeypatch.setitem(safe_preflight._av_turns, asyncio.get_running_loop(), turns)
+    scanner_connection = AsyncMock()
+    monkeypatch.setattr(safe_preflight, "_av_scan", scanner_connection)
+    scan = AsyncMock(wraps=safe_preflight.av_check_bytes_async)
+    monkeypatch.setattr(attachment_scan, "av_check_bytes_async", scan)
+    preflight = attachment_scan.ChatAttachmentPreflight(
+        scan_enabled=True, timeout_seconds=0.25, policy="accept_and_mark",
+    )
+
+    first = await asyncio.wait_for(preflight.check(b"first", "first.txt", "text/plain"), 2)
+    turns.release()
+    second = await preflight.check(b"second", "second.txt", "text/plain")
+
+    scan.assert_awaited_once()
+    scanner_connection.assert_not_awaited()
+    assert first.allowed and second.allowed
+    assert first.meta["av"] == second.meta["av"] == safe_preflight.AV_NOT_CHECKED
 
 
 @pytest.mark.asyncio

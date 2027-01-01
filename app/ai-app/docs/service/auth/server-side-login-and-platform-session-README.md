@@ -587,6 +587,26 @@ Cognito lane, or hosts a site with its own OIDC client, registers per origin:
 [What the identity provider must know](browser-sign-in-situations-README.md#what-the-identity-provider-must-know),
 and as a procedure, [Register KDCube On Your Identity Provider](../../recipes/connections/platform-authority/identity-provider-urls-README.md).
 
+### Who may sign in for the first time
+
+An identity provider proves who somebody is, not that this deployment wants them. The selected provider's entry may say:
+
+```yaml
+first_sign_in:
+  known_only: true
+  addresses: ["ana@example.com"]
+```
+
+- **A person this deployment has a record of** (an identity edge in Connection Hub's storage, or a row in the user registry) signs in as before, whatever the list says.
+- **A new person** comes in only with a listed address that the identity provider calls verified. The whole address counts, in any case.
+- **Everybody else** is refused with `FirstSignInRefused` (reason `not_invited`), an `AuthenticationError`, before an edge, a user, a role or a session is made. Their account at the identity provider is not touched.
+- **Both doors of the selected provider ask the rule:** the sign-in page, and a token of an accepted pool shown directly. A directly shown token doesn't say whether the address is verified, so a new person signs in on the page first.
+- **Each entry has a rule of its own.** The Google and Telegram sign-ins an app hosts read it from their own provider entry, not from the selected one: whoever has such entries sets it there too. Telegram has no address, so only known people come in; its own row about the person is written before the refusal.
+- **Left out,** everybody who proves who they are may sign in. An entry that can't be read is an error, never an open door.
+- **`places: <number>`** (only with `known_only: true`): a new verified person who is not listed takes one of that many places, counted and taken under the sign-in lock, and marked on the edge they get. Listed people and known people take no place; the sign-in page refuses a full deployment with `no_place_left` before anything is written; the bundle sign-in door lets nobody in who is not listed. A full answer is kept for 30 seconds per process. Server cost: per agent per minute nothing; per user, one read of the edge file, under the lock, once for each new person who is not listed (and at most once per 30 seconds for a stranger who is refused as full); per change nothing; per piece of work, one edge write.
+- **Requests to come in.** Whoever is refused with `not_invited` or `no_place_left` and has a verified address is kept as a request, one row for each address in `first_sign_in_requests`: the address, the first and the last try, how many tries (counted at most once a minute), and open or refused. The page then gets the reason `asked` instead. A request lets nobody in: it is written after the decision, in its own transaction, within two seconds, and a failure there leaves the refusal as it was. The administrator allows one with `first_sign_in_add_address` or refuses it with `first_sign_in_refuse` (`auth/bundle/first_sign_in_admin.py`); `first_sign_in_state` returns the newest 200 as `requests`, the number of open ones as `requests_total`, and `requests_full` at 1000 open ones, when no new one is kept. A row goes 30 days after the last try, or after the refusal: with the next request, the next look at the state, or the next start. With `known_only: true` and no `places`, nobody new comes in without the administrator. Server cost: per agent per minute nothing; per user nothing; per refused sign-in one small transaction; per decision one.
+- A sign-in on the page reads the entry as it stands then. The check of directly shown tokens is built when the service starts, so switching `known_only` on or off needs a restart.
+
 ### Routes
 
 | Route | What it does |
@@ -679,6 +699,14 @@ the session). The platform then carries no look for it.
   straight to that provider. Without the key nothing changes. A value that isn't
   a same-origin path (a scheme, a host, `//`, a backslash, a control character)
   is refused when the lane's descriptor is read.
+- **When a sign-in is refused**, the callback returns to the configured page
+  with the original `next` and a `refused` code. Show the matching notice for
+  `no_place_left`, `taken_off`, `not_invited`, `asked`, `has_account`,
+  `email_not_confirmed`, `now_linked`, `unavailable`, or `failed` and offer a fresh
+  attempt. For `now_linked`, ask the person to sign in again. For
+  `unavailable`, the person can retry with the same provider session. `failed`
+  covers a provider rejection or cancellation without a single recognized code
+  and returns directly to the configured page.
 - **Starting the attempt from the app's page:** `GET
   /api/platform/session/sign-in?next=` with `Accept: application/json` (and not
   `text/html`) starts the same attempt as the platform's page and sets the same

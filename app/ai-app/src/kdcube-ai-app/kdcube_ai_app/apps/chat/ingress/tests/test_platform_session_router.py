@@ -8,6 +8,7 @@ clears the attempt, the refusals, and the status document."""
 from __future__ import annotations
 
 from http.cookies import SimpleCookie
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
 from fastapi import FastAPI
@@ -19,7 +20,14 @@ from connection_hub.server_side_login.memory import MemoryLoginAttemptStore, Mem
 from connection_hub.server_side_login.model import LoginAttempt, SessionPolicy, VerifiedIdentity
 from connection_hub.server_side_login.protocols import UpstreamRejected
 
+from kdcube_ai_app.apps.chat.ingress import platform_session
+from kdcube_ai_app.auth.AuthManager import AuthenticationError
+from kdcube_ai_app.auth.bundle.first_sign_in import FirstSignInRefused
+from kdcube_ai_app.auth.bundle.platform_principal import PlatformSignInRemoved
+from kdcube_ai_app.auth.bundle.login_lane import RedisLoginAttemptStore
+from kdcube_ai_app.auth.bundle.sessions import BundleSessionAuthority
 from kdcube_ai_app.auth.sessions import UserSession, UserType
+from kdcube_ai_app.auth.tests.test_bundle_sessions import FakeRedis
 from kdcube_ai_app.apps.chat.ingress.platform_session import (
     LOGIN_LOCATION_HEADER,
     REQUIRE_SESSION_ROUTE,
@@ -33,17 +41,22 @@ class FakeUpstream:
 
     def __init__(self) -> None:
         self.reject = False
+        self.can_sign_out = False
 
     async def begin(self, attempt: LoginAttempt) -> str:
         return f"https://idp.example/authorize?state={attempt.state}"
 
     async def complete(self, params, attempt: LoginAttempt) -> VerifiedIdentity:
+        if "error_description" in params:
+            raise UpstreamRejected("access_denied", params["error_description"])
         if self.reject:
             raise UpstreamRejected("id_token_invalid", "bad token")
         return VerifiedIdentity(provider="fake", subject="u1", email="u1@example.com", name="U One")
 
     def logout_url(self, *, post_logout_redirect: str = "") -> str:
-        return ""
+        if not self.can_sign_out:
+            return ""
+        return "https://idp.example/logout?" + urlencode({"return": post_logout_redirect})
 
 
 def _cookies(response) -> dict[str, SimpleCookie]:
@@ -195,6 +208,180 @@ def test_upstream_rejection_is_a_plain_page_not_a_stack(harness):
     assert "Traceback" not in response.text
 
 
+class _PlacesFull(FirstSignInRefused):
+    reason = "no_place_left"
+
+
+class _ListUnavailable(FirstSignInRefused):
+    reason = "unavailable"
+
+
+class _Asked(FirstSignInRefused):
+    reason = "asked"
+
+
+class _RefusingBackend(MemorySessionBackend):
+    def __init__(self, refusal):
+        super().__init__(secret="s")
+        self.refusal = refusal
+
+    async def login_or_register(self, identity, **kwargs):
+        raise self.refusal(identity.email)
+
+
+def _refusal_client(monkeypatch, *, custom_page=True, refusal=None, provider_logout=True):
+    upstream = FakeUpstream()
+    upstream.can_sign_out = provider_logout
+    authority = BundleSessionAuthority(tenant="t", project="p", redis=FakeRedis(), secret="test-platform-secret")
+
+    async def provide(*, origin, on_attempt_taken):
+        return BrowserSessionFlow(
+            backend=_RefusingBackend(refusal) if refusal else MemorySessionBackend(secret="s"),
+            attempts=RedisLoginAttemptStore(authority, on_attempt_taken=on_attempt_taken),
+            upstream=upstream,
+            cookies=StandardCookiePolicy(session_name="__Secure-LATC", secure=True),
+        )
+
+    monkeypatch.setattr(platform_session, "platform_login_flow", provide)
+    app = FastAPI()
+    page = "/app/sign-in?lang=en&refused=stale&next=/stale" if custom_page else platform_session.SIGN_IN_PAGE_ROUTE
+    router = create_platform_session_router(sign_in_url=lambda request: page)
+    app.include_router(router)
+    return TestClient(app, base_url="https://kdcube.example", follow_redirects=False)
+
+
+def _callback(client, **params):
+    login = client.get("/api/platform/session/login", params={"next": "/chat?tab=2"})
+    assert login.status_code == 302
+    state = parse_qs(urlsplit(login.headers["location"]).query)["state"][0]
+    return client.get("/api/platform/session/callback", params={"state": state, "code": "test", **params})
+
+
+@pytest.mark.parametrize("reason", [
+    "no_place_left", "taken_off", "not_invited", "has_account", "email_not_confirmed", "now_linked", "unavailable",
+])
+def test_custom_page_gets_only_the_recognized_signup_reason_and_saved_next(monkeypatch, reason):
+    # This upstream has no logout endpoint. The refusal returns to the custom page directly.
+    client = _refusal_client(monkeypatch, provider_logout=False)
+    response = _callback(client, error_description=f"PreSignUp failed with error signup:{reason}.")
+    assert response.status_code == 302
+    location = urlsplit(response.headers["location"])
+    assert location.path == "/app/sign-in"
+    assert parse_qs(location.query) == {"lang": ["en"], "refused": [reason], "next": ["/chat?tab=2"]}
+    assert _cookies(response)["__Host-kdcube-login"]["max-age"] == "0"
+    assert "__Secure-LATC" not in _cookies(response)
+
+
+@pytest.mark.parametrize("detail", [
+    "",
+    "The person cancelled sign-in.",
+    "PreSignUp failed with error signup:unexpected. Contact foreign@example.com <b>Details</b>",
+    "PreSignUp failed with error signup:now_linked.extra.",
+    "PreSignUp failed with error signup:now_linked and signup:has_account.",
+    "PreSignUp failed with error signup:email_not_confirmed and signup:UNKNOWN.",
+])
+def test_custom_page_uses_failed_for_unrecognized_provider_text(monkeypatch, caplog, detail):
+    client = _refusal_client(monkeypatch)
+    response = _callback(client, error_description=detail, next="/not-the-login-target")
+    location = response.headers["location"]
+    page = urlsplit(location)
+    assert response.status_code == 302 and page.netloc == "" and page.path == "/app/sign-in"
+    assert parse_qs(page.query) == {"lang": ["en"], "refused": ["failed"], "next": ["/chat?tab=2"]}
+    cookies = _cookies(response)
+    assert cookies["__Host-kdcube-login"]["max-age"] == "0"
+    assert "__Host-kdcube-return" not in cookies and "__Secure-LATC" not in cookies
+    for value in filter(None, (detail, "foreign@example.com", "<b>")):
+        assert value not in location
+        assert value not in caplog.text
+
+
+def test_linked_account_returns_directly_even_when_the_issuer_supports_logout(monkeypatch):
+    client = _refusal_client(monkeypatch)
+    response = _callback(client, error_description="PreSignUp failed with error signup:now_linked.")
+    assert urlsplit(response.headers["location"]).path == "/app/sign-in"
+    assert "__Host-kdcube-return" not in _cookies(response)
+
+
+def test_unconfirmed_upstream_email_offers_a_fresh_issuer_sign_in(monkeypatch):
+    client = _refusal_client(monkeypatch)
+    response = _callback(client, error_description="PreSignUp failed with error signup:email_not_confirmed.")
+    assert urlsplit(response.headers["location"]).netloc == "idp.example"
+    returned = client.get("/api/platform/session/signed-out")
+    page = urlsplit(returned.headers["location"])
+    assert page.path == "/app/sign-in"
+    assert parse_qs(page.query)["refused"] == ["email_not_confirmed"]
+
+
+def test_full_signup_signs_out_then_returns_to_the_custom_page(monkeypatch, caplog):
+    caplog.set_level("INFO", logger=platform_session.__name__)
+    client = _refusal_client(monkeypatch, refusal=_PlacesFull)
+    response = _callback(client)
+    location = urlsplit(response.headers["location"])
+    assert (location.netloc, location.path) == ("idp.example", "/logout")
+    assert parse_qs(location.query) == {"return": ["https://kdcube.example/api/platform/session/signed-out"]}
+    assert _cookies(response)["__Host-kdcube-login"]["max-age"] == "0"
+    assert "__Secure-LATC" not in _cookies(response)
+    returned = client.get("/api/platform/session/signed-out")
+    page = urlsplit(returned.headers["location"])
+    assert page.path == "/app/sign-in"
+    assert parse_qs(page.query) == {
+        "lang": ["en"], "refused": ["no_place_left"], "next": ["/chat?tab=2"], "signed_out": ["1"],
+    }
+    assert _cookies(returned)["__Host-kdcube-return"]["max-age"] == "0"
+    assert "u1@example.com" not in response.headers["location"] + returned.headers["location"] + caplog.text
+
+
+def test_unavailable_platform_list_leaves_the_issuer_session_usable(monkeypatch):
+    client = _refusal_client(monkeypatch, refusal=_ListUnavailable)
+    response = _callback(client)
+    page = urlsplit(response.headers["location"])
+    assert page.path == "/app/sign-in"
+    assert parse_qs(page.query)["refused"] == ["unavailable"]
+    assert "__Host-kdcube-return" not in _cookies(response)
+
+
+def test_failed_platform_identity_lookup_returns_unavailable_to_the_custom_page(monkeypatch, caplog):
+    client = _refusal_client(monkeypatch, refusal=AuthenticationError)
+    response = _callback(client)
+
+    assert response.status_code == 302
+    page = urlsplit(response.headers["location"])
+    assert page.path == "/app/sign-in"
+    assert parse_qs(page.query)["refused"] == ["unavailable"]
+    assert _cookies(response)["__Host-kdcube-login"]["max-age"] == "0"
+    assert "__Secure-LATC" not in _cookies(response)
+    assert "u1@example.com" not in response.headers["location"] + caplog.text
+
+
+@pytest.mark.parametrize("custom_page", [True, False])
+def test_a_deleted_account_is_told_so_on_either_page(monkeypatch, custom_page):
+    response = _callback(_refusal_client(monkeypatch, refusal=PlatformSignInRemoved, custom_page=custom_page))
+    if custom_page:
+        page = urlsplit(response.headers["location"])
+        assert page.path == "/app/sign-in" and parse_qs(page.query)["refused"] == ["account_deleted"]
+    else:
+        assert response.status_code == 403 and "This account was deleted" in response.text
+    assert "__Secure-LATC" not in _cookies(response)
+
+
+def test_unavailable_platform_list_has_a_builtin_retry_page(monkeypatch):
+    client = _refusal_client(monkeypatch, refusal=_ListUnavailable, custom_page=False)
+    response = _callback(client)
+    assert response.status_code == 503
+    assert "Sign-in is temporarily unavailable" in response.text
+    assert "idp.example" not in response.text
+    assert _cookies(response)["__Host-kdcube-login"]["max-age"] == "0"
+
+
+def test_unconfigured_custom_page_keeps_the_legacy_error_page(monkeypatch, caplog):
+    client = _refusal_client(monkeypatch, custom_page=False)
+    response = _callback(client, error_description="signup:email_not_confirmed. foreign@example.com <b>")
+    assert response.status_code == 400
+    assert "access_denied" in response.text and "Try again" in response.text
+    assert "location" not in response.headers
+    assert "foreign@example.com" not in response.text + caplog.text
+
+
 def test_status_and_the_unconfigured_lane(harness):
     client, _, state = harness
     status = client.get("/api/platform/session/status").json()
@@ -289,3 +476,24 @@ def test_an_unavailable_attempt_store_answers_a_coded_safe_page(harness, route):
     assert "/api/platform/session/login" in response.text
     assert "Connection refused" not in response.text
     assert "Traceback" not in response.text
+
+
+def test_a_kept_request_reaches_the_configured_page_as_its_own_reason(monkeypatch):
+    client = _refusal_client(monkeypatch, refusal=_Asked, provider_logout=False)
+    response = _callback(client)
+    assert response.status_code == 302
+    assert parse_qs(urlsplit(response.headers["location"]).query)["refused"] == ["asked"]
+    assert "__Secure-LATC" not in _cookies(response)
+
+
+def test_a_kept_request_is_told_on_the_platforms_own_page(monkeypatch):
+    client = _refusal_client(monkeypatch, custom_page=False, refusal=_Asked, provider_logout=False)
+    response = _callback(client)
+    assert response.status_code == 403 and "We have your request" in response.text
+    assert "Ask the person who runs this place" not in response.text
+
+
+def test_the_identity_provider_cannot_claim_a_kept_request(monkeypatch):
+    client = _refusal_client(monkeypatch, provider_logout=False)
+    response = _callback(client, error_description="PreSignUp failed with error signup:asked.")
+    assert parse_qs(urlsplit(response.headers["location"]).query)["refused"] == ["failed"]

@@ -158,3 +158,22 @@ blocks are model-visible summaries/previews and are not used as file bytes.
 - [Harness conversation artifacts](https://github.com/kdcube/kdcube/blob/main/app/ai-app/docs/runtime/harness/timeline/conversation-artifacts-README.md)
 - [Harness artifact storage](https://github.com/kdcube/kdcube/blob/main/app/ai-app/docs/runtime/harness/workspace/artifact-storage-README.md)
 - [Harness workspace lifecycle](https://github.com/kdcube/kdcube/blob/main/app/ai-app/docs/runtime/harness/workspace/workspace-lifecycle-and-distribution-README.md)
+
+## Files by a link
+
+An application can give a person a short link to one stored attachment of a conversation. The link is a bearer address: whoever holds it can fetch the file until it ends, and nothing else is asked.
+
+**Making a link.** The application calls `share_attachment` (`sdk/solutions/conversation/attachment_links.py`) with its name of 43 characters (`A-Z`, `a-z`, `0-9`, `-`, `_`), the stored path that `put_attachment` returned, the file name, its type and size, and the owner. The function writes one entry into the shared Redis, under the tenant, the project and the SHA-256 of the name, and sets the end: 15 minutes by default. It returns the path and the end time in Unix seconds. The same name for the same attachment gives the same answer and no more time; the same name for another attachment is refused. The stored path must lie in the owner's own attachments folder; the function and the route both check it.
+
+**Fetching a link.** `GET` and `HEAD` on `/api/cb/resources/file/get/{name}` on chat ingress. The route reads the entry, and while it is live serves the attachment from the conversation store. `HEAD` gives the headers only and is not counted. A `GET` is counted: up to 20 fetches of a link are served. Pictures and PDF open in the page (`inline`); every other type downloads. Every refusal, whether an unknown or malformed name, an ended or exhausted link, a missing attachment or a missing store, is the same `404` with `Cache-Control: no-store`. The `404` says nothing of which it was.
+
+**Limits.** 25 MB per file. The link is valid for at most one hour (the default is 15 minutes). The bytes served count for the owner, as the person's traffic.
+
+**What this does not stop.** Whoever holds the link can fetch the file until the link ends, from anywhere. The name is also in the web proxy's access log, which only the server's operators read; the route itself never writes the name to its own log. Whoever can read or write the shared Redis can use a link, and so can code running in the same process as the application. No secret signs a link: the random name is the only proof, so it must be given only to the person it is for.
+
+**The server's cost**, in the four measures the platform requires:
+
+- per agent per minute: none; nothing polls, and nothing runs on a timer;
+- per user: none at rest; an entry exists only while its link lives and Redis ends it by itself;
+- per change: one entry written for each link shared;
+- per piece of work: one entry read and one counter increment for each fetch, and one read of the stored file.

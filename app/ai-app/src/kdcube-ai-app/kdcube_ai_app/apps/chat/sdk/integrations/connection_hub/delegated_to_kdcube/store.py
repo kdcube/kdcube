@@ -18,6 +18,11 @@ class _KdcubeUserConfigurationStore:
     async def get_user_prop(self, key: str, **kwargs: Any) -> Any:
         return await sdk_config.get_user_prop(key, **kwargs)
 
+    async def get_user_prop_strict(self, key: str, *, user_id: str, bundle_id: str, default: Any = None) -> Any:
+        """The stored value or ``default``; a read that fails raises instead of answering ``default``."""
+        value = await sdk_config.get_props_manager().get_user_prop(user_id=user_id, bundle_id=bundle_id, key=key)
+        return default if value is None else value
+
     async def set_user_prop(self, key: str, value: Any, **kwargs: Any) -> None:
         await sdk_config.set_user_prop(key, value, **kwargs)
 

@@ -28,6 +28,7 @@ from kdcube_ai_app.infra.service_hub.cache import (
 )
 from kdcube_ai_app.infra.namespaces import REDIS
 from kdcube_ai_app.apps.chat.sdk.config import get_settings, get_plain, get_secret
+from kdcube_ai_app.apps.utils.outgoing_addresses import cut_addresses
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +111,18 @@ def _uses_trusted_process_auth(auth: Any) -> bool:
         and str(auth.get("type") or "").strip().lower()
         == _TRUSTED_PROCESS_AUTH_TYPE
     )
+
+
+def _said(error: BaseException, depth: int = 8) -> str:
+    """The kinds and texts of an error and of those inside it, with addresses cut.
+
+    A text can name the server's address, and that can be its key. The client
+    runs in task groups, so the error that explains a fault is often inside one.
+    """
+    if depth and isinstance(error, BaseExceptionGroup):
+        return "; ".join(_said(inner, depth - 1) for inner in error.exceptions)
+    said = f"{type(error).__name__}: {cut_addresses(str(error))}"
+    return f"{said} (from {_said(error.__cause__, depth - 1)})" if depth and error.__cause__ else said
 
 
 class MCPToolsSubsystem:
@@ -338,8 +351,9 @@ class MCPToolsSubsystem:
                 return {
                     "error": "MCP call_tool failed: authorized transport unavailable"
                 }
-            logger.exception("MCP call_tool failed for %s.%s: %s", server_id, tool_id, e)
-            return {"error": f"MCP call_tool failed: {type(e).__name__}: {e}"}
+            said = _said(e)
+            logger.error("MCP call_tool failed for %s.%s: %s", server_id, tool_id, said)
+            return {"error": f"MCP call_tool failed: {said}"}
 
     async def execute_tool(
         self,
@@ -374,7 +388,7 @@ class MCPToolsSubsystem:
                     server.server_id,
                 )
                 return []
-            logger.exception("MCP list_tools failed for %s: %s", server.server_id, e)
+            logger.error("MCP list_tools failed for %s: %s", server.server_id, _said(e))
             return []
         if self.cache and cache_key:
             await self.cache.set_json(cache_key, [t.__dict__ for t in tools], ttl_seconds=ttl)

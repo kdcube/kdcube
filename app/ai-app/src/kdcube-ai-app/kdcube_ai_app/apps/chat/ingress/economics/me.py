@@ -11,6 +11,7 @@ from kdcube_ai_app.auth.AuthManager import RequireUser
 from kdcube_ai_app.auth.sessions import UserSession
 from kdcube_ai_app.apps.chat.ingress.resolvers import require_auth
 from kdcube_ai_app.apps.chat.sdk.config import get_settings, get_secret
+from kdcube_ai_app.apps.utils.request_trace import failed_answer
 from kdcube_ai_app.apps.chat.sdk.infra.economics.limiter import GLOBAL_BUNDLE_ID
 from kdcube_ai_app.apps.chat.sdk.infra.economics.session_role import plan_role_from_session
 from kdcube_ai_app.apps.chat.sdk.infra.economics.stripe import StripeEconomicsAdminService
@@ -149,9 +150,9 @@ async def get_my_cost_breakdown(
             date_to=dt,
             aggregates_only=True,
         ) or {}
-    except Exception as e:
+    except Exception:
         logger.exception("me/cost-breakdown usage query failed")
-        raise HTTPException(status_code=500, detail=f"Usage query failed: {e}")
+        raise HTTPException(status_code=500, detail=failed_answer("Reading the usage"))
 
     mine = by_user.get(user_id) or {}
     rollup = mine.get("rollup") or []
@@ -279,9 +280,9 @@ async def cancel_my_subscription(
         return res
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
+    except Exception:
         logger.exception("User subscription cancel failed")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=failed_answer("Cancelling the subscription"))
 
 
 @me_router.post("/me/stripe/customer-portal")
@@ -313,6 +314,6 @@ async def create_my_customer_portal_session(
             return_url=return_url,
         )
         return {"status": "ok", "portal_url": portal_session.url}
-    except Exception as e:
+    except Exception:
         logger.exception("Failed to create Stripe customer portal session")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=failed_answer("Opening the billing portal"))

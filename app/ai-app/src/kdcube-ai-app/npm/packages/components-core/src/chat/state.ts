@@ -65,6 +65,7 @@ export interface LinkArtifact {
   kind: 'citation'
   surface: 'links'
   timestamp: number
+  /** A web address, or '' when the source named something else; `title` then holds that text. */
   url: string
   title?: string | null
   body?: string | null

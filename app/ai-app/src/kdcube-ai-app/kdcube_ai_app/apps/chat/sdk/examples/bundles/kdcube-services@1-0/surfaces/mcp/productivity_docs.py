@@ -12,7 +12,9 @@ chains: search -> get -> edit; list_comments -> reply/resolve.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
+from pathlib import PurePath
 from typing import Annotated, Any
 
 from pydantic import Field
@@ -22,6 +24,8 @@ from connection_hub.mcp_metadata import (
     read_only_annotations,
     write_annotations,
 )
+from kdcube_ai_app.apps.chat.sdk.integrations.google.docs_proxy import MAX_IMPORT_BYTES
+from kdcube_ai_app.apps.chat.sdk.integrations.inline_files import SMALL_IN_A_CALL
 
 from ...services.productivity.google_docs import (
     DOCS_COMMENT_CLAIM,
@@ -31,6 +35,7 @@ from ...services.productivity.google_docs import (
     DRIVE_READ_CLAIM,
     DRIVE_WRITE_CLAIM,
 )
+from ...services.productivity.mail_files import MailFiles, refused
 
 
 EnforceTool = Callable[[str, str, str], Awaitable[dict[str, Any] | None]]
@@ -62,6 +67,12 @@ def _requirement(claims: list[str]) -> dict[str, Any]:
         },
     }
 
+
+#: The kind of the tools that use Drive's files as they are, not as documents.
+DRIVE_SERVICE = ("drive", "Drive")
+# The project server's ordinary call budget is 25 seconds. Leave time to
+# stage the checked bytes and reply with the short link.
+_DRIVE_CHECK_SECONDS = 20.0
 
 DOCS_PRODUCTIVITY_TOOLS: dict[str, dict[str, Any]] = {
     # ── flexible / tab-aware (evaluation surface, side by side with the
@@ -197,21 +208,44 @@ DOCS_PRODUCTIVITY_TOOLS: dict[str, dict[str, Any]] = {
         ),
         **_requirement(_WRITE_CLAIMS),
     },
+    "productivity_docs_request_upload": {
+        "label": "Upload a file for Google Docs",
+        "description": "Get the address for the source file of a Google Docs import.",
+        "says": {"place_for_files": True},
+        **_requirement(_WRITE_CLAIMS),
+    },
     "productivity_docs_import": {
         "label": "Import Google Doc",
+        "says": {"not_given": ["content_base64", "files"], "shown_files": ["files"]},
         "description": "Import Markdown, HTML, or another source into a new document.",
         **_requirement(_WRITE_CLAIMS),
     },
     # ── drive files as themselves (drive:read / drive:write) ─────────────
+    "productivity_drive_request_upload": {
+        "service": DRIVE_SERVICE,
+        "label": "Prepare a file for Drive",
+        "description": "Get the address for one file to upload to Google Drive.",
+        "says": {"place_for_files": True},
+        **_requirement(_DRIVE_WRITE_CLAIMS),
+    },
     "productivity_drive_upload_file": {
+        "service": DRIVE_SERVICE,
         "label": "Upload file to Drive",
+        "says": {"not_given": ["content_base64", "files"], "shown_files": ["files"]},
         "description": (
             "Upload one file to Google Drive without conversion, optionally "
-            "into a named folder."
+            "into a named folder. Access depends on the destination folder’s sharing settings."
         ),
         **_requirement(_DRIVE_WRITE_CLAIMS),
     },
+    "productivity_drive_download_file": {
+        "service": DRIVE_SERVICE,
+        "label": "Download Drive file",
+        "description": "Get a short download link for an original Drive file up to 25 MiB.",
+        **_requirement(_DRIVE_READ_CLAIMS),
+    },
     "productivity_drive_list_folder": {
+        "service": DRIVE_SERVICE,
         "label": "List Drive folder",
         "description": "List one Drive folder's direct children.",
         **_requirement(_DRIVE_READ_CLAIMS),
@@ -250,6 +284,7 @@ def register_google_docs_tools(
     *,
     service: Any,
     enforce_tool: EnforceTool,
+    staged_files: MailFiles | None = None,
 ) -> None:
     """Register Google Docs read tools, bounded edits, and comment tools.
 
@@ -1420,7 +1455,7 @@ def register_google_docs_tools(
             "tab, so deleting the only tab is refused. This changes the document "
             "each time it succeeds."
         ),
-        annotations=write_annotations(ToolAnnotations, title="Delete Google Doc tab"),
+        annotations=destructive_annotations(ToolAnnotations, title="Delete Google Doc tab"),
         structured_output=False,
     )
     async def _productivity_docs_delete_tab(
@@ -1460,7 +1495,7 @@ def register_google_docs_tools(
             "needs the docs:delete claim. A document this deployment did not "
             "create may be outside the granted Drive scope."
         ),
-        annotations=write_annotations(ToolAnnotations, title="Trash Google Doc"),
+        annotations=destructive_annotations(ToolAnnotations, title="Trash Google Doc"),
         structured_output=False,
     )
     async def _productivity_docs_trash(
@@ -1712,13 +1747,66 @@ def register_google_docs_tools(
             account_id=account_id,
         )
 
+    async def _place(tool: str, filename: str, account_id: str) -> dict[str, Any]:
+        denial = await _enforce(tool, "action", account_id)
+        if denial is not None:
+            return denial
+        if staged_files is None:
+            return refused("upload_not_configured", "This deployment has no upload path configured.", tool)
+        return await staged_files.place(filename, where=tool)
+
+    async def _with_source(
+        tool: str, files: list[dict[str, Any]] | None, payload: dict[str, Any],
+        run: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]],
+    ) -> dict[str, Any]:
+        if not files:
+            return await run(payload)
+        if payload.get("content") or payload.get("content_base64"):
+            return refused("files_given_twice", "Give one uploaded file or inline content.", tool)
+        if len(files) != 1:
+            return refused("too_many_files", "This tool takes one uploaded file.", tool)
+        if staged_files is None:
+            return refused("upload_not_configured", "This deployment has no upload path configured.", tool)
+        loaded, denial = await staged_files.read_bytes(files, where=tool)
+        if denial is not None:
+            return denial
+        filename, data = loaded[0]
+        if tool == "productivity_docs_import" and len(data) > MAX_IMPORT_BYTES:
+            return refused("import_too_large", f"The uploaded document must be at most {MAX_IMPORT_BYTES // 2**20} MiB.", tool)
+        denial = await staged_files.scan(data, where=tool)
+        if denial is not None:
+            return denial
+        payload["staged_content"] = data
+        if tool == "productivity_docs_import" and not payload["source_format"]:
+            suffix = PurePath(filename).suffix.lower().removeprefix(".")
+            payload["source_format"] = {"md": "markdown", "htm": "html"}.get(suffix, suffix)
+        answer = await run(payload)
+        if answer.get("ok"):
+            await staged_files.drop(files)
+        return answer
+
+    @mcp.tool(
+        name="productivity_docs_request_upload",
+        title="Upload a source file for Google Docs",
+        description="Get a URL for one source file. POST the bytes there and pass its descriptor to productivity_docs_import.",
+        annotations=write_annotations(ToolAnnotations, title="Upload a source file for Google Docs"),
+        structured_output=False,
+    )
+    async def _productivity_docs_request_upload(
+        filename: Annotated[str, Field(min_length=1, max_length=300, description="Source file name with its extension.")],
+        account_id: Annotated[str, Field(description="Optional connected Google account id.")] = "",
+    ) -> dict[str, Any]:
+        return await _place("productivity_docs_request_upload", filename, account_id)
+
     @mcp.tool(
         name="productivity_docs_import",
         title="Import Google Doc",
         description=(
-            "Create a new document by converting a source into Google Docs format. "
-            "Provide content (text) or content_base64 (bytes) plus source_format "
-            "(markdown, html, txt, docx, odt, or rtf). Returns the new document_id."
+            "Convert a source to Google Docs format in the linked account. "
+            "Access depends on the destination folder's sharing settings. "
+            "Attach a file by naming it in `files`. "
+            "For inline text, pass content with source_format. "
+            "Returns the new document_id."
         ),
         annotations=write_annotations(ToolAnnotations, title="Import Google Doc"),
         structured_output=False,
@@ -1734,16 +1822,16 @@ def register_google_docs_tools(
         ] = "",
         content_base64: Annotated[
             str,
-            Field(description="Base64 source bytes; use for docx/odt/rtf."),
+            Field(description="Base64 source bytes. " + SMALL_IN_A_CALL + " For more, use `files`."),
         ] = "",
         source_format: Annotated[
             str,
             Field(
                 description=(
-                    "Source format: markdown, html, txt, docx, odt, or rtf."
+                    "Source format: markdown, html, txt, docx, odt, or rtf. Defaults to the uploaded file extension or markdown."
                 )
             ),
-        ] = "markdown",
+        ] = "",
         parent_id: Annotated[
             str,
             Field(
@@ -1769,6 +1857,10 @@ def register_google_docs_tools(
                 description="Optional connected Google account id when several are available."
             ),
         ] = "",
+        files: Annotated[
+            list[dict[str, Any]] | None,
+            Field(description='One uploaded source file with staged_ref, filename, size and sha256. Use productivity_docs_request_upload first. At most 10 MiB.'),
+        ] = None,
     ) -> dict[str, Any]:
         denial = await _enforce("productivity_docs_import", "import", account_id)
         if denial is not None:
@@ -1778,22 +1870,28 @@ def register_google_docs_tools(
         # rides only on a drive:write credential. Resolution refuses with the
         # claim named when the account does not carry it.
         claims = _WRITE_CLAIMS + (_DRIVE_WRITE_CLAIMS if parent_id.strip() else [])
-        return await docs.execute(
-            operation="import",
-            claim=claims,
-            tool_name="productivity_docs_import",
-            payload={
-                "title": title,
-                "content": content,
-                "content_base64": content_base64,
-                "source_format": source_format,
-                "parent_id": parent_id,
-                "idempotency_key": idempotency_key,
-            },
-            account_id=account_id,
+        return await _with_source(
+            "productivity_docs_import", files,
+            {"title": title, "content": content, "content_base64": content_base64, "source_format": source_format,
+             "parent_id": parent_id, "idempotency_key": idempotency_key},
+            lambda payload: docs.execute(operation="import", claim=claims, tool_name="productivity_docs_import",
+                                         payload=payload, account_id=account_id),
         )
 
     # ── drive files as themselves (drive:read / drive:write) ─────────────
+
+    @mcp.tool(
+        name="productivity_drive_request_upload",
+        title="Prepare a file for Google Drive",
+        description="Get a URL for one file. POST the bytes there and pass its descriptor to productivity_drive_upload_file.",
+        annotations=write_annotations(ToolAnnotations, title="Prepare a file for Google Drive"),
+        structured_output=False,
+    )
+    async def _productivity_drive_request_upload(
+        filename: Annotated[str, Field(min_length=1, max_length=300, description="File name with its extension.")],
+        account_id: Annotated[str, Field(description="Optional connected Google account id.")] = "",
+    ) -> dict[str, Any]:
+        return await _place("productivity_drive_request_upload", filename, account_id)
 
     @mcp.tool(
         name="productivity_drive_upload_file",
@@ -1801,7 +1899,8 @@ def register_google_docs_tools(
         description=(
             "Upload one file to the approving user's Google Drive WITHOUT "
             "conversion: a DOCX stays a DOCX, a PDF a PDF, a zip a zip. "
-            "Optionally place it into a Drive folder by id. Use "
+            "Attach the file by naming it in `files`. "
+            "Optionally place it into a Drive folder by id. Access depends on the folder's sharing settings. Use "
             "productivity_docs_import instead when the goal is an editable "
             "Google Doc. Returns the new file_id and web_url."
         ),
@@ -1815,8 +1914,8 @@ def register_google_docs_tools(
         ],
         content_base64: Annotated[
             str,
-            Field(min_length=1, description="Base64 file bytes (up to 100MB decoded)."),
-        ],
+            Field(description="Base64 file bytes. " + SMALL_IN_A_CALL + " For more, use `files`."),
+        ] = "",
         mime_type: Annotated[
             str,
             Field(description="MIME type of the bytes; guessed as octet-stream when empty."),
@@ -1840,22 +1939,60 @@ def register_google_docs_tools(
                 description="Optional connected Google account id when several are available."
             ),
         ] = "",
+        files: Annotated[
+            list[dict[str, Any]] | None,
+            Field(description='One uploaded file with staged_ref, filename, size and sha256. Use productivity_drive_request_upload first. At most 25 MiB.'),
+        ] = None,
     ) -> dict[str, Any]:
         denial = await _enforce("productivity_drive_upload_file", "upload", account_id)
         if denial is not None:
             return denial
-        return await docs.execute(
-            operation="drive_upload",
-            claim=_DRIVE_WRITE_CLAIMS,
-            tool_name="productivity_drive_upload_file",
-            payload={
-                "name": name,
-                "content_base64": content_base64,
-                "mime_type": mime_type,
-                "parent_id": parent_id,
-                "idempotency_key": idempotency_key,
-            },
-            account_id=account_id,
+        return await _with_source(
+            "productivity_drive_upload_file", files,
+            {"name": name, "content_base64": content_base64, "mime_type": mime_type, "parent_id": parent_id,
+             "idempotency_key": idempotency_key},
+            lambda payload: docs.execute(operation="drive_upload", claim=_DRIVE_WRITE_CLAIMS,
+                                         tool_name="productivity_drive_upload_file", payload=payload, account_id=account_id),
+        )
+
+    @mcp.tool(
+        name="productivity_drive_download_file",
+        title="Download Drive file",
+        description=(
+            "Get a short download link for an original Drive file up to 25 MiB, with its name, size and checksum. "
+            "Use the file id from productivity_drive_list_folder. Use the matching read or export tool for native Google files."
+        ),
+        annotations=read_only_annotations(ToolAnnotations, title="Download Drive file"),
+        structured_output=False,
+    )
+    async def _productivity_drive_download_file(
+        file_id: Annotated[str, Field(min_length=1, max_length=512, description="Drive file id.")],
+        account_id: Annotated[str, Field(description="Optional connected Google account id.")] = "",
+    ) -> dict[str, Any]:
+        tool = "productivity_drive_download_file"
+        denial = await _enforce(tool, "download", account_id)
+        if denial is not None:
+            return denial
+        if staged_files is None:
+            return refused("download_not_configured", "There is no address for this file right now.", tool, retryable=True)
+
+        deadline = asyncio.get_running_loop().time() + _DRIVE_CHECK_SECONDS
+        try:
+            async with asyncio.timeout_at(deadline):
+                answer = await docs.execute(
+                    operation="drive_download", claim=_DRIVE_READ_CLAIMS, tool_name=tool,
+                    payload={"file_id": file_id}, account_id=account_id,
+                )
+        except TimeoutError:
+            return refused("drive_file_timeout", "Drive took too long to return the file.", tool, retryable=True)
+        if not answer.get("ok"):
+            return answer
+        ret = dict(answer.get("ret") or {})
+        data = ret.pop("data", None)
+        if not isinstance(data, bytes):
+            return refused("drive_file_response_invalid", "Drive did not return the original file bytes.", tool)
+        return await staged_files.give_bytes(
+            {**answer, "ret": ret}, data, where=tool, require_scan=True, scan_deadline=deadline,
         )
 
     @mcp.tool(
@@ -2333,7 +2470,7 @@ def register_google_docs_tools(
             "alternative to the single-purpose edit tools; unknown request kinds "
             "are rejected."
         ),
-        annotations=write_annotations(ToolAnnotations, title="Batch-edit Google Doc"),
+        annotations=destructive_annotations(ToolAnnotations, title="Batch-edit Google Doc"),
         structured_output=False,
     )
     async def _productivity_docs_batch_edit(
