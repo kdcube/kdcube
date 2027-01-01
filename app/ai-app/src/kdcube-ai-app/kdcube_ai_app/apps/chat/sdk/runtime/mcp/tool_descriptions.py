@@ -1,26 +1,42 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Elena Viter
 
-"""What a function looks like as an MCP tool, worked out once for each version of its module.
+"""What a function looks like as an MCP tool, worked out once where the program alone decides it.
 
 An app's MCP server is built anew for every request, with its tools as functions inside. Reading their signatures and
-making the schemas is most of that work, and it comes out the same each time. ``described`` keeps it in the function's
-own module, so it goes when the app is loaded anew. Kept are names, types and schemas; the function itself, with the
-request it belongs to, is always the one given.
+making the schemas is most of that work. ``described`` keeps the result in the function's own module, so it goes when
+the app is loaded anew, and only under proof that nothing of a request is in it (``_from_the_program``):
+
+- the function stands inside another one of the module, and the texts of its types and its default values are constants
+  written there;
+- the types are built-in ones, put together with names of the module. What each name stands for is part of the key, so
+  a name that means something else gives another description.
+
+Everything else is described at every request. The function itself, its tool name, title, description, notes and icons
+are never kept: they are always the ones given.
 """
 
 from __future__ import annotations
 
+import ast
+import builtins
 import copy
+import inspect
 import types
-from collections.abc import Callable, Hashable
+import typing
+from collections.abc import Callable, Iterator
+from functools import lru_cache
 from typing import Any
 
 from mcp.server.mcpserver.tools.base import Tool
+from mcp.shared.tool_name_validation import validate_and_warn_tool_name
+from pydantic import Field
+from pydantic.fields import FieldInfo
 
 _KEPT = "__kdcube_tool_descriptions__"
-# For a module whose functions look different at every request: then nothing is gained, and nothing grows.
+# Each function of a module in its few variants; a module that makes more than this gains nothing from keeping them.
 _MOST_PER_MODULE = 1000
+_PLAIN = (type(None), bool, int, float, str)
 
 
 def described(
@@ -34,62 +50,142 @@ def described(
     meta: dict[str, Any] | None = None,
     structured_output: bool | None = None,
 ) -> Tool:
-    """``Tool.from_function`` with the same answer, without working out again what the function's text already says."""
+    """``Tool.from_function`` with the same answer."""
+    given = {"title": title, "annotations": annotations, "icons": icons, "meta": meta}
     look = _look_of(fn)
     if look is not None:
-        look = (*look, name, description, structured_output)
         kept = fn.__globals__.setdefault(_KEPT, {})
-        found = kept.get(look)
+        found = kept.get((look, structured_output))
         if found is not None:
-            tool, _alive = found
+            tool, _names_stand_for = found
+            if name:
+                validate_and_warn_tool_name(name)
             return tool.model_copy(update={
-                "fn": fn, "title": title, "annotations": annotations, "icons": icons, "meta": meta,
-                "parameters": copy.deepcopy(tool.parameters),
-            })
-    tool = Tool.from_function(
-        fn, name=name, title=title, description=description, annotations=annotations, icons=icons, meta=meta,
-        structured_output=structured_output)
-    # A parameter that another function fills holds that function, with the request it belongs to.
-    if look is not None and not tool.resolved_params:
+                **given, "fn": fn, "name": name or fn.__name__, "description": description or fn.__doc__ or "",
+                "parameters": copy.deepcopy(tool.parameters)})
+    tool = Tool.from_function(fn, name=name, description=description, structured_output=structured_output, **given)
+    if look is not None and not tool.resolved_params and _from_the_program(fn):
         if len(kept) >= _MOST_PER_MODULE:
             kept.clear()
-        kept[look] = (
+        kept[look, structured_output] = (
             tool.model_copy(update={
-                "fn": _nothing, "title": None, "annotations": None, "icons": None, "meta": None,
+                **dict.fromkeys(given), "fn": _nothing, "name": "", "description": "",
                 "parameters": copy.deepcopy(tool.parameters)}),
-            [one.__globals__ for one in _chain(fn)],  # named by their ids in the key: kept alive, so no id is used again
+            # Named by their ids in the key: kept, so that no id is used again for something else.
+            (fn.__code__, [_stands_for(fn, one) for one in _all_names(fn)]),
         )
     return tool
 
 
 def _nothing() -> None:
-    """Stands in a kept description for the function, which is never kept."""
+    """Stands in a kept description for the function."""
 
 
-def _chain(fn: Any) -> list[Any]:
-    """The function and whatever its decorators say they wrap: a signature is read from the innermost."""
-    found = [fn]
-    while (inner := getattr(found[-1], "__wrapped__", None)) is not None and len(found) < 20:
-        found.append(inner)
-    return found
-
-
-def _look_of(fn: Any) -> tuple[Hashable, ...] | None:
-    """All a description is made from, or ``None`` where that can't be told; then nothing is kept."""
-    look: list[Hashable] = []
-    for one in _chain(fn):
-        if type(one) is not types.FunctionType or hasattr(one, "__signature__") or getattr(one, "__type_params__", ()):
-            return None
-        values = [*sorted(one.__annotations__.items()), *enumerate(one.__defaults__ or ()),
-                  *sorted((one.__kwdefaults__ or {}).items())]
-        # Equal is not enough: 1 == True, and Literal["a", "b"] == Literal["b", "a"].
-        look += [one.__code__, id(one.__globals__), one.__name__, one.__doc__,
-                 tuple((key, type(value), value, repr(value)) for key, value in values)]
-    try:
-        hash(tuple(look))
-    except TypeError:
+def _look_of(fn: Any) -> tuple[Any, ...] | None:
+    """What a description is made from, or ``None`` for a function of which nothing is kept."""
+    if (type(fn) is not types.FunctionType or hasattr(fn, "__wrapped__") or hasattr(fn, "__signature__")
+            or getattr(fn, "__type_params__", ()) or fn.__name__ != fn.__code__.co_name or fn.__name__ == "<lambda>"):
         return None
-    return tuple(look)
+    types_of, stand_for = [], []
+    for parameter, text in fn.__annotations__.items():
+        names = _names_in(text) if isinstance(text, str) else None
+        if names is None:
+            return None
+        types_of.append((parameter, text))
+        stand_for += [id(_stands_for(fn, one)) for one in names]
+    defaults = [*enumerate(fn.__defaults__ or ()), *(fn.__kwdefaults__ or {}).items()]
+    if any(type(value) not in _PLAIN for _, value in defaults):
+        return None
+    return (id(fn.__code__), tuple(types_of), tuple(stand_for),
+            tuple((where, type(value), repr(value)) for where, value in defaults))
+
+
+@lru_cache(maxsize=4096)
+def _names_in(text: str) -> tuple[str, ...] | None:
+    """The names in the text of a type, or ``None`` when it has more than names, constants and ``Field(...)``.
+
+    An attribute, a comprehension or any other call could give something else each time it is read.
+    """
+    try:
+        whole = ast.parse(text, mode="eval")
+    except SyntaxError:
+        return None
+    for node in ast.walk(whole):
+        if isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name) or node.func.id != "Field":
+                return None
+        elif not isinstance(node, (ast.Expression, ast.Name, ast.Load, ast.Subscript, ast.Tuple, ast.List, ast.Constant,
+                                   ast.BinOp, ast.BitOr, ast.Add, ast.UnaryOp, ast.USub, ast.keyword)):
+            return None
+    return tuple(dict.fromkeys(node.id for node in ast.walk(whole) if isinstance(node, ast.Name)))
+
+
+def _all_names(fn: Any) -> list[str]:
+    return [one for text in fn.__annotations__.values() for one in _names_in(text) or ()]
+
+
+def _stands_for(fn: Any, name: str) -> Any:
+    return fn.__globals__[name] if name in fn.__globals__ else getattr(builtins, name, None)
+
+
+def _from_the_program(fn: Any) -> bool:
+    """Whether all a description is made from stands in the code of the function's module. Asked before one is kept."""
+    outer = inspect.unwrap(fn.__globals__.get(fn.__qualname__.split(".", 1)[0]) or _nothing)
+    around = getattr(outer, "__code__", None)
+    if around is None or not any(one is fn.__code__ for one in _constants(around)):
+        return False
+    written = {(type(one), one) for one in _constants(around) if type(one) in _PLAIN}
+    if any((str, text) not in written for text in fn.__annotations__.values()):
+        return False
+    if any(value is not None and type(value) is not bool and (type(value), value) not in written
+           for value in [*(fn.__defaults__ or ()), *(fn.__kwdefaults__ or {}).values()]):
+        return False
+    return all(_is_plain(_stands_for(fn, one)) for one in _all_names(fn)) \
+        and not any(_names_a_type_in_quotes(text) for text in fn.__annotations__.values())
+
+
+def _constants(code: types.CodeType) -> Iterator[Any]:
+    """Every constant of a function's code and of the functions inside it."""
+    for one in code.co_consts:
+        yield one
+        if isinstance(one, types.CodeType):
+            yield from _constants(one)
+        elif isinstance(one, tuple):
+            yield from one
+
+
+def _is_plain(value: Any) -> bool:
+    """A built-in type, a constant, ``Field``, or a type put together of these: nothing that is looked up later."""
+    if type(value) in _PLAIN or any(value is one for one in (
+            Field, Any, typing.Annotated, typing.Literal, typing.Optional, typing.Union)):
+        return True
+    origin = typing.get_origin(value)
+    if origin is typing.Literal:
+        return True
+    if origin is typing.Annotated:
+        return _is_plain(value.__origin__) and all(
+            type(one) is str or (type(one) is FieldInfo and one.default_factory is None
+                                 and one.annotation is None and not callable(one.json_schema_extra))
+            for one in value.__metadata__)
+    if origin is not None:
+        return _is_plain(origin) and all(one is Ellipsis or _is_plain(one) for one in typing.get_args(value))
+    if isinstance(value, type):
+        return value.__module__ in ("builtins", "datetime", "decimal", "uuid") or value is types.UnionType \
+            or value.__module__ == "collections.abc"
+    return False
+
+
+def _names_a_type_in_quotes(text: str) -> bool:
+    """A quoted name inside a type is looked up later. In ``Literal[...]`` and ``Field(...)`` quotes are only words."""
+    def search(node: ast.AST) -> bool:
+        if isinstance(node, ast.Call):
+            return False
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == "Literal":
+            return False
+        if isinstance(node, ast.Constant):
+            return isinstance(node.value, (str, bytes))
+        return any(search(one) for one in ast.iter_child_nodes(node))
+    return search(ast.parse(text, mode="eval"))
 
 
 __all__ = ["described"]
