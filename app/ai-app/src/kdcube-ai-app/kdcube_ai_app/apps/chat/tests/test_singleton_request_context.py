@@ -63,7 +63,7 @@ class _DummyConfig:
         return None
 
 
-def _ctx(*, user_type: str, user_id: str = "user-1", email: str = "lena@nestlogic.com") -> ExternalEventPayload:
+def _ctx(*, user_type: str, user_id: str = "user-1", email: str = "writer@company.example") -> ExternalEventPayload:
     return ExternalEventPayload(
         request=ExternalEventRequest(request_id=f"req-{user_type}"),
         routing=ExternalEventRouting(
@@ -79,7 +79,7 @@ def _ctx(*, user_type: str, user_id: str = "user-1", email: str = "lena@nestlogi
         user=ExternalEventUser(
             user_type=user_type,
             user_id=user_id,
-            username="lena@nestlogic.com",
+            username="writer@company.example",
             email=email,
             roles=["kdcube:role:super-admin"] if user_type == "privileged" else [],
             permissions=[],
@@ -270,7 +270,7 @@ def test_get_current_user_identity_includes_email():
     assert identity["project_id"] == "demo-project"
     assert identity["bundle_id"] == "kdcube.admin"
     assert identity["user_id"] == "user-a"
-    assert identity["username"] == "lena@nestlogic.com"
+    assert identity["username"] == "writer@company.example"
     assert identity["email"] == "user-a@example.com"
 
 

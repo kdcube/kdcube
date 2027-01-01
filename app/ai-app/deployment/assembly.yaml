@@ -464,7 +464,11 @@ platform:
       av:
         app_av_scan: true         # APP_AV_SCAN
         app_av_timeout_s: 3.0     # APP_AV_TIMEOUT_S
-        clamav_host: "localhost"  # CLAMAV_HOST
+        # Optional chat_attachment_scan.on_unchecked: refuse or accept_and_mark.
+        # by_bundle may override a choice. Unset keeps legacy scan admission.
+        # refuse rejects every chat file if app_av_scan is false.
+        # This ingress section serves SSE and Socket.IO. Telegram uses proc.av.
+        clamav_host: "clamav"     # Compose scanner service on the ingress network
         clamav_port: 3310         # CLAMAV_PORT
 
       idp:
@@ -485,6 +489,12 @@ platform:
         log_file_prefix: "chat-proc"  # LOG_FILE_PREFIX
         slow_request_sec: 1.0      # one "Slow request" line when a response starts this late; 0 = off
         loop_lag_warn_sec: 0.5     # one "Event loop lag" warning when the loop wakes this late; 0 = off
+
+      av:
+        app_av_scan: true
+        app_av_timeout_s: 3.0
+        clamav_host: "clamav"      # Compose service on the processor's network
+        clamav_port: 3310
 
       service:
         uvicorn_reload: false                      # UVICORN_RELOAD

@@ -57,6 +57,7 @@ def _install_fakes(monkeypatch, resolution: ClaimResolution):
         props.pop((user_id or "", bundle_id or "", key), None)
 
     monkeypatch.setattr(sdk_config, "get_user_prop", get_user_prop)
+    monkeypatch.setattr(sdk_config, "get_props_manager", lambda: SimpleNamespace(get_user_prop=get_user_prop))
     monkeypatch.setattr(sdk_config, "set_user_prop", set_user_prop)
     monkeypatch.setattr(sdk_config, "delete_user_prop", delete_user_prop)
 

@@ -248,6 +248,109 @@ def test_a_short_path_is_limited_like_the_full_address(monkeypatch, address) -> 
     assert policy.resolve(_request(address)) == policy.resolve(_request(full))
 
 
+# ── On for its short paths only ──────────────────────────────────────────────
+
+
+def _paths_only(**site) -> ApplicationSiteCatalog:
+    """One application's pages stay closed; the other one's site stands on its host and is the default."""
+    return build_application_site_catalog(
+        tenant="tenant-a",
+        project="project-a",
+        application_props={
+            _APP: _props("hello", **{"enabled": "paths", "paths": {"welcome": "greeting_page"}, "path_aliases": ["hi"], **site}),
+            _OTHER: _props("docs", hosts=["docs.example.com"], default=True),
+        },
+        application_specs=_SPECS,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["hello", "hi"])
+@pytest.mark.parametrize("host", ["docs.example.com", "app.docs.example.com"])
+async def test_a_site_on_for_its_short_paths_answers_them_on_every_host(served, name, host) -> None:
+    kind, call, _ = await served(_paths_only(), "welcome", site_alias=name, host=host)
+
+    assert (kind, call["bundle_id"], call["operation"], call["route"]) == ("operation", _APP, "greeting_page", "public")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["hello", "hi"])
+@pytest.mark.parametrize("path", ["index.html", "", "site.js", "welcome/more", "Welcome", "greeting_page"])
+async def test_a_site_on_for_its_short_paths_answers_nothing_else(served, name, path) -> None:
+    with pytest.raises(HTTPException) as refused:
+        await served(_paths_only(), path, site_alias=name)
+    assert (refused.value.status_code, refused.value.detail) == (404, f"Application site '{name}' not found")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host", ["docs.example.com", "app.docs.example.com"])
+@pytest.mark.parametrize("path", ["index.html", "welcome"])
+async def test_a_site_on_for_its_short_paths_leaves_every_hosts_root_alone(served, host, path) -> None:
+    kind, call, _ = await served(_paths_only(), path, host=host)
+
+    assert (kind, call["bundle_id"]) == ("file", _OTHER)
+
+
+def test_a_site_on_for_its_short_paths_over_http(monkeypatch) -> None:
+    async def _operation(**kwargs):
+        return JSONResponse({"operation": kwargs["operation"], "query": dict(kwargs["request"].query_params)})
+
+    async def _current(_request):
+        return _paths_only()
+
+    monkeypatch.setattr(integrations, "_call_bundle_op_limited", _operation)
+    monkeypatch.setattr(integrations, "_application_site_catalog", _current)
+    app = FastAPI()
+    app.include_router(integrations.router, prefix="/api/integrations")
+    client = TestClient(app, base_url="https://app.docs.example.com")
+
+    for name in ("hello", "hi"):
+        root = f"/api/integrations/sites/{name}"
+        # What a provider sends back arrives whole.
+        query = {"code": "4/0A b&c=+", "state": "eyJ.x_y-z==", "scope": "mail https://example.com/a"}
+        answer = client.get(f"{root}/welcome", params=query)
+        assert (answer.status_code, answer.json()) == (200, {"operation": "greeting_page", "query": query})
+        for method in ("POST", "PUT", "PATCH", "DELETE"):
+            assert client.request(method, f"{root}/welcome").status_code == 405, method
+        for closed in ("", "/", "/index.html", "/welcome/", "/welcome/more", "/.well-known/application"):
+            assert client.get(root + closed, params=query).status_code == 404, closed
+
+
+@pytest.mark.parametrize(
+    "site",
+    [
+        {"paths": {}},
+        {"paths": None},
+        {"hosts": [_HOST]},
+        {"default": True},
+        {"discovery": {"mcp_endpoint": "tools"}},
+    ],
+)
+def test_a_setting_that_a_site_on_for_its_short_paths_cannot_keep_is_refused(site) -> None:
+    with pytest.raises(SiteRegistryError, match="short paths only"):
+        _paths_only(**site)
+
+
+def test_a_site_on_for_its_short_paths_survives_the_shared_catalog() -> None:
+    catalog = _paths_only()
+    again = ApplicationSiteCatalog.from_dict(catalog.to_dict())
+
+    assert again == catalog
+    assert again.resolve(alias="hello") is None
+    # The same settings with the whole site on are another catalog, so a process can't take one for the other.
+    assert catalog.revision != _paths_only(enabled=True).revision
+
+
+@pytest.mark.parametrize("value", ["path", "paths-only", "", None, False, "off"])
+def test_only_the_exact_word_switches_the_short_paths_on(value) -> None:
+    assert [site.application_id for site in _paths_only(enabled=value).sites] == [_OTHER]
+
+
+def test_a_site_that_is_on_says_nothing_about_short_paths_only() -> None:
+    """Its catalog reads the same for processes of the earlier version."""
+    assert all("paths_only" not in site for site in _catalog(paths={"welcome": "greeting_page"}).to_dict()["sites"])
+
+
 # ── The setting ──────────────────────────────────────────────────────────────
 
 

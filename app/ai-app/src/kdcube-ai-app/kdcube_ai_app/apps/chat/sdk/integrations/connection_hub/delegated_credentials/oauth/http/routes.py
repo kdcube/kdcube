@@ -102,10 +102,21 @@ from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentia
     oauth_tenant_project,
 )
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.oauth.http.discovery import resolve_issuer
-from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.oauth.http.consent_request import authorize_referrer_params
+from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.oauth.http.consent_request import (
+    authorize_referrer_params,
+    consent_answer_refusal,
+)
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.oauth.card_labels import (
     consent_label as _consent_label,
     oauth_card_label as _oauth_card_label,
+)
+from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.oauth.approval_pages import (
+    APPROVAL_PAGE_FOR,
+    APPROVAL_PAGES_KEY,
+    approval_page,
+    beyond,
+    only_resource,
+    page_address,
 )
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.oauth.device_approvals import (
     DEVICE_APPROVALS_KEY,
@@ -154,6 +165,7 @@ from connection_hub.authority_registry_config import (
 )
 from kdcube_ai_app.apps.chat.sdk.infra.bundle_operations import call_bundle_operation
 from kdcube_ai_app.auth.bundle.login_lane import sign_in_bounce_path
+from kdcube_ai_app.infra.log_values import FixedFormValues
 from connection_hub.authority_inventory import (
     AuthorityGrantInventory,
     PlatformAuthorityInventoryProvider,
@@ -167,6 +179,7 @@ from connection_hub.mcp_metadata import (
 
 router = APIRouter()
 LOGGER = logging.getLogger("kdcube.connection_hub.oauth")
+LOGGER.addFilter(FixedFormValues(limit=256))
 
 # Package capability, not a locally invented refusal type. Older packages can
 # still load the route; Card-bound refresh fails closed before consumption.
@@ -1022,7 +1035,8 @@ async def _dynamic_client_resolver(request: Request, client_id: Optional[str]):
         return lambda cid: client if cid == client_id else None
     if not cfg.dynamic_client_registration.enabled:
         return None
-    record = await get_grant_store(request).get_client_record(client_id)
+    # No client was ever given an id with a zero character, and not every store can look one up.
+    record = None if "\x00" in client_id else await get_grant_store(request).get_client_record(client_id)
     if record is None:
         tenant, project = oauth_tenant_project(request)
         LOGGER.warning(
@@ -1470,15 +1484,16 @@ async def verify_device(request: Request) -> Response:
             error="The authorization editor is unavailable.",
             status=503,
         )
-    draft = await get_grant_store(request).create_consent_draft(subject, context=_device_draft(found, user_code))
-    separator = "&" if "?" in widget_base else "?"
-    query = {"tab": "delegatedAccess", "oauth_consent": draft}
+    page_base, query, draft_context = await _approval_place(
+        request, subject=subject, cfg=owner_cfg, context=_device_draft(found, user_code), widget_base=widget_base)
+    query["oauth_consent"] = await get_grant_store(request).create_consent_draft(subject, context=draft_context)
+    separator = "&" if "?" in page_base else "?"
     # A page that shows this one inside its own frame (a board's "Add a machine" dialog) asks for the consent card
     # alone, without the Hub's header, account and tabs; the Hub reads it from the same parameter.
     if str(request.query_params.get("surface") or "").strip().lower() == "card":
         query["surface"] = "card"
     return RedirectResponse(
-        f"{widget_base}{separator}" + urlencode(query),
+        f"{page_base}{separator}" + urlencode(query),
         status_code=302,
         headers={
             "Cache-Control": "no-store",
@@ -1624,34 +1639,30 @@ async def authorize(request: Request) -> Response:
     catalog_version = await _active_catalog_version_for_consent(request)
     widget_base = _connection_hub_widget_base(request)
     if cfg.consent_ui.mode == "connection_hub" and widget_base:
-        draft = await get_grant_store(request).create_consent_draft(
-            subject,
-            context={
-                "schema": _CONSENT_DRAFT_SCHEMA,
-                "authorize_params": {
-                    "client_id": render_req.client_id,
-                    "redirect_uri": render_req.redirect_uri,
-                    "response_type": render_req.response_type,
-                    "scope": " ".join(render_req.scopes),
-                    "resource": render_req.resource or "",
-                    "state": render_req.state or "",
-                    "code_challenge": render_req.code_challenge,
-                    "code_challenge_method": render_req.code_challenge_method,
-                },
+        page_base, query, draft_context = await _approval_place(
+            request, subject=subject, cfg=cfg, widget_base=widget_base, context={
+            "schema": _CONSENT_DRAFT_SCHEMA,
+            "authorize_params": {
                 "client_id": render_req.client_id,
-                "client_metadata_digest": (
-                    render_req.client.snapshot_digest()
-                    if render_req.client is not None
-                    else ""
-                ),
-                "catalog_version": catalog_version,
+                "redirect_uri": render_req.redirect_uri,
+                "response_type": render_req.response_type,
+                "scope": " ".join(render_req.scopes),
+                "resource": render_req.resource or "",
+                "state": render_req.state or "",
+                "code_challenge": render_req.code_challenge,
+                "code_challenge_method": render_req.code_challenge_method,
             },
-        )
-        separator = "&" if "?" in widget_base else "?"
-        location = (
-            f"{widget_base}{separator}"
-            + urlencode({"tab": "delegatedAccess", "oauth_consent": draft})
-        )
+            "client_id": render_req.client_id,
+            "client_metadata_digest": (
+                render_req.client.snapshot_digest()
+                if render_req.client is not None
+                else ""
+            ),
+            "catalog_version": catalog_version,
+        })
+        query["oauth_consent"] = await get_grant_store(request).create_consent_draft(subject, context=draft_context)
+        separator = "&" if "?" in page_base else "?"
+        location = f"{page_base}{separator}" + urlencode(query)
         LOGGER.info(
             "[connection-hub.oauth] authorize card_editor_handoff "
             "subject=%s client_id=%s resource=%s",
@@ -1933,6 +1944,104 @@ async def _seed_resource_operations_for_consent(
         return {}
 
 
+async def _approval_place(
+    request: Request, *, subject: str, cfg: OAuthDelegatedClientConfig, context: Mapping[str, Any], widget_base: str,
+) -> tuple[str, dict[str, str], dict[str, Any]]:
+    """Where the person answers this request: its address, its query, and the request as it is kept.
+
+    The application of the resource shows it where the deployment named a page for that, and only while request and Card
+    hold nothing beyond that resource: a yes there would silently take the rest away. Everything else, and whatever
+    can't be read, goes to Connection Hub's own page."""
+    kept = dict(context)
+    own = widget_base, {"tab": "delegatedAccess"}, kept
+    settings = getattr(getattr(request, "state", None), "oauth_delegated_config", None)
+    if not (isinstance(settings, Mapping) and settings.get(APPROVAL_PAGES_KEY)):
+        return own
+    from connection_hub.delegated_to_kdcube.public_base import connection_hub_public_base_url
+
+    req, current, _invalid = await _request_from_consent_draft(request, subject=subject, context=context)
+    if req is None or current is None:
+        return own
+    seed = await _consent_seed(request, subject=subject, req=req)
+    if seed.get("ok") is not True:
+        return own
+    # A client that signs in once for everything names no resource, so what the yes would give says which one it is.
+    waiting = _waiting_selection(current, req, seed)
+    resource = only_resource(**waiting)
+    door, _ = resolve_declared_resource(current, req.resource) if req.resource else (resource, "")
+    address = page_address(connection_hub_public_base_url(), approval_page(settings, resource=resource))
+    if not address or door != resource:
+        return own
+    kept[APPROVAL_PAGE_FOR] = resource
+    return address, {}, kept
+
+
+async def _consent_seed(request: Request, *, subject: str, req: AuthorizeRequest) -> dict[str, Any]:
+    return await get_automation_access(request).oauth_consent_card_seed(
+        grantor_subject=subject,
+        client_id=req.client_id,
+        resource=req.resource,
+        client_metadata=req.client.snapshot() if req.client is not None else {},
+    )
+
+
+def _waiting_selection(
+    cfg: OAuthDelegatedClientConfig, req: AuthorizeRequest, seed: Mapping[str, Any],
+) -> dict[str, Any]:
+    """What a yes would give as the request stands: the person's Card of this client, else what is asked for."""
+    has_existing_card = isinstance(seed.get("access"), Mapping)
+    existing = dict(seed.get("access") or {}) if has_existing_card else {}
+    if has_existing_card:
+        raw_resource_grants = {
+            str(resource): [str(grant) for grant in grants or ()]
+            for resource, grants in dict(existing.get("resource_grants") or {}).items()
+        }
+        resource_grants, _rewritten_grants = resolve_declared_resource_keys(
+            cfg,
+            raw_resource_grants,
+        )
+        raw_resource_operations = {
+            str(resource): [str(operation) for operation in operations or ()]
+            for resource, operations in dict(existing.get("resource_operations") or {}).items()
+        }
+        resource_operations, _rewritten_operations = resolve_declared_resource_keys(
+            cfg,
+            raw_resource_operations,
+        )
+        named_service_operations = _declared_named_service_operations(
+            cfg,
+            existing.get("effective_named_service_operations")
+            or existing.get("named_service_operations")
+            or {},
+        )
+    else:
+        proposal = requested_card_selection(
+            req.scopes,
+            config=cfg,
+            resource=req.resource,
+            full_catalog=(seed.get("catalog_scope") or {}).get("mode") == "full",
+        )
+        resource_grants = dict(proposal["resource_grants"])
+        resource_operations = dict(proposal["resource_operations"])
+        named_service_operations = dict(proposal["named_service_operations"])
+    return {
+        "resource_grants": resource_grants,
+        "resource_operations": resource_operations,
+        "named_service_operations": named_service_operations,
+        "account_scope": existing.get("account_scope") or {},
+    }
+
+
+def _more_than_the_page(resource: str) -> JSONResponse:
+    """The page of an application is for its own resource. The request stays open, for Connection Hub's page."""
+    return JSONResponse(
+        status_code=409,
+        content={"error": "oauth_consent_needs_the_full_page", "resource": resource,
+                 "error_description": "This request or this Card holds more than this page shows. Open it in Connection Hub."},
+        headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+    )
+
+
 async def _request_from_consent_draft(
     request: Request,
     *,
@@ -2038,6 +2147,9 @@ def _account_requirements_payload(value: Any) -> dict[str, Any]:
     }
 
 
+_REVIEW_UNAVAILABLE = "This authorization review expired or is not available to this account."
+
+
 def _consent_draft_error(reason: str) -> JSONResponse:
     status = 410 if reason in {"missing", "not_found"} else 403
     return JSONResponse(
@@ -2045,7 +2157,7 @@ def _consent_draft_error(reason: str) -> JSONResponse:
         content={
             "error": "oauth_consent_draft_unavailable",
             "reason": reason,
-            "error_description": "This authorization review expired or is not available to this account.",
+            "error_description": _REVIEW_UNAVAILABLE,
         },
         headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
     )
@@ -2099,13 +2211,7 @@ async def authorize_consent_draft(request: Request) -> Response:
     if denied_grants is not None:
         return denied_grants
 
-    service = get_automation_access(request)
-    seed = await service.oauth_consent_card_seed(
-        grantor_subject=subject,
-        client_id=req.client_id,
-        resource=req.resource,
-        client_metadata=req.client.snapshot() if req.client is not None else {},
-    )
+    seed = await _consent_seed(request, subject=subject, req=req)
     if seed.get("ok") is not True:
         return JSONResponse(
             status_code=int(seed.get("status") or 503),
@@ -2154,39 +2260,12 @@ async def authorize_consent_draft(request: Request) -> Response:
             )
     has_existing_card = isinstance(seed.get("access"), Mapping)
     existing = dict(seed.get("access") or {}) if has_existing_card else {}
-    if has_existing_card:
-        raw_resource_grants = {
-            str(resource): [str(grant) for grant in grants or ()]
-            for resource, grants in dict(existing.get("resource_grants") or {}).items()
-        }
-        resource_grants, _rewritten_grants = resolve_declared_resource_keys(
-            cfg,
-            raw_resource_grants,
-        )
-        raw_resource_operations = {
-            str(resource): [str(operation) for operation in operations or ()]
-            for resource, operations in dict(existing.get("resource_operations") or {}).items()
-        }
-        resource_operations, _rewritten_operations = resolve_declared_resource_keys(
-            cfg,
-            raw_resource_operations,
-        )
-        named_service_operations = _declared_named_service_operations(
-            cfg,
-            existing.get("effective_named_service_operations")
-            or existing.get("named_service_operations")
-            or {},
-        )
-    else:
-        proposal = requested_card_selection(
-            req.scopes,
-            config=cfg,
-            resource=req.resource,
-            full_catalog=(seed.get("catalog_scope") or {}).get("mode") == "full",
-        )
-        resource_grants = dict(proposal["resource_grants"])
-        resource_operations = dict(proposal["resource_operations"])
-        named_service_operations = dict(proposal["named_service_operations"])
+    waiting = _waiting_selection(cfg, req, seed)
+    resource_grants, resource_operations = waiting["resource_grants"], waiting["resource_operations"]
+    named_service_operations = waiting["named_service_operations"]
+    page_for = str(context.get(APPROVAL_PAGE_FOR) or "")
+    if page_for and beyond(page_for, **waiting):
+        return _more_than_the_page(page_for)
     invocation_policies = {
         resource: {operation: "always" for operation in operations}
         for resource, operations in resource_operations.items()
@@ -2310,7 +2389,35 @@ async def authorize_consent_decision(request: Request) -> Response:
     user, denied = await _require_user(request)
     if denied is not None:
         return denied
+    refusal = consent_answer_refusal(request)
+    if refusal is not None:
+        status, error = refusal
+        return JSONResponse(
+            status_code=status, content={"error": error},
+            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+        )
     return await _apply_consent_decision(request, user or {}, await _json_data(request))
+
+
+async def _open_in_connection_hub(
+    request: Request, *, subject: str, draft_id: str, context: Mapping[str, Any],
+) -> Response:
+    """The same waiting request, for the same person, on Connection Hub's own page. Its number is a new one."""
+    widget_base = _connection_hub_widget_base(request)
+    if not widget_base:
+        return JSONResponse(status_code=503, content={"error": "oauth_consent_page_unavailable"})
+    store = get_grant_store(request)
+    consumed, reason, _ = await store.consume_consent_draft_context(draft_id, subject)
+    if not consumed:
+        return _consent_draft_error(reason)
+    draft = await store.create_consent_draft(
+        subject, context={name: value for name, value in context.items() if name != APPROVAL_PAGE_FOR})
+    separator = "&" if "?" in widget_base else "?"
+    return JSONResponse(
+        {"ok": True, "redirect_url": f"{widget_base}{separator}"
+         + urlencode({"tab": "delegatedAccess", "oauth_consent": draft})},
+        headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+    )
 
 
 class _DecisionReceipt:
@@ -2329,6 +2436,7 @@ class _DecisionReceipt:
         self._person = digest(draft_id, subject)
         choices = {key: value for key, value in payload.items() if key != "draft_id"}
         self._choices = digest(draft_id, json.dumps(choices, sort_keys=True, separators=(",", ":"), default=str))
+        self._approves = str(payload.get("decision") or "").strip().lower() == "approve"
 
     def to_keep(self, completion: Mapping[str, str]) -> dict[str, Any]:
         if "receipt_ttl" not in inspect.signature(get_device_grant_store(self._request).deny).parameters:
@@ -2342,23 +2450,18 @@ class _DecisionReceipt:
         }
 
     async def answer(self) -> Response | None:
-        """The same answer for the same person and the same choices; ``None`` when nothing is known for this person."""
+        """The page that says what was decided; ``None`` when nothing is known for this person.
+
+        An approval with other choices than the ones that count is refused: "connected" would let the person believe that
+        the new ones count.
+        """
         kept = await get_device_grant_store(self._request).approval_receipt(self.name) if self.name else None
         if not kept or kept.get("person") != self._person:
             return None
         page = {key.removeprefix("page_"): value for key, value in kept.items() if key.startswith("page_")}
-        if kept.get("choices") == self._choices:
-            return _device_decision_response(self._request, page)
-        result = str(page.get("result") or "")
-        return JSONResponse(
-            status_code=409,
-            content={
-                "error": "oauth_consent_already_decided",
-                "result": result,
-                "error_description": f"This was already {'declined' if result == 'denied' else 'approved'}.",
-            },
-            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
-        )
+        if self._approves and page.get("result") == "approved" and kept.get("choices") != self._choices:
+            return _consent_draft_error("decided_with_other_choices")
+        return _device_decision_response(self._request, page)
 
 
 def _device_decision_response(request: Request, completion: Mapping[str, str]) -> Response:
@@ -2382,10 +2485,7 @@ def _device_decision_unavailable(state: str) -> JSONResponse:
         status_code=409 if state == "already_decided" else 410,
         content={
             "error": "oauth_device_decision_unavailable",
-            "error_description": (
-                "This request was answered on another page already, or its time is over. "
-                "Look in the program that asked."
-            ),
+            "error_description": _REVIEW_UNAVAILABLE,
             "reason": state,
         },
     )
@@ -2423,6 +2523,9 @@ async def _apply_consent_decision(
         return _consent_draft_error("invalid")
 
     decision = str(payload.get("decision") or "").strip().lower()
+    page_for = str(context.get(APPROVAL_PAGE_FOR) or "")
+    if decision == "choose_more" and page_for:
+        return await _open_in_connection_hub(request, subject=subject, draft_id=draft_id, context=context)
     if decision not in {"approve", "deny"}:
         return JSONResponse(
             status_code=400,
@@ -2484,6 +2587,12 @@ async def _apply_consent_decision(
             status_code=400,
             content={"error": "oauth_consent_selection_invalid"},
         )
+
+    if page_for and (properties is not None or beyond(
+            page_for, resource_grants=resource_grants, resource_operations=resource_operations,
+            invocation_policies=invocation_policies, named_service_operations=named_service_operations,
+            account_scope=account_scope)):
+        return _more_than_the_page(page_for)
 
     if device_binding is not None and _device_reaches_unproven_card(
         device_binding,

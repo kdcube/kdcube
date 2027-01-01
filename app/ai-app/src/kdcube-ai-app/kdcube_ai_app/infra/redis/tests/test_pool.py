@@ -119,6 +119,7 @@ async def test_connection_establishment_failure_is_preserved_and_slot_released(m
         raise failure
 
     monkeypatch.setattr(client.connection_pool, 'ensure_connection', failed)
+    caplog.clear()
     try:
         with pytest.raises(ConnectionError) as raised:
             await client.connection_pool.get_connection()

@@ -54,12 +54,15 @@ class _Response:
 
 
 class _OAuthHttpClient:
+    # Where the outside server signs people in; its own address by default.
+    sign_in_at = "https://mcp.example.test"
+
     def __init__(
         self,
         *,
         client_metadata_supported: bool = False,
         registration_supported: bool = True,
-        token_auth_methods: tuple[str, ...] = (
+        token_auth_methods: tuple[str, ...] | None = (
             "none",
             "client_secret_post",
         ),
@@ -82,16 +85,16 @@ class _OAuthHttpClient:
                 200,
                 {
                     "resource": "https://mcp.example.test/mcp",
-                    "authorization_servers": ["https://auth.example.test"],
+                    "authorization_servers": [self.sign_in_at],
                     "scopes_supported": ["records.read"],
                 },
             )
         if "oauth-authorization-server" in url:
             metadata = {
-                "issuer": "https://auth.example.test",
-                "authorization_endpoint": "https://auth.example.test/authorize",
-                "token_endpoint": "https://auth.example.test/token",
-                "revocation_endpoint": "https://auth.example.test/revoke",
+                "issuer": self.sign_in_at,
+                "authorization_endpoint": f"{self.sign_in_at}/authorize",
+                "token_endpoint": f"{self.sign_in_at}/token",
+                "revocation_endpoint": f"{self.sign_in_at}/revoke",
                 "scopes_supported": ["records.read", "offline_access"],
                 "response_types_supported": ["code"],
                 "grant_types_supported": [
@@ -99,16 +102,17 @@ class _OAuthHttpClient:
                     "refresh_token",
                 ],
                 "code_challenge_methods_supported": ["S256"],
-                "token_endpoint_auth_methods_supported": list(
-                    self.token_auth_methods
-                ),
                 "authorization_response_iss_parameter_supported": True,
             }
+            if self.token_auth_methods is not None:
+                metadata["token_endpoint_auth_methods_supported"] = list(
+                    self.token_auth_methods
+                )
             if self.client_metadata_supported:
                 metadata["client_id_metadata_document_supported"] = True
             elif self.registration_supported:
                 metadata["registration_endpoint"] = (
-                    "https://auth.example.test/register"
+                    f"{self.sign_in_at}/register"
                 )
             return _Response(
                 200,
@@ -129,7 +133,7 @@ class _OAuthHttpClient:
                     )
                 },
             )
-        if url == "https://auth.example.test/register":
+        if url == f"{self.sign_in_at}/register":
             return _Response(
                 201,
                 {
@@ -141,7 +145,7 @@ class _OAuthHttpClient:
                     "application_type": "web",
                 },
             )
-        if url == "https://auth.example.test/token":
+        if url == f"{self.sign_in_at}/token":
             return _Response(
                 200,
                 {
@@ -163,8 +167,8 @@ class _ConnectorService:
         self.existing_oauth = existing_oauth or RemoteMCPOAuthCredential(
             access_token="existing-access",
             refresh_token="existing-refresh",
-            token_endpoint="https://auth.example.test/token",
-            authorization_server="https://auth.example.test",
+            token_endpoint="https://mcp.example.test/token",
+            authorization_server="https://mcp.example.test",
             client_id="dynamic-client",
             client_secret="dynamic-secret",
             token_endpoint_auth_method="client_secret_post",
@@ -207,6 +211,65 @@ async def _public_resolver(_host: str, _port: int):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rpc_code, provider_message, logged_code", [
+    (-32600, "private provider detail", "-32600"),
+    (123456789, "synthetic-secret_57c79e17e839", "unknown"),
+])
+async def test_service_refusal_after_exchange_logs_only_safe_fields(
+    tmp_path, monkeypatch, caplog, rpc_code, provider_message, logged_code,
+):
+    import httpx2
+    from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.remote_mcp.host import KDCubeRemoteMCPTransport
+
+    endpoint = "https://mcp.example.test/mcp"
+    callback = "https://hub.example.test/oauth/callback"
+    policy = RemoteMCPEndpointPolicy(resolver=_public_resolver)
+    transport = KDCubeRemoteMCPTransport(endpoint_policy=policy)
+    secrets_store = _Secrets()
+    http = _OAuthHttpClient()
+    requests = []
+
+    def provider(request):
+        assert request.method == "POST"
+        requests.append(request.method)
+        return httpx2.Response(400, json={
+            "jsonrpc": "2.0", "id": 1,
+            "error": {"code": rpc_code, "message": provider_message},
+        })
+
+    class Connectors(_ConnectorService):
+        async def create(self, **kwargs):
+            credential = RemoteMCPOAuthCredential.from_json(kwargs["credential_value"])
+            return await transport.discover(
+                connector_id="fixture", endpoint=endpoint, transport="streamable-http",
+                headers=credential.request_headers(),
+            )
+
+    monkeypatch.setattr(transport, "_http_transport", lambda: httpx2.MockTransport(provider))
+    oauth = KDCubeRemoteMCPOAuthService(
+        connector_service=Connectors(),
+        state_store=BundleStorageRemoteMCPOAuthStateStore(tmp_path, secret_store=secrets_store),
+        endpoint_policy=policy,
+        connections={},
+    )
+    monkeypatch.setattr(oauth, "_http_client", lambda: http)
+    started = await oauth.start(
+        owner_subject="user-1", label="Records", endpoint=endpoint, callback_url=callback,
+    )
+    state = parse_qs(urlsplit(started["authorize_url"]).query)["state"][0]
+    with pytest.raises(RemoteMCPOAuthFlowError, match="oauth_connected_service_refused") as failure:
+        await oauth.complete(
+            state=state, code="fake-code", callback_url=callback, issuer="https://mcp.example.test",
+        )
+
+    assert requests and any(row["url"].endswith("/token") for row in http.calls)
+    assert not secrets_store.values and not failure.value.details
+    assert f"phase=initialize host='mcp.example.test' port=443 status=400 rpc_code={logged_code} reason=service_refused attempt={started['state_id']}" in caplog.text
+    for private in (provider_message, "access-value", "dynamic-secret", "fake-code"):
+        assert private not in caplog.text and private not in str(failure.value)
+
+
+@pytest.mark.asyncio
 async def test_upstream_oauth_discovers_registers_and_completes_without_returning_secrets(
     tmp_path,
     monkeypatch,
@@ -246,7 +309,7 @@ async def test_upstream_oauth_discovers_registers_and_completes_without_returnin
         state=state,
         code="authorization-code",
         callback_url="https://hub.example.test/oauth/callback",
-        issuer="https://auth.example.test",
+        issuer="https://mcp.example.test",
     )
 
     assert completed["connector"].label == "Records"
@@ -259,7 +322,7 @@ async def test_upstream_oauth_discovers_registers_and_completes_without_returnin
     assert credential.refresh_token == "refresh-value"
     assert credential.client_secret == "dynamic-secret"
     token_call = next(
-        call for call in http.calls if call["url"] == "https://auth.example.test/token"
+        call for call in http.calls if call["url"] == "https://mcp.example.test/token"
     )
     assert token_call["data"]["client_secret"] == "dynamic-secret"
     assert token_call["data"]["code_verifier"]
@@ -270,7 +333,7 @@ async def test_upstream_oauth_discovers_registers_and_completes_without_returnin
             state=state,
             code="authorization-code",
             callback_url="https://hub.example.test/oauth/callback",
-            issuer="https://auth.example.test",
+            issuer="https://mcp.example.test",
         )
 
 
@@ -342,9 +405,26 @@ async def test_upstream_oauth_uses_client_metadata_url_without_dynamic_registrat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("offered_methods", "selected_method", "expected_method"),
+    [
+        (("client_secret_post",), None, "client_secret_post"),
+        (("client_secret_post", "client_secret_basic"), None, "client_secret_basic"),
+        (None, None, "client_secret_basic"),
+        (
+            ("client_secret_basic", "client_secret_post"),
+            "client_secret_post",
+            "client_secret_post",
+        ),
+    ],
+    ids=["post-only", "both-default-basic", "metadata-omits-method", "explicit-post"],
+)
 async def test_upstream_oauth_uses_provisioned_client_without_cimd_or_dcr(
     tmp_path,
     monkeypatch,
+    offered_methods,
+    selected_method,
+    expected_method,
 ):
     secrets_store = _Secrets()
     connector_service = _ConnectorService()
@@ -359,9 +439,16 @@ async def test_upstream_oauth_uses_provisioned_client_without_cimd_or_dcr(
     )
     http = _OAuthHttpClient(
         registration_supported=False,
-        token_auth_methods=("client_secret_basic",),
+        token_auth_methods=offered_methods,
     )
     monkeypatch.setattr(oauth, "_http_client", lambda: http)
+    client = {
+        "client_id": "provider-client",
+        "client_secret": "provider-secret",
+        "confirmed_secret_hosts": ["mcp.example.test"],
+    }
+    if selected_method is not None:
+        client["token_endpoint_auth_method"] = selected_method
 
     started = await oauth.start(
         owner_subject="user-1",
@@ -369,11 +456,7 @@ async def test_upstream_oauth_uses_provisioned_client_without_cimd_or_dcr(
         endpoint="https://mcp.example.test/mcp",
         callback_url="https://hub.example.test/oauth/callback",
         oauth_client_mode=OAUTH_CLIENT_MODE_PROVISIONED,
-        oauth_client={
-            "client_id": "provider-client",
-            "client_secret": "provider-secret",
-            "token_endpoint_auth_method": "client_secret_basic",
-        },
+        oauth_client=client,
     )
 
     assert started["oauth_client_source"] == OAUTH_CLIENT_SOURCE_PROVISIONED
@@ -389,7 +472,7 @@ async def test_upstream_oauth_uses_provisioned_client_without_cimd_or_dcr(
         state=query["state"][0],
         code="authorization-code",
         callback_url="https://hub.example.test/oauth/callback",
-        issuer="https://auth.example.test",
+        issuer="https://mcp.example.test",
     )
 
     created = connector_service.calls[-1]
@@ -397,11 +480,17 @@ async def test_upstream_oauth_uses_provisioned_client_without_cimd_or_dcr(
     assert credential.client_id == "provider-client"
     assert credential.client_secret == "provider-secret"
     assert credential.client_source == OAUTH_CLIENT_SOURCE_PROVISIONED
+    assert credential.token_endpoint_auth_method == expected_method
     token_call = next(
-        call for call in http.calls if call["url"] == "https://auth.example.test/token"
+        call for call in http.calls if call["url"] == "https://mcp.example.test/token"
     )
-    assert token_call["headers"]["Authorization"].startswith("Basic ")
-    assert "client_secret" not in token_call["data"]
+    if expected_method == "client_secret_post":
+        assert "Authorization" not in token_call["headers"]
+        assert token_call["data"]["client_id"] == "provider-client"
+        assert token_call["data"]["client_secret"] == "provider-secret"
+    else:
+        assert token_call["headers"]["Authorization"].startswith("Basic ")
+        assert "client_secret" not in token_call["data"]
     assert secrets_store.values == {}
 
 
@@ -413,8 +502,8 @@ async def test_upstream_oauth_reconnect_reuses_stored_provisioned_client(
     stored = RemoteMCPOAuthCredential(
         access_token="existing-access",
         refresh_token="existing-refresh",
-        token_endpoint="https://auth.example.test/token",
-        authorization_server="https://auth.example.test",
+        token_endpoint="https://mcp.example.test/token",
+        authorization_server="https://mcp.example.test",
         client_id="provider-client",
         client_secret="provider-secret",
         token_endpoint_auth_method="client_secret_post",
@@ -455,8 +544,8 @@ async def test_upstream_oauth_can_replace_provisioned_client_with_automatic_regi
     stored = RemoteMCPOAuthCredential(
         access_token="existing-access",
         refresh_token="existing-refresh",
-        token_endpoint="https://auth.example.test/token",
-        authorization_server="https://auth.example.test",
+        token_endpoint="https://mcp.example.test/token",
+        authorization_server="https://mcp.example.test",
         client_id="provider-client",
         client_secret="provider-secret",
         token_endpoint_auth_method="client_secret_post",
@@ -553,7 +642,7 @@ async def test_upstream_oauth_reconnect_replaces_existing_connector_credential(
         state=state,
         code="authorization-code",
         callback_url="https://hub.example.test/oauth/callback",
-        issuer="https://auth.example.test",
+        issuer="https://mcp.example.test",
     )
 
     replacement = connector_service.calls[-1]

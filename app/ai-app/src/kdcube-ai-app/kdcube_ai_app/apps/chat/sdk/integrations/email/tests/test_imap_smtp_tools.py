@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 from dataclasses import dataclass, field
+from email import message_from_bytes, policy
 
 from kdcube_ai_app.apps.chat.sdk.integrations.email import imap_smtp_tools
 
@@ -17,7 +19,7 @@ class _Credential:
     ok: bool = True
     account_id: str = "icloud_1"
     raw_credential: dict = field(default_factory=lambda: {
-        "email": "elena.viter@icloud.com",
+        "email": "reader@icloud.example",
         "app_password": "abcd-efgh-ijkl-mnop",
     })
 
@@ -80,11 +82,11 @@ def test_search_hands_hub_credential_to_the_adapter_and_shapes_rows(monkeypatch)
         query="from:a@b newer_than:7d", max_results=3, account_id="icloud_1",
     ))
     assert resolve.calls == [("email:read", "icloud_1", "icloud_mail.search")]
-    assert seen["creds"] == {"username": "elena.viter@icloud.com", "password": "abcd-efgh-ijkl-mnop"}
+    assert seen["creds"] == {"username": "reader@icloud.example", "password": "abcd-efgh-ijkl-mnop"}
     assert seen["kwargs"]["unread_only"] is False
     # The instance's catalog hosts ride the account mapping the adapter reads.
-    assert seen["kwargs"]["account"]["imap_host"] == "imap.mail.me.com"
-    assert seen["kwargs"]["account"]["smtp_port"] == 587
+    assert seen["kwargs"]["account"]["settings"]["imap_host"] == "imap.mail.me.com"
+    assert seen["kwargs"]["account"]["settings"]["smtp_port"] == 587
     assert seen["kwargs"]["query"] == "from:a@b" and seen["kwargs"]["since"]
     assert out["ok"] is True
     assert out["ret"]["provider"] == "icloud_mail"
@@ -93,6 +95,59 @@ def test_search_hands_hub_credential_to_the_adapter_and_shapes_rows(monkeypatch)
         "to": "me", "date": "Thu, 03 Sep 2026", "snippet": "hi",
         "mailbox": "INBOX", "has_attachments": False,
     }
+
+
+def test_the_sign_in_goes_to_the_servers_the_instance_names(monkeypatch):
+    """The real adapter, up to the connection: a password for one provider's mailbox never reaches another's server."""
+    from kdcube_ai_app.apps.chat.sdk.integrations.email import icloud
+
+    asked = []
+
+    def no_network(address, *_, **__):
+        asked.append(address)
+        raise OSError("no connection leaves a test")
+
+    monkeypatch.setattr(icloud.imaplib.socket, "create_connection", no_network)
+    credential = _Credential(raw_credential={"email": "reader@company.example", "app_password": "made-up"})
+    _bind_credential(monkeypatch, credential)
+    tools = imap_smtp_tools.ImapSmtpMailTools(provider_id="company_mail", label="Company mail", settings={
+        "imap_host": "imap.company.example", "imap_port": 1993, "smtp_host": "smtp.company.example", "smtp_port": 1587,
+    })
+    assert asyncio.run(tools.search(query="x"))["ok"] is False
+    assert asked == [("imap.company.example", 1993)]
+    store, account = tools._adapter_inputs(credential)
+    creds = asyncio.run(icloud.ensure_icloud_credentials(store=store, account=account))
+    assert (creds["smtp_host"], creds["smtp_port"]) == ("smtp.company.example", 1587)
+
+
+def test_an_instance_that_names_no_server_is_refused_before_its_password_is_fetched(monkeypatch):
+    fetched = []
+
+    async def resolve(*_, **asked):
+        fetched.append(asked["claim"])
+        return _Credential(ok=False)
+
+    monkeypatch.setattr(imap_smtp_tools, "resolve_connected_account_claim", resolve)
+    nothing = imap_smtp_tools.ImapSmtpMailTools(provider_id="company_mail", label="Company mail")
+    for call in (nothing.search(query="x"), nothing.send(to="a@company.example", subject="s", body_markdown="b")):
+        out = asyncio.run(call)
+        assert out["error"]["code"] == "mail_server_not_set" and "Company mail" in out["error"]["message"]
+    only_reading = imap_smtp_tools.ImapSmtpMailTools(provider_id="company_mail", settings={"imap_host": "imap.company.example"})
+    out = asyncio.run(only_reading.send(to="a@company.example", subject="s", body_markdown="b"))
+    assert out["error"]["code"] == "mail_server_not_set"
+    assert fetched == []
+    asyncio.run(only_reading.search(query="x"))
+    assert fetched == ["email:read"]
+
+
+def test_a_password_is_sent_encrypted_whatever_the_instance_says():
+    from kdcube_ai_app.apps.chat.sdk.integrations.email import icloud
+
+    tools = imap_smtp_tools.ImapSmtpMailTools(provider_id="company_mail", settings={
+        "imap_host": "imap.company.example", "smtp_host": "smtp.company.example", "smtp_starttls": False,
+    })
+    store, account = tools._adapter_inputs(_Credential())
+    assert asyncio.run(icloud.ensure_icloud_credentials(store=store, account=account))["smtp_starttls"] is True
 
 
 def test_search_denial_from_the_hub_is_returned_untouched(monkeypatch):
@@ -124,7 +179,7 @@ def test_create_draft_appends_into_drafts_with_attachment(monkeypatch):
     ))
     # Drafts ride the send claim: an APPEND is a write to the mailbox.
     assert resolve.calls == [("email:send", "icloud_1", "icloud_mail.create_draft")]
-    assert captured["creds"]["username"] == "elena.viter@icloud.com"
+    assert captured["creds"]["username"] == "reader@icloud.example"
     assert captured["flags"] == "\\Draft"
     assert captured["creds"]["smtp_host"] == "smtp.mail.me.com"
     assert captured["mailbox"] == "Drafts"
@@ -134,6 +189,33 @@ def test_create_draft_appends_into_drafts_with_attachment(monkeypatch):
     assert out["ret"]["mailbox"] == "Drafts"
     assert out["ret"]["attachment_count"] == 1
     assert out["ret"]["recipients"] == ["consultant@example.com"]
+
+
+def test_imap_smtp_send_preserves_parentheses_in_the_attachment_name(monkeypatch):
+    resolve = _bind_credential(monkeypatch)
+    outgoing = []
+
+    async def send_message(*, store, account, msg):
+        outgoing.append(msg.as_bytes())
+        return {"ok": True, "provider_message_id": "sent-1"}
+
+    async def sent_copy(**_):
+        return {"mailbox": "Sent"}
+
+    monkeypatch.setattr(imap_smtp_tools, "send_icloud_message", send_message)
+    monkeypatch.setattr(imap_smtp_tools, "append_icloud_sent_copy", sent_copy)
+    filename = "Öffnungszeiten (neu).txt"
+    data = b"New opening hours.\r\n"
+    files = [{"filename": filename, "content_base64": base64.b64encode(data).decode("ascii")}]
+    answer = asyncio.run(_tools().send(
+        to="reader@example.test", subject="Opening hours", attachments_base64=json.dumps(files), account_id="icloud_1",
+    ))
+    assert answer["ok"]
+    assert resolve.calls == [("email:send", "icloud_1", "icloud_mail.send")]
+    [raw] = outgoing
+    [attachment] = message_from_bytes(raw, policy=policy.default).iter_attachments()
+    assert attachment.get_filename() == filename
+    assert attachment.get_payload(decode=True) == data
 
 
 def test_create_draft_rejects_bad_attachments_before_touching_imap(monkeypatch):
@@ -156,7 +238,7 @@ def test_login_falls_back_to_the_account_email_when_the_credential_holds_only_th
         "provider_id": "icloud_mail", "connector_app_id": "app_password",
         "claims": ["email:read", "email:send"], "app_password": "abcd-efgh-ijkl-mnop",
     })
-    credential.email = "elena.viter@icloud.com"  # type: ignore[attr-defined]
+    credential.email = "reader@icloud.example"  # type: ignore[attr-defined]
     _bind_credential(monkeypatch, credential)
     seen = {}
 
@@ -168,12 +250,12 @@ def test_login_falls_back_to_the_account_email_when_the_credential_holds_only_th
     monkeypatch.setattr(imap_smtp_tools, "fetch_icloud_messages", fake_fetch)
     out = asyncio.run(_tools().search(query="newer_than:1d", max_results=1, account_id="icloud_1"))
     assert out["ok"] is True
-    assert seen["creds"] == {"username": "elena.viter@icloud.com", "password": "abcd-efgh-ijkl-mnop"}
-    assert seen["account_email"] == "elena.viter@icloud.com"
+    assert seen["creds"] == {"username": "reader@icloud.example", "password": "abcd-efgh-ijkl-mnop"}
+    assert seen["account_email"] == "reader@icloud.example"
 
     # a credential that carries its own login keeps it
     credential = _Credential(raw_credential={"username": "other.login", "app_password": "x"})
-    credential.email = "elena.viter@icloud.com"  # type: ignore[attr-defined]
+    credential.email = "reader@icloud.example"  # type: ignore[attr-defined]
     _bind_credential(monkeypatch, credential)
     asyncio.run(_tools().search(query="", max_results=1, account_id="icloud_1"))
     assert seen["creds"]["username"] == "other.login"
@@ -187,8 +269,8 @@ def test_send_draft_transmits_the_stored_bytes_then_expunges(monkeypatch):
     from kdcube_ai_app.apps.chat.sdk.integrations.email import icloud
 
     draft = EmailMessage()
-    draft["From"] = "elena.viter@icloud.com"; draft["To"] = "consultant@example.de"; draft["Bcc"] = "hidden@example.de"
-    draft["Subject"] = "Olena Viter: Jul 2026. 1. Kontoauszug und Hauptbrief"; draft["Message-ID"] = "<draft-1@icloud>"
+    draft["From"] = "reader@icloud.example"; draft["To"] = "consultant@example.test"; draft["Bcc"] = "hidden@example.test"
+    draft["Subject"] = "Jul 2026: Kontoauszug und Begleitschreiben"; draft["Message-ID"] = "<draft-1@icloud>"
     draft.set_content("Sehr geehrter Herr ...")
     draft.add_attachment(b"PK\x03\x04zip", maintype="application", subtype="zip", filename="konto.zip")
     raw = draft.as_bytes()
@@ -218,15 +300,15 @@ def test_send_draft_transmits_the_stored_bytes_then_expunges(monkeypatch):
     monkeypatch.setattr(icloud, "_connect_imap", lambda creds: FakeIMAP())
     monkeypatch.setattr(icloud.smtplib, "SMTP", FakeSMTP)
     credential = _Credential(raw_credential={"app_password": "abcd-efgh-ijkl-mnop"})
-    credential.email = "elena.viter@icloud.com"  # type: ignore[attr-defined]
+    credential.email = "reader@icloud.example"  # type: ignore[attr-defined]
     _bind_credential(monkeypatch, credential)
 
     out = asyncio.run(_tools().send_draft(draft_id="17", account_id="icloud_1"))
     assert out["ok"] is True, out
     assert out["ret"]["draft_removed"] is True and out["ret"]["attachment_count"] == 1
-    assert out["ret"]["recipients"] == ["consultant@example.de", "hidden@example.de"]
+    assert out["ret"]["recipients"] == ["consultant@example.test", "hidden@example.test"]
     sender, recipients, data = FakeSMTP.sent[0]
-    assert sender == "elena.viter@icloud.com" and recipients == ["consultant@example.de", "hidden@example.de"]
+    assert sender == "reader@icloud.example" and recipients == ["consultant@example.test", "hidden@example.test"]
     assert b"Bcc:" not in data and b"konto.zip" in data and b"<draft-1@icloud>" in data
     # order: select Drafts (writable) -> fetch by UID -> SMTP -> flag deleted -> expunge
     kinds = [e[0] if e[0] != "uid" else e[1] for e in events]
@@ -243,7 +325,7 @@ def test_send_draft_without_recipient_leaves_the_draft_in_place(monkeypatch):
     from email.message import EmailMessage
     from kdcube_ai_app.apps.chat.sdk.integrations.email import icloud
 
-    draft = EmailMessage(); draft["From"] = "elena.viter@icloud.com"; draft["Subject"] = "no recipient"; draft.set_content("x")
+    draft = EmailMessage(); draft["From"] = "reader@icloud.example"; draft["Subject"] = "no recipient"; draft.set_content("x")
     raw = draft.as_bytes(); events: list = []
 
     class FakeIMAP:
@@ -261,7 +343,7 @@ def test_send_draft_without_recipient_leaves_the_draft_in_place(monkeypatch):
 
     monkeypatch.setattr(icloud, "_connect_imap", lambda creds: FakeIMAP())
     monkeypatch.setattr(icloud.smtplib, "SMTP", ExplodingSMTP)
-    credential = _Credential(raw_credential={"app_password": "x"}); credential.email = "elena.viter@icloud.com"  # type: ignore[attr-defined]
+    credential = _Credential(raw_credential={"app_password": "x"}); credential.email = "reader@icloud.example"  # type: ignore[attr-defined]
     _bind_credential(monkeypatch, credential)
     out = asyncio.run(_tools().send_draft(draft_id="18", account_id="icloud_1"))
     assert out["ok"] is False and out["error"]["code"] == "recipient_required"
@@ -308,12 +390,12 @@ def test_file_as_sent_appends_to_the_sent_mailbox_as_seen(monkeypatch):
 
     monkeypatch.setattr(imap_smtp_tools, "_append_draft_sync", fake_append)
     out = asyncio.run(_tools().create_draft(
-        to="consultant@example.de", subject="Olena Viter: Jul 2026. 1. Kontoauszug und Hauptbrief",
+        to="consultant@example.test", subject="Jul 2026: Kontoauszug und Begleitschreiben",
         body_markdown="Sehr geehrter Herr", account_id="icloud_1", file_as_sent=True,
     ))
     assert out["ok"] is True and out["ret"]["mailbox"] == "Sent Messages" and out["ret"]["draft_id"] == "901"
     assert seen["mailbox"] == "Sent Messages" and seen["flags"] == "\\Seen"
-    assert b"To: consultant@example.de" in seen["raw"]
+    assert b"To: consultant@example.test" in seen["raw"]
     # default stays Drafts with the draft flag
     asyncio.run(_tools().create_draft(to="a@b", subject="s", body_markdown="x", account_id="icloud_1"))
     assert seen["mailbox"] == "Drafts" and seen["flags"] == "\\Draft"

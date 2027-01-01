@@ -289,6 +289,53 @@ async def test_search_fan_out_respects_the_agent_account_binding():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scope", "expected"),
+    [
+        ({"google": {"acc-1": ["gmail:read"]}}, ["acc-1"]),
+        ({"google": {"*": ["*"]}}, ["acc-1", "acc-2"]),
+        ({"slack": {"acc-1": ["*"]}}, []),
+        ({}, []),
+    ],
+)
+async def test_an_agent_is_shown_the_accounts_its_access_names(scope, expected):
+    from connection_hub.agent_account_scope import bind_agent_account_scope
+
+    class _Client:
+        async def catalog(self) -> dict[str, Any]:
+            return {"providers": {}}
+
+        async def list_accounts(self, *, provider_id: str) -> list[ConnectedAccount]:
+            return [_account("acc-1", "gmail:read"), _account("acc-2", "gmail:read")]
+
+    async def _client(_ctx: NamedServiceContext) -> _Client:
+        return _Client()
+
+    provider = MailNamedServiceProvider(entrypoint=None, bundle_id="kdcube-services@1-0")
+    provider._client = _client
+
+    with bind_agent_account_scope(scope, client_id="agent-1"):
+        listed = await provider.object_list(
+            _ctx(), NamedServiceRequest(operation=OBJECT_LIST, namespace=MAIL_NAMESPACE)
+        )
+        opened = [
+            account_id
+            for account_id in ("acc-1", "acc-2")
+            if (
+                await provider.object_get(
+                    _ctx(),
+                    NamedServiceRequest(
+                        operation=OBJECT_GET, namespace=MAIL_NAMESPACE, object_ref=f"mail:gmail:{account_id}"
+                    ),
+                )
+            ).ok
+        ]
+
+    assert [item["ref"] for item in listed.ret["items"]] == [f"mail:gmail:{account_id}" for account_id in expected]
+    assert opened == expected
+
+
+@pytest.mark.asyncio
 async def test_search_with_explicit_account_id_targets_only_that_account():
     provider = _Provider([_account("acc-1", "gmail:read"), _account("acc-2", "gmail:read")])
 

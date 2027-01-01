@@ -45,8 +45,9 @@ import {
   type OverviewEvent,
 } from './turnTabs.tsx'
 import { FaviconImg } from '../../components/Favicon.tsx'
+import { WebLink } from '../../components/WebLink.tsx'
 import { FileExtIcon, fileExtension, fileKind } from '../../components/FileExtIcon.tsx'
-import { canonicalObjectRef, contextChipStyle, isDirectDownloadObjectRef, namespaceFromObjectRef, namespaceStyleVars } from '@kdcube/components-core/chat'
+import { canonicalObjectRef, contextChipStyle, isDirectDownloadObjectRef, namespaceFromObjectRef, namespaceStyleVars, pictureMayOpenAlone } from '@kdcube/components-core/chat'
 import { setChatFileDragData } from '../../support/fileDrag.ts'
 import { setContextDragData } from '../../support/contextDrop.ts'
 
@@ -186,11 +187,9 @@ function ChatWebSearchBlockImpl({ artifact }: { artifact: WebSearchArtifact }) {
         {artifact.items.length > 0 ? (
           <div className="k-result-list">
             {artifact.items.slice(0, 6).map((item, idx) => (
-              <a
+              <WebLink
                 key={item.url}
                 href={item.url}
-                target="_blank"
-                rel="noreferrer"
                 className="k-result-row"
               >
                 <FaviconImg url={item.url} favicon={item.favicon} />
@@ -200,7 +199,7 @@ function ChatWebSearchBlockImpl({ artifact }: { artifact: WebSearchArtifact }) {
                   {item.body ? <span className="k-result-body">{item.body}</span> : null}
                 </div>
                 <span className="k-result-tag">[{idx + 1}]</span>
-              </a>
+              </WebLink>
             ))}
           </div>
         ) : null}
@@ -343,11 +342,9 @@ function ChatWebFetchBlockImpl({ artifact }: { artifact: WebFetchArtifact }) {
       <div className="k-workitem-body">
         <div className="k-result-list">
           {artifact.items.slice(0, 6).map((item) => (
-            <a
+            <WebLink
               key={item.url}
               href={item.url}
-              target="_blank"
-              rel="noreferrer"
               className="k-result-row"
             >
               <FaviconImg url={item.url} favicon={item.favicon} />
@@ -361,7 +358,7 @@ function ChatWebFetchBlockImpl({ artifact }: { artifact: WebFetchArtifact }) {
                   {typeof item.content_length === 'number' ? ` · ${formatBytes(item.content_length)}` : ''}
                 </span>
               </div>
-            </a>
+            </WebLink>
           ))}
         </div>
       </div>
@@ -561,6 +558,7 @@ function ChatFileBlockImpl({
   const imagePreviewable = Boolean(isDirectDownload && pinRef && isPreviewableImageFile(artifact, kind.icon))
   const loadFileBlob = vm.loadFileBlob
   const [imageUrl, setImageUrl] = useState<string | null>(null)
+  const [imageOpens, setImageOpens] = useState(false)
 
   useEffect(() => {
     if (!imagePreviewable || !pinRef) {
@@ -574,6 +572,7 @@ function ChatFileBlockImpl({
       .then((blob) => {
         if (cancelled) return
         objectUrl = URL.createObjectURL(blob)
+        setImageOpens(pictureMayOpenAlone(blob.type))
         setImageUrl(objectUrl)
       })
       .catch(() => {
@@ -622,9 +621,13 @@ function ChatFileBlockImpl({
     <>
       {imageUrl ? (
         <figure className="k-chat-image-preview">
-          <a href={imageUrl} target="_blank" rel="noreferrer" title={`Open ${artifact.filename}`}>
+          {imageOpens ? (
+            <a href={imageUrl} target="_blank" rel="noreferrer" title={`Open ${artifact.filename}`}>
+              <img src={imageUrl} alt={artifact.description || artifact.filename} loading="lazy" />
+            </a>
+          ) : (
             <img src={imageUrl} alt={artifact.description || artifact.filename} loading="lazy" />
-          </a>
+          )}
           <figcaption>{artifact.filename}</figcaption>
         </figure>
       ) : null}
@@ -683,14 +686,14 @@ function ChatFileBlockImpl({
 function ChatDeliveredLinkRow({ artifact }: { artifact: LinkArtifact }) {
   return (
     <div className="k-result-list mt-1">
-      <a href={artifact.url} target="_blank" rel="noreferrer" className="k-result-row">
+      <WebLink href={artifact.url} className="k-result-row">
         <FaviconImg url={artifact.url} favicon={artifact.favicon} />
         <div className="k-result-main">
           <span className="k-result-title">{artifact.title || artifact.url}</span>
           <span className="k-result-host">{shortUrl(artifact.url)}</span>
           {artifact.body ? <span className="k-result-body">{artifact.body}</span> : null}
         </div>
-      </a>
+      </WebLink>
     </div>
   )
 }

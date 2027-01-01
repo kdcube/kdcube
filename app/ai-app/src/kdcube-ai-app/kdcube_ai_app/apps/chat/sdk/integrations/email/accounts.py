@@ -1038,7 +1038,7 @@ async def fetch_google_attachment(
             "ok": False,
             "error": {
                 "code": "email_attachment_too_large",
-                "message": f"Attachment is {size_bytes} bytes, above the {max_size} byte MCP read limit.",
+                "message": f"This attachment has {size_bytes} bytes. At most {max_size} bytes can be read here.",
                 "size_bytes": size_bytes,
                 "max_bytes": max_size,
                 "attachment": meta,
@@ -1070,7 +1070,7 @@ async def fetch_google_attachment(
             "ok": False,
             "error": {
                 "code": "email_attachment_too_large",
-                "message": f"Attachment is {len(raw)} bytes, above the {max_size} byte MCP read limit.",
+                "message": f"This attachment has {len(raw)} bytes. At most {max_size} bytes can be read here.",
                 "size_bytes": len(raw),
                 "max_bytes": max_size,
                 "attachment": meta,

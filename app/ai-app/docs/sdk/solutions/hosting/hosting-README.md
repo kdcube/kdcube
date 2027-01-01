@@ -51,7 +51,7 @@ removes them within ~1h. Bytes never ride inside tool calls.
 
 | Piece | Module | Role |
 | --- | --- | --- |
-| Staging area | `sdk/integrations/file_staging.py` | Holds inbound files between upload and use: `staged:<id>:<filename>` refs, save/load/delete, single-use consumption, 25MB per file, 1h TTL. A folder under a local `STORAGE_PATH`; on a URI `STORAGE_PATH` (`s3://…`) the shared store itself (`SharedStagingArea`), so every replica agrees. |
+| Staging area | `sdk/integrations/file_staging.py` | Holds inbound files between upload and use: `staged:<id>:<filename>` refs, save/load/delete, single-use consumption, 25MB per file, and a one-hour default lifetime. A local `STORAGE_PATH` uses a folder. An object-storage URI uses `SharedStagingArea` so every replica shares the same files. |
 | Provider byte fetch | `sdk/integrations/file_delivery.py` | Turn-free outbound bytes: resolves the provider credential through the Connection Hub facade (`ensure_claim`) under the token-bound identity and fetches the Gmail attachment or Slack file directly. Owns no credentials, re-implements no broker logic. |
 | Ephemeral workspace | `sdk/integrations/inline_files.py` | Lets the unchanged tools run without a turn: binds a disposable outdir plus a synthetic turn id around a single tool call (task-local contextvars), materializes payload files into it, deletes it afterwards. Normalizes payload entries (`staged_ref` or tiny inline `content_base64`) to bytes. |
 | Signed tokens | `sdk/solutions/conversation/download_links.py` | Stateless HMAC stamp binding one object ref + requester (tenant/project/user) + expiry. The same mint/verify pair signs conversation file links, integration downloads, and upload slots. |
@@ -95,6 +95,13 @@ consumed and deleted after a successful send/upload; unconsumed files expire
 with the TTL sweep. Tiny files (≤10MB, 25MB per action) may instead ride
 inline as `{filename, content_base64}` for clients that hold bytes but cannot
 issue HTTP requests.
+
+Project mail approvals keep the staged attachments available while the
+approval is open, up to 24 hours from the request. The mail service runs in
+the processor. Configure its scanner under `platform.services.proc.av` in
+`assembly.yaml`, with an address the processor can reach. With scanning
+enabled, received attachments are made available after a clean verdict.
+An unavailable scanner returns a refusal for the attachment.
 
 ## Storage and lifecycle
 
@@ -145,7 +152,7 @@ A staged file leaves the staging area in exactly one of three ways:
 | --- | --- | --- |
 | **Consumed** | the send/forward/upload action succeeds | the action deletes every staged ref it used — refs are single-use |
 | **Discarded** | the agent changes its mind | `object.action discard_upload {staged_ref}` (mail and slack namespaces) — idempotent, removes the file at once |
-| **Expired** | nothing ever used it | every load refuses a slot older than 1h (`STAGED_TTL_SECONDS`), on every replica. Its bytes go: in a local folder, by the sweep that runs on every save; on an object store, by the store's own expiration rule on the `kdcube-integration-staging/` prefix (on S3 a lifecycle rule, one day at the shortest), never by a sweep per replica |
+| **Expired** | nothing ever used it | every replica refuses to load a slot after its lifetime, one hour by default (`STAGED_TTL_SECONDS`). A local sweep removes expired bytes on save. Object storage uses the lifecycle rule for the `kdcube-integration-staging/` prefix. S3 lifecycle expiry starts at one day. |
 
 A ref that was consumed, discarded, or expired answers subsequent loads with
 "staged file not found (expired, already used, or never uploaded)".

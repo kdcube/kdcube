@@ -12,7 +12,6 @@ import os
 import signal
 import sys
 import time
-import traceback
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -44,6 +43,7 @@ if not _IN_CONTAINER:
 # Ensure per-replica instance id is set (do not override explicit env)
 os.environ.setdefault("INSTANCE_ID", f"proc-{uuid.uuid4().hex[:8]}")
 
+from kdcube_ai_app.apps.utils.private_errors import told_to_caller
 from kdcube_ai_app.apps.utils.cors import configure_cors
 from kdcube_ai_app.apps.middleware.count_after_proof import count_if_not_counted
 from kdcube_ai_app.apps.middleware.gateway_policy import STATE_PRESSED_ROUTE
@@ -578,9 +578,9 @@ async def lifespan(app: FastAPI):
             hook_status = "error"
             hook_error = e
             hook_reason = type(e).__name__
-            logger.error(traceback.format_exc())
+            logger.exception("The app's work failed: bundle=%s command=%s", bundle_id, command)
             if not isinstance(e, EconomicsLimitException):
-                result = {"error_message": str(e), "final_answer": "An error occurred."}
+                result = {"error_message": told_to_caller(e, "This work"), "final_answer": "An error occurred."}
                 return result
         finally:
             await _call_turn_completed_hook(

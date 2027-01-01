@@ -11,6 +11,7 @@ import logging
 import mimetypes
 import pathlib
 import re
+import unicodedata
 from typing import Annotated, Any
 
 import httpx
@@ -30,7 +31,9 @@ from kdcube_ai_app.apps.chat.sdk.integrations.connected_accounts import (
 from kdcube_ai_app.apps.chat.sdk.integrations.email.delivery import (
     build_email_message,
     split_email_addresses,
+    email_html_to_text,
 )
+from kdcube_ai_app.apps.chat.sdk.integrations.email.head import head_of_fields
 from kdcube_ai_app.apps.chat.sdk.integrations.provider_errors import (
     ProviderFailure,
     log_provider_failure,
@@ -58,6 +61,7 @@ GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me"
 MAX_BODY_CHARS = 24000
 MAX_DOWNLOAD_ATTACHMENTS = 20
 MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
+_FILENAME_LETTERS_MAX, _FILENAME_BYTES_MAX = 120, 200
 # Inline (base64-in-envelope) reads stay small: they travel inside one MCP response.
 INLINE_ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024
 
@@ -91,6 +95,15 @@ def _error_result(*, code: str, message: str, where: str, ret: Any = None) -> di
         },
         "ret": ret,
     }
+
+
+def _header_refused(where: str) -> dict[str, Any]:
+    """A line break in an address, the subject or an attachment's kind would begin a header of its own."""
+    return _error_result(
+        code="mail_request_invalid",
+        message="Addresses, the subject and the kind of an attachment must each be one line.",
+        where=where,
+    )
 
 
 def _gmail_failure(
@@ -174,8 +187,15 @@ def _safe_segment(raw: str, *, fallback: str = "item") -> str:
 
 
 def _safe_filename(raw: str, *, fallback: str = "attachment.bin") -> str:
-    name = pathlib.PurePosixPath(str(raw or "")).name
-    return _safe_segment(name, fallback=fallback)
+    """Keep letters, digits and ordinary punctuation in a portable filename."""
+    name = pathlib.PurePosixPath(unicodedata.normalize("NFC", str(raw or ""))).name
+    name = re.sub(r"[^\w.@ ()\[\]-]+", "_", name).strip(" ._") or fallback
+    stem, dot, ending = name.rpartition(".")
+    if len(ending.encode()) > 20:
+        stem, dot, ending = name, "", ""
+    room = _FILENAME_BYTES_MAX - len((dot + ending).encode())
+    stem = stem[:_FILENAME_LETTERS_MAX - len(dot + ending)]
+    return (stem.encode()[:room].decode("utf-8", "ignore").rstrip(" ._") + dot + ending) if stem else name
 
 
 def _jsonish_list(value: Any) -> list[Any]:
@@ -418,7 +438,7 @@ def _load_inline_attachments(value: Any) -> tuple[list[dict[str, Any]], list[dic
             errors.append({
                 "code": "attachment_too_large",
                 "index": index,
-                "message": f"{filename}: {len(data)} bytes exceeds the {MAX_ATTACHMENT_BYTES} byte cap.",
+                "message": f"{filename} has {len(data)} bytes. At most {MAX_ATTACHMENT_BYTES} bytes go into a mail, and by upload, never inside the call.",
             })
             continue
         mime_type = str(item.get("mime_type") or "").strip() or (
@@ -829,6 +849,29 @@ class GmailTools:
             ),
         )
 
+    async def read_gmail_head(self, *, message_id: str, account_id: str = "") -> dict[str, Any]:
+        """Who wrote one message, its subject and its date, and nothing of its text. For a host, so it is no tool of an agent."""
+        return await _run_provider_call(
+            where="gmail.read_gmail_head", operation="get_message_metadata",
+            run=lambda: self._read_gmail_head(message_id=str(message_id or "").strip(), account_id=account_id))
+
+    async def _read_gmail_head(self, *, message_id: str, account_id: str) -> dict[str, Any]:
+        where = "gmail.read_gmail_head"
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", message_id):
+            return _error_result(code="message_id_required", message="message_id is required.", where=where)
+        credential = await self._credential(claim=GMAIL_READ_CLAIM, account_id=account_id, tool_name=where)
+        if not credential.ok:
+            return credential.error_envelope(where=where)
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.get(
+                f"{GMAIL_API}/messages/{message_id}", headers={"Authorization": f"Bearer {credential.access_token}"},
+                params=[("format", "metadata"), ("metadataHeaders", "Subject"), ("metadataHeaders", "From"), ("metadataHeaders", "Date")])
+        if response.status_code >= 400:
+            return _gmail_failure(response, operation="get_message_metadata", fallback="Failed to fetch Gmail message metadata.",
+                                  where=where).error_result(where=where)
+        headers = (response.json().get("payload") or {}).get("headers") or []   # not as a map: that would hide a second "From"
+        return _ok_ret_result({**head_of_fields([(str(one.get("name") or ""), str(one.get("value") or "")) for one in headers]), "account_id": credential.account_id})
+
     async def _read_gmail_message(
         self,
         *,
@@ -874,8 +917,9 @@ class GmailTools:
                 where="gmail.read_gmail_message",
             )
         parsed = _extract_message_content(message)
-        body_text = str(parsed.get("body_text") or "")
         body_html = str(parsed.get("body_html") or "")
+        # A letter with HTML alone has its text there, as for every other mailbox.
+        body_text = str(parsed.get("body_text") or "") or email_html_to_text(body_html)
         ret = {
             "id": parsed.get("id") or msg_id,
             "thread_id": parsed.get("thread_id") or "",
@@ -920,7 +964,7 @@ class GmailTools:
         want_id = str(attachment_id or "").strip()
         if not want_part and not want_id:
             return _error_result(code="attachment_selector_required", message="part_id or attachment_id is required.", where=where)
-        limit = max(1, min(int(max_bytes or INLINE_ATTACHMENT_MAX_BYTES), INLINE_ATTACHMENT_MAX_BYTES))
+        limit = max(1, min(int(max_bytes or INLINE_ATTACHMENT_MAX_BYTES), MAX_ATTACHMENT_BYTES))
         credential = await self._credential(claim=GMAIL_READ_CLAIM, account_id=account_id, tool_name=where)
         if not credential.ok:
             return credential.error_envelope(where=where)
@@ -1161,16 +1205,19 @@ class GmailTools:
                     message="Could not resolve the connected Gmail sender address.",
                     where="gmail.send_gmail",
                 )
-            message = build_email_message(
-                sender_email=sender_email,
-                recipients=recipients,
-                cc=split_email_addresses(cc),
-                bcc=split_email_addresses(bcc),
-                subject=subject,
-                body_text=body_markdown,
-                body_html=body_html,
-                attachments=attachments,
-            )
+            try:
+                message = build_email_message(
+                    sender_email=sender_email,
+                    recipients=recipients,
+                    cc=split_email_addresses(cc),
+                    bcc=split_email_addresses(bcc),
+                    subject=subject,
+                    body_text=body_markdown,
+                    body_html=body_html,
+                    attachments=attachments,
+                )
+            except ValueError:
+                return _header_refused("gmail.send_gmail")
             raw = base64.urlsafe_b64encode(message.as_bytes()).decode("ascii").rstrip("=")
             response = await client.post(
                 f"{GMAIL_API}/messages/send",
@@ -1317,16 +1364,19 @@ class GmailTools:
                     message="Could not resolve the connected Gmail sender address.",
                     where="gmail.create_gmail_draft",
                 )
-            message = build_email_message(
-                sender_email=sender_email,
-                recipients=recipients,
-                cc=split_email_addresses(cc),
-                bcc=split_email_addresses(bcc),
-                subject=subject,
-                body_text=body_markdown,
-                body_html=body_html,
-                attachments=attachments,
-            )
+            try:
+                message = build_email_message(
+                    sender_email=sender_email,
+                    recipients=recipients,
+                    cc=split_email_addresses(cc),
+                    bcc=split_email_addresses(bcc),
+                    subject=subject,
+                    body_text=body_markdown,
+                    body_html=body_html,
+                    attachments=attachments,
+                )
+            except ValueError:
+                return _header_refused("gmail.create_gmail_draft")
             raw = base64.urlsafe_b64encode(message.as_bytes()).decode("ascii").rstrip("=")
             if file_as_sent:
                 # the record of a message that already went out: insert with the SENT label, no draft
@@ -1629,15 +1679,18 @@ class GmailTools:
                     original_body,
                 ]
             )
-            outgoing = build_email_message(
-                sender_email=sender_email,
-                recipients=recipients,
-                cc=split_email_addresses(cc),
-                bcc=split_email_addresses(bcc),
-                subject=subject,
-                body_text="\n".join(body_parts),
-                attachments=[*local_attachments, *original_attachments],
-            )
+            try:
+                outgoing = build_email_message(
+                    sender_email=sender_email,
+                    recipients=recipients,
+                    cc=split_email_addresses(cc),
+                    bcc=split_email_addresses(bcc),
+                    subject=subject,
+                    body_text="\n".join(body_parts),
+                    attachments=[*local_attachments, *original_attachments],
+                )
+            except ValueError:
+                return _header_refused("gmail.forward_gmail_message")
             raw = base64.urlsafe_b64encode(outgoing.as_bytes()).decode("ascii").rstrip("=")
             response = await client.post(
                 f"{GMAIL_API}/messages/send",

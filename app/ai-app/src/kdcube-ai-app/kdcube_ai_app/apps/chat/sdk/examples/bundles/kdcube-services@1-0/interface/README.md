@@ -431,7 +431,7 @@ account, split into three claims:
 | Edit | `productivity_docs_create`, `productivity_docs_copy`, `productivity_docs_insert_text`, `productivity_docs_append_text`, `productivity_docs_replace_text`, `productivity_docs_apply_text_style`, `productivity_docs_insert_page_break`, `productivity_docs_embed_image`, `productivity_docs_set_cells`, `productivity_docs_add_row`, `productivity_docs_add_tab`, `productivity_docs_update_tab`, `productivity_docs_delete_tab`, `productivity_docs_import` | `docs:read`, `docs:write` |
 | Trash | `productivity_docs_trash`, `productivity_docs_restore` | `docs:read`, `docs:delete` |
 | Comment | `productivity_docs_create_comment`, `productivity_docs_reply_comment`, `productivity_docs_update_comment`, `productivity_docs_resolve_comment`, `productivity_docs_delete_comment` | `docs:read`, `docs:comment` |
-| Drive files as themselves | `productivity_drive_upload_file` (no conversion, optional folder placement), `productivity_drive_list_folder` | `drive:write` / `drive:read` |
+| Drive files as themselves | `productivity_drive_upload_file` (no conversion, optional folder placement), `productivity_drive_list_folder`, `productivity_drive_download_file` (original bytes by a short download link, up to 25 MiB, after a clean scan) | `drive:write` / `drive:read` |
 
 Import accepts an optional `parent_id` Drive folder; placement into a
 pre-existing folder additionally needs `drive:write` on the connected account,

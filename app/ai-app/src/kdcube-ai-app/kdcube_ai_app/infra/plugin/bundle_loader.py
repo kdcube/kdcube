@@ -49,6 +49,7 @@ from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.types import (
     validate_handler_runtime_values,
     validate_handler_spec_values,
 )
+from kdcube_ai_app.apps.utils.private_errors import ERRORS_LOGGED, app_errors, error_mode
 from kdcube_ai_app.infra.plugin.app_readiness import (
     ApplicationLifecycleState,
     ApplicationNotReadyError,
@@ -159,6 +160,8 @@ class APIEndpointSpec:
     # "service": the operation proves its caller by the calling application's own signature, so a call between two
     # applications is made as the calling application, never as the person or agent of the surrounding request.
     caller_proof: str = ""
+    # What the platform does with the text of this method's errors (kdcube_ai_app.apps.utils.private_errors).
+    errors: str = ERRORS_LOGGED
 
     @property
     def service_proved(self) -> bool:
@@ -213,6 +216,9 @@ class MCPEndpointSpec:
     transport_config: str | None = None
     auth: dict[str, Any] | None = None
     auth_config: str | None = None
+    # What the platform does with the text of this method's errors (kdcube_ai_app.apps.utils.private_errors).
+    errors: str = ERRORS_LOGGED
+    tells_apps_its_tools: bool = False
 
 
 @dataclass(frozen=True)
@@ -224,6 +230,8 @@ class UIWidgetSpec:
     user_types_config: str | None = None
     roles: tuple[str, ...] = ()
     roles_config: str | None = None
+    # What the platform does with the text of this method's errors (kdcube_ai_app.apps.utils.private_errors).
+    errors: str = ERRORS_LOGGED
 
 
 @dataclass(frozen=True)
@@ -234,6 +242,8 @@ class OnMessageSpec:
 @dataclass(frozen=True)
 class OnJobSpec:
     method_name: str
+    # What the platform does with the text of this method's errors (kdcube_ai_app.apps.utils.private_errors).
+    errors: str = ERRORS_LOGGED
 
 
 @dataclass(frozen=True)
@@ -255,6 +265,8 @@ class CronJobSpec:
     timezone: str | None = None
     tz_config: str | None = None
     span: str = "system"
+    # What the platform does with the text of this method's errors (kdcube_ai_app.apps.utils.private_errors).
+    errors: str = ERRORS_LOGGED
 
 
 @dataclass(frozen=True)
@@ -355,6 +367,11 @@ def _is_equivalent_decorator_spec(value: Any, cls: type, required_fields: tuple[
     if not dataclasses.is_dataclass(value):
         return False
     return all(hasattr(value, field) for field in required_fields)
+
+
+def _declared_errors(spec: Any) -> str:
+    """``errors`` of a declaration, also of one made by another instance of this module, which may be older."""
+    return error_mode(getattr(spec, "errors", ERRORS_LOGGED))
 
 
 def _coerce_mcp_auth_spec(value: Any) -> dict[str, Any] | None:
@@ -964,6 +981,7 @@ def api(
         peer_callers: List[str] | Tuple[str, ...] | None = None,
         peer_callers_config: str | None = None,
         caller_proof: str | None = None,
+        errors: str = ERRORS_LOGGED,
 ):
     """
     ``peer_callers`` names the bundles that may call this operation through a platform
@@ -985,6 +1003,10 @@ def api(
     time. ``user_types_config`` / ``roles_config`` retain compatibility with
     direct dot-path overrides. Empty visibility lists mean "no restriction";
     absent or invalid descriptor values retain the decorator default.
+
+    ``errors="private"`` keeps the text of this method's unexpected errors out of the log and out of the answer; the
+    log then holds their kinds, the places in the code and the request's id. The default, ``"logged"``, writes them
+    whole.
     """
     http_method = _normalize_http_method(method)
     resolved_route = _normalize_api_route(route)
@@ -1002,6 +1024,8 @@ def api(
     if peer_callers_config is not None and (not isinstance(peer_callers_config, str) or not peer_callers_config.strip()):
         raise ValueError("peer_callers_config is a dot path into the application's props")
     resolved_peer_callers_config = peer_callers_config.strip() if peer_callers_config else None
+
+    resolved_errors = error_mode(errors)
 
     def _wrap(fn):
         method_name = getattr(fn, "__name__", "api_method")
@@ -1039,6 +1063,7 @@ def api(
                 peer_callers=resolved_peer_callers,
                 peer_callers_config=resolved_peer_callers_config,
                 caller_proof=resolved_caller_proof,
+                errors=resolved_errors,
             ),
         )
         return fn
@@ -1126,11 +1151,16 @@ def ui_widget(
         user_types_config: str | None = None,
         roles: List[str] | Tuple[str, ...] | None = None,
         roles_config: str | None = None,
+        errors: str = ERRORS_LOGGED,
 ):
     """
     ``user_types`` / ``roles`` are decorator defaults. ``user_types_config`` /
     ``roles_config`` are dot-paths into bundle props; when set and resolvable,
     the resolved value overrides the decorator default at request time.
+
+    ``errors="private"`` keeps the text of this method's unexpected errors out of the log and out of the answer; the
+    log then holds their kinds, the places in the code and the request's id. The default, ``"logged"``, writes them
+    whole.
     """
     resolved_user_types, resolved_roles = _normalize_visibility_selectors(
         user_types=user_types,
@@ -1138,6 +1168,8 @@ def ui_widget(
     )
     resolved_user_types_config = str(user_types_config).strip() if user_types_config else None
     resolved_roles_config = str(roles_config).strip() if roles_config else None
+
+    resolved_errors = error_mode(errors)
 
     def _wrap(fn):
         method_name = getattr(fn, "__name__", "widget")
@@ -1153,6 +1185,7 @@ def ui_widget(
                 user_types_config=resolved_user_types_config,
                 roles=resolved_roles,
                 roles_config=resolved_roles_config,
+                errors=resolved_errors,
             ),
         )
         return fn
@@ -1170,12 +1203,23 @@ def mcp(
         auth_config: str | None = None,
         user_types: List[str] | Tuple[str, ...] | None = None,
         roles: List[str] | Tuple[str, ...] | None = None,
+        errors: str = ERRORS_LOGGED,
+        tells_apps_its_tools: bool = False,
 ):
     """
+    ``tells_apps_its_tools`` lets another app of the same tenant and project ask
+    what this endpoint says about its tools (``call_bundle_tool_list``), without a
+    person and without a right. Only for an endpoint whose list is the same for
+    everybody: the method then runs with nobody's identity and without a request.
+
     ``transport`` is the decorator default. ``transport_config`` is a dot-path
     into bundle props; when set and resolvable, the resolved value overrides
     the decorator default at request time. Invalid transport values (not in
     the supported set) fall back silently to the decorator default.
+
+    ``errors="private"`` keeps the text of this method's unexpected errors out of the log and out of the answer; the
+    log then holds their kinds, the places in the code and the request's id. The default, ``"logged"``, writes them
+    whole.
     """
     resolved_route = _normalize_api_route(route)
     resolved_transport = _normalize_mcp_transport(transport)
@@ -1188,6 +1232,8 @@ def mcp(
     resolved_transport_config = str(transport_config).strip() if transport_config else None
     resolved_auth = _coerce_mcp_auth_spec(auth)
     resolved_auth_config = str(auth_config).strip() if auth_config else None
+
+    resolved_errors = error_mode(errors)
 
     def _wrap(fn):
         method_name = getattr(fn, "__name__", "mcp")
@@ -1203,6 +1249,8 @@ def mcp(
                 transport_config=resolved_transport_config,
                 auth=resolved_auth,
                 auth_config=resolved_auth_config,
+                errors=resolved_errors,
+                tells_apps_its_tools=tells_apps_its_tools is True,
             ),
         )
         return fn
@@ -1274,13 +1322,19 @@ def on_reactive_event(fn):
     return fn
 
 
-def on_job(fn):
-    setattr(
-        fn,
-        ON_JOB_ATTR,
-        OnJobSpec(method_name=getattr(fn, "__name__", "on_job")),
-    )
-    return fn
+def on_job(fn=None, *, errors: str = ERRORS_LOGGED):
+    """Mark the method that runs the app's background jobs: ``@on_job``, or ``@on_job(errors="private")``."""
+    resolved_errors = error_mode(errors)
+
+    def _wrap(method):
+        setattr(
+            method,
+            ON_JOB_ATTR,
+            OnJobSpec(method_name=getattr(method, "__name__", "on_job"), errors=resolved_errors),
+        )
+        return method
+
+    return _wrap if fn is None else _wrap(fn)
 
 
 def process_offline_events(fn):
@@ -1361,6 +1415,7 @@ def cron(
         timezone: str | None = None,
         tz_config: str | None = None,
         span: str = "system",
+        errors: str = ERRORS_LOGGED,
 ):
     """
     Mark a bundle method as a scheduled job.
@@ -1380,6 +1435,8 @@ def cron(
             it takes precedence over ``timezone`` at runtime.
         span: exclusivity level — one of ``"process"``, ``"instance"``,
             ``"system"``. Defaults to ``"system"``.
+        errors: ``"private"`` keeps the text of the job's errors out of the log;
+            ``"logged"`` (default) writes them whole.
 
     Feature gating uses the canonical bundle-props path
     ``enabled.cron.<alias>`` (resolved by the platform). When that value is
@@ -1391,6 +1448,8 @@ def cron(
         raise ValueError(
             f"Invalid cron span: {span!r}. Must be one of: process, instance, system"
         )
+
+    resolved_errors = error_mode(errors)
 
     def _wrap(fn):
         method_name = getattr(fn, "__name__", "cron_job")
@@ -1412,6 +1471,7 @@ def cron(
                 timezone=str(timezone).strip() if timezone is not None else None,
                 tz_config=str(tz_config).strip() if tz_config is not None else None,
                 span=span_norm,
+                errors=resolved_errors,
             ),
         )
         return fn
@@ -1438,6 +1498,7 @@ def data_bus_handler(
         max_concurrency: int = 1,
         delivery: str = "durable",
         admission: str = "worker",
+        errors: str = ERRORS_LOGGED,
 ):
     """
     Mark a bundle method as a Data Bus subject handler.
@@ -1462,6 +1523,10 @@ def data_bus_handler(
     the handler runs; with ``"handler"`` the handler does it itself, once, with ``await ctx.admit()`` right before it
     acts, and has no rights until then. The subject must also be listed in the application's
     ``data_bus.handler_admitted_subjects`` property, else the worker admits as before. Durable async handlers only.
+
+    ``errors="private"`` keeps the text of this method's unexpected errors out of the log and out of the answer; the
+    log then holds their kinds, the places in the code and the request's id. The default, ``"logged"``, writes them
+    whole.
     """
     resolved_max_concurrency = validate_handler_runtime_values(max_concurrency=max_concurrency)
     resolved_subject, resolved_partition_by, resolved_ordering, resolved_idempotency = (
@@ -1481,6 +1546,8 @@ def data_bus_handler(
         subject=resolved_subject,
         operation_id=operation_id,
     )
+
+    resolved_errors = error_mode(errors)
 
     def _wrap(fn):
         method_name = getattr(fn, "__name__", "data_bus_handler")
@@ -1502,6 +1569,7 @@ def data_bus_handler(
                 max_concurrency=resolved_max_concurrency,
                 delivery=resolved_delivery,
                 admission=resolved_admission,
+                errors=resolved_errors,
             ),
         )
         return fn
@@ -3050,6 +3118,7 @@ def discover_bundle_interface_manifest(target: Any, *, bundle_id: str | None = N
                 peer_callers=tuple(getattr(api_spec, "peer_callers", ()) or ()),
                 peer_callers_config=getattr(api_spec, "peer_callers_config", None),
                 caller_proof=str(getattr(api_spec, "caller_proof", "") or ""),
+                errors=_declared_errors(api_spec),
             )
             api_key = (resolved.alias, resolved.http_method, resolved.route)
             if api_key in seen_api:
@@ -3074,6 +3143,8 @@ def discover_bundle_interface_manifest(target: Any, *, bundle_id: str | None = N
                 transport_config=getattr(mcp_spec, "transport_config", None),
                 auth=_coerce_mcp_auth_spec(getattr(mcp_spec, "auth", None)),
                 auth_config=getattr(mcp_spec, "auth_config", None),
+                errors=_declared_errors(mcp_spec),
+                tells_apps_its_tools=getattr(mcp_spec, "tells_apps_its_tools", False) is True,
             )
             mcp_key = (resolved.alias, resolved.route)
             if mcp_key in seen_mcp:
@@ -3098,6 +3169,7 @@ def discover_bundle_interface_manifest(target: Any, *, bundle_id: str | None = N
                 user_types_config=getattr(widget_spec, "user_types_config", None),
                 roles=tuple(getattr(widget_spec, "roles", ()) or ()),
                 roles_config=getattr(widget_spec, "roles_config", None),
+                errors=_declared_errors(widget_spec),
             )
             if resolved.alias in seen_widgets:
                 raise ValueError(f"Duplicate bundle widget alias detected: {resolved.alias}")
@@ -3120,7 +3192,7 @@ def discover_bundle_interface_manifest(target: Any, *, bundle_id: str | None = N
 
         current_on_job = getattr(fn, ON_JOB_ATTR, None)
         if _is_equivalent_decorator_spec(current_on_job, OnJobSpec, ("method_name",)):
-            resolved = OnJobSpec(method_name=member_name)
+            resolved = OnJobSpec(method_name=member_name, errors=_declared_errors(current_on_job))
             if on_job_spec and on_job_spec.method_name != resolved.method_name:
                 raise ValueError("Multiple @on_job methods detected on bundle entrypoint")
             on_job_spec = resolved
@@ -3149,6 +3221,7 @@ def discover_bundle_interface_manifest(target: Any, *, bundle_id: str | None = N
                 timezone=getattr(cron_spec, "timezone", None),
                 tz_config=getattr(cron_spec, "tz_config", None),
                 span=str(getattr(cron_spec, "span", "system") or "system"),
+                errors=_declared_errors(cron_spec),
             ))
 
         data_bus_spec = getattr(fn, DATA_BUS_HANDLER_ATTR, None)
@@ -3191,6 +3264,7 @@ def discover_bundle_interface_manifest(target: Any, *, bundle_id: str | None = N
                     delivery=getattr(data_bus_spec, "delivery", "durable"),
                     is_async=inspect.iscoroutinefunction(fn),
                 ),
+                errors=_declared_errors(data_bus_spec),
             ))
 
         authority_spec = getattr(fn, AUTHORITY_PROVIDER_ATTR, None)
@@ -3583,7 +3657,8 @@ async def run_background_job(
         raise RuntimeError(
             f"Bundle {bundle_id!r}: the saved settings could not be loaded, so its background job did not run"
         ) from exc
-    return await fn(**params)
+    with app_errors(manifest.on_job.errors):
+        return await fn(**params)
 
 
 async def get_workflow_instance_async(

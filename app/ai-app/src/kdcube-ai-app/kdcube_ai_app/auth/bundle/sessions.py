@@ -403,15 +403,16 @@ class BundleSessionAuthority:
         provider: str | None = None,
         provider_subject: str | None = None,
         metadata: Mapping[str, Any] | None = None,
-        disabled: bool = False,
+        disabled: bool | None = None,
     ) -> BundleSessionUser:
+        """``disabled`` None keeps the record's switch as it is: a sign-in never switches an account on or off."""
         sub_value = str(sub or "").strip()
         if not sub_value:
             raise BundleSessionInvalid("bundle session user sub is required")
 
         authority_store = self._active_authority_store()
         if authority_store is not None:
-            updates: dict[str, Any] = {"disabled": bool(disabled)}
+            updates: dict[str, Any] = {} if disabled is None else {"disabled": bool(disabled)}
             optional_updates = {
                 "username": username,
                 "email": email,
@@ -477,7 +478,7 @@ class BundleSessionAuthority:
         provider: str | None = None,
         provider_subject: str | None = None,
         metadata: Mapping[str, Any] | None = None,
-        disabled: bool = False,
+        disabled: bool | None = None,
     ) -> BundleSessionUser:
         sub_value = str(sub or "").strip()
         now = int(time.time())
@@ -495,7 +496,9 @@ class BundleSessionAuthority:
                 provider_subject if provider_subject is not None else (existing or {}).get("provider_subject")
             ),
             "metadata": dict(metadata if metadata is not None else (existing or {}).get("metadata") or {}),
-            "disabled": bool(disabled),
+            "disabled": (
+                bool((existing or {}).get("disabled")) if disabled is None else bool(disabled)
+            ),
             "created_at": created_at,
             "updated_at": now,
         }
@@ -833,6 +836,7 @@ class BundleSessionAuthority:
         metadata: Mapping[str, Any] | None = None,
         ttl_seconds: int | None = None,
         idle_ttl_seconds: int | None = None,
+        disabled: bool | None = None,
     ) -> BundleSessionGrant:
         await self.register_user(
             sub=sub,
@@ -844,6 +848,7 @@ class BundleSessionAuthority:
             provider=provider,
             provider_subject=provider_subject,
             metadata=metadata,
+            disabled=disabled,
         )
         return await self.login(
             sub=sub,

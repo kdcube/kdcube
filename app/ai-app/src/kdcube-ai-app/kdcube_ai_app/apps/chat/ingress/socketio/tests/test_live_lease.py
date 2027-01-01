@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from engineio.packet import CLOSE
 from kdcube_ai_app.apps.chat.ingress.socketio import live_lease
 from kdcube_ai_app.apps.chat.ingress.socketio.live_lease import DataBusSocketLeases
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.live_sessions import DataBusLiveSession
@@ -81,6 +83,32 @@ async def test_idle_socket_renews_until_transport_stops(monkeypatch):
     registry.unregister.assert_awaited_once_with(socket_id="sid", registration_id="generation")
     sio.disconnect.assert_not_awaited()
     assert not leases._tasks and not leases._sessions
+
+
+@pytest.mark.asyncio
+async def test_failed_capable_liveness_check_closes_before_record_cleanup():
+    sio, socket = server()
+    sio.eio.ping_interval = 1
+    socket.check_ping_timeout.side_effect = RuntimeError("liveness unavailable")
+    socket.queue = asyncio.Queue()
+    registry = SimpleNamespace(renew_deadline=AsyncMock(), unregister=AsyncMock())
+
+    async def close(*, wait, abort):
+        assert not wait and abort
+        assert socket.queue.get_nowait().packet_type == CLOSE
+        registry.unregister.assert_not_awaited()
+        socket.closing = True
+
+    socket.close = AsyncMock(side_effect=close)
+    leases = DataBusSocketLeases(sio)
+    session = DataBusLiveSession("principal", "session", "sid", 2000000000, "generation",
+                                connection_rights=True, connection_rights_deadline=time.monotonic() + 5)
+    await leases.start(registry=registry, session=session, tenant="tenant", project="project", bundle_id="bundle")
+    await asyncio.wait_for(leases._tasks["sid"], timeout=3)
+    assert socket.closing
+    socket.close.assert_awaited_once()
+    registry.renew_deadline.assert_not_awaited()
+    registry.unregister.assert_not_awaited()
 
 
 @pytest.mark.asyncio

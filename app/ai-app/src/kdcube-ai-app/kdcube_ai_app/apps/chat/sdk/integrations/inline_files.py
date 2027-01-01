@@ -41,6 +41,8 @@ from kdcube_ai_app.apps.chat.sdk.runtime.harness.workspace.references import (
 
 MAX_INLINE_FILE_BYTES = 10 * 1024 * 1024
 MAX_INLINE_TOTAL_BYTES = 25 * 1024 * 1024
+# For a tool's text. The limits above are the platform's; the proxy in front of a server often takes 1 MB for a whole call.
+SMALL_IN_A_CALL = "Only for a small file, about 500 KB: a server may refuse a longer call."
 _INLINE_DIRNAME = "inline-payload-files"
 
 
@@ -73,7 +75,7 @@ def _decode_content(entry: Mapping[str, Any], *, filename: str) -> bytes:
         raise InlineFileError(f"Inline file {filename!r} decoded to zero bytes.")
     if len(data) > MAX_INLINE_FILE_BYTES:
         raise InlineFileError(
-            f"Inline file {filename!r} is larger than the {MAX_INLINE_FILE_BYTES}-byte inline limit."
+            f"Inline file {filename!r} is larger than the {MAX_INLINE_FILE_BYTES}-byte inline limit. Upload it first and name its staged_ref."
         )
     return data
 
@@ -139,7 +141,7 @@ def materialize_inline_files(
         total += len(data)
         if total > MAX_INLINE_TOTAL_BYTES:
             raise InlineFileError(
-                f"Inline files exceed the {MAX_INLINE_TOTAL_BYTES}-byte total inline limit."
+                f"Inline files exceed the {MAX_INLINE_TOTAL_BYTES}-byte total inline limit. Upload them first and name each staged_ref."
             )
         rel = pathlib.PurePosixPath(_INLINE_DIRNAME) / batch / str(index) / filename
         target = pathlib.Path(artifact_root) / rel

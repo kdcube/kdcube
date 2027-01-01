@@ -241,8 +241,33 @@ it takes, and the ledger itself:
 
 ### 3.1 Current defenses (ingress)
 
+The browser's SSE and Socket.IO submission paths use `platform.services.ingress.av`.
+Telegram runs the same shared upload checks with `platform.services.proc.av`.
+
+The optional `chat_attachment_scan.on_unchecked` choice applies to files that
+have no scanner verdict. `refuse` rejects the message before its files are
+stored and refuses every chat file if `app_av_scan` is false.
+`accept_and_mark` admits otherwise valid unchecked files with the server's
+`meta.av = "not_checked"` in the attachment event. The server discards any
+sender-supplied verdict. Either choice refuses infected files and can be
+overridden for a specific active bundle via `chat_attachment_scan.by_bundle`.
+Omitting the policy keeps the legacy scan and admission behavior.
+
+An explicit policy shares one `app_av_timeout_s` deadline across its message's
+file checks, including the scanner wait. One process admits up to eight
+messages to that scan phase. Extra submissions receive the existing
+temporary pressure response. The aggregate size check runs before admission
+so a message over 25 MiB never enters the scanner wait.
+
 When `APP_AV_SCAN=1` (default, and always enabled in prod):
 - **AV scan (ClamAV)** is run before storage.
+  - The preflight names the outcome in `meta["av"]`: `clean`, `infected` (denied) or `not_checked`, when no scanner
+    judged the file: it didn't answer, was too slow or refused the bytes. The legacy chat path accepts otherwise valid
+    files with no verdict and the preflight logs a warning. A persisted policy verdict comes from the explicit chat setting.
+  - A scan holds no thread. `app_av_timeout_s` bounds the wait for a turn and then the whole scan, its connection
+    included; a process has at most four scans under way. A file over the scanner's own limits is `not_checked`.
+  - The scanner is looked for at `CLAMAV_HOST` and `CLAMAV_PORT` from the service that runs the check: `chat-ingress`
+    for chat attachments, `chat-proc` for an app that calls `preflight_async` itself.
 - **Preflight validation** enforces:
   - **Type allowlist** via mime sniffing and filename fallback. Unknown types are denied.
   - **PDF heuristics** (max updates, object counts, pages, stream length hints).

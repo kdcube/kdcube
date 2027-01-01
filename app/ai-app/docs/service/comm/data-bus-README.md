@@ -365,6 +365,99 @@ Host clients use `app_foundation.data_bus.DelegatedCardCredential` to produce
 this handshake shape. Credential custody remains with Connection Hub; callers
 resolve the bearer only when opening the socket.
 
+#### Ending a connection right
+
+An application can withdraw an opaque right from the live lines of a delegated
+Card. This helps a client discard access it keeps locally. The application's
+authority still governs grants and operations.
+
+Enable `platform.services.ingress.service.socketio.connection_rights.enabled`
+in the ingress descriptor. It defaults to `false`. Ingress advertises
+`data_bus.connection_rights.v1` in `session_info.capabilities` once a Card's
+line is registered and the ingress process is reading the authority stream.
+Clients keep application access only on a line with this capability. On connect,
+including after a disconnect, acquire current access from the application.
+The greeting also carries `connection_rights.client_silence_seconds` and
+`connection_rights.max_client_silence_seconds`. Check the first before every
+cached call using a clock that continues through sleep. The second bounds how
+long the application waits after the line ended. The defaults are 40 and 45.
+
+Use `ConnectionRightsPublisher` from
+`kdcube_ai_app.apps.chat.sdk.runtime.data_bus.connection_rights` with the
+destination bundle documented by the application or its admitted resource.
+
+1. `await publisher.has_live_line(card=card)` checks the Card's feature-capable
+   registrations for that bundle. An unavailable store raises. The application
+   checks its current authority when issuing the access and includes its one
+   monotone number with the grant.
+2. Make a `ConnectionRightChange.new(rights, number)` and store its `record()`
+   and target Card in the same transaction that changes the authority. After
+   commit, the outbox relay calls `await publisher.announce(card=card, change=change)`
+   with the same ID on retries. Redis snapshots the capable live lines and
+   appends the notice in one operation. The snapshot also includes recently
+   closed or expired lines within their client silence window. Use one
+   announcement per Card. Authorization refusal excludes a line from grant
+   routing. Its open transport remains a notice target.
+3. Ingress sends `kdcube.connection_rights_ended` to those exact registrations.
+   The payload has `id`, `rights` (1–100 opaque names or `"all"`), `number`, and
+   `confirm_within` in seconds (default 5). A client keeps the highest number
+   seen for each right and for `all`. A grant survives only when its number
+   exceeds both applicable numbers. After recording the change and discarding
+   affected access, send `kdcube.connection_rights_confirmed` on the same socket
+   with `{"id": "<notice ID>", "done": true}`. Record and confirm the notice
+   even when the client currently holds no matching access. Ingress closes the
+   socket when a valid confirmation fails to arrive within the deadline.
+4. `await publisher.outcomes(card=card, change_id=change.id)` returns the
+   snapshot keyed by registration. Each terminal result contains `status`
+   (`confirmed` or `closed`) and `at` (UTC timestamp from Redis). A pending
+   registration has a null result. An unknown snapshot returns `None`. A known
+   snapshot with no targets returns an empty mapping. Receipts expire after
+   24 hours. A missing target without a close or expiry timestamp stays
+   pending through the continuity wait and then uses the first time Redis
+   verified it was missing. After a closure, wait the configured maximum
+   client silence (`max_client_silence_seconds`, default and ceiling 45)
+   before treating the notice as applied on the client.
+5. After a Redis restart or loss of the continuity mark or Card’s index,
+   `outcomes` returns `None` until the same outbox record can be replayed and
+   snapshotted again. This applies to first announcements as well.
+   While continuity is pending, `announce` raises
+   `kdcube_ai_app.apps.chat.sdk.runtime.data_bus.connection_rights.ConnectionRightsContinuityPending`.
+   Keep the outbox record pending and retry with its existing ID. Replay
+   reaches the capable lines open then, including clients that reconnected
+   during the wait.
+
+Each ingress replica starts one stream reader per scope while it hosts capable
+lines. It closes the old transports after a Redis run or continuity mark
+changes, or after a 30-second read outage, with a spread of up to 3 seconds.
+The owning ingress also stops a capable transport by its logical lease
+deadline, even if Redis does not answer. The lease lasts up to three times
+the larger of the configured Engine.IO ping interval and timeout, with a
+75-second ceiling. An earlier credential expiry shortens the lease.
+After loss, the continuity wait uses the 75-second transport ceiling, the
+30-second outage and 3-second spread, and the 45-second client silence
+ceiling together (153 seconds). The ceilings apply across replicas because
+the lost data cannot tell the publisher which settings their old lines used.
+
+An older reader sees the notice as an ordinary change to the named Card.
+The server greeting advertises support without a client declaration. An
+older client on a targeted Card will close when it cannot confirm the notice.
+Announce changes only to Cards to which the application issued affected
+access. Enable the feature after the ingress replicas and clients holding
+application access support the protocol. Drain the application grants before
+switching off ingress support.
+
+| Work scales with | Added cost |
+|---|---|
+| An agent per minute | The existing transport renewal keeps its cadence and Redis round trip. An idle scope reader blocks on the stream and checks Redis's run and continuity mark about once a second per replica and scope. |
+| A user | Zero background queries. An application explicitly checking readiness makes one scoped Redis operation. |
+| An authority change | One Redis operation snapshots the named Card's routes and appends one stream entry. Each active replica reads that entry. |
+| A targeted delivery | One local send and confirmation deadline, and a shared receipt batched with the replica's other receipts. A disconnect uses the existing transport lease path. |
+
+Recently ended records retain their evidence in the existing index during
+the client silence window. Ordinary routing uses the same range reads and
+pruning commands with the feature off. Delivery and renewal check the
+logical end of the transport lease.
+
 #### Renewing the credential on the live socket
 
 Ingress honours a delegated-Card socket only until the bearer it was admitted

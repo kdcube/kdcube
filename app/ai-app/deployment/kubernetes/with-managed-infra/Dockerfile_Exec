@@ -16,7 +16,7 @@ ENV PATH="/opt/venv/bin:$PATH" \
 
 # Install Python deps
 COPY src/kdcube-ai-app/requirements-chat.txt requirements.txt
-RUN pip install --upgrade pip && \
+RUN pip install "pip==26.3.1" && \
     pip install --no-cache-dir -r requirements.txt
 
 # Install browser deps separately to keep pip layer cacheable

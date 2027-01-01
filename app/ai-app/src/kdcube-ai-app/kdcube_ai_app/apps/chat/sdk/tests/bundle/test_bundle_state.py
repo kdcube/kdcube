@@ -109,7 +109,9 @@ class TestBundleState:
         assert "turn_log" in annotations
         assert "timeline" in annotations
 
-    def test_state_does_not_leak_between_bundle_instances(self, bundle_dir, bundle_id):
+    def test_state_does_not_leak_between_bundle_instances(
+        self, bundle_dir, bundle_id, isolated_bundle_import_path
+    ):
         """Two separate bundle instances do not share state."""
         try:
             from kdcube_ai_app.infra.plugin.bundle_loader import (
