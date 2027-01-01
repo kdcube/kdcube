@@ -6061,9 +6061,10 @@ async def _mcp_refusal_before_a_place(request: Request) -> Response | None:
     address (a browser's page) goes on as before.
     """
     if request.method == "POST":
+        body = await request.body()  # a client that went away raises here, and is recorded as gone
         try:
-            payload = json.loads((await request.body()).decode("utf-8"))
-        except Exception:
+            payload = json.loads(body.decode("utf-8"))
+        except (ValueError, RecursionError):
             payload = None
         items = payload if isinstance(payload, list) else [payload]
         methods = [str(item.get("method") or "") for item in items if isinstance(item, Mapping)]

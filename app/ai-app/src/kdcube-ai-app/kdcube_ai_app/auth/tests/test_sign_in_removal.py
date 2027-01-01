@@ -92,7 +92,7 @@ class _World:
         )
         self.resolver = PlatformPrincipalResolver(
             authority=self.authority, edge_store=self.edges, tenant=tenant, project="p",
-            configured_authority_id=ISSUER,
+            configured_authority_id=ISSUER, open_sign_in=True,
         )
         self.backend = PlatformSessionBackend(
             self.authority, grants=lambda _identity, _user: (["kdcube:role:registered"], [], "test"),
