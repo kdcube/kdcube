@@ -5,9 +5,14 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Awaitable, Callable, Mapping, Optional
 
 from mcp.server import MCPServer
+
+from kdcube_ai_app.apps.chat.sdk.runtime.mcp.tool_descriptions import described
+
+logger = logging.getLogger(__name__)
 
 
 class KDCubeMCPServer(MCPServer):
@@ -35,6 +40,16 @@ class KDCubeMCPServer(MCPServer):
         self.kdcube_json_response = bool(json_response)
         self.kdcube_streamable_http_path = str(streamable_http_path or "/mcp")
         super().__init__(*args, **kwargs)
+
+    def add_tool(self, fn: Callable[..., Any], name: str | None = None, **about: Any) -> None:
+        """As the SDK's, but a function is described once for each version of its module, not at every request."""
+        tool = described(fn, name=name, **about)
+        manager = self._tool_manager
+        if manager.get_tool(tool.name) is not None:  # the SDK's answer to a name given twice: the first one stays
+            if manager.warn_on_duplicate_tools:
+                logger.warning("Tool already exists: %s", tool.name)
+            return
+        manager._tools[tool.name] = tool
 
     async def list_tools(self) -> list[Any]:
         tools = await super().list_tools()

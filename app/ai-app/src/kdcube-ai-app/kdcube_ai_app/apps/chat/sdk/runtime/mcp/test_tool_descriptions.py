@@ -1,0 +1,159 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Elena Viter
+
+"""A tool described once gives the same answer as one described anew, and keeps nothing of a request."""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+import gc
+import types
+import weakref
+from typing import Annotated, Any, Literal
+
+import pytest
+from mcp.server import MCPServer
+from mcp.server.mcpserver.tools.base import Tool
+from pydantic import Field
+
+from kdcube_ai_app.apps.chat.sdk.runtime.mcp import tool_descriptions as module
+from kdcube_ai_app.apps.chat.sdk.runtime.mcp.server import KDCubeMCPServer
+
+
+@pytest.fixture(autouse=True)
+def nothing_kept(monkeypatch):
+    globals().pop(module._KEPT, None)
+    made = []
+    plain = Tool.from_function.__func__
+    monkeypatch.setattr(Tool, "from_function", classmethod(
+        lambda cls, fn, **about: made.append(fn.__name__) or plain(cls, fn, **about)))
+    yield made
+    globals().pop(module._KEPT, None)
+
+
+def _build(kind: type[MCPServer], who: str) -> Any:
+    server = kind("one request")
+
+    @server.tool(name="add", description="Adds", meta={"who": who})
+    async def add(a: int, b: Annotated[int, Field(description="the second", ge=0)] = 2,
+                  way: Literal["up", "down"] = "up") -> dict[str, Any]:
+        return {"who": who, "sum": a + b, "way": way}
+
+    @server.tool()
+    def words(text: str) -> list[str]:
+        """Splits."""
+        return [who, *text.split()]
+
+    return server
+
+
+def _said(server: Any) -> list[dict[str, Any]]:
+    return [tool.model_dump(by_alias=True) for tool in asyncio.run(server.list_tools())]
+
+
+def test_the_list_is_the_sdks_own_the_first_time_and_every_further_time(nothing_kept):
+    plain = _said(_build(MCPServer, "ana"))
+    nothing_kept.clear()
+    assert _said(_build(KDCubeMCPServer, "ana")) == plain
+    assert _said(_build(KDCubeMCPServer, "ana")) == plain
+    assert nothing_kept == ["add", "words"]  # the second time nothing was worked out
+
+
+def test_each_request_runs_its_own_function_and_says_its_own_notes():
+    for who in ("ana", "ben"):
+        server = _build(KDCubeMCPServer, who)
+        assert _said(server)[0]["_meta"] == {"who": who}
+        tool = server._tool_manager.get_tool("add")
+        assert asyncio.run(tool.run({"a": 1, "way": "down"}, None)) == {"who": who, "sum": 3, "way": "down"}
+        with pytest.raises(Exception, match="greater than or equal to 0"):
+            asyncio.run(tool.run({"a": 1, "b": -1}, None))
+
+
+def test_nothing_of_a_request_stays():
+    class Request:
+        pass
+
+    request = Request()
+    gone = weakref.ref(request)
+
+    def build(held):
+        server = KDCubeMCPServer("one request")
+
+        @server.tool(meta={"held": held})
+        def ask(text: str) -> str:
+            return f"{held}{text}"
+
+    build(request)
+    del request
+    gc.collect()
+    assert gone() is None
+
+
+def test_changing_an_answer_changes_no_later_one():
+    first = _build(KDCubeMCPServer, "ana")._tool_manager.get_tool("add")
+    first.parameters["properties"]["a"]["title"] = "changed"
+    assert _build(KDCubeMCPServer, "ana")._tool_manager.get_tool("add").parameters["properties"]["a"]["title"] == "A"
+
+
+def test_what_looks_alike_but_is_not_the_same_is_described_anew(nothing_kept):
+    def make(default, kind):
+        def same(a=default):
+            return a
+        same.__annotations__ = {"a": kind}
+        return same
+
+    answers = [module.described(make(*one)).parameters["properties"]["a"] for one in (
+        (1, int), (True, int), (1, str), ("a", Literal["a", "b"]), ("a", Literal["b", "a"]))]
+    assert len({repr(one) for one in answers}) == 5 and len(nothing_kept) == 5
+
+
+def test_a_module_loaded_anew_starts_with_nothing(nothing_kept):
+    text = "from typing import Literal\nKind = Literal[{}]\ndef pick(kind: 'Kind') -> str:\n    return kind\n"
+    said = []
+    for kinds in ("'a'", "'b'"):  # the same function, word for word; what it names is different
+        loaded = types.ModuleType("app")
+        exec(compile(text.format(kinds), "app", "exec", dont_inherit=True), loaded.__dict__)
+        said.append(module.described(loaded.pick).parameters["properties"]["kind"])
+    assert said[0] != said[1] and nothing_kept == ["pick", "pick"]
+
+
+def test_behind_a_decorator_the_wrapped_function_decides(nothing_kept):
+    def noted(fn):
+        @functools.wraps(fn)
+        def call(*args, **kwargs):
+            return fn(*args, **kwargs)
+        return call
+
+    def one(a: int) -> int:
+        return a
+
+    def two(b: str) -> str:
+        return b
+
+    two.__name__ = two.__qualname__ = "one"
+    assert list(module.described(noted(one)).parameters["properties"]) == ["a"]
+    assert list(module.described(noted(two)).parameters["properties"]) == ["b"]
+
+
+def test_what_cannot_be_told_is_described_each_time(nothing_kept):
+    class Callable_:
+        __name__ = "thing"
+
+        def __call__(self, a: int) -> int:
+            return a
+
+    def listed(a: list = []) -> int:  # noqa: B006
+        return len(a)
+
+    for fn in (Callable_(), listed):
+        for _ in range(2):
+            assert "a" in module.described(fn).parameters["properties"]
+    assert len(nothing_kept) == 4
+
+
+def test_a_name_given_twice_keeps_the_first(caplog):
+    server = KDCubeMCPServer("twice")
+    server.add_tool(lambda a: a, name="one", description="first")
+    server.add_tool(lambda b: b, name="one", description="second")
+    assert [tool["description"] for tool in _said(server)] == ["first"] and "already exists" in caplog.text
