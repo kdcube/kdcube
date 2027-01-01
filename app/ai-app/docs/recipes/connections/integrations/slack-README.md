@@ -493,6 +493,38 @@ whichever connector app it was connected through. If a tool needs several claims
 [Resolve a Connected Credential](resolve-connected-credential-README.md) for the
 full resolution mechanism.
 
+### Limit What a Post Does
+
+An app's own code can set rules for a post. They are off by default, and a model
+that calls `post_slack_message` neither sees nor sets them:
+
+```python
+await SlackTools().post_message(
+    channel="#reading-room", text=text,
+    rules=SlackPostRules(channels_only=True, plain_text=True,
+                         link_previews=False, sender_note="Sent by an agent"))
+```
+
+| Rule | What it does |
+| --- | --- |
+| `channels_only` | Posts only into a channel of the workspace, named as `#name`. Never to people, nor into a channel shared with another company. Slack is asked for the channel's id, which needs `slack:channels`, and the post goes to that id. |
+| `plain_text` | Mentions notify nobody, no address hides behind other words, and `*` or `_` stays a sign. |
+| `link_previews=False` | Slack adds no preview of a link. |
+| `sender_note` | A last line below the text. |
+
+**An app that asks a person first** calls `find_channel(name="#reading-room")`,
+shows the channel, and gives its `id` as `channel_id` to `post_message`. When the
+name means another channel by then, nothing is posted (`channel_changed`).
+
+When Slack doesn't answer the post itself, `ret.outcome_unknown` is `true`: the
+message may have arrived. Nothing sends it again by itself.
+
+`productivity_slack_post` of `kdcube-services@1-0` sets all four rules. It needs
+`slack:post` and `slack:channels`. Its arguments `channel_id` and `sent_by` are for
+the host that asked the person; `productivity_slack_channel` is only for that host
+too. A deployment offers posting once its catalog names both tools, with the grants
+`slack:post` and `slack:channels`.
+
 ## User Experience
 
 1. The user signs into KDCube.

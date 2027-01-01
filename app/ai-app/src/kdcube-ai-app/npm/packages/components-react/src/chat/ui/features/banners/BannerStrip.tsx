@@ -1,6 +1,7 @@
 /** Inline notice strip for transient banners. Memoised so an unchanged
  *  banners array + stable `onDismiss` skips re-render during streaming. */
 import { memo } from 'react'
+import { webAddress } from '@kdcube/components-core/chat'
 import type { BannerTone } from '@kdcube/components-core/chat'
 import type { Banner, ConnectionsConsentOpen } from '@kdcube/components-core/chat'
 
@@ -71,10 +72,10 @@ function BannerStripImpl({
                 >
                   {banner.actionLabel || 'Open'}
                 </button>
-              ) : banner.actionUrl ? (
+              ) : webAddress(banner.actionUrl, document.baseURI) ? (
                 <a
                   className="k-btn k-ghost k-notice-action"
-                  href={banner.actionUrl}
+                  href={webAddress(banner.actionUrl, document.baseURI)}
                   target="_blank"
                   rel="noreferrer"
                 >

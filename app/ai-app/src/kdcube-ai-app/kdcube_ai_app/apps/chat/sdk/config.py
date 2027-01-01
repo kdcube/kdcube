@@ -1395,6 +1395,7 @@ class Settings(PLATFORM_CONFIG):
         log_p = f"{svc}.log"
         svc_p = f"{svc}.service"
         av_p = f"{svc}.av"
+        chat_attachment_scan = _load_assembly_plain(f"{av_p}.chat_attachment_scan")
         idp_p = f"{svc}.idp"
         mon_p = f"{svc}.monitoring"
         metrics_p = "platform.services.metrics"
@@ -1464,6 +1465,7 @@ class Settings(PLATFORM_CONFIG):
                     APP_AV_TIMEOUT_S=self._resolve_float("APP_AV_TIMEOUT_S", f"{av_p}.app_av_timeout_s", 3.0),
                     CLAMAV_HOST=self._resolve_str("CLAMAV_HOST", f"{av_p}.clamav_host", "localhost"),
                     CLAMAV_PORT=self._resolve_int("CLAMAV_PORT", f"{av_p}.clamav_port", 3310),
+                    CHAT_ATTACHMENT_SCAN={} if chat_attachment_scan is None else chat_attachment_scan,
                 ),
             ),
             MONITORING=MonitoringConfig(

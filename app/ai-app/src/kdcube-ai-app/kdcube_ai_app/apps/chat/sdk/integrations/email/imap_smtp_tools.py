@@ -39,6 +39,7 @@ from kdcube_ai_app.apps.chat.sdk.integrations.email.icloud import (
     _connect_imap,
     _imap_credentials,
     fetch_icloud_attachment,
+    fetch_icloud_head,
     fetch_icloud_message,
     append_icloud_sent_copy,
     fetch_icloud_messages,
@@ -52,8 +53,11 @@ EMAIL_READ_CLAIM = "email:read"
 EMAIL_SEND_CLAIM = "email:send"
 DRAFTS_MAILBOX = "Drafts"
 SENT_MAILBOX = "Sent Messages"
+# The one instance the adapter module's own servers belong to. Every other names its servers.
+ICLOUD_PROVIDER_ID = "icloud_mail"
 # Host settings a provider instance may carry in its catalog adapter_config;
-# absent keys fall back to the adapter module's defaults.
+# absent ports and mailboxes fall back to the adapter module's defaults.
+# ``smtp_starttls`` is read and has no effect: a password is sent encrypted, always.
 HOST_SETTING_KEYS = ("imap_host", "imap_port", "smtp_host", "smtp_port", "smtp_starttls", "drafts_mailbox", "sent_mailbox")
 MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
 
@@ -90,6 +94,31 @@ def _error(*, code: str, message: str, where: str, ret: Any = None) -> dict[str,
         "error": {"code": code, "message": message, "where": where},
         "ret": ret if ret is not None else {},
     }
+
+
+def _header_refused(where: str) -> dict[str, Any]:
+    """The message library takes no line break into a header: it would begin a header of the caller's own."""
+    return _error(
+        code="mail_request_invalid",
+        message="Addresses, the subject and the kind of an attachment must each be one line.",
+        where=where,
+    )
+
+
+class _ServerNotSet:
+    """In place of a credential: the instance names no server, so no password is fetched for it."""
+
+    ok = False
+
+    def __init__(self, label: str):
+        self._label = label
+
+    def error_envelope(self, *, where: str) -> dict[str, Any]:
+        return _error(
+            code="mail_server_not_set",
+            message=f"No mail server is set for {self._label}. Whoever runs this server sets it.",
+            where=where,
+        )
 
 
 class _HubTokenStore:
@@ -147,7 +176,7 @@ def _row_from_summary(row: Mapping[str, Any]) -> dict[str, Any]:
         "date": _clean(row.get("date")),
         "snippet": _clean(row.get("snippet")),
         "mailbox": (row.get("label_ids") or ["INBOX"])[0],
-        "has_attachments": bool(row.get("has_attachments")),
+        "has_attachments": row.get("has_attachments"),
     }
 
 
@@ -174,7 +203,15 @@ class ImapSmtpMailTools:
         # where a transmitted copy is appended after a send; empty disables the copy
         self.sent_mailbox = _clean(self.settings.get("sent_mailbox")) or SENT_MAILBOX
 
+    def _servers_named(self, claim: str) -> bool:
+        if self.provider_id == ICLOUD_PROVIDER_ID:
+            return True
+        needed = ("imap_host", "smtp_host") if claim == EMAIL_SEND_CLAIM else ("imap_host",)
+        return all(_clean(self.settings.get(key)) for key in needed)
+
     async def _credential(self, *, claim: str, account_id: str, tool_name: str):
+        if not self._servers_named(claim):
+            return _ServerNotSet(self.label)
         return await resolve_connected_account_claim(
             globals(),
             provider_id=self.provider_id,
@@ -186,13 +223,14 @@ class ImapSmtpMailTools:
 
     def _adapter_inputs(self, credential: Any) -> tuple[_HubTokenStore, dict[str, Any]]:
         raw = dict(getattr(credential, "raw_credential", None) or {})
-        # The adapter reads host overrides from the account mapping; the
-        # instance's catalog settings ride there so no host is hard-coded.
+        # The adapter reads the hosts under the account's ``settings`` and takes
+        # iCloud's own for what it doesn't find there: a password must never go
+        # to another server than the instance names (``_servers_named``).
         login = _clean(getattr(credential, "email", ""))
         account = {
             "account_id": _clean(getattr(credential, "account_id", "")),
             "email": _clean(raw.get("email") or raw.get("username")) or login,
-            **{key: value for key, value in self.settings.items() if key not in ("drafts_mailbox", "sent_mailbox")},
+            "settings": {key: value for key, value in self.settings.items() if key not in ("drafts_mailbox", "sent_mailbox", "smtp_starttls")},
         }
         return _HubTokenStore(raw, login=login), account
 
@@ -251,6 +289,7 @@ class ImapSmtpMailTools:
                 "next_cursor": "",
                 "account_id": credential.account_id,
                 "provider": self.provider_id,
+                **{key: result[key] for key in ("attachment_scan", "attachment_note") if key in result},
             }
         )
 
@@ -304,6 +343,18 @@ class ImapSmtpMailTools:
                 "provider": self.provider_id,
             }
         )
+
+    async def read_head(self, *, message_id: str, account_id: str = "") -> dict[str, Any]:
+        """Who wrote one message, its subject and its date, and nothing of its text."""
+        where = f"{self.provider_id}.read_head"
+        credential = await self._credential(claim=EMAIL_READ_CLAIM, account_id=account_id, tool_name=where)
+        if not credential.ok:
+            return credential.error_envelope(where=where)
+        store, account = self._adapter_inputs(credential)
+        result = await fetch_icloud_head(store=store, account=account, message_id=message_id)
+        if not result.get("ok"):
+            return _error(code="mail_head_not_read", message="The message can not be read.", where=where, ret={"provider": self.provider_id})
+        return _ok({**result["head"], "account_id": credential.account_id})
 
     async def read_attachment(
         self, *, message_id: str, attachment_id: str = "", part_id: str = "",
@@ -429,23 +480,26 @@ class ImapSmtpMailTools:
                 where=where,
             )
         sender = _clean(creds.get("username")) or account["email"]
-        message = build_email_message(
-            sender_email=sender,
-            recipients=split_email_addresses(to),
-            cc=split_email_addresses(cc),
-            bcc=split_email_addresses(bcc),
-            subject=subject,
-            body_text=body_markdown,
-            body_html=body_html,
-            attachments=attachments,
-        )
+        try:
+            message = build_email_message(
+                sender_email=sender,
+                recipients=split_email_addresses(to),
+                cc=split_email_addresses(cc),
+                bcc=split_email_addresses(bcc),
+                subject=subject,
+                body_text=body_markdown,
+                body_html=body_html,
+                attachments=attachments,
+            )
+        except ValueError:
+            return _header_refused(where)
         try:
             target_mailbox = self.sent_mailbox if file_as_sent else self.drafts_mailbox
             appended = await asyncio.to_thread(
                 _append_draft_sync, creds, message.as_bytes(), target_mailbox, "\\Seen" if file_as_sent else "\\Draft"
             )
         except Exception as exc:  # noqa: BLE001 - provider failure surfaces as an envelope
-            LOGGER.warning("[%s.create_draft] append failed: %s", self.provider_id, exc)
+            LOGGER.warning("[%s.create_draft] append failed: %s", self.provider_id, type(exc).__name__)
             return _error(
                 code="imap_draft_failed",
                 message=f"{self.label} refused the draft: {exc}",
@@ -510,16 +564,19 @@ class ImapSmtpMailTools:
         store, account = self._adapter_inputs(credential)
         tokens = await store.get_tokens_async(account["account_id"])
         sender = _clean(tokens.get("username")) or account["email"]
-        message = build_email_message(
-            sender_email=sender,
-            recipients=recipients,
-            cc=split_email_addresses(cc),
-            bcc=split_email_addresses(bcc),
-            subject=subject,
-            body_text=body_markdown,
-            body_html=body_html,
-            attachments=attachments,
-        )
+        try:
+            message = build_email_message(
+                sender_email=sender,
+                recipients=recipients,
+                cc=split_email_addresses(cc),
+                bcc=split_email_addresses(bcc),
+                subject=subject,
+                body_text=body_markdown,
+                body_html=body_html,
+                attachments=attachments,
+            )
+        except ValueError:
+            return _header_refused(where)
         result = await send_icloud_message(store=store, account=account, msg=message)
         if not result.get("ok"):
             error = dict(result.get("error") or {})

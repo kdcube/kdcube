@@ -10,6 +10,7 @@ from typing import Any, Dict, Optional
 
 from langgraph.graph import END, START, StateGraph
 
+from connection_hub.delegated_to_kdcube.public_base import connection_hub_public_base_url
 from kdcube_ai_app.apps.chat.sdk.config import get_secret, get_settings
 from kdcube_ai_app.apps.chat.sdk.viz.patch_platform_dashboard import patch_dashboard
 from kdcube_ai_app.apps.chat.sdk.infra.bundle_urls import bundle_operation_url
@@ -24,12 +25,14 @@ from kdcube_ai_app.apps.chat.sdk.solutions.conversation import make_conversation
 from kdcube_ai_app.apps.chat.sdk.solutions.conversation.search_backend import (
     make_conversation_search_backend,
 )
+from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_mcp import kdcube_runtime_local_base
 from kdcube_ai_app.apps.chat.sdk.integrations.file_delivery import (
     fetch_mail_attachment,
     fetch_mail_message_snapshot,
     fetch_slack_file,
 )
 from kdcube_ai_app.apps.chat.sdk.integrations.file_staging import (
+    STAGED_TTL_SECONDS,
     MAX_STAGED_FILE_BYTES,
     create_slot_a,
     delete_staged_a,
@@ -55,10 +58,12 @@ from kdcube_ai_app.apps.chat.sdk.integrations.linkedin import (
 )
 from kdcube_ai_app.apps.chat.sdk.integrations.slack import make_slack_named_service_provider
 from kdcube_ai_app.apps.chat.sdk.integrations.slack.named_service import parse_slack_ref
+from kdcube_ai_app.apps.chat.sdk.solutions.named_services_providers.client import NamedServiceClient
 from kdcube_ai_app.apps.chat.sdk.solutions.named_services_providers.relay import (
     NAMED_SERVICE_RELAY_SUBJECT,
     handle_named_service_relay,
 )
+from kdcube_ai_app.apps.chat.sdk.solutions.named_services_providers.types import OBJECT_ACTION, NamedServiceRequest
 from kdcube_ai_app.apps.chat.sdk.storage.conversation_store import ConversationStore
 from kdcube_ai_app.infra.plugin.bundle_loader import (
     api,
@@ -75,6 +80,7 @@ from .services.conversations.named_service import build_conversation_named_servi
 from .services.named_services import NamedServicesMcpBridge
 from .services.named_services.request_scope import get_public_base_url
 from .services.provider_fetch import serve_provider_fetch
+from .services.productivity.mail_files import MailFiles
 from .services.productivity import (
     GoogleDocsService,
     GoogleSheetsService,
@@ -186,6 +192,8 @@ class KDCubeServicesEntrypoint(BaseEntrypoint):
                                 "mode": "managed",
                                 "authority_id": "delegated_client",
                                 "selected_tool_grants": True,
+                                # What each tool needs at the door, from the surface's own table.
+                                "tools": productivity_mcp_module.productivity_door_policies(),
                             },
                         },
                     },
@@ -332,6 +340,7 @@ class KDCubeServicesEntrypoint(BaseEntrypoint):
         route="public",
         transport="streamable-http",
         auth_config="surfaces.as_provider.mcp.productivity.auth",
+        tells_apps_its_tools=True,
     )
     def productivity_mcp(self, request=None, **kwargs):
         """The reference PURE-MCP door: plain tools over connected accounts.
@@ -382,7 +391,19 @@ class KDCubeServicesEntrypoint(BaseEntrypoint):
             tenant_factory=lambda: str(getattr(actor, "tenant_id", None) or ""),
             project_factory=lambda: str(getattr(actor, "project_id", None) or ""),
             request=request,
+            mail_files=MailFiles(
+                root=lambda: staging_root(str(getattr(self.settings, "STORAGE_PATH", "") or "")),
+                place=self._integration_upload_slot,
+                link=self._provider_fetch_url,
+            ),
+            call_service=self._call_named_service_action,
         )
+
+    async def _call_named_service_action(self, namespace: str, action: str, object_ref: str, payload: dict):
+        """One action of this bundle's own named services, for the person the request runs for."""
+        client = NamedServiceClient.from_current_request(self.named_services())
+        return await client.call(NamedServiceRequest(
+            operation=OBJECT_ACTION, namespace=namespace, action=action, object_ref=object_ref or None, payload=payload))
 
     @data_bus_handler(
         subject=NAMED_SERVICE_RELAY_SUBJECT,
@@ -628,7 +649,7 @@ class KDCubeServicesEntrypoint(BaseEntrypoint):
         through the model's context) and then references the returned
         ``staged:`` ref in send/upload payloads. Same signing secret and token
         shape as the download links."""
-        base = get_public_base_url()
+        base = self._provider_fetch_origin()
         if not base:
             return None
         info = info if isinstance(info, dict) else {}
@@ -648,12 +669,13 @@ class KDCubeServicesEntrypoint(BaseEntrypoint):
         try:
             staged_ref = new_staged_ref(filename)
             root = staging_root(str(getattr(self.settings, "STORAGE_PATH", "") or ""))
-            await create_slot_a(root, staged_ref, ns_ctx)
+            await create_slot_a(root, staged_ref, ns_ctx, ttl_seconds=int(info.get("ttl_seconds") or STAGED_TTL_SECONDS))
             token, expires_at = mint_file_download_token(
                 secret,
                 fi_ref=staged_ref,
                 user_id="",
                 include_identity=False,
+                writes=True,
             )
             url = bundle_operation_url(
                 tenant=str(getattr(ns_ctx, "tenant", "") or ""),
@@ -677,17 +699,20 @@ class KDCubeServicesEntrypoint(BaseEntrypoint):
         }
 
     def _provider_fetch_origin(self) -> str:
-        """The public origin a provider fetches a staged file from.
+        """The public origin at which a staged file is laid down and fetched.
 
-        Configuration first, the live request second: an agent embedding a file
-        mid-turn has no HTTP request in context, which is exactly when this is
-        needed.
+        Configuration first, then the deployment's own public address, the live
+        request last: an agent embedding a file mid-turn has no HTTP request in
+        context, and a call from inside this machine names an address that
+        nobody outside can reach. Empty rather than that one.
         """
 
         configured = str(
             self.bundle_prop(PROVIDER_FETCH_CONFIG_PREFIX + ".public_base_url", "") or ""
         ).strip().rstrip("/")
-        return configured or get_public_base_url()
+        known = configured or connection_hub_public_base_url()
+        asked = "" if known else get_public_base_url()
+        return known or (asked if asked != kdcube_runtime_local_base() else "")
 
     def _provider_fetch_ttl_seconds(self) -> int:
         try:
@@ -806,30 +831,43 @@ class KDCubeServicesEntrypoint(BaseEntrypoint):
         except Exception:  # pragma: no cover
             from fastapi.responses import JSONResponse  # type: ignore
 
-        ref = str(object_ref or "").strip()
-        token = str(upload_token or "").strip()
-        if request is not None:
-            ref = ref or str(request.query_params.get("object_ref") or "").strip()
-            token = token or str(request.query_params.get("upload_token") or "").strip()
-        if not ref or not token or request is None:
+        if request is None:
             return JSONResponse(status_code=400, content={"error": "upload_request_invalid"})
-        secret = await self._conv_download_secret()
-        if not secret:
-            return JSONResponse(status_code=503, content={"error": "upload_not_configured"})
-        try:
-            verify_file_download_token(secret, token, fi_ref=ref, require_user_scope=False)
-        except ValueError as exc:
-            return JSONResponse(status_code=403, content={"error": "upload_token_rejected", "message": str(exc)})
-        data = await request.body()
+        ref = str(object_ref or "").strip() or str(request.query_params.get("object_ref") or "").strip()
+        token = str(upload_token or "").strip() or str(request.query_params.get("upload_token") or "").strip()
+        refused = None
+        if not ref or not token:
+            refused = JSONResponse(status_code=400, content={"error": "upload_request_invalid"})
+        else:
+            secret = await self._conv_download_secret()
+            if not secret:
+                refused = JSONResponse(status_code=503, content={"error": "upload_not_configured"})
+            else:
+                try:
+                    verify_file_download_token(secret, token, fi_ref=ref, require_user_scope=False, writes=True)
+                except ValueError as exc:
+                    refused = JSONResponse(status_code=403, content={"error": "upload_token_rejected", "message": str(exc)})
+
+        # A streaming proxy may still be forwarding the body when the decision is ready.
+        # Finish reading it so the caller receives the response, and keep only a valid, bounded file.
+        data: bytearray | None = bytearray() if refused is None else None
+        async for chunk in request.stream():
+            if data is not None:
+                if len(data) + len(chunk) > MAX_STAGED_FILE_BYTES:
+                    data = None
+                else:
+                    data.extend(chunk)
+        if refused is not None:
+            return refused
+        if data is None:
+            return JSONResponse(status_code=413, content={"error": "upload_too_large"})
         if not data:
             return JSONResponse(status_code=400, content={"error": "upload_body_empty"})
-        if len(data) > MAX_STAGED_FILE_BYTES:
-            return JSONResponse(status_code=413, content={"error": "upload_too_large"})
         try:
             await save_staged_a(
                 staging_root(str(getattr(self.settings, "STORAGE_PATH", "") or "")),
                 ref,
-                data,
+                bytes(data),
                 owner=None,  # The signed capability writes only a pre-created owned slot.
             )
         except StorageUnavailableError:

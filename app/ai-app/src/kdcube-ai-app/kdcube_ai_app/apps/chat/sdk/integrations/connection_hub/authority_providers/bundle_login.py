@@ -21,7 +21,9 @@ from kdcube_ai_app.apps.chat.sdk.config import get_secret, get_settings
 from kdcube_ai_app.apps.chat.sdk.integrations.google import oidc as google_oidc
 from kdcube_ai_app.apps.chat.sdk.integrations.telegram import widget_auth as telegram_widget_auth
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.authority_registry_client import AuthorityRegistryClient
+from kdcube_ai_app.auth.AuthManager import email_verified_claim
 from kdcube_ai_app.auth.bundle import BundleSessionUserRemoved, get_bundle_session_authority
+from kdcube_ai_app.auth.bundle.first_sign_in import FirstSignInRefused, first_sign_in
 
 log = logging.getLogger("kdcube.connection_hub.authority_provider.bundle_login")
 
@@ -454,6 +456,16 @@ async def _subject_for_sign_in(sub: str, *, started_at: Any) -> str:
         raise HTTPException(status_code=403, detail="account_deleted") from exc
 
 
+async def _first_sign_in_allowed(provider_cfg: Mapping[str, Any], *, sub: str, email: str = "", email_verified: bool | None = None) -> None:
+    """The provider's ``first_sign_in`` rule, for a person this deployment has no record of."""
+    rule = first_sign_in(provider_cfg)
+    if rule.known_only and await get_bundle_session_authority().get_user(sub) is None:
+        try:
+            rule.check(email=email, email_verified=email_verified)
+        except FirstSignInRefused as exc:
+            raise HTTPException(status_code=403, detail=exc.reason) from exc
+
+
 async def issue_telegram_session(
     entrypoint: Any,
     *,
@@ -506,6 +518,7 @@ async def issue_telegram_session(
         provider=provider,
         provider_subject=provider_subject,
     )
+    await _first_sign_in_allowed(provider_cfg, sub=sub)
     grant = await get_bundle_session_authority().login_or_register(
         sub=sub,
         username=username,
@@ -616,6 +629,7 @@ async def issue_google_session(
         verified_claims=claims,
     )
 
+    await _first_sign_in_allowed(provider_cfg, sub=sub, email=email, email_verified=email_verified_claim(claims.get("email_verified")))
     grant = await get_bundle_session_authority().login_or_register(
         sub=sub,
         username=username,

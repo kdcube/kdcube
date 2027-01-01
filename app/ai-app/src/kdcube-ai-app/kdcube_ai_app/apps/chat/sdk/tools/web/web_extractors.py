@@ -31,14 +31,37 @@ from urllib.parse import urlparse
 
 from kdcube_ai_app.apps.chat.sdk.tools.text_proc_utils import truncate_text
 
-_DATA_IMAGE_MD_RE = re.compile(r"!\[[^\]]*\]\(\s*data:image[^)]*\)", re.IGNORECASE)
-_DATA_IMAGE_HTML_RE = re.compile(r"<img[^>]+src=[\"']data:image[^\"']*[\"'][^>]*>", re.IGNORECASE)
+# A page is written by anybody, so no picture's end is looked for twice.
+_DATA_IMAGE_MD_RE = re.compile(r"!\[[^\]\[]*\]\(\s*data:image[^)\[]*\)", re.IGNORECASE)
+_DATA_SOURCE_RE = re.compile(r"src=([\"'])data:image", re.IGNORECASE)
+_IMAGE_BEGINS_RE = re.compile(r"<img(?=[^>])", re.IGNORECASE)
+
+
+def _without_data_image_tags(text: str) -> str:
+    """The text without each ``<img>`` that carries its picture in itself, in one way from front to back."""
+    kept, at = [], 0
+    while source := _DATA_SOURCE_RE.search(text, at):
+        begins = None
+        for begins in _IMAGE_BEGINS_RE.finditer(text, max(at, text.rfind(">", at, source.start())), source.start()):
+            break
+        if begins is None:   # a source outside a picture's tag stays; its end isn't looked for
+            kept.append(text[at:source.end()])
+            at = source.end()
+            continue
+        quote = text.find(source.group(1), source.end())
+        ends = text.find(">", quote) if quote >= 0 else -1
+        if ends < 0:   # nothing after this ends either
+            break
+        kept.append(text[at:begins.start()])
+        at = ends + 1
+    kept.append(text[at:])
+    return "".join(kept)
+
 
 def _strip_data_image_embeds(text: str) -> str:
     if not text:
         return ""
-    out = _DATA_IMAGE_MD_RE.sub("", text)
-    return _DATA_IMAGE_HTML_RE.sub("", out)
+    return _without_data_image_tags(_DATA_IMAGE_MD_RE.sub("", text))
 
 # Trafilatura for main content extraction
 try:

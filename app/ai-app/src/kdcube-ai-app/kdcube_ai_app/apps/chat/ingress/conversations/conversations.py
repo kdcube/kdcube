@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Body
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from kdcube_ai_app.apps.utils.request_trace import request_id_or_new
+from kdcube_ai_app.apps.utils.request_trace import failed_answer, request_id_or_new
 from kdcube_ai_app.apps.chat.ingress.resolvers import (
     require_auth,
     get_conversation_system,
@@ -549,7 +549,7 @@ async def delete_conversation(
         )
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to delete conversation: {str(e)}",
+            detail=failed_answer("Deleting the conversation"),
         )
     if not finishing and result.get("deleted_messages", 0) == 0:
         raise HTTPException(status_code=404, detail="Conversation not found")
@@ -755,7 +755,7 @@ async def submit_turn_feedback(
         logger.error(f"Failed to apply user feedback: {e}", exc_info=True)
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to apply feedback: {str(e)}"
+            detail=failed_answer("Saving the feedback")
         )
 
 @router.post("/{tenant}/{project}/{conversation_id}/turns-with-feedbacks")
@@ -818,7 +818,7 @@ async def fetch_turns_with_feedbacks(
         raise
     except Exception as e:
         logger.error(f"Failed to fetch turns-with-feedbacks for conversation={conversation_id}: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to fetch feedback turns: {str(e)}")
+        raise HTTPException(status_code=500, detail=failed_answer("Reading the feedback"))
 
 @router.post("/{tenant}/{project}/feedback/conversations-in-period", response_model=ConversationsInPeriodResponse)
 async def conversations_with_feedbacks_in_period(
@@ -907,4 +907,4 @@ async def conversations_with_feedbacks_in_period(
         raise
     except Exception as e:
         logger.error(f"Failed to summarize conversations with feedbacks in period: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to summarize feedbacks: {str(e)}")
+        raise HTTPException(status_code=500, detail=failed_answer("Reading the feedback"))

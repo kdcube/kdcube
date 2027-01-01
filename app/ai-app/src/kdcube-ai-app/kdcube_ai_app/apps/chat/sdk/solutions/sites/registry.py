@@ -67,6 +67,8 @@ class ApplicationSite:
     paths: tuple[tuple[str, str], ...] = ()
     # Further names under /sites/ that answer the short paths, and nothing else of the site.
     path_aliases: tuple[str, ...] = ()
+    # ``enabled: paths``: the site answers its short paths, and nothing else of it.
+    paths_only: bool = False
 
     def operation_for(self, path: str) -> str:
         """The public operation a site path names, or "" when it is no short path. Exact match only."""
@@ -91,6 +93,8 @@ class ApplicationSite:
             value["paths"] = dict(self.paths)
         if self.path_aliases:
             value["path_aliases"] = list(self.path_aliases)
+        if self.paths_only:
+            value["paths_only"] = True
         return value
 
     @classmethod
@@ -117,6 +121,7 @@ class ApplicationSite:
             discovery_mcp_endpoint=_site_discovery_mcp_endpoint(value.get("discovery")),
             paths=_site_paths(value.get("paths")),
             path_aliases=_site_path_aliases(value.get("path_aliases")),
+            paths_only=_enabled(value.get("paths_only")),
         )
 
 
@@ -132,9 +137,10 @@ class ApplicationSiteCatalog:
     schema_version: int = 1
 
     def resolve(self, *, alias: str = "", host: str = "") -> Optional[ApplicationSite]:
+        """The site whose pages answer here. One that is on for its short paths only has none, so it is never the answer."""
         requested_alias = str(alias or "").strip().lower()
         if requested_alias:
-            return next((site for site in self.sites if site.alias == requested_alias), None)
+            return next((site for site in self.sites if site.alias == requested_alias and not site.paths_only), None)
 
         normalized_host = _normalize_host(host)
         host_matches = [
@@ -149,10 +155,16 @@ class ApplicationSiteCatalog:
         return next((site for site in self.sites if site.default), None)
 
     def resolve_path_alias(self, *, alias: str, path: str) -> Optional[ApplicationSite]:
-        """The site that answers ``path`` under a further name: for its short paths only, otherwise None."""
+        """The site that answers ``path`` with a short path only: under a further name, and a site that is on for
+        its short paths only under its own name too. Otherwise None."""
         requested = str(alias or "").strip().lower()
         return next(
-            (site for site in self.sites if requested in site.path_aliases and site.operation_for(path)),
+            (
+                site
+                for site in self.sites
+                if (requested in site.path_aliases or (site.paths_only and requested == site.alias))
+                and site.operation_for(path)
+            ),
             None,
         )
 
@@ -203,6 +215,11 @@ def _enabled(value: Any) -> bool:
     if isinstance(value, (int, float)):
         return bool(value)
     return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _short_paths_only(value: Any) -> bool:
+    """``enabled: paths``. A word, not a second switch: a version that doesn't know it reads it as off."""
+    return isinstance(value, str) and value.strip().lower() == "paths"
 
 
 def _site_auth_mode(value: Any) -> str:
@@ -333,7 +350,8 @@ def application_site_from_props(
 
     main_view = _mapping(_mapping(_mapping(props).get("ui")).get("main_view"))
     site = _mapping(main_view.get("site"))
-    if not _enabled(site.get("enabled")):
+    paths_only = _short_paths_only(site.get("enabled"))
+    if not paths_only and not _enabled(site.get("enabled")):
         return None
 
     alias = str(site.get("alias") or "").strip().lower()
@@ -365,6 +383,7 @@ def application_site_from_props(
         discovery_mcp_endpoint=_site_discovery_mcp_endpoint(site.get("discovery")),
         paths=_site_paths(site.get("paths")),
         path_aliases=_site_path_aliases(site.get("path_aliases")),
+        paths_only=paths_only,
     )
 
 
@@ -428,6 +447,11 @@ def compile_application_site_catalog(
         if site.auth_mode not in _SITE_AUTH_MODES:
             raise SiteRegistryError(
                 f"application site {site.alias!r} has unsupported auth mode: {site.auth_mode}"
+            )
+        if site.paths_only and (not site.paths or site.hosts or site.default or site.discovery_mcp_endpoint):
+            raise SiteRegistryError(
+                f"application site {site.alias!r} is on for its short paths only: it needs paths, "
+                "and can have no hosts, default or discovery"
             )
         if site.alias in aliases:
             raise SiteRegistryError(f"duplicate application site alias: {site.alias}")

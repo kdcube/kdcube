@@ -50,6 +50,7 @@ from starlette.requests import ClientDisconnect
 from kdcube_ai_app.apps.utils.request_trace import (
     REQUEST_ID_HEADER,
     bind_trace,
+    logged_request_path,
     new_request_id,
     normalize_request_id,
 )
@@ -200,7 +201,7 @@ class RequestTraceMiddleware:
                         "Client disconnected %s the response in %s %s",
                         "after" if response_started else "before",
                         scope.get("method", ""),
-                        scope.get("path", ""),
+                        logged_request_path(scope.get("path", "")),
                     )
                     if not response_started:
                         # Nobody reads it; it records the outcome in the trace and the slow-request line.
@@ -215,7 +216,7 @@ class RequestTraceMiddleware:
                     logger.exception(
                         "Unhandled error after the response started in %s %s",
                         scope.get("method", ""),
-                        scope.get("path", ""),
+                        logged_request_path(scope.get("path", "")),
                     )
                     raise
                 handler = _app_exception_handler(scope, exc)
@@ -232,7 +233,7 @@ class RequestTraceMiddleware:
                 logger.exception(
                     "Unhandled error in %s %s",
                     scope.get("method", ""),
-                    scope.get("path", ""),
+                    logged_request_path(scope.get("path", "")),
                 )
                 await send_with_request_id({
                     "type": "http.response.start",
@@ -263,7 +264,7 @@ class RequestTraceMiddleware:
         timing_logger.info(
             "Slow request: %s %s status=%s to_response_start=%s total=%.3fs",
             scope.get("method", ""),
-            scope.get("path", ""),
+            logged_request_path(scope.get("path", "")),
             status_code or "-",
             f"{response_start_sec:.3f}s" if response_start_sec is not None else "-",
             total_sec,

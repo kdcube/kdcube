@@ -45,7 +45,7 @@ def _ctx() -> NamedServiceContext:
 def _gmail_account(account_id: str = "acc-g", *claims: str) -> ConnectedAccount:
     return ConnectedAccount(
         account_id=account_id, provider_id="google", connector_app_id="gmail",
-        email="lena@nestlogic.com", display_name="Lena", claims=claims or ("gmail:read", "gmail:send"),
+        email="writer@company.example", display_name="Lena", claims=claims or ("gmail:read", "gmail:send"),
         credential_id="cred-g",
     )
 
@@ -53,7 +53,7 @@ def _gmail_account(account_id: str = "acc-g", *claims: str) -> ConnectedAccount:
 def _icloud_account(account_id: str = "acc-i", *claims: str) -> ConnectedAccount:
     return ConnectedAccount(
         account_id=account_id, provider_id="icloud_mail", connector_app_id="app_password",
-        email="elena.viter@icloud.com", display_name="", claims=claims or ("email:read", "email:send"),
+        email="reader@icloud.example", display_name="", claims=claims or ("email:read", "email:send"),
         credential_id="cred-i",
     )
 
@@ -129,7 +129,7 @@ async def test_list_shows_both_providers():
     assert response.ok
     rows = response.ret["items"]
     assert [(row["provider"], row["email"]) for row in rows] == [
-        ("gmail", "lena@nestlogic.com"), ("icloud_mail", "elena.viter@icloud.com"),
+        ("gmail", "writer@company.example"), ("icloud_mail", "reader@icloud.example"),
     ]
     assert rows[1]["ref"] == "mail:icloud_mail:acc-i"
     assert response.ret["extra"]["providers"] == ["gmail", "icloud_mail"]
@@ -201,7 +201,7 @@ async def test_send_without_account_across_two_providers_asks_with_labeled_candi
     assert not response.ok
     assert response.error.code == "account_required"
     labels = [row["label"] for row in response.error.details["candidates"]]
-    assert labels == ["Lena (Gmail)", "elena.viter@icloud.com (iCloud Mail)"]
+    assert labels == ["Lena (Gmail)", "reader@icloud.example (iCloud Mail)"]
     assert provider._gmail.calls == [] and provider._icloud.calls == []
 
 

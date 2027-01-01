@@ -22,3 +22,4 @@ export {
   namespaceStyleForKey,
 } from '../shared/namespacePresentation.ts'
 export { objectActionExternalUrl } from '../shared/objectAction.ts'
+export { webAddress } from '../shared/webAddress.ts'

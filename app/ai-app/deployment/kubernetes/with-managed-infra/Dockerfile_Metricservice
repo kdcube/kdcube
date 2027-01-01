@@ -18,7 +18,7 @@ RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
 COPY src/kdcube-ai-app/requirements-metric-service.txt requirements.txt
-RUN pip install --upgrade pip && \
+RUN pip install "pip==26.3.1" && \
     pip install --no-cache-dir -r requirements.txt
 
 # Stage 2: Production stage

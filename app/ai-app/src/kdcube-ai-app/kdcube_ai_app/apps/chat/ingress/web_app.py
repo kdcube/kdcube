@@ -71,7 +71,7 @@ from kdcube_ai_app.infra.rendering.shared_browser import close_shared_browser
 from kdcube_ai_app.apps.chat.emitters import ChatRelayCommunicator
 
 from kdcube_ai_app.apps.middleware.request_trace import RequestTraceMiddleware, shared_cacheable
-from kdcube_ai_app.apps.utils.request_trace import update_trace
+from kdcube_ai_app.apps.utils.request_trace import FILE_CAPABILITY_PATH, logged_request_path, update_trace
 from kdcube_ai_app.apps.middleware.gateway import (
     STATE_FLAG,
     STATE_SESSION,
@@ -651,7 +651,10 @@ async def gateway_middleware(request: Request, call_next):
                 headers[get_settings().RUNTIME_CONFIG.USER_UTC_OFFSET_MIN_HEADER_NAME] = user_utc_offset_min
 
         # session = await app.state.gateway_adapter.process_request(request, [])
-        session = await app.state.gateway_adapter.process_by_policy(request)
+        # A file address authorizes its own operation. The Hub's generic
+        # authentication adapter can read a text or JSON body into its envelope.
+        gateway_options = {"connection_hub": False} if request.url.path.startswith(FILE_CAPABILITY_PATH) else {}
+        session = await app.state.gateway_adapter.process_by_policy(request, **gateway_options)
         setattr(request.state, STATE_SESSION, session)
         update_trace(user_id=session.user_id, session_id=session.session_id)
         setattr(request.state, STATE_USER_TYPE, session.user_type.value)
@@ -882,7 +885,7 @@ async def debug_session(session: UserSession = Depends(require_auth(RequireUser(
 @app.exception_handler(Exception)
 async def exception_handler(request: Request, exc: Exception):
     """Enhanced exception handler that records circuit breaker failures"""
-    logger.exception(f"Unhandled exception in {request.url.path}: {exc}")
+    logger.exception("Unhandled exception in %s: %s", logged_request_path(request.url.path), exc)
 
     # Record failure in appropriate circuit breakers if it's a service error
     if hasattr(app.state, 'gateway_adapter'):
@@ -902,7 +905,7 @@ async def exception_handler(request: Request, exc: Exception):
 @app.exception_handler(CircuitBreakerError)
 async def circuit_breaker_exception_handler(request: Request, exc: CircuitBreakerError):
     """Handle circuit breaker errors gracefully"""
-    logger.warning(f"Circuit breaker '{exc.circuit_name}' blocked request to {request.url.path}")
+    logger.warning("Circuit breaker %r blocked request to %s", exc.circuit_name, logged_request_path(request.url.path))
 
     return JSONResponse(
         status_code=503,

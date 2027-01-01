@@ -342,17 +342,29 @@ async def send_report_to_email(
             "account": selected,
         }
     attachments = await _resolved_attachments(attachment_paths=attachment_paths, attachments_json=attachments_json)
-    msg = _build_email_message(
-        sender_email=str(selected.get("email") or "").strip(),
-        sender_name=str(selected.get("display_name") or "").strip(),
-        recipients=recipients,
-        cc=_split_addresses(cc),
-        bcc=_split_addresses(bcc),
-        subject=subject,
-        body_text=body_markdown,
-        body_html=body_html,
-        attachments=attachments,
-    )
+    try:
+        msg = _build_email_message(
+            sender_email=str(selected.get("email") or "").strip(),
+            sender_name=str(selected.get("display_name") or "").strip(),
+            recipients=recipients,
+            cc=_split_addresses(cc),
+            bcc=_split_addresses(bcc),
+            subject=subject,
+            body_text=body_markdown,
+            body_html=body_html,
+            attachments=attachments,
+        )
+    except ValueError:
+        return {
+            "ok": False,
+            "error": {
+                "code": "mail_request_invalid",
+                "message": "Addresses, the subject and the kind of an attachment must each be one line.",
+                "category": "invalid_request",
+                "user_action_required": False,
+            },
+            "account": selected,
+        }
     if provider == "icloud":
         send_result = await send_icloud_message(store=store, account=selected, msg=msg)
         if not send_result.get("ok"):

@@ -63,6 +63,11 @@ graph TD
   | the first exchange of a code | the visitor |
   | a made-up, ended or missing credential | the visitor |
 
+  What counts is each HTTP request, not each tool call. An MCP client that asks
+  first which protocol version a server speaks sends two for one call. An app
+  that calls an MCP address of its own deployment knows the answer: with
+  `KDCubeRemoteMCPTransport(..., server_of_this_release=True)` one call is one
+  request and counts once.
   A made-up credential never touches a Card's budget. Its check runs before
   the visitor's budget refuses it: whether it is made up is known only then.
   The code is `apps/middleware/count_after_proof.py`. An address that forgets

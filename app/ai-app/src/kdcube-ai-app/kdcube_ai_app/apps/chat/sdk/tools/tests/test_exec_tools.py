@@ -96,7 +96,7 @@ async def test_fetch_ctx_exposes_payload_for_tc_result(tmp_path, monkeypatch):
         "tool_call_id": "tc_email",
     }
     payload = {
-        "account": "lena@nestlogic.com",
+        "account": "writer@company.example",
         "mailbox": "INBOX",
         "checked_count": 50,
         "messages": [

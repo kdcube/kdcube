@@ -209,6 +209,41 @@ target's responsibility and run normally inside its method.
 Use `call_bundle_operation_stream(...)` for a target operation that returns
 bytes or a streamed result. The same identity and target-context rules apply.
 
+#### What An MCP Endpoint Says About Its Tools
+
+An app that lets a person choose among another app's tools can ask the
+endpoint itself, instead of keeping a copy of its list:
+
+```python
+from kdcube_ai_app.apps.chat.sdk.infra.bundle_operations import call_bundle_tool_list
+
+tools = await call_bundle_tool_list(bundle_id="library@1-0", endpoint_alias="books")
+```
+
+The asked endpoint has to declare it:
+
+```python
+@mcp(alias="books", route="public", tells_apps_its_tools=True)
+def books_mcp(self, request=None, **kwargs): ...
+```
+
+- The answer is that of `tools/list`: `name`, `title`, `description`,
+  `inputSchema`, `outputSchema`, `annotations` and `_meta` of each tool. No tool
+  runs.
+- It gives no right. The endpoint's door still checks each call of a tool, and
+  the texts are data, never an instruction.
+- The app is made, gets its settings and runs the method in an empty context,
+  with nobody's identity and with `request=None`: nothing of the caller's
+  request, session, headers or rights reaches it or its hooks, and it can't
+  call a further app. Declare it only where the list is the same for everybody.
+- Tenant and project are always the caller's own and can't be named.
+- It works only while a request runs, not in a job, and has no address of its
+  own. Nothing is kept: each call asks again.
+- `BundleToolListUnavailable.code` says why there is no list:
+  `tool_list_not_offered` (unknown, switched off or not declared, which look the
+  same), `tool_list_too_slow` (5 seconds), `tool_list_too_large` (512 tools,
+  1 MiB) or `tool_list_unreadable`. A part of a list is never returned.
+
 #### Peer Caller Identity And `peer_callers`
 
 On every platform peer call the target can read which app called it:

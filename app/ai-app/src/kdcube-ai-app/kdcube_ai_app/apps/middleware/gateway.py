@@ -11,7 +11,7 @@ from typing import List, Optional, Dict, Iterable
 from pydantic import BaseModel
 
 from kdcube_ai_app.auth.client_address import request_client_address
-from kdcube_ai_app.apps.utils.request_trace import request_id_or_new
+from kdcube_ai_app.apps.utils.request_trace import logged_request_path, request_id_or_new
 from kdcube_ai_app.infra.gateway.gateway import (
     RequestGateway
 )
@@ -66,7 +66,7 @@ def _log_refusal(status_code: int, error: Exception, request: Request) -> None:
     logger.warning(
         "Gateway refused %s %s with %s: %s (user_type=%s session_id=%s)",
         request.method,
-        request.url.path,
+        logged_request_path(request.url.path),
         status_code,
         getattr(error, "message", str(error)),
         user_type,
@@ -227,7 +227,7 @@ class FastAPIGatewayAdapter:
                 bool(auth_header),
                 bool(id_token),
                 header_only_auth,
-                request.url.path,
+                logged_request_path(request.url.path),
             )
 
         return RequestContext(
@@ -329,7 +329,7 @@ class FastAPIGatewayAdapter:
         """
         requirements = requirements or []
         context = self._extract_context(request, header_only_auth=header_only_auth)
-        endpoint = request.url.path
+        endpoint = logged_request_path(request.url.path)
 
         with _refusals(request):
             session = await self.request_auth_resolver.resolve_session(

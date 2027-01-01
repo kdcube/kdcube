@@ -625,7 +625,7 @@ async def build_email_mcp_app(*, entrypoint: Any, request: Any, storage_root: st
             account=account,
             message_id=wanted,
             attachment_id=attachment_id,
-            max_bytes=max_bytes,
+            max_bytes=min(max_bytes, 10 * 1024 * 1024),   # its bytes stand in the answer
             mailbox=str(run_doc.get("mailbox") or "inbox"),
         )
 

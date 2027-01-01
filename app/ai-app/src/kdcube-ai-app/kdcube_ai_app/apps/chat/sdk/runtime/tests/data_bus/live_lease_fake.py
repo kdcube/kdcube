@@ -33,18 +33,20 @@ async def eval_transport_lease(redis, script, key_count, *args):
         record = json.loads(raw)
         if (record.get("registration_id") != generation
                 or record["expires_at"] <= now
+                or record["lease_expires_at"] <= now
+                or record.get("connection_rights_closed_at") is not None
                 or record.get("lease_index_key") != index
                 or record.get("lease_member") != member):
             return 0
         expiry = min(record["expires_at"], deadline)
         record["lease_expires_at"] = expiry
-        await redis.setex(socket, expiry - now, json.dumps(record))
+        await redis.setex(socket, expiry - now + record.get("connection_rights_silence", 0), json.dumps(record))
         await redis.zadd(index, {member: expiry})
         await redis.expire(index, index_ttl)
         if seen is not None:
             (seen_ttl,) = seen_args
             await redis.setex(seen, seen_ttl, str(now))
-        return 1
+        return (expiry - now) * 1000
     if script == PRUNE_MISSING_MEMBER:
         if raw is not None:
             return 0

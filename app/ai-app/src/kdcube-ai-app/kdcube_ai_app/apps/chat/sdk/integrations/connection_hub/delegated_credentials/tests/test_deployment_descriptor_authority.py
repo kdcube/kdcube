@@ -145,3 +145,19 @@ def test_default_agents_delegated_doors_ask_only_for_grants_the_catalog_allows()
         "ported-langgraph-agents@2026-07-13 agent lg-react namespace conv",
         "ported-langgraph-agents@2026-07-13 agent lg-react namespace mem",
     } <= set(checked), checked
+
+
+def test_every_provider_of_the_default_descriptor_asks_a_first_account_for_reading_only() -> None:
+    bundles = _deployment_descriptor()["bundles"]["items"]
+    hub = next(item for item in bundles if item.get("id") == "connection-hub@1-0")
+    providers = hub["config"]["connections"]["delegated_to_kdcube"]["providers"]
+    assert providers
+    for name, provider in providers.items():
+        claims = provider["claims"]
+        first = [claim for claim, said in claims.items() if said.get("first_sign_in") is True]
+        assert first, f"{name} can't be connected: no right is marked for a first account"
+        for claim in first:
+            words = f"{claim} {claims[claim]['label']} {claims[claim]['description']}".lower().replace(":", " ").split()
+            assert not {"write", "send", "post", "publish", "edit", "create", "comment", "delete"} & set(words), claim
+        for app in provider["connector_apps"].values():
+            assert set(app["allowed_claims"]) <= set(claims), name

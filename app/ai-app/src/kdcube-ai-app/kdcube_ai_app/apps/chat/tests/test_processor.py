@@ -3,6 +3,7 @@ import json
 import os
 import time
 from contextlib import asynccontextmanager
+from contextvars import copy_context
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -27,8 +28,6 @@ from kdcube_ai_app.apps.chat.sdk.runtime.comm_ctx import (
     get_current_comm,
     get_current_request_context,
     restore_ctxvars as restore_comm_ctxvars,
-    set_current_bundle_call_context,
-    set_current_request_context,
     snapshot_ctxvars as snapshot_comm_ctxvars,
     touch_current_task_activity,
     update_current_bundle_call_context,
@@ -407,13 +406,10 @@ def test_comm_ctx_snapshots_bundle_call_context():
     with bind_current_request_context(payload):
         snapshot = snapshot_comm_ctxvars()
 
-    try:
-        restore_comm_ctxvars(snapshot)
-        assert get_current_bundle_call_context() == {"automation_id": "task-a", "execution_id": "exec-a"}
-        assert get_current_request_context().bundle_call_context["execution_id"] == "exec-a"
-    finally:
-        set_current_request_context(None)
-        set_current_bundle_call_context({})
+    restored = copy_context()
+    restored.run(restore_comm_ctxvars, snapshot)
+    assert restored.run(get_current_bundle_call_context) == {"automation_id": "task-a", "execution_id": "exec-a"}
+    assert restored.run(get_current_request_context).bundle_call_context["execution_id"] == "exec-a"
 
 
 def test_comm_ctx_update_syncs_request_context_and_snapshots():
@@ -427,13 +423,10 @@ def test_comm_ctx_update_syncs_request_context_and_snapshots():
         }
         snapshot = snapshot_comm_ctxvars()
 
-    try:
-        restore_comm_ctxvars(snapshot)
-        assert get_current_bundle_call_context() == {"automation_id": "task-a", "execution_id": "exec-b"}
-        assert get_current_request_context().bundle_call_context["execution_id"] == "exec-b"
-    finally:
-        set_current_request_context(None)
-        set_current_bundle_call_context({})
+    restored = copy_context()
+    restored.run(restore_comm_ctxvars, snapshot)
+    assert restored.run(get_current_bundle_call_context) == {"automation_id": "task-a", "execution_id": "exec-b"}
+    assert restored.run(get_current_request_context).bundle_call_context["execution_id"] == "exec-b"
 
 
 def test_comm_ctx_patch_binding_restores_request_context():

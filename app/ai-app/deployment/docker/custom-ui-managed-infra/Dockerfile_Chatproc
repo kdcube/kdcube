@@ -25,7 +25,7 @@ RUN apt-get update && apt-get install -y \
 
 RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
-RUN --mount=type=cache,target=/root/.cache/pip pip install --upgrade pip
+RUN --mount=type=cache,target=/root/.cache/pip pip install "pip==26.3.1"
 
 COPY src/kdcube-ai-app/requirements-chat-processor.txt requirements.txt
 COPY src/kdcube-ai-app/requirements-aws.txt requirements-aws.txt

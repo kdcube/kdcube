@@ -135,7 +135,7 @@ def test_tool_call_block_logs_payload(caplog):
             ctx_browser=ctx,
             tool_call_id="tc_test",
             tool_id="email.process_user_emails",
-            payload={"account": "lena@nestlogic.com", "notes": "do not log notes"},
+            payload={"account": "writer@company.example", "notes": "do not log notes"},
         )
 
     assert len(ctx.blocks) == 1
@@ -143,7 +143,7 @@ def test_tool_call_block_logs_payload(caplog):
     assert "turn_id=turn_test" in caplog.text
     assert "call_id=tc_test" in caplog.text
     assert "tool_id=email.process_user_emails" in caplog.text
-    assert '"account": "lena@nestlogic.com"' in caplog.text
+    assert '"account": "writer@company.example"' in caplog.text
     assert "do not log notes" not in caplog.text
 
 
