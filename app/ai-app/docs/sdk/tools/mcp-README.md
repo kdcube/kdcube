@@ -180,8 +180,10 @@ Minimum checklist:
 - bundle-served streamable HTTP apps return `KDCubeMCPServer`, whose default is
   stateless HTTP and whose server accepts modern and legacy clients
 - an app builds its `KDCubeMCPServer` anew for every request, but each tool function
-  is described (signature, schemas) only once for each loaded version of its module;
-  the function itself, its `meta`, annotations and icons are always the request's own
+  whose description the program alone decides is described (signature, schemas) once
+  for each loaded version of its module: types and defaults written in the code, types
+  put together from built-in ones. Any other is described at every request, and the
+  function itself, its `meta`, annotations and icons are always the request's own
 - a bundle-served call is answered as **JSON, not as an event stream**: the
   platform builds the sub-app with `json_response=True` and re-frames a
   single-message stream it did not build. Streamable-HTTP permits both, and a

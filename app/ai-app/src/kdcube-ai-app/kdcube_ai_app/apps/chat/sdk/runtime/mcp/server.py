@@ -41,9 +41,21 @@ class KDCubeMCPServer(MCPServer):
         self.kdcube_streamable_http_path = str(streamable_http_path or "/mcp")
         super().__init__(*args, **kwargs)
 
-    def add_tool(self, fn: Callable[..., Any], name: str | None = None, **about: Any) -> None:
-        """As the SDK's, but a function is described once for each version of its module, not at every request."""
-        tool = described(fn, name=name, **about)
+    def add_tool(
+        self,
+        fn: Callable[..., Any],
+        name: str | None = None,
+        title: str | None = None,
+        description: str | None = None,
+        annotations: Any = None,
+        icons: Any = None,
+        meta: dict[str, Any] | None = None,
+        structured_output: bool | None = None,
+    ) -> None:
+        """As the SDK's. What the program alone decides about a function is worked out once (``tool_descriptions``)."""
+        tool = described(
+            fn, name=name, title=title, description=description, annotations=annotations, icons=icons, meta=meta,
+            structured_output=structured_output)
         manager = self._tool_manager
         if manager.get_tool(tool.name) is not None:  # the SDK's answer to a name given twice: the first one stays
             if manager.warn_on_duplicate_tools:

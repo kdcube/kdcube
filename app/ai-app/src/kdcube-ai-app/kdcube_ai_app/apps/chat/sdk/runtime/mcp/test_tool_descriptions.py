@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import gc
+import inspect
 import types
 import weakref
 from typing import Annotated, Any, Literal
@@ -109,13 +110,92 @@ def test_what_looks_alike_but_is_not_the_same_is_described_anew(nothing_kept):
 
 
 def test_a_module_loaded_anew_starts_with_nothing(nothing_kept):
-    text = "from typing import Literal\nKind = Literal[{}]\ndef pick(kind: 'Kind') -> str:\n    return kind\n"
+    text = "from typing import Literal\nKind = Literal[{}]\n" \
+           "def build():\n    def pick(kind: 'Kind') -> 'str':\n        return kind\n    return pick\n"
     said = []
     for kinds in ("'a'", "'b'"):  # the same function, word for word; what it names is different
         loaded = types.ModuleType("app")
         exec(compile(text.format(kinds), "app", "exec", dont_inherit=True), loaded.__dict__)
-        said.append(module.described(loaded.pick).parameters["properties"]["kind"])
-    assert said[0] != said[1] and nothing_kept == ["pick", "pick"]
+        said += [module.described(loaded.build()).parameters["properties"]["kind"] for _ in range(2)]
+    assert said[0] == said[1] != said[2] == said[3] and nothing_kept == ["pick", "pick"]
+
+
+def test_a_name_that_means_another_type_gives_another_description_both_ways(nothing_kept):
+    loaded = types.ModuleType("app")
+    exec(compile("Kind = int\ndef build():\n    def pick(kind: 'Kind') -> 'str':\n        return ''\n    return pick\n",
+                 "app", "exec", dont_inherit=True), loaded.__dict__)
+    said = []
+    for kind in (int, str, int, str):
+        loaded.Kind = kind
+        both = MCPServer("sdk"), KDCubeMCPServer("ours")
+        for server in both:
+            server.add_tool(loaded.build())
+        said.append([server._tool_manager.get_tool("pick").parameters["properties"]["kind"]["type"] for server in both])
+    assert said == [["integer"] * 2, ["string"] * 2] * 2
+    # the SDK's own four, and ours for the first two only: each meaning is kept under its own key
+    assert len(nothing_kept) == 6
+
+
+def test_a_type_that_could_change_by_itself_is_described_each_time(nothing_kept):
+    text = ("import types\nfrom typing import Literal\nholder = types.SimpleNamespace(Kind=int)\n"
+            "class Own:\n    pass\n"
+            "def build():\n"
+            "    def plain(a: 'int'): ...\n"
+            "    def dotted(a: 'holder.Kind'): ...\n"
+            "    def called(a: 'type(1)'): ...\n"
+            "    def quoted(a: 'list[\"int\"]'): ...\n"
+            "    def own(a: 'Own | None' = None): ...\n"
+            "    return locals()\n")
+    loaded = types.ModuleType("app")
+    exec(compile(text, "app", "exec", dont_inherit=True), loaded.__dict__)
+    for name in ("plain", "dotted", "called", "quoted"):
+        for _ in range(2):
+            module.described(loaded.build()[name])
+    for _ in range(2):
+        with pytest.raises(Exception):
+            module.described(loaded.build()["own"])
+    assert nothing_kept == ["plain"] + ["dotted"] * 2 + ["called"] * 2 + ["quoted"] * 2 + ["own"] * 2
+    assert len(loaded.__dict__[module._KEPT]) == 1
+
+
+def _with_values_of_a_request(value: Any, number: int, words: str) -> Any:
+    server = KDCubeMCPServer("one request")
+
+    @server.tool()
+    def ask(text: str = value) -> str:
+        return text
+
+    @server.tool()
+    def count(*, many: int = number) -> int:
+        return many
+
+    def named(text: str) -> str:
+        return text
+
+    named.__annotations__ = {"text": f"Annotated[str, Field(description='{words}')]"}
+    server.add_tool(named)
+    return server
+
+
+def test_a_value_of_a_request_in_a_default_or_a_type_is_said_and_not_kept():
+    for turn in range(3):
+        value, words = f"visitor-{turn}@example.test", f"person number {turn}"
+        said = {tool["name"]: tool["inputSchema"]["properties"]
+                for tool in _said(_with_values_of_a_request(value, 70001 + turn, words))}
+        assert said["ask"]["text"]["default"] == value and said["count"]["many"]["default"] == 70001 + turn
+        assert said["named"]["text"]["description"] == words
+    assert not globals().get(module._KEPT)
+
+
+def test_add_tool_takes_what_the_sdks_takes_in_the_same_order():
+    def form(kind):
+        return [(one.name, one.kind, one.default) for one in inspect.signature(kind.add_tool).parameters.values()]
+
+    assert form(KDCubeMCPServer) == form(MCPServer)
+    server = KDCubeMCPServer("by place")
+    server.add_tool(lambda a: a, "one", "The title", "What it does", None, None, {"note": 1}, False)
+    (tool,) = _said(server)
+    assert (tool["title"], tool["description"], tool["_meta"]) == ("The title", "What it does", {"note": 1})
 
 
 def test_behind_a_decorator_the_wrapped_function_decides(nothing_kept):
