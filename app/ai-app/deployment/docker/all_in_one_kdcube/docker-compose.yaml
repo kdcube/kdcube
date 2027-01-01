@@ -9,6 +9,7 @@ services:
   postgres-db:
     logging: *kdcube-logging
     image: pgvector/pgvector:pg16
+    init: true
     env_file:
       - path: ${KDCUBE_CONFIG_DIR:-./config}/.env
         required: false
