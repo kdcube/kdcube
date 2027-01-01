@@ -865,9 +865,10 @@ def _load_yaml_mapping_from_storage(storage_uri: str, *, missing_ok: bool = Fals
 
     backend_uri, key = _storage_backend_and_key_from_uri(storage_uri)
     backend = create_storage_backend(backend_uri)
-    if missing_ok and not backend.exists(key):
-        return {}
     try:
+        # A store that does not answer raises here: read as "no such file" it would look like an empty one.
+        if missing_ok and not backend.exists(key):
+            return {}
         raw = backend.read_text(key)
     except Exception as exc:
         raise SecretsManagerError(f"Failed to read secrets descriptor: {storage_uri}") from exc
