@@ -165,7 +165,7 @@ class _Con:
         if q.startswith("SELECT kind, key FROM kdcube_test_conv_retention.conv_archive_deletion_objects"):
             return [{"kind": o["kind"], "key": o["key"]} for o in sorted(self.db.objects, key=lambda o: o["key"])
                     if o["deletion_id"] == args[0] and o["state"] == "planned"]
-        if q.startswith("SELECT DISTINCT o.deletion_id FROM kdcube_test_conv_retention.conv_archive_deletion_objects"):
+        if q.startswith("SELECT d.deletion_id, EXISTS (") and "AS planned" in q:
             user, conv, current, *age_scope = args
             open_ids = set()
             for deletion in self.db.deletions:
@@ -180,8 +180,8 @@ class _Con:
                 elif "age_window" in scope:
                     continue
                 open_ids.add(deletion["deletion_id"])
-            return [{"deletion_id": i} for i in sorted({o["deletion_id"] for o in self.db.objects
-                                                        if o["state"] == "planned"} & open_ids)]
+            planned = {o["deletion_id"] for o in self.db.objects if o["state"] == "planned"}
+            return [{"deletion_id": i, "planned": i in planned} for i in sorted(open_ids)]
         raise AssertionError(f"unexpected fetch: {q}")
 
     def _scope(self, q: str, args) -> list[dict]:
@@ -223,6 +223,11 @@ class _Con:
             return max(stamps) if stamps else None
         if q.startswith("SELECT count(*) FROM kdcube_test_conv_retention.conv_archive_deletion_objects"):
             return sum(1 for o in self.db.objects if o["deletion_id"] == args[0] and o["state"] == "planned")
+        if "NOT (COALESCE(" in q and q.startswith("SELECT 1 FROM kdcube_test_conv_retention.conv_"):
+            user, conversation, apps = args
+            rows = self.db.live_conversations() if "conv_archive_conversations" in q else self.db.messages
+            return next((1 for row in rows if row["user_id"] == user and row["conversation_id"] == conversation
+                         and (row["bundle_id"] or "") not in apps), None)
         raise AssertionError(f"unexpected fetchval: {q}")
 
     async def fetchrow(self, query: str, *args):

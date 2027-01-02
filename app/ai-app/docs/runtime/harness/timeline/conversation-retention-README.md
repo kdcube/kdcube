@@ -135,10 +135,12 @@ routines:
 In this example, the job measures messages strictly older than 365 days.
 The oldest eligible UTC day opens the window. At most two UTC days' worth
 of messages are selected per night, bounded by the age cutoff. The age
-limit uses the timestamp in the message record. The count mode reports hot
-records, cold records, and planned body objects without writing ledgers or
-removing data. An omitted `mode` also counts. Use `mode: delete` after
-checking the count and the release of all workers that run the two jobs.
+limit uses the timestamp in the message record. Both modes leave conversations
+with an open deletion to the retry worker, so those conversations cannot hold
+back the next eligible day. Count mode reports the hot and cold records,
+planned body objects and the number of skipped conversations. It writes no
+ledgers and removes no data. An omitted `mode` also counts. Use `mode: delete`
+after checking the count and the release of all workers that run the two jobs.
 
 The live pass shares the archive lock and takes the ordinary conversation
 lock for each conversation. It yields to foreground work. Each deletion
@@ -148,12 +150,20 @@ their stored bodies, except bodies shared by surviving records of the
 conversation. The body check may read other archive parts of the affected
 conversation. The deletion rewrites a mixed archive part and commits the
 old files to the deletion ledger in the same transaction that retires it.
-The old files are removed from storage before the deletion completes.
-Attachments and conversation-wide storage remain in place.
+The old files are removed from storage before the deletion completes. If no
+message of the conversation remains in either tier, its attachments are
+listed and removed through the same ledger. A message from any app keeps
+the attachments in place. If attachment cleanup is interrupted, the same
+deletion finishes it on retry, even after its last message is gone. Once
+the attachments are planned, this conversation stays closed to new turns
+until those files have been accounted for.
 
 Omit `message_expiry` to stop starting new passes. Already recorded
-deletions still resume. Before rolling back to a version without age
-deletion, disable the policy and let the existing age deletions finish.
+deletions still resume. A pending deletion that has been open for 24 hours
+appears in an aggregate warning when expiry skips it. The retry worker also
+warns about overdue age deletions while the policy is off. Before rolling
+back to a version without age deletion, disable the policy and let the
+existing age deletions finish.
 
 ## Deleting a scope
 

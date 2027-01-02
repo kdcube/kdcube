@@ -69,15 +69,16 @@ def _base_state_tags() -> list[str]:
 def conversation_deletion_sql(alias: str, user_sql: str, conversation_sql: str) -> str:
     """SQL for "a ledger row deletes this whole conversation", in any state.
 
-    Not limited by tags (a tag-scoped deletion removes part of a
-    conversation) and not limited to an empty bundle list (which deletes
-    nothing but still writes a row).
+    Ordinary deletions qualify when their filters can clear the conversation.
+    Age expiry qualifies only after the last message is gone and the final
+    attachments are planned, so a new turn cannot reuse those files on retry.
     """
     a = alias
     return (f"({a}.scope->>'user_id') = {user_sql}"
             f" AND ({a}.scope->>'conversation_id') = {conversation_sql}"
-            f" AND COALESCE(jsonb_array_length({a}.scope->'tags_all'), 0) = 0"
-            f" AND (NOT ({a}.scope ? 'bundle_ids') OR jsonb_array_length({a}.scope->'bundle_ids') > 0)")
+            f" AND (({a}.scope->'age_attachment_cleanup') = 'true'::jsonb"
+            f" OR (COALESCE(jsonb_array_length({a}.scope->'tags_all'), 0) = 0"
+            f" AND (NOT ({a}.scope ? 'bundle_ids') OR jsonb_array_length({a}.scope->'bundle_ids') > 0)))")
 
 
 def open_conversation_deletion_sql(alias: str, user_sql: str, conversation_sql: str) -> str:
@@ -88,7 +89,8 @@ def open_conversation_deletion_sql(alias: str, user_sql: str, conversation_sql: 
     written under the retention lock before anything is deleted) or
     ``failed``; it is not limited by tags (a tag-scoped deletion removes part
     of a conversation); and it is not limited to an empty bundle list (which
-    deletes nothing but still writes a row). ``completed`` rows are history.
+    deletes nothing but still writes a row), unless it records the final
+    attachment cleanup after age expiry. ``completed`` rows are history.
     The predicate matches the partial index ``idx_<schema>_conv_deletions_open``.
     """
     return f"{alias}.state IN ('started', 'failed') AND {conversation_deletion_sql(alias, user_sql, conversation_sql)}"

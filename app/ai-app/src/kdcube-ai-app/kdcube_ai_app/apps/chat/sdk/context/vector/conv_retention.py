@@ -692,47 +692,79 @@ class ConversationRetention:
     # ---------- delete ----------
     async def plan_app_message_expiry(
         self, *, bundle_id: str, cutoff: datetime, max_days: int,
-    ) -> Tuple[Optional[MessageAgeWindow], List[Tuple[str, str]]]:
-        """Find the oldest eligible UTC days and their conversations in one query."""
+    ) -> Tuple[Optional[MessageAgeWindow], List[Tuple[str, str]], Dict[str, int]]:
+        """Return the oldest eligible UTC window, its conversations and counts of deferred conversations."""
         if not bundle_id or not bundle_id.strip() or cutoff.utcoffset() is None or valid_hot_days(max_days) is None:
             raise ValueError("message expiry needs one app, a timezone-aware cutoff and a positive day limit")
         async with self._pool.acquire() as con:
             candidates = await con.fetch(
                 f"""
-                WITH oldest AS (
+                WITH pending AS (
+                    SELECT scope->>'user_id' AS user_id, scope->>'conversation_id' AS conversation_id,
+                           bool_or(scope ? 'age_window' AND scope->>'bundle_id' = $1) AS this_app,
+                           min(created_at) AS first_at
+                      FROM {self.schema}.conv_archive_deletions
+                     WHERE state IN ('started', 'failed')
+                     GROUP BY 1, 2
+                ), deferred AS (
+                    SELECT count(*) AS conversations,
+                           count(*) FILTER (WHERE d.first_at <= now() - interval '24 hours') AS overdue
+                      FROM pending d
+                     WHERE d.this_app OR EXISTS (
+                        SELECT 1 FROM {self.schema}.conv_messages m
+                         WHERE m.user_id = d.user_id AND m.conversation_id = d.conversation_id
+                           AND m.bundle_id = $1 AND m.ts < $2
+                     ) OR EXISTS (
+                        SELECT 1 FROM {self.schema}.conv_archive_conversations c
+                          JOIN {self.schema}.conv_archive_batches b USING (batch_id)
+                         WHERE c.user_id = d.user_id AND c.conversation_id = d.conversation_id
+                           AND c.bundle_id = $1 AND c.min_ts < $2 AND b.state = 'pruned'
+                     )
+                ), oldest AS (
                     SELECT LEAST(
-                        (SELECT ts FROM {self.schema}.conv_messages
-                          WHERE bundle_id = $1 AND ts < $2 ORDER BY ts LIMIT 1),
+                        (SELECT m.ts FROM {self.schema}.conv_messages m
+                          WHERE m.bundle_id = $1 AND m.ts < $2 AND NOT EXISTS (
+                                SELECT 1 FROM pending d
+                                 WHERE d.user_id = m.user_id AND d.conversation_id = m.conversation_id)
+                          ORDER BY m.ts LIMIT 1),
                         (SELECT c.min_ts FROM {self.schema}.conv_archive_conversations c
                           JOIN {self.schema}.conv_archive_batches b USING (batch_id)
                          WHERE c.bundle_id = $1 AND c.min_ts < $2 AND b.state = 'pruned'
+                           AND NOT EXISTS (SELECT 1 FROM pending d
+                                            WHERE d.user_id = c.user_id AND d.conversation_id = c.conversation_id)
                          ORDER BY c.min_ts LIMIT 1)
                     ) AS ts
                 ), bounds AS (
                     SELECT date_trunc('day', ts, 'UTC') AS starts_at,
                            LEAST($2, date_trunc('day', ts, 'UTC') + $3::int * interval '24 hours') AS ends_at
                       FROM oldest WHERE ts IS NOT NULL
+                ), candidates AS (
+                    SELECT m.user_id, m.conversation_id, w.starts_at, w.ends_at
+                      FROM bounds w JOIN {self.schema}.conv_messages m
+                        ON m.ts >= w.starts_at AND m.ts < w.ends_at
+                     WHERE m.bundle_id = $1
+                    UNION
+                    SELECT c.user_id, c.conversation_id, w.starts_at, w.ends_at
+                      FROM bounds w JOIN {self.schema}.conv_archive_conversations c
+                        ON c.max_ts >= w.starts_at AND c.min_ts < w.ends_at
+                      JOIN {self.schema}.conv_archive_batches b USING (batch_id)
+                     WHERE c.bundle_id = $1 AND b.state = 'pruned'
                 )
-                SELECT m.user_id, m.conversation_id, w.starts_at, w.ends_at
-                  FROM bounds w JOIN {self.schema}.conv_messages m
-                    ON m.ts >= w.starts_at AND m.ts < w.ends_at
-                 WHERE m.bundle_id = $1
-                UNION
-                SELECT c.user_id, c.conversation_id, w.starts_at, w.ends_at
-                  FROM bounds w JOIN {self.schema}.conv_archive_conversations c
-                    ON c.max_ts >= w.starts_at AND c.min_ts < w.ends_at
-                  JOIN {self.schema}.conv_archive_batches b USING (batch_id)
-                 WHERE c.bundle_id = $1 AND b.state = 'pruned'
-                ORDER BY user_id, conversation_id
+                SELECT c.*, deferred.conversations AS deferred, deferred.overdue
+                  FROM deferred LEFT JOIN candidates c ON NOT EXISTS (
+                       SELECT 1 FROM pending d WHERE d.user_id = c.user_id AND d.conversation_id = c.conversation_id)
+                 ORDER BY c.user_id, c.conversation_id
                 """,
                 bundle_id, cutoff, max_days,
             )
-        if not candidates:
-            return None, []
         first = candidates[0]
+        deferred = {"skipped_open_deletions": first["deferred"], "overdue_open_deletions": first["overdue"]}
+        if first["starts_at"] is None:
+            return None, [], deferred
         return (
             MessageAgeWindow(first["starts_at"], first["ends_at"]),
             [(row["user_id"], row["conversation_id"]) for row in candidates],
+            deferred,
         )
 
     async def count_app_message_expiry(
@@ -741,9 +773,10 @@ class ConversationRetention:
         """Read the same bounded scope as the live job without changing storage or ledgers."""
         counts = {"hot_rows": 0, "cold_rows": 0, "body_objects": 0}
         async with self._exclusive(wait_s=0):
-            window, candidates = await self.plan_app_message_expiry(
+            window, candidates, deferred = await self.plan_app_message_expiry(
                 bundle_id=bundle_id, cutoff=cutoff, max_days=max_days,
             )
+            counts.update(deferred)
             if window is None:
                 return counts
             for user_id, conversation_id in candidates:
@@ -783,6 +816,7 @@ class ConversationRetention:
         lock_wait_s: float = DELETE_LOCK_WAIT_S,
         storage_owner: Optional[str] = None,
         sweep: Optional[Callable[[], Awaitable[Dict[str, int]]]] = None,
+        skip_open_deletion: bool = False,
     ) -> Dict[str, Any]:
         """Delete a scope of messages from the hot index, the cold tier, their bodies and attachments.
 
@@ -792,7 +826,9 @@ class ConversationRetention:
         `bundle_ids` (used when `bundle_id` is not given) limits the scope to
         those bundles; an empty list matches nothing.
         An age window requires one app and removes only matching messages and
-        their bodies. Shared attachments and conversation storage stay.
+        their bodies. Attachments are also deleted if no message remains in
+        either tier. A scheduled pass can skip a conversation with work
+        already in the deletion ledger and leave it to the retry worker.
 
         Holds the retention lock, so no archive step interleaves; a running
         archive yields it at its next batch boundary. When the lock is not
@@ -827,6 +863,18 @@ class ConversationRetention:
         if age_window is not None and self.store is None:
             raise ConversationDeleteUnavailable("message body storage is unavailable; no age deletion was started")
         async with self._exclusive(wait_s=lock_wait_s):
+            if skip_open_deletion:
+                async with self._pool.acquire() as con:
+                    pending = await con.fetchval(
+                        f"""
+                        SELECT 1 FROM {self.schema}.conv_archive_deletions
+                         WHERE state IN ('started', 'failed') AND scope->>'user_id' = $1
+                           AND scope->>'conversation_id' = $2 LIMIT 1
+                        """,
+                        user_id, conversation_id,
+                    )
+                if pending:
+                    return {"skipped_open_deletion": True}
             return await self._delete_messages_locked(
                 actor=actor, user_id=user_id, conversation_id=conversation_id, bundle_id=bundle_id,
                 bundle_ids=bundle_ids, tags_all=tags_all, reason=reason, storage_owner=storage_owner,
@@ -880,7 +928,7 @@ class ConversationRetention:
                 deletion_id, user_id=user_id, conversation_id=conversation_id, track_files=age_window is not None,
             )
             # What an earlier run planned and did not finish, under that run's id.
-            await self._finish_earlier_objects(
+            resumed = await self._finish_earlier_objects(
                 deletion_id, user_id=user_id, conversation_id=conversation_id,
                 bundle_id=bundle_id, age_window=age_window,
             )
@@ -919,10 +967,7 @@ class ConversationRetention:
             )
             uris = {r["hosted_uri"] for r in hot if r["hosted_uri"]} | cold_uris
             named = await self._named_attachments(uris, folders) if age_window is None else []
-            listed = []
-            if unfiltered:
-                for folder in folders:
-                    listed.extend(await self.archive.backend.list_files_a(folder))
+            listed = await self._list_attachments(folders) if unfiltered else []
             bodies = self._body_objects(uris) if age_window is None else await self._age_body_objects(
                 uris, cold_plan, user_id=user_id, conversation_id=conversation_id,
                 bundle_id=bundle_id, window=age_window,
@@ -964,7 +1009,15 @@ class ConversationRetention:
             else:
                 raise RuntimeError("the cold tier kept changing during the deletion; run it again")
             if age_window is not None:
-                await self._delete_planned(deletion_id)
+                # The attachment folders belong to the whole conversation. Check
+                # both tiers after the scoped delete, including when a retry has
+                # no rows left to remove but the folder cleanup was interrupted.
+                if (resumed or counts["hot_rows"] or counts["cold_rows"]) and not await self._messages_outside_apps(
+                    user_id=user_id, conversation_id=conversation_id, apps=[],
+                ):
+                    listed = await self._list_attachments(folders)
+                    await self._plan_final_attachments(deletion_id, listed)
+                attachments += (await self._delete_planned(deletion_id))["attachment"]
             left = await self._planned_left(deletion_id)
             if left:
                 raise RuntimeError(f"{left} planned object(s) are not deleted yet; run the deletion again")
@@ -1144,6 +1197,12 @@ class ConversationRetention:
             f"{base}/{who}/{owner}/{conversation_id}" for who in _LEGACY_USER_TYPES
         ]
 
+    async def _list_attachments(self, folders: Sequence[str]) -> List[Tuple[str, int]]:
+        listed = []
+        for folder in folders:
+            listed.extend(await self.archive.backend.list_files_a(folder))
+        return listed
+
     def _body_objects(self, uris: Any) -> List[Tuple[str, str, Optional[int]]]:
         # Without the store no body can be deleted, so none is planned.
         if self.store is None:
@@ -1247,6 +1306,18 @@ class ConversationRetention:
         async with self._pool.acquire() as con:
             await self._insert_planned_objects(con, deletion_id, objects)
 
+    async def _plan_final_attachments(self, deletion_id: str, listed: Sequence[Tuple[str, int]]) -> None:
+        """Hold off new turns while the now-empty conversation has planned attachments."""
+        if not listed:
+            return
+        async with self._pool.acquire() as con, con.transaction():
+            await con.execute(
+                f"UPDATE {self.schema}.conv_archive_deletions"
+                " SET scope = jsonb_set(scope, '{age_attachment_cleanup}', 'true'::jsonb) WHERE deletion_id = $1",
+                deletion_id,
+            )
+            await self._insert_planned_objects(con, deletion_id, _attachment_objects([], listed))
+
     async def _insert_planned_objects(
         self, con: Any, deletion_id: str, objects: Sequence[Tuple[str, str, Optional[int]]],
     ) -> None:
@@ -1300,8 +1371,8 @@ class ConversationRetention:
     async def _finish_earlier_objects(
         self, deletion_id: str, *, user_id: str, conversation_id: str,
         bundle_id: Optional[str] = None, age_window: Optional[MessageAgeWindow] = None,
-    ) -> int:
-        """Finish objects already planned for the deletion scope, under their original ids."""
+    ) -> bool:
+        """Finish objects already planned for the scope, and say whether it was open before."""
         args = [user_id, conversation_id, deletion_id]
         if age_window is None:
             scope_sql = "NOT (d.scope ? 'age_window')"
@@ -1311,20 +1382,22 @@ class ConversationRetention:
         async with self._pool.acquire() as con:
             earlier = await con.fetch(
                 f"""
-                SELECT DISTINCT o.deletion_id FROM {self.schema}.conv_archive_deletion_objects o
-                  JOIN {self.schema}.conv_archive_deletions d ON d.deletion_id = o.deletion_id
-                 WHERE o.state = 'planned' AND d.state IN ('started', 'failed') AND d.deletion_id <> $3
+                SELECT d.deletion_id, EXISTS (
+                    SELECT 1 FROM {self.schema}.conv_archive_deletion_objects o
+                     WHERE o.deletion_id = d.deletion_id AND o.state = 'planned'
+                ) AS planned
+                  FROM {self.schema}.conv_archive_deletions d
+                 WHERE d.state IN ('started', 'failed') AND d.deletion_id <> $3
                    AND (d.scope->>'user_id') = $1 AND (d.scope->>'conversation_id') = $2
                    AND {scope_sql}
-                 ORDER BY o.deletion_id
+                 ORDER BY d.deletion_id
                 """,
                 *args,
             )
-        finished = 0
         for row in earlier:
-            done = await self._delete_planned(row["deletion_id"])
-            finished += done["body"] + done["attachment"]
-        return finished
+            if row["planned"]:
+                await self._delete_planned(row["deletion_id"])
+        return bool(earlier)
 
     async def _finish_deletion(self, deletion_id: str, state: str, counts: Dict[str, int], *, error: str = "") -> None:
         async with self._pool.acquire() as con:
