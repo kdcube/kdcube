@@ -24,6 +24,10 @@ from kdcube_ai_app.auth.bundle.first_sign_in_store import FirstSignInStore, plat
 from kdcube_ai_app.auth.bundle.session_schema import TABLE_USERS
 from kdcube_ai_app.auth.bundle.sessions import BundleSessionAuthority, BundleSessionError
 from kdcube_ai_app.auth.tests.test_bound_session_issuance_store import store  # noqa: F401
+from kdcube_ai_app.auth.AuthManager import AuthenticationError
+from kdcube_ai_app.auth.bundle.login_lane import PlatformSessionBackend
+from kdcube_ai_app.auth.bundle.platform_principal import PlatformPrincipalResolution
+from kdcube_ai_app.auth.tests.test_platform_principal import _identity
 from kdcube_ai_app.auth.tests.test_bundle_sessions import FakeRedis
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.skipif(not os.environ.get("REDIS_URL"), reason="REDIS_URL is not set")]
@@ -455,7 +459,7 @@ async def test_somebody_who_signs_in_with_the_address_while_it_is_taken_off_lose
 
     async def one_more(address):
         found = await look(address)
-        if len(sessions) == 0 and await pressed.people.address_kept_out(address):
+        if len(sessions) == 0 and await _is_marked(pressed, address):
             await pressed.register("provider:late", MAIL)
             sessions.append(await pressed.authority.login(sub="provider:late", ttl_seconds=300))
             found = await look(address)
@@ -465,6 +469,61 @@ async def test_somebody_who_signs_in_with_the_address_while_it_is_taken_off_lose
     assert (await pressed.press(address=MAIL))["sessions_ended"] == 1
     with pytest.raises(BundleSessionError):
         await pressed.authority.validate_token(sessions[0].token)
+
+
+async def _is_marked(world, address):
+    async with world.people._pool.acquire() as connection:
+        return await connection.fetchval(
+            f"SELECT 1 FROM {world.people.schema}.first_sign_in_addresses WHERE address_norm = $1 AND state = 'kept_out'",
+            address) is not None
+
+
+async def test_a_let_in_between_the_late_look_and_the_ending_keeps_the_new_session(pressed, monkeypatch):
+    """Somebody without a mark is found, the address is let in, they sign in, and only then the ending comes."""
+    look, fresh = pressed.people.accounts_for_email, []
+
+    async def let_in_right_after(address):
+        found = await look(address)
+        if not fresh and await _is_marked(pressed, address):
+            await pressed.register("provider:late", MAIL)
+            found = await look(address)
+            assert "error" not in await pressed.press_in(address=MAIL)
+            fresh.append(await pressed.authority.login(sub="provider:late", ttl_seconds=300))
+        return found
+
+    monkeypatch.setattr(pressed.people, "accounts_for_email", let_in_right_after)
+    await pressed.press(address=MAIL)
+    assert fresh and await pressed.authority.validate_token(fresh[0].token)
+
+
+async def test_a_slow_sign_in_that_is_refused_ends_only_its_own_session(pressed):
+    """Made before the take-off, refused by its second look, and that refusal comes after a let-in and a new sign-in."""
+    looks, fresh = [], []
+
+    async def principal(_identity, **_more):
+        looks.append(1)
+        if len(looks) == 2:
+            await pressed.press(address=MAIL)
+            await pressed.press_in(address=MAIL)
+            fresh.append(await pressed.authority.login(sub=PERSON, ttl_seconds=300))
+            raise AuthenticationError("taken off when it looked")
+        return PlatformPrincipalResolution(user_id=PERSON, source="test", edge_id="")
+
+    made, login = [], pressed.authority.login_or_register
+
+    async def noted(**given):
+        made.append(await login(**given))
+        return made[-1]
+
+    pressed.authority.login_or_register = noted
+    backend = PlatformSessionBackend(
+        pressed.authority, grants=lambda *_: (["kdcube:role:registered"], [], "test"), principal_resolver=principal,
+        policy=SimpleNamespace(max_ttl_seconds=3600), never_kept_out=frozenset())
+    with pytest.raises(AuthenticationError):
+        await backend.login_or_register(_identity(email=MAIL), expires_at=2**31)
+    assert await pressed.authority.validate_token(fresh[0].token)
+    with pytest.raises(BundleSessionError):
+        await pressed.authority.validate_token(made[0].token)
 
 
 async def test_two_workers_that_start_together_change_an_older_list_once(world):

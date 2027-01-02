@@ -124,7 +124,7 @@ async def test_the_protection_of_taking_off_holds_for_an_app_too(store):
     assert store.addresses == {} and store.ended == []
     done = await take_off("two@example.test")
     assert done["failed_step"] is None and store.addresses == {"two@example.test": "kept_out"}
-    assert store.ended == [["provider:two"], ["provider:two"]]
+    assert store.ended == [["provider:two"]]
 
 
 @pytest.mark.asyncio

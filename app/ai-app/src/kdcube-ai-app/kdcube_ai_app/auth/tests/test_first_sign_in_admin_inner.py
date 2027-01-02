@@ -66,8 +66,8 @@ class FakeStore:
         self._check()
         return self.people.get(subject)
 
-    async def address_kept_out(self, address):
-        return self.addresses.get(address) == "kept_out"
+    async def end_late_sessions(self, address, accounts):
+        return len(accounts) if self.addresses.get(address) == "kept_out" else 0
 
     async def accounts_for_email(self, email):
         self._check()

@@ -440,14 +440,18 @@ class FirstSignInStore:
             raise FirstSignInStoreError(REASON_UNAVAILABLE) from None
         return sorted(row["subject"] for row in rows)
 
-    async def address_kept_out(self, address: str) -> bool:
+    async def end_late_sessions(self, address: str, accounts: list[str]) -> int:
+        """Ends the sessions of accounts that carry no mark of their own, while their address is taken off. A let-in
+        waits for the address's row, so a session begun after it is never met here."""
         try:
-            async with self._pool.acquire() as connection:
-                return await connection.fetchval(
-                    f"SELECT 1 FROM {self.schema}.first_sign_in_addresses WHERE address_norm = $1 AND state = 'kept_out'",
-                    norm(address)) is not None
+            async with self._pool.acquire() as connection, connection.transaction():
+                if await connection.fetchval(
+                        f"""SELECT 1 FROM {self.schema}.first_sign_in_addresses
+                            WHERE address_norm = $1 AND state = 'kept_out' FOR UPDATE""", norm(address)) is None:
+                    return 0
+                return await self._end_sessions_on(connection, accounts)
         except Exception as exc:
-            logger.error("first sign-in list: address read failed (%s)", type(exc).__name__)
+            logger.error("first sign-in list: late sessions not ended (%s)", type(exc).__name__)
             raise FirstSignInStoreError(REASON_UNAVAILABLE) from None
 
     async def _set_disabled_on(self, connection: Any, accounts: list[str], disabled: bool) -> int:

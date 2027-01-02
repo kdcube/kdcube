@@ -245,15 +245,10 @@ class PlatformSessionBackend:
         try:
             # The second look, after the session is made: taken off in the meantime ends it at once.
             await self._principal_resolver(identity)
-        except AuthenticationError as exc:
-            from kdcube_ai_app.auth.bundle.first_sign_in_store import REASON_TAKEN_OFF
-
-            if getattr(exc, "reason", None) == REASON_TAKEN_OFF:
-                # Taken off in the meantime: every session of the person ends.
-                await self._authority.invalidate_user(sub)
-            else:
-                # Refused for any other reason, or the list could not answer: only the session just made ends.
-                await self._authority.logout(session_id=grant.session_id)
+        except AuthenticationError:
+            # Only the session just made ends. Every other sign-in looks for itself, the take-off ends those before it,
+            # and one begun after the person was let in again stays.
+            await self._authority.logout(session_id=grant.session_id)
             raise
         claims = dict(grant.claims or {})
         return IssuedSession(

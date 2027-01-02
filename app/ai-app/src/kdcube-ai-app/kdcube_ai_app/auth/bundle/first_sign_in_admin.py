@@ -227,13 +227,13 @@ async def _end_sessions_and_check(store: FirstSignInStore, answer: dict[str, Any
         return _flat(answer, {"sessions_ended": None, "failed_step": "sessions"})
     try:
         ended += int(await end_sessions(accounts))
-        ended += int(await end_sessions(accounts))
         address = (answer.get("address") or {}).get("address")
         # Who signed in with this address while it was marked has no mark and is not switched off; the next sign-in is
-        # refused. Not when the address was let in again meanwhile.
+        # refused. Decided and done on the address's locked row: not when it was let in again meanwhile.
         late = sorted({*await store.accounts_for_email(address)} - {*accounts} - spared) if address else []
-        if late and await store.address_kept_out(address):
-            ended += int(await end_sessions(late, only_off=False))
+        if late:
+            ended += await store.end_late_sessions(address, late)
+            await end_sessions(late)  # what other processes keep of them
     except Exception as exc:  # noqa: BLE001 - kinds only in the log, never an address
         logger.error("first sign-in list: ending sessions failed (%s)", type(exc).__name__)
         return _flat(answer, {"sessions_ended": None, "failed_step": "sessions"})
@@ -256,7 +256,7 @@ async def _administrator(request: Any) -> tuple[bool, str, str | None]:
     return True, norm(session.email), str(session.subject or "") or None
 
 
-async def _end_sessions(accounts: list[str], *, only_off: bool = True) -> int:
+async def _end_sessions(accounts: list[str]) -> int:
     """Ends every live session of these accounts through the bound session store. Raises if it cannot.
 
     Only while an account is switched off: a let-in that came meanwhile, and the sign-in after it, stay."""
@@ -267,7 +267,7 @@ async def _end_sessions(accounts: list[str], *, only_off: bool = True) -> int:
         raise RuntimeError("no session store bound")
     total = 0
     for account in accounts:
-        total += int(await store.invalidate_user(account, only_off=only_off) or 0)
+        total += int(await store.invalidate_user(account, only_off=True) or 0)
     return total
 
 
