@@ -120,14 +120,13 @@ def _provider_supported(provider: str) -> bool:
 
 
 def _telegram_init_data(envelope: RequestEnvelope) -> str:
+    """From a header or the body, never from the address: addresses are kept in logs."""
     body = envelope.json_body()
     return _first(
         [
             envelope.headers.get("x-telegram-init-data"),
             envelope.headers.get("telegram-init-data"),
             envelope.headers.get("x-kdcube-telegram-init-data"),
-            envelope.query.get("telegram_init_data"),
-            envelope.query.get("tgwebappdata"),
             body.get("telegram_init_data") if isinstance(body, Mapping) else "",
             body.get("initData") if isinstance(body, Mapping) else "",
         ]

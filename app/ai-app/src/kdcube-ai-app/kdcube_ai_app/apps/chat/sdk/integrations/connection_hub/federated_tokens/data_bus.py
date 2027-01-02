@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import inspect
 from importlib import import_module
 from typing import Any, Iterable, Mapping
 
@@ -24,6 +25,10 @@ FederatedTokenExpired = _core.FederatedTokenExpired
 FederatedTokenGrant = _core.FederatedTokenGrant
 FederatedTokenInvalid = _core.FederatedTokenInvalid
 FederatedTokenVerification = _core.FederatedTokenVerification
+
+
+# A package from before tokens for links verifies without ``transports``, and refuses such a token by itself.
+KNOWS_LINK_TOKENS = "transports" in inspect.signature(_core.verify_federated_data_bus_token).parameters
 
 
 def _request_context_from_request(request: Any) -> RequestContext:
@@ -88,8 +93,22 @@ async def issue_federated_data_bus_token(
     permissions: Iterable[str] | None = None,
     identity_authority: Mapping[str, Any] | None = None,
     ttl_seconds: int = FEDERATED_TOKEN_DEFAULT_TTL_SECONDS,
+    allowed_transports: Iterable[str] | None = None,
+    link_purposes: Iterable[str] = (),
+    not_after: int | None = None,
     secret: str | bytes | None = None,
 ) -> Any:
+    """Issue the scoped token for an identity the caller has verified.
+
+    ``allowed_transports=("data_bus.link",)`` with ``link_purposes`` makes a token whose connection joins links of
+    these purposes and does nothing else. ``not_after`` (Unix seconds) is the end of what the token is made from, for
+    example of a signed proof: the token never outlives it, and ``FederatedTokenExpired`` says that it is over.
+    """
+    narrow = {} if allowed_transports is None and not link_purposes and not_after is None else {
+        **({} if allowed_transports is None else {"allowed_transports": allowed_transports}),
+        "link_purposes": link_purposes, "not_after": not_after}
+    if narrow and not KNOWS_LINK_TOKENS:
+        raise FederatedTokenInvalid("the installed Connection Hub package has no tokens for links")
     user_type_value = (
         user_type.value
         if isinstance(user_type, UserType)
@@ -112,6 +131,7 @@ async def issue_federated_data_bus_token(
         permissions=permissions,
         identity_authority=identity_authority,
         ttl_seconds=ttl_seconds,
+        **narrow,
         secret=secret,
         secret_loader=_secret_loader,
         token_key_builder=ns_key,
@@ -128,6 +148,7 @@ async def verify_federated_data_bus_token(
     session_manager: Any,
     secret: str | bytes | None = None,
     now: int | None = None,
+    transports: Iterable[str] = ("data_bus",),
 ) -> Any:
     return await _core.verify_federated_data_bus_token(
         token=token,
@@ -138,6 +159,7 @@ async def verify_federated_data_bus_token(
         session_manager=session_manager,
         secret=secret,
         now=now,
+        **({"transports": transports} if KNOWS_LINK_TOKENS else {}),
         secret_loader=_secret_loader,
         token_key_builder=ns_key,
     )

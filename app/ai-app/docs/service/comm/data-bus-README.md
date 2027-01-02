@@ -555,6 +555,7 @@ backing session before accepting the connection. The token body stays minimal:
 identity provenance, roles, and permissions live on the backing `UserSession`,
 not inside the token. After admission, `data_bus.publish` uses the same
 normalized actor/reply metadata as ordinary platform-authenticated sockets.
+Chat events on such a connection are refused with `transport_not_allowed`.
 
 Use the full bundle recipe in
 [Federated Data Bus Session Tokens](../../sdk/bundle/auth-bundle-federated-README.md).
@@ -1059,6 +1060,12 @@ link:** what the peer asks for by itself is not proof. A link ends 45 seconds
 after it was opened or last renewed, also while it is in use, and never outlives
 a member's credential.
 
+**A page without a browser session** joins with
+[a token for links only](../../sdk/bundle/auth-bundle-federated-README.md#a-token-for-links-only).
+`scoped_page=True` in `links.open` keeps the link for such a connection. Its
+token names the purposes it may join (`link_purpose_not_allowed` otherwise);
+after the token's end nothing more is sent or delivered on it.
+
 | A member sends | With | It gets |
 |---|---|---|
 | `data_bus.link.join` | `link_id`, a page also `token` | `role`, `purpose`, `about`, `expires_at`, `peer_joined` |
@@ -1135,7 +1142,7 @@ messages. Each member may send 64 messages and checks a second with a burst of
 256, at most 256 messages wait at once, and one socket may be in 256 links. `data` is never read, stored or logged; members
 that do not want the server to be able to read it encrypt it themselves.
 Refusals and logs carry fixed codes only, among them `link_disabled`,
-`link_closed`, `link_not_joined`, `link_member_mismatch`, `link_member_moved`,
+`link_closed`, `link_not_joined`, `link_member_mismatch`, `link_purpose_not_allowed`, `link_member_moved`,
 `link_token_invalid`, `link_origin_not_allowed`, `link_owner_absent`,
 `link_peer_absent`, `link_check_owner_only`, `link_rate_limited`,
 `link_message_too_large`, `link_limit`, `link_expired`, `link_page_session_inactive` and

@@ -20,6 +20,9 @@ import kdcube_ai_app.auth.session_authority_runtime as session_runtime
 from kdcube_ai_app.apps.chat.emitters import ChatRelayCommunicator
 from kdcube_ai_app.apps.chat.ingress.socketio import links as ingress_links
 from kdcube_ai_app.apps.chat.ingress.socketio.tests import test_data_bus_rooms_redis as rooms_suite
+from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.federated_tokens.data_bus import (
+    KNOWS_LINK_TOKENS, issue_federated_data_bus_token,
+)
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.links import (
     LINK_TTL_SECONDS, MAX_HELD_LINKS, MAX_HELD_SECONDS, DataBusLinkError, DataBusLinkRegistry,
     authority_changed_channel, link_key,
@@ -73,6 +76,8 @@ def authority(monkeypatch):
 
 class Replica(rooms_suite.Replica):
     async def _connect(self, sid, environ, auth):
+        if "federated_token" in auth:  # an application's token: the real admission
+            return await self.handler._handle_connect(sid, environ, auth)
         handler, name = self.handler, auth.get("card") or ""
         session = UserSession(
             session_id=auth["session_id"], user_type=UserType.REGISTERED, fingerprint="fp",
@@ -645,3 +650,75 @@ async def test_switched_off_no_question_is_answered(world, descriptor):
     descriptor({}, component="ingress")
     with pytest.raises(DataBusLinkError, match="link_disabled"):
         await _held(world, link_id)
+
+
+READER = UserSession(session_id="reader-session", user_type=UserType.EXTERNAL, fingerprint="fp", user_id="reader-7",
+                     username=None, email=None, roles=[], permissions=[], timezone="UTC")
+
+
+@pytest.fixture
+def reader(world, monkeypatch):
+    """Makes the application's token for links of one purpose, as its HTTPS answer carries it."""
+    if not KNOWS_LINK_TOKENS:
+        pytest.skip("the installed Connection Hub package has no tokens for links")
+    from kdcube_ai_app.apps.chat.sdk import config as sdk_config
+
+    async def session(self, *_):
+        return READER
+
+    async def secret(key, default=None, **_):
+        return "test-secret" if key == "platform.services.federated_token.secret" else default
+
+    monkeypatch.setattr(rooms_suite._Sessions, "get_session_by_id", session)
+    monkeypatch.setattr(rooms_suite._Sessions, "get_or_create_session", session, raising=False)
+    monkeypatch.setattr(sdk_config, "get_secret", secret)
+
+    async def connect(replica, *, purposes=("terminal",), **token):
+        grant = await issue_federated_data_bus_token(
+            request=SimpleNamespace(headers={}, client=SimpleNamespace(host="127.0.0.1"), app=replica.handler.app),
+            **world.scope, bundle_id=BUNDLE, user_id=READER.user_id, user_type="external",
+            allowed_transports=("data_bus.link",), link_purposes=purposes, **token)
+        return await world.client(replica, **world.scope, bundle_id=BUNDLE, federated_token=grant.token)
+    return connect
+
+
+READER_PAGE = {"peer_page": DataBusRoomPage(session_id=READER.session_id, user_id=READER.user_id), "scoped_page": True}
+
+
+@pytest.mark.asyncio
+async def test_a_page_with_a_token_for_links_reads_over_its_link_and_does_nothing_else(world, reader):
+    first, second = await world.replica(), await world.replica()
+    owner, page = await world.card("owner", first), await reader(second)
+    opened = await world.open(**READER_PAGE)
+    link_id = opened.link.link_id
+    assert (await owner.call("join", link_id=link_id))["ok"]
+    assert (await page.call("join", link_id=link_id, token=opened.page_token))["role"] == "peer"
+    assert (await page.call("send", link_id=link_id, n=1, data="a question"))["ok"]
+    assert (await owner.call("send", link_id=link_id, n=1, data="an answer"))["ok"]
+    assert await until(lambda: owner.of("message") and page.of("message"), 3)
+    for event in ("chat_message", "conv_status.get", "data_bus.room.join"):
+        assert (await page.sio.call(event, {}, timeout=10))["error"] == "transport_not_allowed", event
+    assert "transport_not_allowed" in str(await page.sio.call("data_bus.publish", {}, timeout=10))
+
+    another = await reader(first, purposes=("files",))
+    assert (await another.call("join", link_id=link_id, token=opened.page_token))["error"] == "link_purpose_not_allowed"
+    ordinary = await world.client(first, session_id=READER.session_id)
+    assert (await ordinary.call("join", link_id=link_id, token=opened.page_token))["error"] == "link_member_mismatch"
+    assert (await world.registry.read(**world.scope, link_id=link_id)).scoped_page is True
+
+
+@pytest.mark.asyncio
+async def test_the_tokens_end_closes_the_connection_and_a_new_one_goes_on_with_the_same_link(world, reader):
+    replica = await world.replica()
+    owner = await world.card("owner", replica)
+    page = await reader(replica, not_after=int(time.time()) + 3)
+    opened = await world.open(**READER_PAGE)
+    link_id = opened.link.link_id
+    assert (await owner.call("join", link_id=link_id))["ok"]
+    assert (await page.call("join", link_id=link_id, token=opened.page_token))["ok"]
+    assert await until(lambda: not page.sio.connected, 5)  # idle, and closed all the same
+    again = await reader(replica)
+    assert (await again.call("join", link_id=link_id, token=opened.page_token))["role"] == "peer"
+    assert (await owner.call("send", link_id=link_id, n=2, data="after the break"))["ok"]
+    assert await until(lambda: len(again.of("message")) == 1, 3)
+    assert not owner.of("closed")

@@ -154,6 +154,7 @@ class DataBusLink:
     expires_at: int
     owner_socket: DataBusLinkSocket | None = None
     peer_socket: DataBusLinkSocket | None = None
+    scoped_page: bool = False
 
     def card(self, role: str) -> DataBusExactRoute | None:
         return self.owner if role == OWNER else self.peer_card
@@ -231,18 +232,23 @@ class DataBusLinkRegistry:
     # ---------- the application's calls ----------
 
     async def open(self, *, tenant: str, project: str, bundle_id: str, owner: str, purpose: str,
-                   about: str = "", peer_card: str = "", peer_page: DataBusRoomPage | None = None) -> DataBusLinkOpened:
+                   about: str = "", peer_card: str = "", peer_page: DataBusRoomPage | None = None,
+                   scoped_page: bool = False) -> DataBusLinkOpened:
         """Open a link between the owner's Card and one peer; Cards are named by principal (``card:<access id>``).
 
         ``purpose`` is the kind of use and ``about`` the one thing it was allowed for (this terminal, this project).
         Both are the application's words: each member gets them at its join and the owner again with every check, and
         the owner serves nothing else on this link. Both members are current now. ``link_owner_absent`` and
         ``link_peer_absent`` say that a Card has no live registration in this scope.
+
+        ``scoped_page``: the page joins only from a connection opened with this application's token for links
+        (``allowed_transports=("data_bus.link",)``) that names this purpose, never from an ordinary one.
         """
         if not data_bus_links_enabled():
             raise DataBusLinkError("link_disabled")
         if (not _text(purpose, limit=64) or (about and not _text(about, limit=512))
-                or bool(peer_card) == (peer_page is not None) or owner == peer_card):
+                or bool(peer_card) == (peer_page is not None) or owner == peer_card
+                or type(scoped_page) is not bool or (scoped_page and peer_page is None)):
             raise DataBusLinkError("link_request_invalid")
         scope = dict(tenant=tenant, project=project, bundle_id=bundle_id)
         owner_route = await self._registered(OWNER, owner, **scope)
@@ -250,13 +256,14 @@ class DataBusLinkRegistry:
         token = secrets.token_urlsafe(32) if peer_page is not None else ""
         link = DataBusLink(
             **scope, link_id=uuid.uuid4().hex, purpose=purpose, about=about, owner=owner_route, peer_card=peer_route,
-            peer_page=peer_page, token_sha256=token_digest(token) if token else "", expires_at=0)
+            peer_page=peer_page, token_sha256=token_digest(token) if token else "", expires_at=0,
+            scoped_page=scoped_page)
         expires_at = await self.require_authority(link)
         key = link_key(tenant, project, link.link_id)
         grant = {"schema": LINK_SCHEMA, "bundle_id": bundle_id, "purpose": purpose, "about": about,
                  "owner": owner_route.to_dict(), "peer_card": peer_route.to_dict() if peer_route else None,
                  "peer_page": asdict(peer_page) if peer_page is not None else None,
-                 "token_sha256": link.token_sha256}
+                 "token_sha256": link.token_sha256, **({"scoped_page": True} if scoped_page else {})}
         try:
             pipe = self.redis.pipeline(transaction=True)
             pipe.hset(key, mapping={"grant": json.dumps(grant, separators=(",", ":"), sort_keys=True),
@@ -398,6 +405,7 @@ class DataBusLinkRegistry:
                 peer_card=DataBusExactRoute.from_mapping(grant["peer_card"]) if grant["peer_card"] else None,
                 peer_page=DataBusRoomPage(**grant["peer_page"]) if grant["peer_page"] else None,
                 token_sha256=grant["token_sha256"], expires_at=int(fields["expires_at"]),
+                scoped_page=grant.get("scoped_page") is True,
                 **{f"{role}_socket": DataBusLinkSocket(**json.loads(fields[role]))
                    for role in (OWNER, PEER) if role in fields})
         except (DataBusExactRouteError, DataBusRoomError, KeyError, TypeError, ValueError):
