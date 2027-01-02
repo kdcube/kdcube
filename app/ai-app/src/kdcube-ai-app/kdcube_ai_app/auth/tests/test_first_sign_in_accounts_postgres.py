@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import time
 
@@ -32,10 +33,31 @@ async def signup_list(store):
     return result
 
 
-async def person(store, name, email, *, roles=(), verified=True, **more):
+async def person(store, name, email, *, roles=(), verified=True, session=True, **more):
     await store.register_user(sub=name, now=int(time.time()), updates={
         "email": email, "roles": list(roles), "provider": "provider",
         "metadata": {} if verified is None else {"email_verified": verified}, **more})
+    if session:
+        await begin_session(store, name)
+
+
+async def begin_session(store, name):
+    now = int(time.time())
+    assert await store.issue_session({
+        "session_id": f"session-{name}", "sub": name, "token_sha256": hashlib.sha256(name.encode()).hexdigest(),
+        "version": 1, "iat": now, "exp": now + 600, "max_exp": now + 900, "last_seen": now}, expected_version=1)
+
+
+async def reserve(store, name, email):
+    """What is kept when a session is prepared for somebody, and not begun yet."""
+    now = int(time.time())
+    return await store.reserve_issuance(
+        hashlib.sha256(f"identity-{name}".encode()).hexdigest(), "b" * 64, f"planned-{name}",
+        hashlib.md5(name.encode()).hexdigest(), now + 900, expected_version=1,
+        user_record={"sub": name, "email": email, "metadata": {"email_verified": True}},
+        session_record={"session_id": f"planned-{name}", "sub": name, "version": 1,
+                        "token_sha256": hashlib.sha256(f"planned-{name}".encode()).hexdigest(),
+                        "iat": now, "exp": now + 600, "max_exp": now + 900, "last_seen": now})
 
 
 async def read(signup_list, query="", page=1, own=frozenset({ROBOT})):
@@ -105,7 +127,7 @@ async def test_somebody_the_app_does_not_know_gets_nothing(made_up_app):
 
 @pytest.mark.asyncio
 async def test_who_never_signed_in_who_is_listed_and_who_is_kept_out(store, signup_list):
-    await person(store, "provider:old", "old@example.test", verified=None)   # from before the list
+    await person(store, "provider:old", "old@example.test")   # from before the list
     await signup_list.admit(subject="provider:new", email="new@example.test", email_verified=True, known_here=False)
     await person(store, "provider:new", "new@example.test")
     await signup_list.add_address(address="invited@example.test", actor="a@example.test")
@@ -143,6 +165,59 @@ async def test_one_row_for_an_address_but_never_for_one_that_is_not_confirmed(st
     async with store._pool.acquire() as connection:
         await connection.execute(f"UPDATE {store.schema}.kdcube_bundle_session_users SET disabled = TRUE WHERE subject = 'other:a'")
     assert (await read(signup_list))["accounts"][0]["kept_out"] is False
+
+
+@pytest.mark.asyncio
+async def test_an_account_joins_an_address_only_where_it_is_proven_for_that_account(store, signup_list):
+    """Nothing said is no proof: neither for the row it stands in, nor for a mark by address."""
+    mail = "ann@example.test"
+    await person(store, "a:true", mail)
+    await person(store, "b:nothing-said", mail, verified=None, roles=[SUPER])
+    await person(store, "c:false", mail, verified=False)
+    await person(store, "d:a-word", mail, verified="true")
+    await person(store, "e:google", mail, metadata={"google_email": "Ann@example.test", "google_email_verified": True})
+    await person(store, "f:google-of-another", mail,
+                 metadata={"google_email": "other@example.test", "google_email_verified": True})
+    await person(store, "g:google-overruled", mail,
+                 metadata={"google_email": mail, "google_email_verified": True, "email_verified": False})
+    # The list kept an address as verified when it let them in: proof for that address, and not for a later one.
+    await signup_list.admit(subject="h:list", email=mail, email_verified=True, known_here=False)
+    await person(store, "h:list", mail, verified=None)
+    await signup_list.admit(subject="i:list-other", email="before@example.test", email_verified=True, known_here=False)
+    await person(store, "i:list-other", mail, verified=None)
+
+    got = await read(signup_list, own=frozenset({mail}))
+    assert [(row["accounts"], row["address_confirmed"], row["administrator"], row["server_account"])
+            for row in got["accounts"]] == [
+        (["a:true", "e:google", "h:list"], True, False, True),
+        (["b:nothing-said"], False, True, False), (["c:false"], False, False, False),
+        (["d:a-word"], False, False, False), (["f:google-of-another"], False, False, False),
+        (["g:google-overruled"], False, False, False), (["i:list-other"], False, False, False)]
+    assert {row["address"] for row in got["accounts"]} == {mail}
+
+
+@pytest.mark.asyncio
+async def test_signed_in_needs_a_session_that_began_and_says_when_it_is_not_known(store, signup_list):
+    await reserve(store, "a:reserved", "a@example.test")
+    await person(store, "b:began", "b@example.test")
+    await person(store, "c:before-sessions", "c@example.test", session=False)
+    await person(store, "d:before-and-reserved", "d@example.test", session=False)
+    async with store._pool.acquire() as connection:
+        await connection.execute(
+            f"UPDATE {store.schema}.kdcube_bundle_session_users SET created_at = now() - interval '1 year' WHERE subject LIKE 'd:%'")
+    await reserve(store, "d:before-and-reserved", "d@example.test")
+    await signup_list.add_address(address="e@example.test", actor="a@example.test")
+    await signup_list.admit(subject="f:let-in", email="f@example.test", email_verified=True, known_here=False)
+
+    async def said(own=frozenset()):
+        return {row["address"][0]: row["signed_in"] for row in (await read(signup_list, own=own))["accounts"]}
+    assert await said() == {"a": False, "b": True, "c": None, "d": None, "e": False, "f": None}
+    # A session that ended was one; and one of two accounts is enough for the person.
+    await store.revoke_session("session-b:began")
+    await person(store, "a:second", "a@example.test", session=False)
+    assert await said() == {"a": None, "b": True, "c": None, "d": None, "e": False, "f": None}
+    await store.activate_reserved(hashlib.sha256(b"identity-a:reserved").hexdigest())
+    assert (await said())["a"] is True
 
 
 @pytest.mark.asyncio

@@ -14,7 +14,12 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-from kdcube_ai_app.auth.bundle.session_schema import TABLE_USERS, bundle_session_schema
+from kdcube_ai_app.auth.bundle.session_schema import (
+    TABLE_ISSUANCES,
+    TABLE_SESSIONS,
+    TABLE_USERS,
+    bundle_session_schema,
+)
 from kdcube_ai_app.ops.deployment.sql.db_deployment import project_schema
 
 REASON_NOT_INVITED = "not_invited"
@@ -245,26 +250,36 @@ class FirstSignInStore:
                             server_accounts: frozenset[str] = frozenset()) -> dict[str, Any]:
         """One page of everybody who has an account here or may make one, in the order of their addresses.
 
-        One row for each address: every account with it, and a listed address nobody has signed in with yet. An account
-        without an address, or whose address the identity provider calls unverified, has a row of its own, so that
-        nobody shows up under somebody else's address. ``query`` is a part of the address, taken literally.
+        One row for each address: every account it is proven for, and a listed address nobody has signed in with yet. An
+        address is proven where the account's record says the identity provider called it verified, or where the list
+        kept it as verified when it let the person in. Any other account, also one of which nothing is said, has a row
+        of its own, so that nobody shows up under somebody else's address. ``query`` is a part of the address, taken
+        literally.
+
+        ``signed_in`` is true where a session was ever begun (its row stays when it ends). It is false where there is
+        no account, or only accounts that the reservation of a session made and no session ever followed. Otherwise it
+        is None: an account from before sessions were kept here says nothing either way. Sessions are looked up for
+        the rows of the page only.
         """
-        users = f"{bundle_session_schema(tenant=self.tenant, project=self.project)}.{TABLE_USERS}"
+        schema = bundle_session_schema(tenant=self.tenant, project=self.project)
         sql = f"""
             WITH account AS (
                 SELECT COALESCE(u.subject, p.subject) AS subject,
-                       COALESCE(u.verified, p.email_norm, u.claimed, '') AS address,
-                       COALESCE(u.verified, p.email_norm) IS NOT NULL AS confirmed,
-                       u.subject IS NOT NULL OR p.first_sign_in_at IS NOT NULL AS signed_in,
+                       COALESCE(u.claimed, p.email_norm, '') AS address,
+                       COALESCE(u.says_verified, FALSE) AND u.claimed IS NOT NULL
+                           OR p.email_norm IS NOT NULL AND p.email_norm = COALESCE(u.claimed, p.email_norm) AS confirmed,
                        p.first_sign_in_at,
                        u.created_at AS account_since,
                        COALESCE(u.roles ? $4, FALSE) AS administrator,
                        COALESCE(p.kept_out, FALSE) OR COALESCE(u.disabled, FALSE) AS kept_out
                 FROM (SELECT subject, state, disabled, created_at, record->'roles' AS roles,
                              NULLIF(lower(btrim(record->>'email')), '') AS claimed,
-                             CASE WHEN record->'metadata'->>'email_verified' IS DISTINCT FROM 'false'
-                                  THEN NULLIF(lower(btrim(record->>'email')), '') END AS verified
-                      FROM {users} WHERE tenant = $1 AND project = $2) AS u
+                             record->'metadata'->'email_verified' = 'true'::jsonb
+                                 OR record->'metadata'->'email_verified' IS NULL
+                                    AND record->'metadata'->'google_email_verified' = 'true'::jsonb
+                                    AND lower(btrim(record->'metadata'->>'google_email')) = lower(btrim(record->>'email'))
+                                 AS says_verified
+                      FROM {schema}.{TABLE_USERS} WHERE tenant = $1 AND project = $2) AS u
                 FULL JOIN (SELECT subject, NULLIF(email_norm, '') AS email_norm, first_sign_in_at, kept_out
                            FROM {self.schema}.first_sign_in_people) AS p ON p.subject = u.subject
                 WHERE u.subject IS NULL OR u.state = 'active'
@@ -272,7 +287,6 @@ class FirstSignInStore:
                 SELECT CASE WHEN confirmed THEN address END AS shared,
                        min(address) AS address,
                        array_agg(subject ORDER BY subject) AS accounts,
-                       bool_or(signed_in) AS signed_in,
                        min(first_sign_in_at) AS first_sign_in_at,
                        min(account_since) AS account_since,
                        bool_or(administrator) AS administrator,
@@ -284,7 +298,6 @@ class FirstSignInStore:
                 SELECT COALESCE(person.address, listed.address_norm) AS address,
                        person.accounts IS NULL OR person.shared IS NOT NULL AS address_confirmed,
                        COALESCE(person.accounts, ARRAY[]::text[]) AS accounts,
-                       COALESCE(person.signed_in, FALSE) AS signed_in,
                        person.first_sign_in_at, person.account_since,
                        COALESCE(person.administrator, FALSE) AS administrator,
                        COALESCE(person.server_account, FALSE)
@@ -296,7 +309,17 @@ class FirstSignInStore:
             ), found AS (
                 SELECT * FROM everybody WHERE $3 = '' OR position($3 IN address) > 0
             )
-            SELECT counted.total, one.*
+            SELECT counted.total, one.*,
+                   CASE WHEN one.accounts = ARRAY[]::text[] THEN FALSE
+                        WHEN EXISTS (SELECT 1 FROM {schema}.{TABLE_SESSIONS} AS session
+                                     WHERE session.subject = ANY(one.accounts)) THEN TRUE
+                        WHEN cardinality(one.accounts) = (
+                            SELECT count(DISTINCT mine.subject)
+                            FROM {schema}.{TABLE_USERS} AS mine JOIN {schema}.{TABLE_ISSUANCES} AS reserved
+                                ON reserved.subject = mine.subject AND reserved.user_record IS NOT NULL
+                                AND to_timestamp((reserved.session_record->>'iat')::bigint) = mine.created_at
+                            WHERE mine.subject = ANY(one.accounts)) THEN FALSE
+                   END AS signed_in
             FROM (SELECT count(*) AS total FROM found) AS counted
             LEFT JOIN (SELECT * FROM found ORDER BY address = '', address COLLATE "C", accounts
                        LIMIT {ACCOUNTS_A_PAGE} OFFSET $6) AS one ON TRUE
