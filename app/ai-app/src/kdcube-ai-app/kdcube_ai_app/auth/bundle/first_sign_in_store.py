@@ -33,6 +33,8 @@ REQUESTS_SHOWN = 200
 REQUEST_DAYS = 30
 REQUESTS_WAIT_SECONDS = 2.0
 MAX_ADDRESS_LENGTH = 254
+ACCOUNTS_A_PAGE = 10
+ACCOUNTS_WAIT_SECONDS = 5.0
 
 
 # One place per person, and one place per address: two accounts with the same verified address take one place.
@@ -238,6 +240,92 @@ class FirstSignInStore:
         except Exception as exc:
             logger.error("first sign-in list: state read failed (%s)", type(exc).__name__)
             raise FirstSignInStoreError(REASON_UNAVAILABLE) from None
+
+    async def read_accounts(self, *, query: str = "", page: int = 1, administrator_role: str,
+                            server_accounts: frozenset[str] = frozenset()) -> dict[str, Any]:
+        """One page of everybody who has an account here or may make one, in the order of their addresses.
+
+        One row for each address: every account with it, and a listed address nobody has signed in with yet. An account
+        without an address, or whose address the identity provider calls unverified, has a row of its own, so that
+        nobody shows up under somebody else's address. ``query`` is a part of the address, taken literally.
+        """
+        users = f"{bundle_session_schema(tenant=self.tenant, project=self.project)}.{TABLE_USERS}"
+        sql = f"""
+            WITH account AS (
+                SELECT COALESCE(u.subject, p.subject) AS subject,
+                       COALESCE(u.verified, p.email_norm, u.claimed, '') AS address,
+                       COALESCE(u.verified, p.email_norm) IS NOT NULL AS confirmed,
+                       u.subject IS NOT NULL OR p.first_sign_in_at IS NOT NULL AS signed_in,
+                       p.first_sign_in_at,
+                       u.created_at AS account_since,
+                       COALESCE(u.roles ? $4, FALSE) AS administrator,
+                       COALESCE(p.kept_out, FALSE) OR COALESCE(u.disabled, FALSE) AS kept_out
+                FROM (SELECT subject, state, disabled, created_at, record->'roles' AS roles,
+                             NULLIF(lower(btrim(record->>'email')), '') AS claimed,
+                             CASE WHEN record->'metadata'->>'email_verified' IS DISTINCT FROM 'false'
+                                  THEN NULLIF(lower(btrim(record->>'email')), '') END AS verified
+                      FROM {users} WHERE tenant = $1 AND project = $2) AS u
+                FULL JOIN (SELECT subject, NULLIF(email_norm, '') AS email_norm, first_sign_in_at, kept_out
+                           FROM {self.schema}.first_sign_in_people) AS p ON p.subject = u.subject
+                WHERE u.subject IS NULL OR u.state = 'active'
+            ), person AS (
+                SELECT CASE WHEN confirmed THEN address END AS shared,
+                       min(address) AS address,
+                       array_agg(subject ORDER BY subject) AS accounts,
+                       bool_or(signed_in) AS signed_in,
+                       min(first_sign_in_at) AS first_sign_in_at,
+                       min(account_since) AS account_since,
+                       bool_or(administrator) AS administrator,
+                       bool_or(subject = ANY($5::text[])) AS server_account,
+                       bool_and(kept_out) AS kept_out
+                FROM account
+                GROUP BY CASE WHEN confirmed THEN address END, CASE WHEN NOT confirmed THEN subject END
+            ), everybody AS (
+                SELECT COALESCE(person.address, listed.address_norm) AS address,
+                       person.accounts IS NULL OR person.shared IS NOT NULL AS address_confirmed,
+                       COALESCE(person.accounts, ARRAY[]::text[]) AS accounts,
+                       COALESCE(person.signed_in, FALSE) AS signed_in,
+                       person.first_sign_in_at, person.account_since,
+                       COALESCE(person.administrator, FALSE) AS administrator,
+                       COALESCE(person.server_account, FALSE)
+                           OR COALESCE(person.shared, listed.address_norm, '') = ANY($5::text[]) AS server_account,
+                       COALESCE(listed.state = 'listed', FALSE) AS listed,
+                       COALESCE(person.kept_out, FALSE) OR COALESCE(listed.state = 'kept_out', FALSE) AS kept_out
+                FROM person
+                FULL JOIN {self.schema}.first_sign_in_addresses AS listed ON listed.address_norm = person.shared
+            ), found AS (
+                SELECT * FROM everybody WHERE $3 = '' OR position($3 IN address) > 0
+            )
+            SELECT counted.total, one.*
+            FROM (SELECT count(*) AS total FROM found) AS counted
+            LEFT JOIN (SELECT * FROM found ORDER BY address = '', address COLLATE "C", accounts
+                       LIMIT {ACCOUNTS_A_PAGE} OFFSET $6) AS one ON TRUE
+            ORDER BY one.address = '', one.address COLLATE "C", one.accounts"""
+        try:
+            async with self._pool.acquire() as connection:
+                rows = await connection.fetch(
+                    sql, self.tenant, self.project, norm(query), administrator_role, sorted(server_accounts),
+                    (int(page) - 1) * ACCOUNTS_A_PAGE, timeout=ACCOUNTS_WAIT_SECONDS)
+        except Exception as exc:
+            logger.error("first sign-in list: accounts not read (%s)", type(exc).__name__)
+            raise FirstSignInStoreError(REASON_UNAVAILABLE) from None
+
+        def when(value: Any) -> str | None:
+            return None if value is None else value.isoformat()
+
+        return {
+            "total": int(rows[0]["total"]),
+            "page": int(page),
+            "page_size": ACCOUNTS_A_PAGE,
+            "accounts": [
+                {"address": row["address"], "address_confirmed": row["address_confirmed"],
+                 "accounts": list(row["accounts"]), "signed_in": row["signed_in"],
+                 "first_sign_in_at": when(row["first_sign_in_at"]), "account_since": when(row["account_since"]),
+                 "administrator": row["administrator"], "server_account": row["server_account"],
+                 "listed": row["listed"], "kept_out": row["kept_out"]}
+                for row in rows if row["address"] is not None
+            ],
+        }
 
     async def email_of(self, subject: str) -> str | None:  # noqa: D401 - a person's recorded mail, if any
         try:
