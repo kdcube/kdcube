@@ -61,6 +61,7 @@ class LookResult:
     missing_columns: list[str] = field(default_factory=list)            # declared, but the table hasn't got them
     missing_tables: list[str] = field(default_factory=list)             # declared, not in this database
     elsewhere: dict[str, int] = field(default_factory=dict)             # another component's -> number of tables
+    elsewhere_rows: dict[str, int] = field(default_factory=dict)        # ... -> rows there that still name them
 
     @property
     def complete(self) -> bool:
@@ -75,7 +76,18 @@ class LookResult:
                 "unknown_tables": self.unknown_tables, "unknown_columns": self.unknown_columns,
                 "wrongly_never": self.wrongly_never,
                 "missing_columns": self.missing_columns, "missing_tables": self.missing_tables,
-                "elsewhere": self.elsewhere}
+                "elsewhere": self.elsewhere, "elsewhere_rows": self.elsewhere_rows}
+
+    def add(self, other: "LookResult", schema: str) -> None:
+        """A further schema's result. Its tables carry the schema's name, so that none hides another."""
+        for name in ("rows", "why", "mentioned"):
+            getattr(self, name).update({f"{schema}.{key}": value for key, value in getattr(other, name).items()})
+        for name in ("unknown_tables", "unknown_columns", "wrongly_never", "missing_columns", "missing_tables"):
+            getattr(self, name).extend(f"{schema}.{key}" for key in getattr(other, name))
+        for name in ("elsewhere", "elsewhere_rows"):
+            mine = getattr(self, name)
+            for key, number in getattr(other, name).items():
+                mine[key] = mine.get(key, 0) + number
 
 
 def _quoted(name: str) -> str:
@@ -184,6 +196,7 @@ async def look(connection: Any, *, schema: str, person: PersonIdentities,
                     result.unknown_tables.append(name)
                 else:
                     result.elsewhere[whose] = result.elsewhere.get(whose, 0) + 1
+                    await _count_elsewhere(connection, schema, person, types, name, whose, result)
                 continue
             gone = table.columns - set(columns)
             searchable = [column for column, kind in columns.items() if kind not in _NAMELESS]
@@ -193,6 +206,18 @@ async def look(connection: Any, *, schema: str, person: PersonIdentities,
                 continue
             await _count(connection, schema, person, tables, types, table, searchable, result)
     return result
+
+
+async def _count_elsewhere(connection: Any, schema: str, person: PersonIdentities, types: dict[str, dict[str, str]],
+                           name: str, whose: str, result: LookResult) -> None:
+    """Another command deletes these. What still names the person there says whether it has run."""
+    query = _Query(schema, person, {}, types)
+    named = [query.mentions(name, column) for column, kind in types[name].items() if kind not in _NAMELESS]
+    if named:
+        found = await connection.fetchval(
+            f"SELECT count(*) FROM {query.source(name)} t WHERE {' OR '.join(named)}", *query.arguments)
+        if found:
+            result.elsewhere_rows[whose] = result.elsewhere_rows.get(whose, 0) + found
 
 
 async def _count(connection: Any, schema: str, person: PersonIdentities, tables: dict[str, Table],

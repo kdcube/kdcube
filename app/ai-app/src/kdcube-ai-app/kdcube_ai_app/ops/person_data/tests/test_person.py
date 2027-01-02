@@ -13,7 +13,9 @@ import pytest
 
 from kdcube_ai_app.auth.bundle.first_sign_in_store import list_schema, list_schema_sql
 from kdcube_ai_app.auth.bundle.session_schema import TABLE_USERS, bundle_session_schema, bundle_session_schema_sql
-from kdcube_ai_app.ops.person_data import CLEAR, DELETE, KEEP, Declaration
+from kdcube_ai_app.ops.person_data import CLEAR, DELETE, KEEP, Declaration, Match, Rule, Table
+from kdcube_ai_app.ops.person_data.account import AccountHold
+from kdcube_ai_app.ops.person_data.part import Part, PersonDataContext, joined, part_of
 from kdcube_ai_app.ops.person_data.person import delete_person, find_person, look_at_person
 from kdcube_ai_app.ops.person_data.platform import FIRST_SIGN_IN, SIGN_IN
 from kdcube_ai_app.ops.person_data.remove import NOBODY, RemovalRefused
@@ -80,8 +82,8 @@ class _World:
         return await find_person(self.connection, subject=subject, **self.scope)
 
     async def delete(self, found=None, places=PLACES, **more):
-        return await delete_person(self.connection, schema=self.schema, found=found or await self.find(),
-                                   declarations=places, stores=[self.store], holds=[self.hold], settle_seconds=0, **more)
+        return await delete_person(self.connection, places={self.schema: places}, found=found or await self.find(),
+                                   stores=[self.store], holds=[self.hold], settle_seconds=0, **more)
 
     async def everything(self):
         rows = {}
@@ -129,7 +131,7 @@ async def test_an_address_they_never_confirmed_is_not_theirs(world):
 
 async def test_the_look_changes_nothing(world):
     before = await world.everything()
-    report = await look_at_person(world.connection, schema=world.schema, found=await world.find(), declarations=PLACES,
+    report = await look_at_person(world.connection, places={world.schema: PLACES}, found=await world.find(),
                                   stores=[world.store])
     assert (report.before.total(DELETE), report.before.total(CLEAR), report.outside_before) == (3, 1, {"box": 2})
     assert not report.done and await world.everything() == before and world.log == []
@@ -207,3 +209,99 @@ async def test_an_undeclared_place_stops_it_before_the_hold(world):
     with pytest.raises(RemovalRefused):
         await world.delete(places=[Declaration("test", SIGN_IN)])
     assert await world.everything() == before and world.log == []
+
+
+async def _second_schema(world):
+    """A schema of its own for one component's log, as an app may have one."""
+    name = world.schema + "_log"
+    await world.connection.execute(f'CREATE SCHEMA "{name}"')
+    await world.connection.execute(f'CREATE TABLE "{name}".decisions (id text PRIMARY KEY, who text, note text)')
+    await world.connection.execute(
+        f'INSERT INTO "{name}".decisions VALUES ($1,$2,$3),($4,$5,$6)', "1", "google:ann", "x", "2", "google:bob",
+        "asked by google:ann")
+    return name
+
+
+LOG = Declaration("log", (Table("decisions", (Rule(DELETE, "their own", (Match("who"),)),), ("note",), ("id",)),))
+
+
+async def test_a_second_schema_goes_in_the_same_transaction_and_is_named_in_the_result(world):
+    name = await _second_schema(world)
+    try:
+        places = {world.schema: PLACES, name: [LOG]}
+        broken = {world.schema: PLACES, name: [Declaration("log", (*LOG.tables, Table("gone", LOG.tables[0].rules)))]}
+        found, before = await world.find(), await world.everything()
+        world.connection = _BreaksAt(world.connection, f'FROM "{name}"."decisions"')
+        with pytest.raises(OSError):
+            await _run(world, found, places)
+        assert await world.everything() == before   # the first schema's rows came back
+        world.connection = world.connection.real
+        report = await _run(world, found, broken)
+        assert report.done and report.removed.deleted[f"{name}.decisions"] == 1
+        assert report.after.mentioned[f"{name}.decisions.note"] == 1 and f"{name}.gone" in report.after.missing_tables
+        assert await world.connection.fetchval(f'SELECT string_agg(id, \',\') FROM "{name}".decisions') == "2"
+    finally:
+        await world.connection.execute(f'DROP SCHEMA "{name}" CASCADE')
+
+
+class _BreaksAt:
+    """The connection, until a row of the second schema is to be deleted."""
+
+    def __init__(self, real, words):
+        self.real, self.words = real, words
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+    async def fetchval(self, query, *arguments):
+        if "DELETE" in query and self.words in query:
+            raise OSError("the database")
+        return await self.real.fetchval(query, *arguments)
+
+
+async def _run(world, found, places):
+    return await delete_person(world.connection, places=places, found=found, stores=[world.store], holds=[world.hold],
+                               settle_seconds=0)
+
+
+async def test_what_another_command_deletes_is_counted_apart_and_never_touched(world):
+    await world.connection.execute(f"CREATE TABLE {world.schema}.other_things (who text, n int)")
+    await world.connection.execute(f"INSERT INTO {world.schema}.other_things VALUES ('google:ann',1),('google:bob',2)")
+    places = [*PLACES, Declaration("elsewhere", (), {"other_": "the other app's own command"})]
+    report = await world.delete(places=places)
+    assert report.done and report.after.elsewhere_rows == {"the other app's own command": 1}
+    assert await world.connection.fetchval(f"SELECT count(*) FROM {world.schema}.other_things") == 2
+
+
+async def test_the_accounts_are_off_before_the_sessions_end_and_nobody_elses(world):
+    seen = []
+
+    class Sessions:
+        async def invalidate_user(self, subject):
+            seen.append((subject, await world.connection.fetchval(
+                f"SELECT disabled FROM {world.schema}.{TABLE_USERS} WHERE subject = $1", subject)))
+            return 0
+
+    hold = AccountHold(world.connection, Sessions(), **world.scope)
+    await hold.hold((await world.find()).person)
+    await hold.hold((await world.find()).person)
+    assert seen == [("google:ann", True), ("agent:1", True)] * 2
+    rows = await world.connection.fetch(
+        f"SELECT subject, disabled, record->>'disabled' AS said, revision FROM {world.schema}.{TABLE_USERS} ORDER BY 1")
+    assert [tuple(row) for row in rows] == [("agent:1", True, "true", 2), ("agent:2:google:ann", False, None, 1),
+                                            ("google:ann", True, "true", 2), ("google:bob", False, None, 1)]
+
+
+async def test_an_app_hands_in_its_part_and_one_that_says_nothing_is_named(world):
+    class App:
+        async def person_data(self, context):
+            return Part(LOG, stores=[world.store], more_schemas=[f"{context.schema}_log"])
+
+    context = PersonDataContext(**world.scope, schema=world.schema, pool=None, redis=None, settings=None)
+    part = await part_of(App(), context)
+    assert await part_of(object(), context) is None
+    both = joined(world.schema, [Part(PLACES[0]), part], silent=["quiet"])
+    assert both.places == {world.schema: (PLACES[0], LOG), world.schema + "_log": (LOG,)}
+    assert (both.stores, both.silent) == ((world.store,), ("quiet",))
+    with pytest.raises(ValueError, match="same name"):
+        joined(world.schema, [part, part])

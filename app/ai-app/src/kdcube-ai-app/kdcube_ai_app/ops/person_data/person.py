@@ -12,23 +12,16 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Protocol, Sequence
+from typing import Any, Mapping, Sequence
 
 from kdcube_ai_app.auth.bundle.first_sign_in_store import list_schema
 from kdcube_ai_app.auth.bundle.session_schema import TABLE_USERS, bundle_session_schema
 
 from .declaration import CLEAR, DELETE, Declaration
 from .look import LookResult, PersonIdentities, look
+from .part import Hold
 from .remove import RemovalRefused, Removed, remove_rows
 from .stores import Store, count_all, remove_all
-
-
-class Hold(Protocol):
-    """Keeps a person from acting while they are deleted. Holding twice, or lifting what isn't held, does no harm."""
-
-    async def hold(self, person: PersonIdentities) -> None: ...
-
-    async def lift(self, person: PersonIdentities) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -85,19 +78,45 @@ async def find_person(connection: Any, *, tenant: str, project: str, subject: st
                  len(mails & others))
 
 
-async def look_at_person(connection: Any, *, schema: str, found: Found, declarations: Iterable[Declaration],
-                         stores: Sequence[Store]) -> Report:
+Places = Mapping[str, Sequence[Declaration]]   # schema -> who keeps tables there, the project's schema first
+
+
+async def _look(connection: Any, places: Places, person: PersonIdentities) -> LookResult:
+    total: LookResult | None = None
+    for schema, declarations in places.items():
+        one = await look(connection, schema=schema, person=person, declarations=declarations)
+        if total is None:
+            total = one
+        else:
+            total.add(one, schema)
+    if total is None:
+        raise RemovalRefused("no place was given")
+    return total
+
+
+async def _remove(connection: Any, places: Places, person: PersonIdentities, removed: Removed) -> None:
+    """Every schema in one transaction: all rows go, or none."""
+    done = []
+    async with connection.transaction():
+        for schema, declarations in places.items():
+            done.append(await remove_rows(connection, schema=schema, person=person, declarations=declarations))
+    for number, (schema, one) in enumerate(zip(places, done)):
+        before = f"{schema}." if number else ""
+        _add(removed.deleted, {before + name: rows for name, rows in one.deleted.items()})
+        _add(removed.cleared, {before + name: rows for name, rows in one.cleared.items()})
+
+
+async def look_at_person(connection: Any, *, places: Places, found: Found, stores: Sequence[Store]) -> Report:
     """The first step of the command. It writes nothing."""
     return Report(len(found.person.agents), found.shared_addresses,
-                  await look(connection, schema=schema, person=found.person, declarations=declarations),
+                  await _look(connection, places, found.person),
                   await count_all(stores, found.person))
 
 
-async def delete_person(connection: Any, *, schema: str, found: Found, declarations: Sequence[Declaration],
-                        stores: Sequence[Store], holds: Sequence[Hold], settle_seconds: float = 5.0,
-                        tries: int = 3) -> Report:
+async def delete_person(connection: Any, *, places: Places, found: Found, stores: Sequence[Store],
+                        holds: Sequence[Hold], settle_seconds: float = 5.0, tries: int = 3) -> Report:
     """Hold, remove, look again. What was written just before the hold is found by a further try."""
-    report = await look_at_person(connection, schema=schema, found=found, declarations=declarations, stores=stores)
+    report = await look_at_person(connection, places=places, found=found, stores=stores)
     if not report.before.complete:
         raise RemovalRefused("a place isn't declared, so nothing was removed; the look names it")
     person = found.person
@@ -107,10 +126,8 @@ async def delete_person(connection: Any, *, schema: str, found: Found, declarati
     for _ in range(tries):
         await asyncio.sleep(settle_seconds)   # work that had begun before the hold comes to its end
         _add(report.outside_removed, await remove_all(stores, person))
-        rows = await remove_rows(connection, schema=schema, person=person, declarations=declarations)
-        _add(removed.deleted, rows.deleted)
-        _add(removed.cleared, rows.cleared)
-        report.after = await look(connection, schema=schema, person=person, declarations=declarations)
+        await _remove(connection, places, person, removed)
+        report.after = await _look(connection, places, person)
         report.outside_after = await count_all(stores, person)
         if report.done:
             for hold in reversed(holds):
@@ -124,4 +141,4 @@ def _add(total: dict[str, int], more: dict[str, int]) -> None:
         total[name] = total.get(name, 0) + number
 
 
-__all__ = ["Found", "Hold", "Report", "delete_person", "find_person", "look_at_person"]
+__all__ = ["Found", "Places", "Report", "delete_person", "find_person", "look_at_person"]
