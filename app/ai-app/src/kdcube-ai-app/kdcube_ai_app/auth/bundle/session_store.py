@@ -12,6 +12,7 @@ from kdcube_ai_app.auth.bundle.session_issuance_store import (
     SessionIssuanceReservation,
 )
 from kdcube_ai_app.auth.bundle.session_schema import (
+    DISABLED_BY,
     TABLE_ISSUANCES,
     TABLE_SESSIONS,
     TABLE_USERS,
@@ -554,6 +555,8 @@ class PostgresBundleSessionStore:
                 existing = existing_record or initial
                 merged = dict(existing)
                 merged.update(dict(updates))
+                if "disabled" in updates:  # set by this caller now: the account is no longer off because of another
+                    merged.pop(DISABLED_BY, None)
                 merged["sub"] = subject
                 merged["created_at"] = int(existing.get("created_at") or timestamp)
                 merged["disabled"] = bool(merged.get("disabled") or False)

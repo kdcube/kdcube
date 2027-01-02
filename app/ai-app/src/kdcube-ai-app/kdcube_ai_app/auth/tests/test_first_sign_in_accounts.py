@@ -43,7 +43,12 @@ def store(monkeypatch):
     async def end_sessions(accounts):
         ended.append(list(accounts))
         return len(accounts)
-    made.ended = ended
+    made.ended, made.followed = ended, []
+
+    async def follow(of):
+        made.followed.append(of)
+        return 0
+    monkeypatch.setattr(admin, "_follow", follow)
     monkeypatch.setattr(admin, "_bound_store", lambda: made)
     monkeypatch.setattr(admin, "_never_kept_out", lambda: frozenset({"founder@example.test"}))
     monkeypatch.setattr(admin, "_server_accounts", lambda: frozenset({"robot@example.test"}))
@@ -79,6 +84,19 @@ async def test_the_apps_yes_never_replaces_the_persons_own_signed_in_browser(mon
     monkeypatch.setattr(admin, "_bound_store", lambda: pytest.fail("store touched"))
     got = await admin.first_sign_in_for_app(request_of(), "accounts", allowed=True)
     assert got == {"error": "own_browser_only"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("door", ["app", "signed call"])
+async def test_the_agents_of_a_person_follow_through_every_door(store, signed, door):
+    async def ask(action):
+        given = {"person": "provider:two"}
+        if door == "app":
+            return await admin.first_sign_in_for_app(browser(), action, allowed=True, given=given)
+        return await admin.first_sign_in_for_signed_call(action, **SIGNED, given=given)
+
+    assert "error" not in await ask("take_off") and store.followed == [store]
+    assert "error" not in await ask("add_address") and store.followed == [store, store]
 
 
 @pytest.mark.asyncio

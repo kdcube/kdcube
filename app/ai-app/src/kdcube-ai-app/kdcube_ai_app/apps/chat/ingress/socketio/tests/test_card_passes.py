@@ -251,6 +251,27 @@ async def test_a_card_that_is_gone_at_renewal_closes_its_socket(monkeypatch, key
     assert sio.closed == ["socket-1"]
 
 
+async def test_a_held_person_loses_their_connections_and_nobody_else_does(monkeypatch, keys, card_reads):
+    """Connection Hub's entry for a hold names no Card, so every socket asks again; only the held person's closes."""
+    monkeypatch.setattr(passes_module.random, "uniform", lambda low, high: 0.0)
+    sio = _Sio()
+    passes = _passes(sio, keys)
+    await _connect(passes, sio, "socket-1")
+    await _connect(passes, sio, "socket-2", OTHER)
+    read = passes_module.resolve_live_grant_composition
+
+    async def held(*args, **kwargs):
+        if kwargs["access_id"] == CARD:
+            raise passes_module.LiveGrantCardError("grantor_held")
+        return await read(*args, **kwargs)
+
+    monkeypatch.setattr(passes_module, "resolve_live_grant_composition", held)
+    await passes.apply(SCOPE, ChangeBatch((AuthorityChange(),)))
+    await _renewals_done(passes)
+    assert sio.closed == ["socket-1"]
+    assert sio.sessions["socket-2"][SESSION_PASS_NUMBER] == 2
+
+
 async def test_a_change_that_gives_two_entries_reads_each_card_once(monkeypatch, keys, card_reads):
     """A change gives an entry when it begins and one at its last step: each socket's one planned renewal is planned
     again in its place, so the Card is read once, not twice."""

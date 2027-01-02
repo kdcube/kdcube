@@ -269,7 +269,8 @@ async def test_reading_changes_nothing_and_a_broken_table_is_unavailable(store, 
 
 @pytest.mark.asyncio
 async def test_a_signed_call_with_the_settings_and_the_accounts_as_they_really_are(store, signup_list, monkeypatch):
-    """Only the platform's own settings file and the bound stores are replaced; roles, accounts and marks are real."""
+    """Only the platform's own settings file, the bound stores and the agents' connections (they need Connection Hub's
+    Cards and Redis) are replaced; roles, accounts and marks are real."""
     from kdcube_ai_app.auth import session_authority_runtime
     from kdcube_ai_app.auth.tests.test_login_lane import _platform_auth, _settings
 
@@ -280,6 +281,12 @@ async def test_a_signed_call_with_the_settings_and_the_accounts_as_they_really_a
     monkeypatch.setattr(admin, "_platform_settings", lambda: _settings(settings))
     monkeypatch.setattr(admin, "_bound_store", lambda: signup_list)
     monkeypatch.setattr(session_authority_runtime, "bundle_session_store_for", lambda **_: store)
+    followed = []
+
+    async def follow(of):
+        followed.append(of)
+        return 0
+    monkeypatch.setattr(admin, "_follow", follow)
 
     async def call(action, **given):
         return await admin.first_sign_in_for_signed_call(
@@ -290,7 +297,7 @@ async def test_a_signed_call_with_the_settings_and_the_accounts_as_they_really_a
     await person(store, "provider:ann", "ann@example.test")
     assert [(row["address"], row["server_account"]) for row in (await call("accounts"))["accounts"]] == [
         ("ann@example.test", False), ("founder@example.test", False), (ROBOT, True)]
-    assert (await call("take_off", address="ann@example.test"))["failed_step"] is None
+    assert (await call("take_off", address="ann@example.test"))["failed_step"] is None and followed == [signup_list]
     assert await call("take_off", person="provider:founder") == {"error": "protected"}
     state = await call("state")
     assert {row["who"] for row in state["log"]} - {""} == {"from our other server"}   # "": the list was set up

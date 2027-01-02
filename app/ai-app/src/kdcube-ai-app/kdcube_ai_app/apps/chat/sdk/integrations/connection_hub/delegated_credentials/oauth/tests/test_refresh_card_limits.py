@@ -525,3 +525,24 @@ async def test_a_two_selector_family_keeps_both_selectors_through_two_refreshes(
     assert response.status_code == 200, response.json()
     assert sorted(issued[0]["scopes"]) == ["kdcube.management.deployment.inspect",
                                            "kdcube.management.secret.value.write"]
+
+
+@pytest.mark.asyncio
+async def test_a_held_persons_login_is_told_to_wait_and_works_again_after_the_lift(ctx, monkeypatch):
+    client, store, issued = ctx
+    token = await _seed(store)
+    held = True
+
+    async def resolve(*args, **kwargs):
+        if held:
+            raise routes.LiveGrantCardError("grantor_held")
+        return _card(expires_at=int(time.time()) + 300)
+
+    monkeypatch.setattr(routes, "resolve_live_grant_card", resolve)
+    form = {"grant_type": "refresh_token", "refresh_token": token, "client_id": "client"}
+    response = client.post("/oauth/token", data=form)
+    assert (response.status_code, response.json()["error"]) == (503, "temporarily_unavailable")
+    assert response.headers["retry-after"] == "300"
+    assert issued == []
+    held = False
+    assert client.post("/oauth/token", data=form).status_code == 200

@@ -6,6 +6,8 @@ from __future__ import annotations
 from kdcube_ai_app.ops.deployment.sql.db_deployment import project_schema
 
 TABLE_USERS = "kdcube_bundle_session_users"
+# In a user's record, beside ``disabled``: who switched the account off. Only that one may switch it on again by itself.
+DISABLED_BY = "disabled_by"
 TABLE_SESSIONS = "kdcube_bundle_sessions"
 TABLE_ISSUANCES = "kdcube_bundle_session_issuances"
 TABLE_ISSUANCE_TERMINALS = "kdcube_bundle_session_issuance_terminals"
