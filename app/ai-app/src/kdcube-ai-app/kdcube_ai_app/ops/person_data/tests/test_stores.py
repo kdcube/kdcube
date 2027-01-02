@@ -1,0 +1,114 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Elena Viter
+
+"""Files, secrets and Redis keys of one person go; those of somebody with a similar id stay."""
+
+from __future__ import annotations
+
+import fnmatch
+import hashlib
+
+import pytest
+
+from kdcube_ai_app.ops.person_data import PersonIdentities
+from kdcube_ai_app.ops.person_data.stores import (FolderStore, RedisStore, SecretStore, StoreRefused,
+                                                  conversation_bases, count_all, platform_key_forms, remove_all)
+from kdcube_ai_app.storage.storage import LocalFileSystemBackend
+
+pytestmark = pytest.mark.asyncio
+ANN = PersonIdentities("google:77", ("agent:x",), ("ann@example.org",))
+HASH = hashlib.sha256(b"google:77").hexdigest()
+
+
+class _Secrets:
+    def __init__(self, *keys):
+        self.keys = list(keys)
+
+    async def list_secret_keys(self, inventory):
+        assert inventory == "users.__keys"
+        return list(self.keys)
+
+    async def delete_many(self, keys):
+        for key in list(keys):
+            self.keys.remove(key)
+
+
+class _Redis:
+    def __init__(self, *keys):
+        self.keys = {key.encode() for key in keys}
+
+    async def scan_iter(self, match, count):
+        for key in sorted(self.keys):
+            if fnmatch.fnmatchcase(key.decode(), match):
+                yield key
+                yield key   # a scan may give a key twice
+
+    async def delete(self, key):
+        found = key in self.keys
+        self.keys.discard(key)
+        return int(found)
+
+
+def _files(tmp_path, *names):
+    for name in names:
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("x", encoding="utf-8")
+
+
+def _left(tmp_path):
+    return sorted(str(path.relative_to(tmp_path)) for path in tmp_path.rglob("*") if path.is_file())
+
+
+async def test_folders_of_the_person_go_in_every_layout_and_similar_ones_stay(tmp_path):
+    here = "cb/tenants/t/projects/p"
+    theirs = [f"{here}/conversation/google:77/c1/a.json", f"{here}/conversation/registered/google:77/c1/b.json",
+              f"{here}/attachments/google:77/c1/turn/f.png", f"{here}/executions/paid/agent:x/c1/out.txt"]
+    others = [f"{here}/conversation/google:777/c1/a.json", f"{here}/conversation/77/c1/a.json",
+              f"{here}/conversation/google:7/google:77/a.json", "cb/tenants/t/projects/q/conversation/google:77/c/a"]
+    _files(tmp_path, *theirs, *others)
+    store = FolderStore(LocalFileSystemBackend(str(tmp_path)), conversation_bases("cb", "t", "p"))
+    assert (await store.count(ANN), await store.remove(ANN)) == (4, 4)
+    assert (await store.count(ANN), await store.remove(ANN)) == (0, 0)
+    assert _left(tmp_path) == sorted(others)
+
+
+@pytest.mark.parametrize("subject", ["registered", "..", ".", "a/b", "a\\b", " ann"])
+async def test_an_id_that_is_no_folder_of_its_own_stops_it_before_anything_goes(tmp_path, subject):
+    _files(tmp_path, "cb/tenants/t/projects/p/conversation/registered/bob/c/a.json")
+    redis = _Redis(f"quota_lock:t:p:{subject}:s:b")
+    stores = [RedisStore(redis, platform_key_forms("t", "p")),
+              FolderStore(LocalFileSystemBackend(str(tmp_path)), conversation_bases("cb", "t", "p"))]
+    with pytest.raises(StoreRefused):
+        await remove_all(stores, PersonIdentities(subject))
+    assert len(_left(tmp_path)) == 1 and len(redis.keys) == 1
+
+
+async def test_secrets_of_every_app_go_and_an_id_with_a_dot_is_not_mixed_up():
+    secrets = _Secrets("users.google:77.secrets.k", "users.google:77.bundles.app@1.secrets.k", "users.agent:x.secrets.z",
+                       "users.google:777.secrets.k", "users.google:77.more.secrets.k", "bundles.app.secrets.google:77")
+    store = SecretStore(secrets)
+    assert (await store.count(ANN), await store.remove(ANN), await store.count(ANN)) == (3, 3, 0)
+    assert secrets.keys == ["users.google:777.secrets.k", "users.google:77.more.secrets.k",
+                            "bundles.app.secrets.google:77"]
+
+
+async def test_every_kind_of_key_goes_and_nobody_elses():
+    session, limit = "t:p:kdcube:auth:bundle-session", "kdcube:economics:rl"
+    theirs = [
+        "t:p:kdcube:session:registered:google:77", "t:p:kdcube:session:paid:agent:x", f"{session}:user:google:77",
+        f"{session}:user-version:google:77", f"{session}:user-sessions:google:77", f"{session}:lock:user:{HASH}",
+        f"{session}:projection:abc:user-sessions:{HASH}", f"{limit}:app@1:t:p:google:77:reqs:day:20270102",
+        f"{limit}:app@1:t:p:google:77:locks", f"{limit}:app@1:t:p:google:77:last_turn_at", f"{limit}:bundles:t:p:google:77",
+        "kdcube:economics:plan.balance:user_credits:t:p:google:77", "quota_lock:t:p:google:77:plan:app@1",
+        "t:p:kdcube:lock:conversation:t:p:google:77:c1", "kdcube:config:bundles:user-secrets:t:p:app@1:google:77"]
+    others = [
+        "t:p:kdcube:session:registered:google:777", "t:p:kdcube:session:registered:linkedin:google:77",
+        "t:p:kdcube:session:registered:77", "t:q:kdcube:session:registered:google:77", f"{session}:session:google:77",
+        f"{limit}:app@1:t:p:google:77:88:reqs:total", f"{limit}:app@1:t:q:google:77:reqs:total",
+        f"{limit}:app@1:t:p:google:reqs:total", "quota_lock:t:p:google:77:88:plan:app@1", "t:p:kdcube:other:google:77"]
+    redis = _Redis(*theirs, *others)
+    store = RedisStore(redis, platform_key_forms("t", "p"))
+    assert await count_all([store], ANN) == {"redis": len(theirs)}
+    assert await remove_all([store], ANN) == {"redis": len(theirs)}
+    assert redis.keys == {key.encode() for key in others}
+    assert await remove_all([store], ANN) == {"redis": 0}
