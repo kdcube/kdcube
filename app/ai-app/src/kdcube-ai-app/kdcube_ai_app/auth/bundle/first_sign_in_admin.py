@@ -7,11 +7,15 @@ The inner layer takes the list store and the acting administrator's e-mail as ar
 person's request and checks that it is an administrator's browser session (cookie only). Refusals come back as
 ``{"error": <code>}``; ``unavailable`` only when nothing was saved; a write that was saved but whose state could not be
 answers ``unavailable`` only when nothing was saved; a write whose outcome is unknown is raised.
+
+An app that has checked the person itself, by rules of its own, uses ``first_sign_in_for_app``; for a call that no
+browser made and whose signature it has proven, ``first_sign_in_for_signed_call``.
 """
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from typing import Any
 
 from kdcube_ai_app.auth.bundle.first_sign_in_store import (
@@ -33,6 +37,12 @@ ERROR_NO_PLACE_LEFT = "no_place_left"
 ERROR_UNKNOWN_REQUEST = "unknown_request"
 ERROR_PLACES_INVALID = "places_invalid"
 ERROR_UNAVAILABLE = "unavailable"
+ERROR_NOT_ALLOWED = "not_allowed"
+ERROR_OWN_BROWSER_ONLY = "own_browser_only"
+ERROR_QUERY_INVALID = "query_invalid"
+ERROR_PAGE_INVALID = "page_invalid"
+ERROR_NOT_ADMINISTRATOR = "not_administrator"
+MAX_PAGE = 1_000_000
 MAX_PLACES = 1_000_000
 MAX_ADDRESS_LENGTH = 254
 
@@ -53,6 +63,22 @@ def _flat(answer: dict[str, Any], extra: dict[str, Any] | None = None) -> dict[s
 async def state(store: FirstSignInStore, actor: str) -> dict[str, Any]:
     try:
         return await store.read_state()
+    except FirstSignInStoreError:
+        return {"error": ERROR_UNAVAILABLE}
+
+
+async def accounts(store: FirstSignInStore, actor: str, *, query: str = "", page: int = 1,
+                   server_accounts: frozenset[str] = frozenset()) -> dict[str, Any]:
+    """Ten of all accounts, and how many there are. ``administrator`` is what the last sign-in recorded."""
+    from kdcube_ai_app.auth.role_hierarchy import SUPER_ADMIN_ROLE
+
+    if not isinstance(query, str) or len(query) > MAX_ADDRESS_LENGTH or "\x00" in query:
+        return {"error": ERROR_QUERY_INVALID}
+    if isinstance(page, bool) or not isinstance(page, int) or not 1 <= page <= MAX_PAGE:
+        return {"error": ERROR_PAGE_INVALID}
+    try:
+        return await store.read_accounts(query=query, page=page, administrator_role=SUPER_ADMIN_ROLE,
+                                         server_accounts=server_accounts)
     except FirstSignInStoreError:
         return {"error": ERROR_UNAVAILABLE}
 
@@ -232,6 +258,18 @@ def _never_kept_out() -> frozenset[str] | None:
     return config.first_sign_in.never_kept_out
 
 
+def _server_accounts() -> frozenset[str] | None:
+    """The server's own accounts from the settings file, or None when the settings cannot be read."""
+    from kdcube_ai_app.auth.bundle.first_sign_in import server_accounts
+    from kdcube_ai_app.auth.bundle.login_lane import bundle_login_config
+
+    try:
+        config = bundle_login_config(_platform_settings())
+        return None if config is None else server_accounts(config.provider)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 async def _call(request: Any, inner: Any, **arguments: Any) -> dict[str, Any]:
     allowed, actor, _subject = await _administrator(request)
     if not allowed:
@@ -270,6 +308,142 @@ async def first_sign_in_take_off(request: Any, *, address: str | None = None,
         return {"error": ERROR_UNAVAILABLE}
     return await take_off(store, actor, address=address, person=person, protected=protected,
                           actor_subject=subject, end_sessions=_end_sessions)
+
+
+async def first_sign_in_accounts(request: Any, *, query: str = "", page: int = 1) -> dict[str, Any]:
+    own = _server_accounts()
+    if own is None:
+        return {"error": ERROR_UNAVAILABLE}
+    return await _call(request, accounts, query=query, page=page, server_accounts=own)
+
+
+#: What an app may ask for, and the fields it may give. Everything else a function takes is filled in here.
+_FOR_APPS: dict[str, tuple[Any, frozenset[str]]] = {
+    "state": (state, frozenset()),
+    "accounts": (accounts, frozenset({"query", "page"})),
+    "add_address": (add_address, frozenset({"address", "person"})),
+    "refuse": (refuse, frozenset({"address"})),
+    "set_places": (set_places, frozenset({"places"})),
+    "take_off": (take_off, frozenset({"address", "person"})),
+}
+#: What a signed call from another server may ask for. How many people get in is decided in a person's own browser only.
+_FOR_SIGNED_CALLS = frozenset({"state", "accounts", "add_address", "refuse", "take_off"})
+
+
+async def first_sign_in_for_app(request: Any, action: str, *, allowed: bool,
+                                given: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """The list for an app that has checked the person itself, for example that they administer one of its projects.
+
+    The functions above ask for the administrator of the whole platform. Here the app answers for that question:
+    ``allowed`` is the outcome of its own check for exactly this person and this action, and only ``True`` passes.
+    What the app cannot answer for stays as it is above: the request comes from the person's own signed-in browser (a
+    cookie, no bearer), the actor is who that session says and never a name the app gives, and nobody takes off
+    themselves or a protected address. ``given`` holds the fields of the action, as above.
+    """
+    from kdcube_ai_app.apps.chat.proc.rest.management.human_approval import _cookie_auth_only, _subject
+    from kdcube_ai_app.auth.sessions import UserType
+
+    if allowed is not True or not _may_be_given(action, given):
+        return {"error": ERROR_NOT_ALLOWED}
+    session = getattr(request.state, "user_session", None)
+    subject = _subject(session) if session is not None else ""
+    if (not _cookie_auth_only(request) or not subject
+            or getattr(session, "user_type", UserType.ANONYMOUS) is UserType.ANONYMOUS):
+        return {"error": ERROR_OWN_BROWSER_ONLY}
+    return await _for_app(action, given, actor=norm(getattr(session, "email", None)), subject=subject)
+
+
+async def first_sign_in_for_signed_call(action: str, *, proven: bool, administrator: str, noted_as: str,
+                                        given: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """The list for a call from another server, which no person's browser made.
+
+    ``proven`` is the app's word that it checked the call's signature against a public key from its own settings, that
+    the call was meant for this server, is fresh and came for the first time; only ``True`` passes. A bearer, a cookie
+    or an address in the call proves none of that, and this function takes no request, so that none can stand in for it.
+
+    The call acts for ``administrator``, an address from the app's settings and never from the call. That it counts is
+    read here each time: it is one of ``never_kept_out``, and a verified, open account with it is administrator of the
+    platform now. Else ``not_administrator``, with ``why`` in one word. ``noted_as`` is what the list's log names as
+    who did it, for example "from our other server"; it can't be an address, because a signature proves no person.
+    The number of places can't be changed this way (``not_allowed``).
+    """
+    if proven is not True or action not in _FOR_SIGNED_CALLS or not _may_be_given(action, given):
+        return {"error": ERROR_NOT_ALLOWED}
+    if not isinstance(noted_as, str) or not noted_as.strip() or "@" in noted_as or len(noted_as) > MAX_ADDRESS_LENGTH:
+        return {"error": ERROR_NOT_ALLOWED}
+    store, protected = _bound_store(), _never_kept_out()
+    if store is None or protected is None:
+        return {"error": ERROR_UNAVAILABLE}
+    address = norm(administrator)
+    if not address or address not in protected:
+        return {"error": ERROR_NOT_ADMINISTRATOR, "why": "not_protected"}
+    try:
+        mine, why = await _administrator_accounts(store, address)
+    except Exception as exc:  # noqa: BLE001 - kinds only in the log, never an address
+        logger.error("first sign-in list: administrator of a signed call not read (%s)", type(exc).__name__)
+        return {"error": ERROR_UNAVAILABLE}
+    if not mine:
+        return {"error": ERROR_NOT_ADMINISTRATOR, "why": why}
+    person = (given or {}).get("person")
+    return await _for_app(action, given, actor=noted_as.strip(), subject=person if person in mine else mine[0])
+
+
+async def _administrator_accounts(store: FirstSignInStore, address: str) -> tuple[list[str], str]:
+    """(the accounts of this address that administer the platform now, or why there is none).
+
+    By the grants in the settings as they are now. Where roles come from a group at the identity provider, only the
+    last sign-in knows them, which is also what an open session of the person has.
+    """
+    from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.authority_providers.bundle_login import (
+        resolve_platform_grants,
+    )
+    from kdcube_ai_app.auth.bundle.login_lane import bundle_login_config
+    from kdcube_ai_app.auth.role_hierarchy import SUPER_ADMIN_ROLE
+    from kdcube_ai_app.auth.session_authority_runtime import bundle_session_store_for
+
+    config = bundle_login_config(_platform_settings())
+    sessions = bundle_session_store_for(tenant=None, project=None)
+    mine, why = [], "no_account"
+    for account in await store.accounts_for_email(address):
+        person = await sessions.get_user(account)
+        if not person:
+            continue
+        if person.get("disabled"):
+            why = "switched_off"
+        elif norm(person.get("email")) != address or (person.get("metadata") or {}).get("email_verified") is not True:
+            why = "address_unconfirmed"
+        else:
+            roles, _permissions, _source = resolve_platform_grants(
+                authority_cfg=config.authority, provider_cfg=config.provider, sub=account,
+                provider=str(person.get("provider") or ""), provider_subject=str(person.get("provider_subject") or ""),
+                verified_claims={"email": address, "email_verified": True})
+            by_group = bool(config.groups_claim) and SUPER_ADMIN_ROLE in (person.get("roles") or ())
+            if SUPER_ADMIN_ROLE in roles or by_group:
+                mine.append(account)
+            else:
+                why = "no_role"
+    return mine, "" if mine else why
+
+
+def _may_be_given(action: str, given: Mapping[str, Any] | None) -> bool:
+    """Never a protection, an actor or a session switch from outside."""
+    return action in _FOR_APPS and not set(given or {}) - _FOR_APPS[action][1]
+
+
+async def _for_app(action: str, given: Mapping[str, Any] | None, *, actor: str, subject: str) -> dict[str, Any]:
+    store = _bound_store()
+    if store is None:
+        return {"error": ERROR_UNAVAILABLE}
+    fields = dict(given or {})
+    if action == "accounts":
+        fields["server_accounts"] = _server_accounts()
+        if fields["server_accounts"] is None:
+            return {"error": ERROR_UNAVAILABLE}
+    if action == "take_off":
+        fields.update(protected=_never_kept_out(), actor_subject=subject, end_sessions=_end_sessions)
+        if fields["protected"] is None:
+            return {"error": ERROR_UNAVAILABLE}
+    return await _FOR_APPS[action][0](store, actor, **fields)
 
 
 async def first_sign_in_limited() -> dict[str, Any]:
