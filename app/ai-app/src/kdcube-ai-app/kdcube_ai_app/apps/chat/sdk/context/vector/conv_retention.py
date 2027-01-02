@@ -21,6 +21,7 @@ import logging
 import uuid
 from collections import defaultdict
 from contextlib import asynccontextmanager, nullcontext
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -53,6 +54,28 @@ def _utc_day(ts: datetime) -> date:
 def _as_utc(value: Any) -> datetime:
     stamp = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     return stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
+
+
+@dataclass(frozen=True)
+class MessageAgeWindow:
+    """A fixed start (inclusive) and end (exclusive) for an app deletion."""
+
+    start: datetime
+    end: datetime
+
+    def __post_init__(self) -> None:
+        if self.start.utcoffset() is None or self.end.utcoffset() is None or self.start >= self.end:
+            raise ValueError("the message age window needs two ordered, timezone-aware timestamps")
+        object.__setattr__(self, "start", self.start.astimezone(timezone.utc))
+        object.__setattr__(self, "end", self.end.astimezone(timezone.utc))
+
+    def ledger_value(self) -> List[str]:
+        return [self.start.isoformat(), self.end.isoformat()]
+
+    @classmethod
+    def from_ledger(cls, value: Sequence[str]) -> MessageAgeWindow:
+        start, end = value
+        return cls(datetime.fromisoformat(start), datetime.fromisoformat(end))
 
 
 def _edge_dict(edge: Any) -> Dict[str, Any]:
@@ -178,6 +201,10 @@ def _attachment_objects(named: Sequence[str], listed: Sequence[Tuple[str, int]])
     for key in named:
         sizes.setdefault(str(key), None)
     return [("attachment", key, sizes[key]) for key in sorted(sizes)]
+
+
+def _archive_objects(batch: Any) -> List[Tuple[str, str, Optional[int]]]:
+    return [("archive", batch[field], None) for field in ("part_key", "manifest_key")]
 
 
 class ConversationRetention:
@@ -663,6 +690,85 @@ class ConversationRetention:
         return out
 
     # ---------- delete ----------
+    async def plan_app_message_expiry(
+        self, *, bundle_id: str, cutoff: datetime, max_days: int,
+    ) -> Tuple[Optional[MessageAgeWindow], List[Tuple[str, str]]]:
+        """Find the oldest eligible UTC days and their conversations in one query."""
+        if not bundle_id or not bundle_id.strip() or cutoff.utcoffset() is None or valid_hot_days(max_days) is None:
+            raise ValueError("message expiry needs one app, a timezone-aware cutoff and a positive day limit")
+        async with self._pool.acquire() as con:
+            candidates = await con.fetch(
+                f"""
+                WITH oldest AS (
+                    SELECT LEAST(
+                        (SELECT ts FROM {self.schema}.conv_messages
+                          WHERE bundle_id = $1 AND ts < $2 ORDER BY ts LIMIT 1),
+                        (SELECT c.min_ts FROM {self.schema}.conv_archive_conversations c
+                          JOIN {self.schema}.conv_archive_batches b USING (batch_id)
+                         WHERE c.bundle_id = $1 AND c.min_ts < $2 AND b.state = 'pruned'
+                         ORDER BY c.min_ts LIMIT 1)
+                    ) AS ts
+                ), bounds AS (
+                    SELECT date_trunc('day', ts, 'UTC') AS starts_at,
+                           LEAST($2, date_trunc('day', ts, 'UTC') + $3::int * interval '24 hours') AS ends_at
+                      FROM oldest WHERE ts IS NOT NULL
+                )
+                SELECT m.user_id, m.conversation_id, w.starts_at, w.ends_at
+                  FROM bounds w JOIN {self.schema}.conv_messages m
+                    ON m.ts >= w.starts_at AND m.ts < w.ends_at
+                 WHERE m.bundle_id = $1
+                UNION
+                SELECT c.user_id, c.conversation_id, w.starts_at, w.ends_at
+                  FROM bounds w JOIN {self.schema}.conv_archive_conversations c
+                    ON c.max_ts >= w.starts_at AND c.min_ts < w.ends_at
+                  JOIN {self.schema}.conv_archive_batches b USING (batch_id)
+                 WHERE c.bundle_id = $1 AND b.state = 'pruned'
+                ORDER BY user_id, conversation_id
+                """,
+                bundle_id, cutoff, max_days,
+            )
+        if not candidates:
+            return None, []
+        first = candidates[0]
+        return (
+            MessageAgeWindow(first["starts_at"], first["ends_at"]),
+            [(row["user_id"], row["conversation_id"]) for row in candidates],
+        )
+
+    async def count_app_message_expiry(
+        self, *, bundle_id: str, cutoff: datetime, max_days: int,
+    ) -> Dict[str, int]:
+        """Read the same bounded scope as the live job without changing storage or ledgers."""
+        counts = {"hot_rows": 0, "cold_rows": 0, "body_objects": 0}
+        async with self._exclusive(wait_s=0):
+            window, candidates = await self.plan_app_message_expiry(
+                bundle_id=bundle_id, cutoff=cutoff, max_days=max_days,
+            )
+            if window is None:
+                return counts
+            for user_id, conversation_id in candidates:
+                async with self._pool.acquire() as con:
+                    hot = await con.fetch(
+                        f"""
+                        SELECT hosted_uri FROM {self.schema}.conv_messages
+                         WHERE user_id = $1 AND conversation_id = $2 AND bundle_id = $3
+                           AND ts >= $4 AND ts < $5
+                        """,
+                        user_id, conversation_id, bundle_id, window.start, window.end,
+                    )
+                plan, uris = await self._cold_matches(
+                    user_id=user_id, conversation_id=conversation_id, bundle_id=bundle_id,
+                    tags=(), age_window=window,
+                )
+                uris.update(row["hosted_uri"] for row in hot if row["hosted_uri"])
+                counts["hot_rows"] += len(hot)
+                counts["cold_rows"] += sum(len(entry["matching_ids"]) for entry in plan)
+                counts["body_objects"] += len(await self._age_body_objects(
+                    uris, plan, user_id=user_id, conversation_id=conversation_id,
+                    bundle_id=bundle_id, window=window,
+                ))
+        return counts
+
     async def delete_messages(
         self,
         *,
@@ -672,6 +778,7 @@ class ConversationRetention:
         bundle_id: Optional[str] = None,
         bundle_ids: Optional[Sequence[str]] = None,
         tags_all: Optional[Sequence[str]] = None,
+        age_window: Optional[MessageAgeWindow] = None,
         reason: str = "",
         lock_wait_s: float = DELETE_LOCK_WAIT_S,
         storage_owner: Optional[str] = None,
@@ -684,6 +791,8 @@ class ConversationRetention:
         counts, or `failed` with the error; a failed deletion can be run again.
         `bundle_ids` (used when `bundle_id` is not given) limits the scope to
         those bundles; an empty list matches nothing.
+        An age window requires one app and removes only matching messages and
+        their bodies. Shared attachments and conversation storage stay.
 
         Holds the retention lock, so no archive step interleaves; a running
         archive yields it at its next batch boundary. When the lock is not
@@ -713,11 +822,15 @@ class ConversationRetention:
 
         if not actor or not user_id or not conversation_id:
             raise ValueError("delete_messages needs actor, user_id and conversation_id")
+        if age_window is not None and (not bundle_id or not bundle_id.strip() or bundle_ids is not None or tags_all):
+            raise ValueError("an age deletion needs exactly one app and an age window")
+        if age_window is not None and self.store is None:
+            raise ConversationDeleteUnavailable("message body storage is unavailable; no age deletion was started")
         async with self._exclusive(wait_s=lock_wait_s):
             return await self._delete_messages_locked(
                 actor=actor, user_id=user_id, conversation_id=conversation_id, bundle_id=bundle_id,
                 bundle_ids=bundle_ids, tags_all=tags_all, reason=reason, storage_owner=storage_owner,
-                sweep=sweep,
+                sweep=sweep, age_window=age_window,
             )
 
     async def _delete_messages_locked(
@@ -729,6 +842,7 @@ class ConversationRetention:
         bundle_id: Optional[str] = None,
         bundle_ids: Optional[Sequence[str]] = None,
         tags_all: Optional[Sequence[str]] = None,
+        age_window: Optional[MessageAgeWindow] = None,
         reason: str = "",
         storage_owner: Optional[str] = None,
         sweep: Optional[Callable[[], Awaitable[Dict[str, int]]]] = None,
@@ -739,10 +853,14 @@ class ConversationRetention:
         scope = {"user_id": user_id, "conversation_id": conversation_id, "bundle_id": bundle_id, "tags_all": tags}
         if bundles is not None:
             scope["bundle_ids"] = bundles
+        if age_window is not None:
+            scope["age_window"] = age_window.ledger_value()
+            # Older workers see an empty whole-conversation scope and skip it.
+            scope["bundle_ids"] = []
         if storage_owner and storage_owner != user_id:
             scope["storage_owner"] = storage_owner
         folders = self._attachment_folders(storage_owner or user_id, conversation_id)
-        unfiltered = not tags and not bundle_id and bundles is None
+        unfiltered = age_window is None and not tags and not bundle_id and bundles is None
         async with self._pool.acquire() as con:
             await con.execute(
                 f"""
@@ -758,9 +876,14 @@ class ConversationRetention:
         swept: Dict[str, int] = {}
         settled = {"finished": 0, "retired": 0}
         try:
-            settled = await self._settle_unfinished(deletion_id, user_id=user_id, conversation_id=conversation_id)
+            settled = await self._settle_unfinished(
+                deletion_id, user_id=user_id, conversation_id=conversation_id, track_files=age_window is not None,
+            )
             # What an earlier run planned and did not finish, under that run's id.
-            await self._finish_earlier_objects(deletion_id, user_id=user_id, conversation_id=conversation_id)
+            await self._finish_earlier_objects(
+                deletion_id, user_id=user_id, conversation_id=conversation_id,
+                bundle_id=bundle_id, age_window=age_window,
+            )
             args: List[Any] = [user_id, conversation_id]
             where = ["user_id = $1", "conversation_id = $2"]
             if bundle_id:
@@ -772,11 +895,14 @@ class ConversationRetention:
             if tags:
                 args.append(tags)
                 where.append(f"tags @> ${len(args)}::text[]")
+            if age_window is not None:
+                args.extend((age_window.start, age_window.end))
+                where.extend((f"ts >= ${len(args) - 1}", f"ts < ${len(args)}"))
             scope_sql = " AND ".join(where)
             # An app filter that leaves nothing of the conversation outside it
             # deletes the whole conversation: its folders are listed too, so
             # the caller's sweep of what is left finds no attachment unrecorded.
-            if not unfiltered and not tags:
+            if age_window is None and not unfiltered and not tags:
                 unfiltered = not await self._messages_outside_apps(
                     user_id=user_id, conversation_id=conversation_id,
                     apps=[bundle_id] if bundle_id else list(bundles or []),
@@ -788,15 +914,20 @@ class ConversationRetention:
                     f"SELECT hosted_uri FROM {self.schema}.conv_messages WHERE {scope_sql}", *args
                 )
             cold_plan, cold_uris = await self._cold_matches(
-                user_id=user_id, conversation_id=conversation_id, bundle_id=bundle_id, tags=tags, bundles=bundles
+                user_id=user_id, conversation_id=conversation_id, bundle_id=bundle_id, tags=tags,
+                bundles=bundles, age_window=age_window,
             )
             uris = {r["hosted_uri"] for r in hot if r["hosted_uri"]} | cold_uris
-            named = await self._named_attachments(uris, folders)
+            named = await self._named_attachments(uris, folders) if age_window is None else []
             listed = []
             if unfiltered:
                 for folder in folders:
                     listed.extend(await self.archive.backend.list_files_a(folder))
-            await self._plan_objects(deletion_id, self._body_objects(uris) + _attachment_objects(named, listed))
+            bodies = self._body_objects(uris) if age_window is None else await self._age_body_objects(
+                uris, cold_plan, user_id=user_id, conversation_id=conversation_id,
+                bundle_id=bundle_id, window=age_window,
+            )
+            await self._plan_objects(deletion_id, bodies + _attachment_objects(named, listed))
             done = await self._delete_planned(deletion_id)
             counts["body_objects"], attachments = done["body"], done["attachment"]
             async with self._pool.acquire() as con:
@@ -806,7 +937,10 @@ class ConversationRetention:
             counts["hot_rows"] = len(deleted)
             for _attempt in range(_COLD_DELETION_ATTEMPTS):
                 try:
-                    counts["cold_rows"] += await self._apply_cold_deletion(cold_plan)
+                    if age_window is None:
+                        counts["cold_rows"] += await self._apply_cold_deletion(cold_plan)
+                    else:
+                        counts["cold_rows"] += await self._apply_cold_deletion(cold_plan, deletion_id=deletion_id)
                     break
                 except _BatchChanged as changed:
                     # Another run rewrote a part this deletion planned on (an
@@ -814,18 +948,23 @@ class ConversationRetention:
                     counts["cold_rows"] += changed.removed
                     cold_plan, more_uris = await self._cold_matches(
                         user_id=user_id, conversation_id=conversation_id, bundle_id=bundle_id, tags=tags,
-                        bundles=bundles,
+                        bundles=bundles, age_window=age_window,
                     )
                     more_uris -= uris
-                    more_named = await self._named_attachments(more_uris, folders)
-                    await self._plan_objects(deletion_id,
-                                             self._body_objects(more_uris) + _attachment_objects(more_named, []))
+                    more_named = await self._named_attachments(more_uris, folders) if age_window is None else []
+                    more_bodies = self._body_objects(more_uris) if age_window is None else await self._age_body_objects(
+                        more_uris, cold_plan, user_id=user_id, conversation_id=conversation_id,
+                        bundle_id=bundle_id, window=age_window,
+                    )
+                    await self._plan_objects(deletion_id, more_bodies + _attachment_objects(more_named, []))
                     done = await self._delete_planned(deletion_id)
                     counts["body_objects"] += done["body"]
                     attachments += done["attachment"]
                     uris |= more_uris
             else:
                 raise RuntimeError("the cold tier kept changing during the deletion; run it again")
+            if age_window is not None:
+                await self._delete_planned(deletion_id)
             left = await self._planned_left(deletion_id)
             if left:
                 raise RuntimeError(f"{left} planned object(s) are not deleted yet; run the deletion again")
@@ -837,12 +976,13 @@ class ConversationRetention:
         await self._finish_deletion(deletion_id, "completed", counts)
         if not tags:
             await self._close_covered_deletions(deletion_id, user_id=user_id, conversation_id=conversation_id,
-                                                bundle_id=bundle_id, bundles=bundles)
+                                                bundle_id=bundle_id, bundles=bundles, age_window=age_window)
         return {"deletion_id": deletion_id, **counts, "attachment_objects": attachments,
                 "whole_conversation": unfiltered, "unfinished_batches": settled, "swept": swept}
 
     async def _close_covered_deletions(self, deletion_id: str, *, user_id: str, conversation_id: str,
-                                       bundle_id: Optional[str], bundles: Optional[List[str]]) -> int:
+                                       bundle_id: Optional[str], bundles: Optional[List[str]],
+                                       age_window: Optional[MessageAgeWindow] = None) -> int:
         """Mark earlier unfinished deletions of this conversation that this one covered as completed."""
         covered = None if (bundle_id is None and bundles is None) else ({bundle_id} if bundle_id else set(bundles))
         async with self._pool.acquire() as con:
@@ -860,6 +1000,13 @@ class ConversationRetention:
             closed = []
             for row in rows:
                 scope = row["scope"] if isinstance(row["scope"], dict) else json.loads(row["scope"])
+                if "age_window" in scope:
+                    if (age_window is not None and scope.get("bundle_id") == bundle_id
+                            and scope["age_window"] == age_window.ledger_value()):
+                        closed.append(row["deletion_id"])
+                    continue
+                if age_window is not None:
+                    continue
                 earlier = (None if not scope.get("bundle_id") and scope.get("bundle_ids") is None
                            else ({scope["bundle_id"]} if scope.get("bundle_id") else set(scope.get("bundle_ids") or ())))
                 if covered is None or (earlier is not None and earlier <= covered):
@@ -887,29 +1034,39 @@ class ConversationRetention:
         async with self._pool.acquire() as con:
             rows = await con.fetch(
                 f"""
-                SELECT DISTINCT ON (scope->>'user_id', scope->>'conversation_id')
+                SELECT DISTINCT ON (scope->>'user_id', scope->>'conversation_id',
+                                    scope->'age_window', CASE WHEN scope ? 'age_window' THEN scope->>'bundle_id' END)
                        scope, created_at,
-                       COUNT(*) OVER (PARTITION BY scope->>'user_id', scope->>'conversation_id') AS attempts,
-                       MIN(created_at) OVER (PARTITION BY scope->>'user_id', scope->>'conversation_id') AS first_at
+                       COUNT(*) OVER deletion_scope AS attempts,
+                       MIN(created_at) OVER deletion_scope AS first_at
                   FROM {self.schema}.conv_archive_deletions
                  WHERE state IN ('started', 'failed')
                    AND COALESCE(jsonb_array_length(scope->'tags_all'), 0) = 0
-                   AND (NOT (scope ? 'bundle_ids') OR jsonb_array_length(scope->'bundle_ids') > 0)
-                 ORDER BY scope->>'user_id', scope->>'conversation_id', created_at DESC
+                   AND (scope ? 'age_window' OR NOT (scope ? 'bundle_ids')
+                        OR jsonb_array_length(scope->'bundle_ids') > 0)
+                 WINDOW deletion_scope AS (PARTITION BY scope->>'user_id', scope->>'conversation_id',
+                                            scope->'age_window',
+                                            CASE WHEN scope ? 'age_window' THEN scope->>'bundle_id' END)
+                 ORDER BY scope->>'user_id', scope->>'conversation_id', scope->'age_window',
+                          CASE WHEN scope ? 'age_window' THEN scope->>'bundle_id' END, created_at DESC
                 """,
             )
         out = []
         for row in rows:
             scope = row["scope"] if isinstance(row["scope"], dict) else json.loads(row["scope"])
-            out.append({"user_id": scope.get("user_id"), "conversation_id": scope.get("conversation_id"),
-                        "bundle_id": scope.get("bundle_id"), "bundle_ids": scope.get("bundle_ids"),
-                        "storage_owner": scope.get("storage_owner"),
-                        "attempts": int(row["attempts"]),
-                        "first_at": row["first_at"], "last_at": row["created_at"]})
+            item = {"user_id": scope.get("user_id"), "conversation_id": scope.get("conversation_id"),
+                    "bundle_id": scope.get("bundle_id"), "bundle_ids": scope.get("bundle_ids"),
+                    "storage_owner": scope.get("storage_owner"), "attempts": int(row["attempts"]),
+                    "first_at": row["first_at"], "last_at": row["created_at"]}
+            if "age_window" in scope:
+                item["age_window"] = MessageAgeWindow.from_ledger(scope["age_window"])
+            out.append(item)
         out.sort(key=lambda item: (item["last_at"], item["first_at"]))
         return out[: max(1, int(limit))]
 
-    async def _settle_unfinished(self, deletion_id: str, *, user_id: str, conversation_id: str) -> Dict[str, int]:
+    async def _settle_unfinished(
+        self, deletion_id: str, *, user_id: str, conversation_id: str, track_files: bool = False,
+    ) -> Dict[str, int]:
         """Finish or retire the conversation's 'written'/'verified' batches before a deletion plans.
 
         A batch is finished (verified and pruned) when its readback passes, so
@@ -953,8 +1110,12 @@ class ConversationRetention:
                         await con.execute(
                             f"DELETE FROM {self.schema}.conv_archive_conversations WHERE batch_id = $1", row["batch_id"]
                         )
+                        if track_files:
+                            await self._insert_planned_objects(con, deletion_id, _archive_objects(row))
             if retired is not None:
                 settled["retired"] += 1
+                if track_files:
+                    continue
                 try:
                     await self.archive.delete_batch(row["part_key"], row["manifest_key"])
                 except Exception as exc:
@@ -988,6 +1149,53 @@ class ConversationRetention:
         if self.store is None:
             return []
         return [("body", str(uri), None) for uri in sorted(uris) if uri and uri != "index_only"]
+
+    async def _age_body_objects(
+        self, uris: set, plan: Sequence[Dict[str, Any]], *, user_id: str,
+        conversation_id: str, bundle_id: str, window: MessageAgeWindow,
+    ) -> List[Tuple[str, str, Optional[int]]]:
+        """A retained record of this conversation can share an expired record's body."""
+        selected = {uri for _, uri, _ in self._body_objects(uris)}
+        if not selected:
+            return []
+        archive_ids = {entry["batch_id"] for entry in plan}
+        for entry in plan:
+            selected.difference_update(
+                r.get("hosted_uri") for r in entry["records"] if int(r["id"]) not in entry["matching_ids"]
+            )
+        if not selected:
+            return []
+        async with self._pool.acquire() as con:
+            hot_survivors = await con.fetch(
+                f"""
+                SELECT DISTINCT hosted_uri FROM {self.schema}.conv_messages
+                 WHERE user_id = $1 AND conversation_id = $2 AND hosted_uri = ANY($3::text[])
+                   AND (bundle_id IS DISTINCT FROM $4 OR ts < $5 OR ts >= $6)
+                """,
+                user_id, conversation_id, sorted(selected), bundle_id, window.start, window.end,
+            )
+            selected.difference_update(row["hosted_uri"] for row in hot_survivors)
+            if not selected:
+                return []
+            # Cold parts are independently indexed by conversation. Exclude
+            # parts already read above, and leave all other conversations out.
+            cold_survivors = await con.fetch(
+                f"""
+                SELECT DISTINCT b.manifest_key
+                  FROM {self.schema}.conv_archive_conversations c
+                  JOIN {self.schema}.conv_archive_batches b USING (batch_id)
+                 WHERE b.state = 'pruned' AND c.user_id = $1 AND c.conversation_id = $2
+                   AND NOT (b.batch_id = ANY($3::text[]))
+                """,
+                user_id, conversation_id, sorted(archive_ids),
+            )
+        for batch in cold_survivors:
+            manifest = await self.archive.read_manifest(batch["manifest_key"])
+            records = await self.archive.read_part(manifest)
+            selected.difference_update(record.get("hosted_uri") for record in records)
+            if not selected:
+                break
+        return self._body_objects(selected)
 
     async def _named_attachments(self, uris: Any, folders: Sequence[str]) -> List[str]:
         """The attachment keys the message bodies at `uris` name, inside one of `folders`.
@@ -1037,15 +1245,20 @@ class ConversationRetention:
         if not objects:
             return
         async with self._pool.acquire() as con:
-            await con.execute(
-                f"""
-                INSERT INTO {self.schema}.conv_archive_deletion_objects (deletion_id, kind, key, size)
-                SELECT $1, o.kind, o.key, o.size
-                  FROM unnest($2::text[], $3::text[], $4::bigint[]) AS o(kind, key, size)
-                ON CONFLICT (deletion_id, key) DO NOTHING
-                """,
-                deletion_id, [o[0] for o in objects], [o[1] for o in objects], [o[2] for o in objects],
-            )
+            await self._insert_planned_objects(con, deletion_id, objects)
+
+    async def _insert_planned_objects(
+        self, con: Any, deletion_id: str, objects: Sequence[Tuple[str, str, Optional[int]]],
+    ) -> None:
+        await con.execute(
+            f"""
+            INSERT INTO {self.schema}.conv_archive_deletion_objects (deletion_id, kind, key, size)
+            SELECT $1, o.kind, o.key, o.size
+              FROM unnest($2::text[], $3::text[], $4::bigint[]) AS o(kind, key, size)
+            ON CONFLICT (deletion_id, key) DO NOTHING
+            """,
+            deletion_id, [o[0] for o in objects], [o[1] for o in objects], [o[2] for o in objects],
+        )
 
     async def _delete_planned(self, deletion_id: str) -> Dict[str, int]:
         """Delete each object still planned for `deletion_id`, marking it as it goes; counts what was deleted."""
@@ -1072,7 +1285,7 @@ class ConversationRetention:
                     f" WHERE deletion_id = $1 AND key = $2 AND state = 'planned'",
                     deletion_id, key, "deleted" if existed else "absent",
                 )
-            if existed:
+            if existed and kind in done:
                 done[kind] += 1
         return done
 
@@ -1084,8 +1297,17 @@ class ConversationRetention:
                 deletion_id,
             ) or 0)
 
-    async def _finish_earlier_objects(self, deletion_id: str, *, user_id: str, conversation_id: str) -> int:
-        """Finish the objects earlier unfinished deletions of this conversation planned, under their own ids."""
+    async def _finish_earlier_objects(
+        self, deletion_id: str, *, user_id: str, conversation_id: str,
+        bundle_id: Optional[str] = None, age_window: Optional[MessageAgeWindow] = None,
+    ) -> int:
+        """Finish objects already planned for the deletion scope, under their original ids."""
+        args = [user_id, conversation_id, deletion_id]
+        if age_window is None:
+            scope_sql = "NOT (d.scope ? 'age_window')"
+        else:
+            scope_sql = "d.scope->>'bundle_id' = $4 AND d.scope->'age_window' = ($5::text)::jsonb"
+            args.extend((bundle_id, json.dumps(age_window.ledger_value())))
         async with self._pool.acquire() as con:
             earlier = await con.fetch(
                 f"""
@@ -1093,9 +1315,10 @@ class ConversationRetention:
                   JOIN {self.schema}.conv_archive_deletions d ON d.deletion_id = o.deletion_id
                  WHERE o.state = 'planned' AND d.state IN ('started', 'failed') AND d.deletion_id <> $3
                    AND (d.scope->>'user_id') = $1 AND (d.scope->>'conversation_id') = $2
+                   AND {scope_sql}
                  ORDER BY o.deletion_id
                 """,
-                user_id, conversation_id, deletion_id,
+                *args,
             )
         finished = 0
         for row in earlier:
@@ -1153,6 +1376,7 @@ class ConversationRetention:
         bundle_id: Optional[str],
         tags: Sequence[str],
         bundles: Optional[Sequence[str]] = None,
+        age_window: Optional[MessageAgeWindow] = None,
     ) -> Tuple[List[Dict[str, Any]], set]:
         """The live cold batches holding matching records, and those records' body URIs."""
 
@@ -1168,6 +1392,9 @@ class ConversationRetention:
         elif bundles is not None:
             args.append(list(bundles))
             where.append(f"c.bundle_id = ANY(${len(args)}::text[])")
+        if age_window is not None:
+            args.extend((age_window.start, age_window.end))
+            where.extend((f"c.max_ts >= ${len(args) - 1}", f"c.min_ts < ${len(args)}"))
         async with self._pool.acquire() as con:
             batches = await con.fetch(
                 f"""
@@ -1193,6 +1420,8 @@ class ConversationRetention:
             )
             if bundles is not None:
                 matching = [r for r in matching if r.get("bundle_id") in set(bundles)]
+            if age_window is not None:
+                matching = [r for r in matching if age_window.start <= _as_utc(r["ts"]) < age_window.end]
             if not matching:
                 continue
             uris |= {r["hosted_uri"] for r in matching if r.get("hosted_uri")}
@@ -1247,7 +1476,9 @@ class ConversationRetention:
                 moved += 1
         return moved
 
-    async def _apply_cold_deletion(self, plan: Sequence[Dict[str, Any]]) -> int:
+    async def _apply_cold_deletion(
+        self, plan: Sequence[Dict[str, Any]], *, deletion_id: Optional[str] = None,
+    ) -> int:
         """Rewrite each planned batch without its matching records; returns how many were removed."""
 
         removed = 0
@@ -1256,7 +1487,10 @@ class ConversationRetention:
             kept = [r for r in entry["records"] if int(r["id"]) not in matching_ids]
             written: List[Tuple[str, Dict[str, Any], List[Dict[str, Any]]]] = []
             try:
-                await self._rewrite_cold_batch(day, batch_id, kept, written)
+                await self._rewrite_cold_batch(
+                    day, batch_id, kept, written,
+                    archive_cleanup=(deletion_id, _archive_objects(entry)) if deletion_id else None,
+                )
             except _BatchChanged:
                 # Retired by another run since it was read: what this call
                 # wrote is never recorded, so its files go too.
@@ -1266,7 +1500,8 @@ class ConversationRetention:
             removed += len(matching_ids)
             # The ledger already says retired; removing the files is cleanup,
             # and a part left behind is never read (reads follow the ledger).
-            await self.archive.delete_batch(entry["part_key"], entry["manifest_key"])
+            if deletion_id is None:
+                await self.archive.delete_batch(entry["part_key"], entry["manifest_key"])
         return removed
 
     async def _retire(self, con: Any, batch_id: str) -> None:
@@ -1287,6 +1522,8 @@ class ConversationRetention:
         batch_id: str,
         kept: Sequence[Dict[str, Any]],
         written: List[Tuple[str, Dict[str, Any], List[Dict[str, Any]]]],
+        *,
+        archive_cleanup: Optional[Tuple[str, Sequence[Tuple[str, str, Optional[int]]]]] = None,
     ) -> None:
         """Write `kept` as verified parts, then record them and retire `batch_id` in one transaction."""
 
@@ -1307,6 +1544,8 @@ class ConversationRetention:
                     # Retire first: a batch another run already rewrote
                     # stops here, before anything stale is recorded.
                     await self._retire(con, batch_id)
+                    if archive_cleanup:
+                        await self._insert_planned_objects(con, *archive_cleanup)
                     for new_id, new_manifest, group in written:
                         ids = [int(r["id"]) for r in group]
                         await con.execute(
@@ -1325,6 +1564,8 @@ class ConversationRetention:
             async with self._pool.acquire() as con:
                 async with con.transaction():
                     await self._retire(con, batch_id)
+                    if archive_cleanup:
+                        await self._insert_planned_objects(con, *archive_cleanup)
 
 
 _COLD_DELETION_ATTEMPTS = 3

@@ -59,15 +59,22 @@ async def finish_unfinished_conversation_deletions(
                                       conversation_id=conversation_id),
                 owner="conversation-deletion-resume",
             ):
-                await ctx_client.delete_conversation(
-                    tenant=tenant, project=project, user_id=user_id, conversation_id=conversation_id,
-                    # The stored files are found under every user type.
-                    user_type="registered",
-                    bundle_id=item.get("bundle_id"), bundle_ids=item.get("bundle_ids"),
-                    # An anonymous owner's folder is named by its fingerprint, kept in the ledger scope.
-                    fingerprint=item.get("storage_owner"),
-                    actor=RESUME_ACTOR, reason="finish an unfinished deletion", lock_wait_s=0,
-                )
+                if "age_window" in item:
+                    await retention.delete_messages(
+                        actor=RESUME_ACTOR, user_id=user_id, conversation_id=conversation_id,
+                        bundle_id=item["bundle_id"], age_window=item["age_window"],
+                        reason="finish an unfinished app message deletion", lock_wait_s=0,
+                    )
+                else:
+                    await ctx_client.delete_conversation(
+                        tenant=tenant, project=project, user_id=user_id, conversation_id=conversation_id,
+                        # The stored files are found under every user type.
+                        user_type="registered",
+                        bundle_id=item.get("bundle_id"), bundle_ids=item.get("bundle_ids"),
+                        # An anonymous owner's folder is named by its fingerprint, kept in the ledger scope.
+                        fingerprint=item.get("storage_owner"),
+                        actor=RESUME_ACTOR, reason="finish an unfinished deletion", lock_wait_s=0,
+                    )
             summary["finished"] += 1
         except ConversationLockHeld:
             # A turn runs, or a person is deleting it right now.

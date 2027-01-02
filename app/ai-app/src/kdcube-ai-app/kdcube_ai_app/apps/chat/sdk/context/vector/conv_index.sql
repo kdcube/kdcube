@@ -238,6 +238,10 @@ CREATE TABLE IF NOT EXISTS <SCHEMA>.conv_archive_conversations (
     PRIMARY KEY (batch_id, user_id, conversation_id, bundle_id, agent_id)
     );
 CREATE INDEX IF NOT EXISTS idx_<SCHEMA>_archive_conv_user ON <SCHEMA>.conv_archive_conversations (user_id, max_ts);
+CREATE INDEX IF NOT EXISTS idx_<SCHEMA>_archive_conv_app_age
+    ON <SCHEMA>.conv_archive_conversations (bundle_id, min_ts);
+CREATE INDEX IF NOT EXISTS idx_<SCHEMA>_conv_app_age
+    ON <SCHEMA>.conv_messages (bundle_id, ts);
 CREATE INDEX IF NOT EXISTS idx_<SCHEMA>_archive_conv_conversation ON <SCHEMA>.conv_archive_conversations (user_id, conversation_id);
 -- Each conversation start with its own expiry (a scope can mix TTLs), so the
 -- list never shows an expired start. Added after the table first shipped.
@@ -281,7 +285,7 @@ CREATE INDEX IF NOT EXISTS idx_<SCHEMA>_conv_deletions_conversation
 CREATE TABLE IF NOT EXISTS <SCHEMA>.conv_archive_deletion_objects (
     deletion_id TEXT NOT NULL REFERENCES <SCHEMA>.conv_archive_deletions (deletion_id) ON DELETE CASCADE,
     key         TEXT NOT NULL,              -- the storage path, or a body's hosted URI
-    kind        TEXT NOT NULL CHECK (kind IN ('attachment', 'body')),
+    kind        TEXT NOT NULL CONSTRAINT conv_deletion_object_kind CHECK (kind IN ('attachment', 'body', 'archive')),
     size        BIGINT,                     -- bytes, when the listing gave it
     sha256      TEXT,                       -- when known
     state       TEXT NOT NULL DEFAULT 'planned' CHECK (state IN ('planned', 'deleted', 'absent')),
@@ -290,3 +294,22 @@ CREATE TABLE IF NOT EXISTS <SCHEMA>.conv_archive_deletion_objects (
     );
 CREATE INDEX IF NOT EXISTS idx_<SCHEMA>_conv_deletion_objects_planned
     ON <SCHEMA>.conv_archive_deletion_objects (deletion_id) WHERE state = 'planned';
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = '<SCHEMA>.conv_archive_deletion_objects'::regclass
+          AND conname = 'conv_archive_deletion_objects_kind_check'
+    ) THEN
+        ALTER TABLE <SCHEMA>.conv_archive_deletion_objects
+            DROP CONSTRAINT IF EXISTS conv_archive_deletion_objects_kind_check;
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conrelid = '<SCHEMA>.conv_archive_deletion_objects'::regclass
+              AND conname = 'conv_deletion_object_kind'
+        ) THEN
+            ALTER TABLE <SCHEMA>.conv_archive_deletion_objects
+                ADD CONSTRAINT conv_deletion_object_kind CHECK (kind IN ('attachment', 'body', 'archive'));
+        END IF;
+    END IF;
+END $$;

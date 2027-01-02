@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -10,6 +11,7 @@ import pytest
 from kdcube_ai_app.apps.chat.sdk.context.vector.conv_retention import (
     ConversationDeleteBusy,
     ConversationDeleteIncomplete,
+    MessageAgeWindow,
 )
 from kdcube_ai_app.apps.chat.sdk.runtime.conversation_lock import conversation_lock_key
 from kdcube_ai_app.apps.chat.sdk.solutions.conversation.deletion_resume import (
@@ -77,6 +79,32 @@ async def test_each_unfinished_deletion_runs_again_with_its_scope_under_the_conv
     assert all(c["bundle_ids"] == ["app@1-0"] and c["actor"] == RESUME_ACTOR and c["lock_wait_s"] == 0
                for c in calls)
     assert redis.seen_held == [True, True] and redis.values == {}
+
+
+@pytest.mark.asyncio
+async def test_an_age_deletion_never_replays_as_a_whole_conversation_deletion():
+    utc_day = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    window = MessageAgeWindow(utc_day, utc_day + timedelta(days=1))
+    item = {**_item("c1", bundle_ids=()), "bundle_id": "app@1-0", "age_window": window}
+    redis = _Redis()
+    client, whole_conversation_calls = _client([item], {}, redis)
+    retention = client.idx.retention(store=client.store)
+    age_calls = []
+
+    async def delete_messages(**scope):
+        key = conversation_lock_key(tenant="t", project="p", user_id="u1", conversation_id="c1")
+        assert key in redis.values
+        age_calls.append(scope)
+
+    retention.delete_messages = delete_messages
+    counts = await finish_unfinished_conversation_deletions(ctx_client=client, redis=redis, tenant="t", project="p")
+    assert counts["finished"] == 1
+    assert whole_conversation_calls == []
+    assert age_calls == [{
+        "actor": RESUME_ACTOR, "user_id": "u1", "conversation_id": "c1", "bundle_id": "app@1-0",
+        "age_window": window, "reason": "finish an unfinished app message deletion", "lock_wait_s": 0,
+    }]
+    assert redis.values == {}
 
 
 @pytest.mark.asyncio

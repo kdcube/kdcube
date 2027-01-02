@@ -943,6 +943,8 @@ class Settings(PLATFORM_CONFIG):
     # On by default: the daily archive moves rows past the hot window to the
     # cold tier; assembly routines.conversation_store.archive_enabled: false turns it off.
     CONVERSATION_ARCHIVE_ENABLED: bool = Field(default=True)
+    # Opt-in, assembly-only policy for one application's message bodies and rows.
+    CONVERSATION_MESSAGE_EXPIRY: Any = Field(default=None)
 
     # Subscription rollover scheduler
     SUBSCRIPTION_ROLLOVER_ENABLED: bool = Field(default=True)
@@ -1799,6 +1801,7 @@ class Settings(PLATFORM_CONFIG):
                         "invalid routines.conversation_store.hot_days %r: not a whole number of days", raw
                     )
                     self.CONVERSATION_HOT_DAYS = raw
+        self.CONVERSATION_MESSAGE_EXPIRY = _load_assembly_plain("routines.conversation_store.message_expiry")
         if not self._env_present("STRIPE_RECONCILE_ENABLED"):
             val = self._assembly_bool("routines.stripe.reconcile_enabled")
             if val is not None:

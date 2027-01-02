@@ -3,7 +3,7 @@ id: repo:kdcube-ai-app/app/ai-app/docs/runtime/harness/timeline/conversation-ret
 title: "Conversation Retention: Hot Index and Cold Tier"
 summary: "Conversation index rows older than the hot window move to a verified cold tier in bundle storage, embeddings included; date-filtered reads reach them by time, and explicit deletions remove a scope from both tiers with an audit row."
 tags: ["runtime", "conversation", "retention", "storage", "postgres"]
-updated_at: 2026-11-26
+updated_at: 2027-01-02
 keywords: ["conv_messages", "cold tier", "hot_days", "conv_archive_batches", "conv_archive_deletions", "conv_archive_deletion_objects", "attachments", "ConversationRetention", "ConversationColdArchive", "conversation-archive", "conversation delete", "conversation-deletion-resume", "conversation_turn_running", "deletion epoch"]
 see_also:
   - repo:kdcube-ai-app/app/ai-app/docs/runtime/harness/timeline/conversation-artifacts-README.md
@@ -115,6 +115,45 @@ archived before the table, or before its per-start expiry, existed is indexed
 by the next archive run.
 
 Cross-conversation reads without a date range serve the hot index only.
+
+## Expiring one application's old messages
+
+The deployment assembly can opt in to an age limit for one exact bundle ID.
+The same nightly job runs it after the 02:20 UTC archive pass. If archiving
+is disabled, the expiry policy can still cover messages in both tiers.
+
+```yaml
+routines:
+  conversation_store:
+    message_expiry:
+      bundle_id: "example@1-0"
+      keep_days: 365
+      max_days: 2
+      mode: count
+```
+
+In this example, the job measures messages strictly older than 365 days.
+The oldest eligible UTC day opens the window. At most two UTC days' worth
+of messages are selected per night, bounded by the age cutoff. The age
+limit uses the timestamp in the message record. The count mode reports hot
+records, cold records, and planned body objects without writing ledgers or
+removing data. An omitted `mode` also counts. Use `mode: delete` after
+checking the count and the release of all workers that run the two jobs.
+
+The live pass shares the archive lock and takes the ordinary conversation
+lock for each conversation. It yields to foreground work. Each deletion
+records the app and both UTC boundaries. Its retry uses those boundaries
+regardless of the current time. Age deletion removes matching rows and
+their stored bodies, except bodies shared by surviving records of the
+conversation. The body check may read other archive parts of the affected
+conversation. The deletion rewrites a mixed archive part and commits the
+old files to the deletion ledger in the same transaction that retires it.
+The old files are removed from storage before the deletion completes.
+Attachments and conversation-wide storage remain in place.
+
+Omit `message_expiry` to stop starting new passes. Already recorded
+deletions still resume. Before rolling back to a version without age
+deletion, disable the policy and let the existing age deletions finish.
 
 ## Deleting a scope
 
