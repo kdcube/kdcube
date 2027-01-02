@@ -33,6 +33,7 @@ class Found:
     person: PersonIdentities
     known: bool                 # there is an account with this id
     shared_addresses: int = 0   # addresses another account carries too: left alone, and named
+    provider: str = ""          # where they sign in, for example "cognito": their user there isn't deleted here
 
 
 @dataclass
@@ -64,8 +65,8 @@ async def find_person(connection: Any, *, tenant: str, project: str, subject: st
     people = f"{list_schema(tenant=tenant, project=project)}.first_sign_in_people"
     where = "tenant = $1 AND project = $2"
     own = await connection.fetchrow(
-        f"SELECT lower(record->>'email') AS mail, record->'metadata'->>'email_verified' AS confirmed "
-        f"FROM {users} WHERE {where} AND subject = $3", tenant, project, subject)
+        f"SELECT lower(record->>'email') AS mail, record->'metadata'->>'email_verified' AS confirmed, "
+        f"record->>'provider' AS provider FROM {users} WHERE {where} AND subject = $3", tenant, project, subject)
     agents = await connection.fetch(
         f"SELECT subject FROM {users} WHERE {where} AND record->>'provider' = 'integration' "
         "AND record->>'provider_subject' = $3 AND subject <> $3 ORDER BY subject", tenant, project, subject)
@@ -79,7 +80,7 @@ async def find_person(connection: Any, *, tenant: str, project: str, subject: st
         f"UNION SELECT email_norm FROM {people} WHERE NOT subject = ANY($3::text[])", tenant, project, theirs)
         if row["mail"]}
     return Found(PersonIdentities(subject, tuple(theirs[1:]), tuple(sorted(mails - others))), own is not None,
-                 len(mails & others))
+                 len(mails & others), str((own and own["provider"]) or subject.partition(":")[0]))
 
 
 Places = Mapping[str, Sequence[Declaration]]   # schema -> who keeps tables there, the project's schema first

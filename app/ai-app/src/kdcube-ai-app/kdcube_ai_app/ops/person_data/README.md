@@ -35,6 +35,12 @@ in no output: no output names a person.
 
 It can't be undone. Backups and logs outside the deployment are not touched.
 
+**Their user at the identity provider stays.** `signs_in_with` names it, for example `cognito`. This command comes first,
+because it finds the person's addresses and agents by their account; removing the sign-in for good
+(`kdcube_ai_app.auth.bundle.sign_in_removal`) comes after it and needs only the id. Was the sign-in removed already, its
+mark stays (`keep` at `kdcube_bundle_session_users`): it holds the id and the time, and keeps an old sign-in from bringing
+the account back. An address that is then known nowhere else has to be looked for by hand.
+
 ## An app's own part
 
 An app that keeps something of a person has `async def person_data(self, context)` on its entrypoint and returns a `Part`:

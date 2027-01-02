@@ -52,6 +52,7 @@ class Rule:
     why: str
     where: tuple[Match | Via, ...]
     only_if: tuple[tuple[str, str | None], ...] = ()   # column and its value as text; None: anything but empty
+    only_if_empty: tuple[Match, ...] = ()              # and nothing stands in these
 
     def __post_init__(self) -> None:
         if self.what not in (DELETE, CLEAR, KEEP):
@@ -75,6 +76,7 @@ class Table:
     def columns(self) -> frozenset[str]:
         ruled = {place.column for rule in self.rules for place in rule.where}
         ruled |= {column for rule in self.rules for column, _ in rule.only_if}
+        ruled |= {match.column for rule in self.rules for match in rule.only_if_empty}
         return frozenset(ruled | set(self.may_name) | set(self.never))
 
 

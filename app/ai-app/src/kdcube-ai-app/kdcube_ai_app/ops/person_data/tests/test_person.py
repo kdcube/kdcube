@@ -129,6 +129,40 @@ async def test_an_address_they_never_confirmed_is_not_theirs(world):
     assert (await world.find("google:cora")).person.addresses == ()
 
 
+async def test_a_removed_sign_in_keeps_its_mark_and_an_account_only_switched_off_does_not(world):
+    """The platform's own removal writes the mark; what an older version only marked as deleted still holds the person."""
+    from kdcube_ai_app.auth.bundle.session_store import PostgresBundleSessionStore, RemovedIdentity
+
+    class _OneConnection:
+        def acquire(self):
+            return self
+
+        async def __aenter__(self):
+            return world.connection
+
+        async def __aexit__(self, *_):
+            return None
+
+    await PostgresBundleSessionStore(pg_pool=_OneConnection(), **world.scope).remove_user(
+        "google:ann", identities=[RemovedIdentity("issuer", "google", "ann", delete_upstream=True)], requested_by="app@1-0")
+    row = f"SELECT state, record FROM {world.schema}.{TABLE_USERS} WHERE subject = $1"
+    mark = dict(await world.connection.fetchrow(row, "google:ann"))
+    report = await world.delete()
+    assert report.done and report.agents == 1 and report.after.rows[TABLE_USERS] == {KEEP: 1}
+    assert dict(await world.connection.fetchrow(row, "google:ann")) == mark
+    assert await world.connection.fetchrow(row, "agent:1") is None
+
+    await world.user("google:cora", "cora@example.org")
+    await world.connection.execute(f"UPDATE {world.schema}.{TABLE_USERS} SET state = 'deleted' WHERE subject = 'google:cora'")
+    assert (await world.delete(await world.find("google:cora"))).done
+    assert await world.connection.fetchrow(row, "google:cora") is None
+
+
+async def test_where_they_sign_in_is_named_also_without_an_account(world):
+    assert (await world.find()).provider == "google"
+    assert (await world.find("cognito:nobody")).provider == "cognito"
+
+
 async def test_the_look_changes_nothing(world):
     before = await world.everything()
     report = await look_at_person(world.connection, places={world.schema: PLACES}, found=await world.find(),

@@ -143,6 +143,8 @@ class _Query:
         for column, value in rule.only_if:
             held = f"COALESCE(t.{_quoted(column)}::text, '')"
             found += f" AND {held} <> ''" if value is None else f" AND {held} = {self._argument(value)}"
+        for match in rule.only_if_empty:
+            found += f" AND COALESCE({self._value(table, match)}, '') = ''"
         return f"({found})"
 
     def mentions(self, table: str, column: str) -> str:

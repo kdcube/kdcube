@@ -112,10 +112,16 @@ ECONOMICS = (
     _table("spend_rollup_coverage", never="dimension"),
 )
 
+# A sign-in that was removed for good leaves this mark: the id and the time, and for a while who is still to be deleted
+# at the identity provider. Without it an old sign-in would bring the account back, and that deletion would never come.
+_MARK = Rule(KEEP, "the mark that keeps a removed sign-in out; it holds the id and the time", (Match("subject"),),
+             (("state", "deleted"),), tuple(Match("record", (field,)) for field in (
+                 "email", "name", "username", "provider_subject", "metadata")))
+
 SIGN_IN = (
     # Their agents' records name the person as the owner in the record. The person's own record goes last.
-    _table("kdcube_bundle_session_users", Rule(DELETE, "their account and their agents' accounts", (
-        Match("subject"), Match("record", ("provider_subject",), PERSON))), never="tenant project state"),
+    _table("kdcube_bundle_session_users", _MARK, Rule(DELETE, "their account and their agents' accounts", (
+        Match("subject"), Match("record", ("provider_subject",), PERSON))), never="tenant project"),
     _table("kdcube_bundle_sessions", Rule(DELETE, "their sign-ins and their agents'", (
         Match("subject"), Match("record", ("provider_subject",), PERSON))), never="session_id token_sha256 state"),
     _table("kdcube_bundle_session_issuances", _delete("subject", "sign-ins under way"),
