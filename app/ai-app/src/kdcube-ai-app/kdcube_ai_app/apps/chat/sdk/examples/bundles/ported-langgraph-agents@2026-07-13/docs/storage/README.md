@@ -62,6 +62,14 @@ The worked app builds a fresh graph bound to the turn's model/tool choices; only
 **checkpointer connection** is opened once per agent and reused. An immutable compile
 cache, if introduced, is not conversation continuity.
 
+Both checkpointers open with strict deserialization
+(`frameworks.langgraph.open_postgres_checkpointer`, `memory_checkpointer`): only
+LangGraph's and LangChain's own types and LangMem's `RunningSummary`
+(`CHECKPOINT_ALLOWED_TYPES` in `entrypoint.py`) are rebuilt. lg-solution keeps its
+retrieval hits (`kb_hits`, `memories`) as dicts and reads both shapes
+(`knowledge.state_record`), so a checkpoint written while they were dataclasses
+still loads: its hits come back as the dicts of their fields.
+
 ## The injection point (the whole selection)
 
 There is no runtime toggle. The ONLY selection is whether the bundle hands an agent

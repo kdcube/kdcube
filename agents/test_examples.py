@@ -1461,11 +1461,13 @@ async def test_langgraph_postgres_checkpointer_runs_idempotent_setup(
         async def __aexit__(self, *_args):
             return None
 
-    monkeypatch.setattr(
-        AsyncPostgresSaver,
-        "from_conn_string",
-        staticmethod(lambda _url: FakeContextManager()),
-    )
+    opened_with = {}
+
+    def from_conn_string(_url, **kwargs):
+        opened_with.update(kwargs)
+        return FakeContextManager()
+
+    monkeypatch.setattr(AsyncPostgresSaver, "from_conn_string", staticmethod(from_conn_string))
     settings = SimpleNamespace(
         PGHOST="localhost", PGPORT=55432, PGDATABASE="kdcube_agents"
     )
@@ -1473,6 +1475,9 @@ async def test_langgraph_postgres_checkpointer_runs_idempotent_setup(
     async with open_postgres_checkpointer(settings, "postgresql://unused") as opened:
         assert opened is checkpointer
     setup.assert_awaited_once_with()
+    # Strict deserialization: no pickle, and no permissive msgpack allowlist.
+    assert opened_with["serde"].pickle_fallback is False
+    assert opened_with["serde"]._allowed_msgpack_modules is not True
 
 
 def test_examples_require_model_authored_code_and_kdcube_rendering() -> None:
