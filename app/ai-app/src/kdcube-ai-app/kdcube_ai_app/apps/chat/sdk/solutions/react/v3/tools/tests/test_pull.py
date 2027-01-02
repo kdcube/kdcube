@@ -20,7 +20,7 @@ def _latest_payload(ctx: FakeBrowser) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_pull_materializes_turn_file_subtree_from_fi_paths(tmp_path):
+async def test_pull_materializes_turn_file_subtree_from_fi_paths(tmp_path, monkeypatch):
     outdir = tmp_path / "out"
     runtime = RuntimeCtx(turn_id="turn_pull", outdir=str(outdir), workdir=str(tmp_path / "work"))
     ctx = FakeBrowser(runtime)
@@ -59,7 +59,7 @@ async def test_pull_materializes_turn_file_subtree_from_fi_paths(tmp_path):
         STORAGE_PATH = str(tmp_path)
 
     import kdcube_ai_app.apps.chat.sdk.config as cfg
-    cfg.get_settings = lambda: _Settings()
+    monkeypatch.setattr(cfg, "get_settings", lambda: _Settings())
 
     state = {
         "last_decision": {
@@ -94,7 +94,7 @@ async def test_pull_materializes_turn_file_subtree_from_fi_paths(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_pull_materializes_exact_attachment_ref(tmp_path):
+async def test_pull_materializes_exact_attachment_ref(tmp_path, monkeypatch):
     outdir = tmp_path / "out"
     runtime = RuntimeCtx(turn_id="turn_pull", outdir=str(outdir), workdir=str(tmp_path / "work"))
     ctx = FakeBrowser(runtime)
@@ -119,7 +119,7 @@ async def test_pull_materializes_exact_attachment_ref(tmp_path):
         STORAGE_PATH = str(tmp_path)
 
     import kdcube_ai_app.apps.chat.sdk.config as cfg
-    cfg.get_settings = lambda: _Settings()
+    monkeypatch.setattr(cfg, "get_settings", lambda: _Settings())
 
     state = {
         "last_decision": {
@@ -147,7 +147,7 @@ async def test_pull_materializes_exact_attachment_ref(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_pull_materializes_cross_conversation_snapshot_ref(tmp_path):
+async def test_pull_materializes_cross_conversation_snapshot_ref(tmp_path, monkeypatch):
     outdir = tmp_path / "out"
     runtime = RuntimeCtx(
         turn_id="turn_pull",
@@ -183,7 +183,7 @@ async def test_pull_materializes_cross_conversation_snapshot_ref(tmp_path):
         STORAGE_PATH = str(tmp_path)
 
     import kdcube_ai_app.apps.chat.sdk.config as cfg
-    cfg.get_settings = lambda: _Settings()
+    monkeypatch.setattr(cfg, "get_settings", lambda: _Settings())
 
     state = {
         "last_decision": {
@@ -209,7 +209,7 @@ async def test_pull_materializes_cross_conversation_snapshot_ref(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_pull_materializes_hosted_internal_output_not_preview(tmp_path):
+async def test_pull_materializes_hosted_internal_output_not_preview(tmp_path, monkeypatch):
     outdir = tmp_path / "out"
     runtime = RuntimeCtx(turn_id="turn_pull", outdir=str(outdir), workdir=str(tmp_path / "work"))
     ctx = FakeBrowser(runtime)
@@ -258,7 +258,7 @@ async def test_pull_materializes_hosted_internal_output_not_preview(tmp_path):
         STORAGE_PATH = str(tmp_path)
 
     import kdcube_ai_app.apps.chat.sdk.config as cfg
-    cfg.get_settings = lambda: _Settings()
+    monkeypatch.setattr(cfg, "get_settings", lambda: _Settings())
 
     state = {
         "last_decision": {
@@ -285,7 +285,7 @@ async def test_pull_materializes_hosted_internal_output_not_preview(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_pull_rejects_attachment_prefix_pull(tmp_path):
+async def test_pull_rejects_attachment_prefix_pull(tmp_path, monkeypatch):
     outdir = tmp_path / "out"
     runtime = RuntimeCtx(turn_id="turn_pull", outdir=str(outdir), workdir=str(tmp_path / "work"))
     ctx = FakeBrowser(runtime)
@@ -294,7 +294,7 @@ async def test_pull_rejects_attachment_prefix_pull(tmp_path):
         STORAGE_PATH = str(tmp_path)
 
     import kdcube_ai_app.apps.chat.sdk.config as cfg
-    cfg.get_settings = lambda: _Settings()
+    monkeypatch.setattr(cfg, "get_settings", lambda: _Settings())
 
     state = {
         "last_decision": {
@@ -320,7 +320,7 @@ async def test_pull_rejects_attachment_prefix_pull(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_pull_without_share_names_the_share_fix_in_user_delivery(tmp_path):
+async def test_pull_without_share_names_the_share_fix_in_user_delivery(tmp_path, monkeypatch):
     """Regression: a pull without share materializes locally only; the model
     used to claim the files were delivered ("in the Files tab") and the user
     saw nothing. The result now states what the user received and names the
@@ -349,7 +349,7 @@ async def test_pull_without_share_names_the_share_fix_in_user_delivery(tmp_path)
         STORAGE_PATH = str(tmp_path)
 
     import kdcube_ai_app.apps.chat.sdk.config as cfg
-    cfg.get_settings = lambda: _Settings()
+    monkeypatch.setattr(cfg, "get_settings", lambda: _Settings())
 
     state = {
         "last_decision": {

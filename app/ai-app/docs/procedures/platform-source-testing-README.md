@@ -275,6 +275,9 @@ grouped package-tree runs below:
 export BUNDLE_UNDER_TEST="$REFERENCE_BUNDLE"
 ```
 
+A whole run without it reports every test of `sdk/tests/bundle` as an error,
+about a hundred in all. They say nothing about the change under test.
+
 The ReAct v2 and v3 tool tests currently contain matching module basenames.
 The SDK's `examples/mcp` package also has the same top-level name as the
 installed `mcp` distribution when pytest collects it below namespace-package
@@ -297,6 +300,15 @@ A test that imports a sibling test module by bare name does not collect under
 commands keep their own processes: running the whole tree as one `importlib`
 process collects it, but tests that pass in the five separate runs then fail
 (on 2026-10-16, sixteen of them, mostly the REST auth context handoff tests).
+
+`consider_namespace_packages = true` in `setup.cfg` makes pytest name a package
+by its whole path. Without it, `infra/secrets/host_vault` is loaded as
+`secrets.host_vault`, and `infra/secrets` takes the place of Python's own
+`secrets` module for every later test of the process.
+
+A test that replaces something in a shared module, such as `get_settings`, uses
+`monkeypatch.setattr`, never a plain assignment: an assignment stays for every
+later test of the process, and those fail far away from their cause.
 
 ```bash
 export REACT_V2_TOOLS="$KDCUBE_SRC/kdcube_ai_app/apps/chat/sdk/solutions/react/v2/tools/tests"
