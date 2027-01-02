@@ -90,6 +90,8 @@ class SecretStore:
         keys = await self._keys(person)
         if keys:
             await self.manager.delete_many(keys)
+        for value in (person.subject, *person.agents):   # a folder without a secret still carries the id as its name
+            await self.manager.drop_empty_user_folders(value)
         return len(keys)
 
 

@@ -32,6 +32,9 @@ class _Secrets:
         for key in list(keys):
             self.keys.remove(key)
 
+    async def drop_empty_user_folders(self, user_id):
+        return 0
+
 
 class _Redis:
     def __init__(self, *keys):
@@ -112,3 +115,28 @@ async def test_every_kind_of_key_goes_and_nobody_elses():
     assert await remove_all([store], ANN) == {"redis": len(theirs)}
     assert redis.keys == {key.encode() for key in others}
     assert await remove_all([store], ANN) == {"redis": 0}
+
+
+async def test_with_the_secrets_in_files_no_folder_keeps_the_persons_id(tmp_path):
+    from kdcube_ai_app.infra.secrets.manager import SecretsFileSecretsManager, SecretsManagerConfig
+
+    for name in ("secrets.yaml", "bundles.secrets.yaml"):
+        (tmp_path / name).write_text("{}", encoding="utf-8")
+    manager = SecretsFileSecretsManager(SecretsManagerConfig(
+        provider="secrets-file", component="proc", global_secrets_yaml=(tmp_path / "secrets.yaml").as_uri(),
+        bundle_secrets_yaml=(tmp_path / "bundles.secrets.yaml").as_uri()))
+    for user in ("google:77", "agent:x", "google:777"):
+        for app in ("one@1-0", "two@1-0"):
+            await manager.set_user_secret(user_id=user, bundle_id=app, key="token", value="made-up")
+    await manager.set_secret("bundles.one@1-0.secrets.shared", "made-up")
+    folders = {path.name: path for path in tmp_path.rglob("users/*") if path.parent.parent.name == "one@1-0"}
+    assert len(folders) == 3
+    half = next(path for name, path in folders.items() if "777" not in name and "77" in name) / ".broken-off"
+    half.write_text("made-up", encoding="utf-8")
+    store = SecretStore(manager)
+    assert (await store.count(ANN), await store.remove(ANN), await store.count(ANN)) == (4, 4, 0)
+    left = [path.name for path in tmp_path.rglob("users/*")]
+    assert len(left) == 2 and all("777" in name for name in left)
+    assert await manager.get_user_secret(user_id="google:777", bundle_id="two@1-0", key="token") == "made-up"
+    assert await manager.get_secret("bundles.one@1-0.secrets.shared") == "made-up"
+    assert await store.remove(ANN) == 0

@@ -379,6 +379,10 @@ class ISecretsManager(ABC):
         for key in keys:
             await self.delete_secret(key)
 
+    async def drop_empty_user_folders(self, user_id: str) -> int:
+        """After a person's secrets are deleted: what a provider keeps under their name although it holds nothing."""
+        return 0
+
     def _claim_ephemeral_purge(self, namespace: str, bundle_id: str | None = None) -> bool:
         """Throttle cleanup per manager, owner and namespace in this host process."""
 
@@ -1432,6 +1436,15 @@ class SecretsFileSecretsManager(ISecretsManager):
             await _run_blocking_critical_section(write_values)
         finally:
             await self._release_distributed_lock(redis, token)
+
+    async def drop_empty_user_folders(self, user_id: str) -> int:
+        from kdcube_ai_app.infra.secrets.user_secret_files import UserSecretFileError
+
+        try:
+            return await _run_blocking_critical_section(
+                lambda: self._user_store().drop_empty_folders(user_id=user_id))
+        except UserSecretFileError as exc:
+            raise SecretsManagerWriteError(str(exc)) from None
 
     async def delete_many(self, keys: Iterable[str]) -> None:
         key_list = [validate_secret_provider_key(key) for key in keys]
