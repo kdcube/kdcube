@@ -92,10 +92,31 @@ def test_nothing_of_a_request_stays():
     assert gone() is None
 
 
-def test_changing_an_answer_changes_no_later_one():
-    first = _build(KDCubeMCPServer, "ana")._tool_manager.get_tool("add")
-    first.parameters["properties"]["a"]["title"] = "changed"
-    assert _build(KDCubeMCPServer, "ana")._tool_manager.get_tool("add").parameters["properties"]["a"]["title"] == "A"
+def test_changing_an_answer_changes_no_later_one(nothing_kept):
+    """Neither the first request, whose description is the one kept, nor a later one that was given it."""
+    plain = _said(_build(MCPServer, "ana"))
+    nothing_kept.clear()
+    for _ in range(3):
+        server = _build(KDCubeMCPServer, "ana")
+        assert _said(server) == plain
+        for tool in asyncio.run(server.list_tools()):
+            tool.input_schema["properties"].clear()
+            tool.output_schema["properties" if tool.name == "words" else "type"] = "changed"
+        for name in ("add", "words"):
+            tool = server._tool_manager.get_tool(name)
+            tool.parameters["note"] = tool.output_schema["note"] = "changed"
+    assert nothing_kept == ["add", "words"]
+
+
+def test_functions_that_differ_only_in_a_default_are_told_apart(nothing_kept):
+    """One code, two defaults, both written in the program: each has its own description, and each is kept."""
+    text = ("def build(far):\n    def go(steps: 'int' = 1, *, way: 'str' = 'up'): ...\n"
+            "    if far:\n        go.__defaults__, go.__kwdefaults__ = (9,), {'way': 'down'}\n    return go\n")
+    loaded = types.ModuleType("app")
+    exec(compile(text, "app", "exec", dont_inherit=True), loaded.__dict__)
+    said = [[one["default"] for one in module.described(loaded.build(far)).parameters["properties"].values()]
+            for far in (False, True, False, True)]
+    assert said == [[1, "up"], [9, "down"]] * 2 and nothing_kept == ["go", "go"]
 
 
 def test_what_looks_alike_but_is_not_the_same_is_described_anew(nothing_kept):

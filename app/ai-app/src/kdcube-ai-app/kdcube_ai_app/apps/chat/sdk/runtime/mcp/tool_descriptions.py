@@ -62,7 +62,7 @@ def described(
                 validate_and_warn_tool_name(name)
             return tool.model_copy(update={
                 **given, "fn": fn, "name": name or fn.__name__, "description": description or fn.__doc__ or "",
-                "parameters": copy.deepcopy(tool.parameters)})
+                **_own_schemas(tool)})
     tool = Tool.from_function(fn, name=name, description=description, structured_output=structured_output, **given)
     if look is not None and not tool.resolved_params and _from_the_program(fn):
         names = fn.__globals__.setdefault(_KEPT_NAMES, {})
@@ -72,11 +72,20 @@ def described(
         kept[look, structured_output] = (
             tool.model_copy(update={
                 **dict.fromkeys(given), "fn": _nothing, "name": "", "description": "",
-                "parameters": copy.deepcopy(tool.parameters)}),
+                **_own_schemas(tool)}),
             # Named by their ids in the key: kept, so that no id is used again for something else.
             (fn.__code__, [_stands_for(fn, one) for one in _all_names(fn)]),
         )
     return tool
+
+
+def _own_schemas(tool: Tool) -> dict[str, Any]:
+    """Copies of what the tool takes and of what it answers, so that a change of one is never seen by another."""
+    return {
+        "parameters": copy.deepcopy(tool.parameters),
+        "fn_metadata": tool.fn_metadata.model_copy(update={
+            "output_schema": copy.deepcopy(tool.fn_metadata.output_schema)}),
+    }
 
 
 def _nothing() -> None:
