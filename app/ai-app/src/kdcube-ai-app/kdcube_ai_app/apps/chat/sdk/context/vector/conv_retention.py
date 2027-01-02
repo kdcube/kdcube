@@ -1016,7 +1016,19 @@ class ConversationRetention:
                     user_id=user_id, conversation_id=conversation_id, apps=[],
                 ):
                     listed = await self._list_attachments(folders)
-                    await self._plan_final_attachments(deletion_id, listed)
+                    if listed:
+                        # The chat ingress writes state before it hosts a file,
+                        # but the direct harness can host a file first. Look for
+                        # both before recording any final attachments to delete.
+                        recent = await self._has_recent_attachments(listed)
+                        if not await self._messages_outside_apps(
+                            user_id=user_id, conversation_id=conversation_id, apps=[],
+                        ):
+                            if recent:
+                                # Nothing has been planned, so the file's turn
+                                # can still be indexed before this scope retries.
+                                raise RuntimeError("recent attachments are still waiting for a turn")
+                            await self._plan_final_attachments(deletion_id, listed)
                 attachments += (await self._delete_planned(deletion_id))["attachment"]
             left = await self._planned_left(deletion_id)
             if left:
@@ -1202,6 +1214,18 @@ class ConversationRetention:
         for folder in folders:
             listed.extend(await self.archive.backend.list_files_a(folder))
         return listed
+
+    async def _has_recent_attachments(self, listed: Sequence[Tuple[str, int]]) -> bool:
+        """Defer an empty conversation while a just-stored upload can still be indexed."""
+        before = datetime.now(timezone.utc) - _ATTACHMENT_SETTLE_AGE
+        for key, _ in listed:
+            try:
+                modified_at = await self.archive.backend.get_modified_time_utc_a(key)
+            except FileNotFoundError:
+                continue
+            if modified_at >= before:
+                return True
+        return False
 
     def _body_objects(self, uris: Any) -> List[Tuple[str, str, Optional[int]]]:
         # Without the store no body can be deleted, so none is planned.
@@ -1642,6 +1666,7 @@ class ConversationRetention:
 
 
 _COLD_DELETION_ATTEMPTS = 3
+_ATTACHMENT_SETTLE_AGE = timedelta(minutes=10)
 
 
 class _BatchChanged(Exception):

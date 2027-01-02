@@ -153,10 +153,12 @@ old files to the deletion ledger in the same transaction that retires it.
 The old files are removed from storage before the deletion completes. If no
 message of the conversation remains in either tier, its attachments are
 listed and removed through the same ledger. A message from any app keeps
-the attachments in place. If attachment cleanup is interrupted, the same
-deletion finishes it on retry, even after its last message is gone. Once
-the attachments are planned, this conversation stays closed to new turns
-until those files have been accounted for.
+the attachments in place. The job checks both tiers again after listing.
+When a file was written within ten minutes and the conversation is still
+empty, the job defers attachment cleanup and leaves the conversation open
+for the upload's message to arrive. The same deletion retries even after
+its last message is gone. Once the attachments are planned, this
+conversation stays closed to new turns until the files are accounted for.
 
 Omit `message_expiry` to stop starting new passes. Already recorded
 deletions still resume. A pending deletion that has been open for 24 hours

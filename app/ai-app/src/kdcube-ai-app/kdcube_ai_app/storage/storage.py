@@ -240,6 +240,10 @@ class IStorageBackend(ABC):
     async def get_modified_time_a(self, path: str) -> datetime:
         return await asyncio.to_thread(self.get_modified_time, path)
 
+    async def get_modified_time_utc_a(self, path: str) -> datetime:
+        """Return an aware UTC timestamp. Naive filesystem times are local."""
+        return (await self.get_modified_time_a(path)).astimezone(UTC)
+
     def list_with_prefix(self, path: str, prefix: str) -> List[str]:
         """
         List files in a directory that start with the given prefix.
@@ -879,13 +883,18 @@ class S3StorageBackend(IStorageBackend):
                 _raise_s3_failure(path, e)
 
     async def get_modified_time_a(self, path: str) -> datetime:
+        return (await self._read_modified_time_a(path)).replace(tzinfo=None)
+
+    async def get_modified_time_utc_a(self, path: str) -> datetime:
+        lm = await self._read_modified_time_a(path)
+        return lm.astimezone(UTC) if lm.utcoffset() is not None else lm.replace(tzinfo=UTC)
+
+    async def _read_modified_time_a(self, path: str) -> datetime:
         key = self._get_s3_key(path)
         async with (await self._get_async_client()) as s3:
             try:
                 head = await s3.head_object(Bucket=self.bucket_name, Key=key)
-                # aiobotocore returns tz-aware datetime; match your sync behavior (naive)
-                lm = head["LastModified"]
-                return lm.replace(tzinfo=None) if getattr(lm, "tzinfo", None) else lm
+                return head["LastModified"]
             except Exception as e:
                 _raise_s3_failure(path, e)
 
