@@ -499,6 +499,7 @@ platform:
       service:
         uvicorn_reload: false                      # UVICORN_RELOAD
         heartbeat_interval: 5                      # HEARTBEAT_INTERVAL
+        answer_while_leaving_sec: 0                # after its stop signal proc goes on answering this long; 0 where one server runs, leave unset (25) where updates run two side by side
         trusted_proxy_hops: 0                      # proxies in front of nginx that append to X-Forwarded-For (0..10); see gateway-README "Client address"
         data_bus_exact_delivery_enabled: false     # Enable after all ingress/proc replicas support exact delivery
         data_bus_message_retention_seconds: 0  # How long finished messages stay on the stream (s); 0: removed when finished

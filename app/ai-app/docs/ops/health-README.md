@@ -49,6 +49,8 @@ Endpoints:
 Checks:
 
 - `/health/live` checks process liveness and draining only.
+- After its stop signal a worker goes on answering for a while (`service.answer_while_leaving_sec`): `/health` says
+  `503` with `draining: true` at once, `/health/live` only when the worker no longer answers.
 - `/health` checks draining plus aggregate readiness of applications declared
   `service.readiness: required`.
 - Both include the proc instance id.
