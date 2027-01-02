@@ -324,7 +324,15 @@ Shared Redis clients also set:
 - `socket_connect_timeout=5`
 - `health_check_interval=30`
 - `socket_keepalive=True`
+- a silence limit of 20 seconds (`TCP_USER_TIMEOUT` and the keepalive times, on systems that have them)
 - `retry_on_timeout=True`
+
+**The silence limit** ends a connection whose other end no longer acknowledges anything: the network was cut, or the
+Redis server was replaced without closing. Without it the system itself gives up only after about a quarter of an hour.
+Until then the heartbeat of a process waits on that connection, so the gateway counts no healthy process and refuses
+every request with 503, while the container still counts as healthy. It is the other *system* that acknowledges, not the
+Redis server, so a blocking command or a long script is never cut short. Its price is one empty packet for each idle
+connection every 10 seconds.
 
 Access:
 - `app.state.redis_monitor` (created during FastAPI lifespan)
