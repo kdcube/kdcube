@@ -41,6 +41,10 @@ from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.links import (
     DataBusLinkSocket, data_bus_links_enabled, publish_to_member,
 )
 
+from kdcube_ai_app.apps.chat.ingress.socketio.socket_scope import (
+    LINK, TOKEN_EXPIRED, TRANSPORT_NOT_ALLOWED, is_link_scope, socket_scope, transport_allowed,
+)
+
 LOGGER = logging.getLogger("kdcube.data_bus.links")
 MAX_LINKS_PER_SOCKET = 256
 # A change that can concern any Card is spread over this long, so that many links do not all read at once.
@@ -60,6 +64,7 @@ class LinkMember:
     session_id: str
     access_ids: frozenset[str]
     expires_at: int  # as last read; only says when to look again, never that the link lives
+    socket_ends_at: int = 0  # when the token that opened this member's socket ends; 0: it was opened otherwise
     sending: asyncio.Lock = field(default_factory=asyncio.Lock)
     waiting: int = 0
     tokens: float = float(LINK_RATE_BURST)
@@ -72,6 +77,9 @@ class LinkMember:
             return False
         self.tokens -= 1
         return True
+
+    def over(self) -> bool:
+        return bool(self.socket_ends_at) and time.time() >= self.socket_ends_at
 
 
 def _refuse(code: str, **more: Any) -> dict[str, Any]:
@@ -122,6 +130,8 @@ class DataBusLinkIngress:
             return _refuse("link_disabled")
         if not isinstance(data, Mapping) or not isinstance(data.get("link_id"), str):
             return _refuse("link_request_invalid")
+        if not transport_allowed(socket_session, LINK):
+            return _refuse(TRANSPORT_NOT_ALLOWED)
         link_id = data["link_id"]
         session_id = str((socket_session.get("user_session") or {}).get("session_id") or "")
         try:
@@ -138,7 +148,7 @@ class DataBusLinkIngress:
             await registry.bind(link, role, DataBusLinkSocket(session_id=session_id, socket_id=sid))
             # The member is known here before the link is read again: of two members joining at once, at least the
             # later one sees the other.
-            self._admit(sid, session_id, link, role)
+            self._admit(sid, session_id, link, role, socket_session=socket_session)
             link = await registry.read(tenant=link.tenant, project=link.project, link_id=link_id)
             if link is None:
                 self._forget(sid, link_id)
@@ -180,6 +190,8 @@ class DataBusLinkIngress:
     async def _forward(self, sid: str, member: LinkMember, n: int | None, content: Any) -> dict[str, Any]:
         if self.member(sid, member.link_id) is not member:
             return _refuse("link_not_joined")  # ended, or joined again, while this message waited
+        if member.over():
+            return _refuse(TOKEN_EXPIRED)
         link, code = await self._allowed(sid, member)
         if link is None:
             return _refuse(code)
@@ -252,9 +264,19 @@ class DataBusLinkIngress:
             await rooms._await_renewal(sid)
 
     def _role(self, socket_session: Mapping[str, Any], link: DataBusLink, data: Mapping[str, Any]) -> str:
-        scope = socket_session.get("data_bus_scope")
+        scope = socket_scope(socket_session)
         session = socket_session.get("user_session") or {}
-        if isinstance(scope, Mapping):
+        narrow = is_link_scope(scope)
+        if narrow:
+            # An application's token for links of named purposes: then the page is proved like any other, below.
+            if (scope.get("bundle_id"), scope.get("tenant"), scope.get("project")) != (
+                    link.bundle_id, link.tenant, link.project):
+                raise DataBusLinkError("link_member_mismatch")
+            if link.purpose not in (scope.get("link_purposes") or ()):
+                raise DataBusLinkError("link_purpose_not_allowed")
+            if int(scope.get("expires_at") or 0) <= time.time():
+                raise DataBusLinkError(TOKEN_EXPIRED)
+        elif scope is not None:
             if (scope.get("credential_kind") != "delegated_card" or not session.get("session_id")
                     or not socket_session.get("data_bus_registration_id")
                     or socket_session.get("bundle_id") != link.bundle_id):
@@ -264,7 +286,7 @@ class DataBusLinkIngress:
                 if card is not None and card.access_id == scope.get("access_id"):
                     return role
             raise DataBusLinkError("link_member_mismatch")
-        if link.peer_page is None:
+        if link.peer_page is None or (link.scoped_page and not narrow):
             raise DataBusLinkError("link_member_mismatch")
         origin = str(socket_session.get("origin") or "").rstrip("/")
         allowed = self.allowed_origins()
@@ -279,12 +301,14 @@ class DataBusLinkIngress:
 
     # ---------- membership held here ----------
 
-    def _admit(self, sid: str, session_id: str, link: DataBusLink, role: str) -> None:
+    def _admit(self, sid: str, session_id: str, link: DataBusLink, role: str, *,
+               socket_session: Mapping[str, Any]) -> None:
+        scope = socket_scope(socket_session)
         cards = (link.owner, link.peer_card)
         self.members.setdefault(sid, {})[link.link_id] = LinkMember(
             tenant=link.tenant, project=link.project, link_id=link.link_id, role=role,
             session_id=session_id, access_ids=frozenset(card.access_id for card in cards if card is not None),
-            expires_at=link.expires_at)
+            expires_at=link.expires_at, socket_ends_at=int(scope["expires_at"]) if is_link_scope(scope) else 0)
         if self._sweeper is None:
             self._sweeper = asyncio.create_task(self._sweep())
         if role == OWNER:
@@ -330,6 +354,8 @@ class DataBusLinkIngress:
             return
         if binding.get("close") is True:
             self._forget(sid, link_id)
+        elif member.over():
+            return
         await self.handler.sio.emit(message.get("event"), message.get("data") or {}, room=sid, ignore_queue=True)
 
     # ---------- a link whose time is over ----------

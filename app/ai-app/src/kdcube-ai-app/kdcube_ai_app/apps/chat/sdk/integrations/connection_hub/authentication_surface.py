@@ -173,26 +173,34 @@ def _first(*values: Any) -> str:
     return ""
 
 
+# What proves one single request: signed by a provider for it, and replayable while the signature lasts.
+_TELEGRAM_PROOF_HEADERS = ("x-telegram-init-data", "telegram-init-data", "x-kdcube-telegram-init-data")
+_PROVIDER_PROOF_HEADERS = ("x-slack-signature", "x-hub-signature", "x-hub-signature-256",
+                           "x-kdcube-webhook-signature", "x-kdcube-api-key")
+
+
+def without_request_proofs(scope: Mapping[str, Any]) -> dict[str, Any]:
+    """The ASGI scope without a provider's proof of one request.
+
+    A live connection outlasts the request that opens it, so such a proof never opens one. It goes to an HTTPS call
+    of the application, which answers with a token made for the connection.
+    """
+    proofs = {name.encode("latin-1") for name in (*_TELEGRAM_PROOF_HEADERS, *_PROVIDER_PROOF_HEADERS)}
+    return {**scope, "headers": [(name, value) for name, value in scope.get("headers") or ()
+                                 if bytes(name).lower() not in proofs]}
+
+
 def _external_auth_summary(envelope: RequestEnvelope) -> dict[str, Any]:
     hints = AuthRequestHints.from_envelope(envelope)
     headers = envelope.headers or {}
-    query = envelope.query or {}
     has_telegram_init_data = bool(
         _first(
-            headers.get("x-telegram-init-data"),
-            headers.get("telegram-init-data"),
-            headers.get("x-kdcube-telegram-init-data"),
-            query.get("telegram_init_data"),
-            query.get("tgwebappdata"),
+            *(headers.get(name) for name in _TELEGRAM_PROOF_HEADERS),
         )
     )
     has_provider_signature = bool(
         _first(
-            headers.get("x-slack-signature"),
-            headers.get("x-hub-signature"),
-            headers.get("x-hub-signature-256"),
-            headers.get("x-kdcube-webhook-signature"),
-            headers.get("x-kdcube-api-key"),
+            *(headers.get(name) for name in _PROVIDER_PROOF_HEADERS),
         )
     )
     return {

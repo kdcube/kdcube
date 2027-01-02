@@ -112,6 +112,40 @@ The bundle must validate the upstream proof before calling the helper. If it
 needs linked platform authority, it must resolve and pass that authority into
 `identity_authority`; ingress will not redo provider verification or linkage.
 
+## A Token For Links Only
+
+The token above publishes to the application's Data Bus. A page that should only
+join a [link](../../service/comm/data-bus-README.md#links-the-server-introduces-two-members),
+for example to read something from the person's own machine, gets a narrower one:
+
+```python
+grant = await issue_federated_data_bus_token(
+    request=request, tenant=..., project=..., bundle_id=..., user_id=actor_user_id, user_type="external",
+    allowed_transports=("data_bus.link",),
+    link_purposes=("reading",),         # the application's own words, compared with the link's purpose
+    not_after=proof_signed_at + 4 * 3600,   # the token never outlives what it was made from
+)
+opened = await links.open(..., purpose="reading", scoped_page=True,
+                          peer_page=DataBusRoomPage(session_id=grant.session.session_id, user_id=grant.session.user_id))
+```
+
+- Its connection joins, uses and leaves links of the named purposes. A chat, a
+  Data Bus message and a room are refused with `transport_not_allowed`, and it
+  hears nothing of what the session's other windows are told.
+- `scoped_page=True` keeps the link for such a connection: an ordinary one is
+  refused with `link_member_mismatch`.
+- The token ends after `ttl_seconds` (one hour at most) or at `not_after`,
+  whichever comes first. At that moment ingress closes the connection, also when
+  it is idle. For more time the page asks the application for a new token, and
+  the application checks its own rule again.
+- `not_after` is over already: `FederatedTokenExpired`, and no token is made. A
+  `ttl_seconds` that is not positive is refused.
+- A token has exactly one use: `data_bus`, or `data_bus.link` with one to eight
+  purposes. An ingress from before this kind of token refuses it.
+
+The Connection Hub package and the platform need this together: with an older
+package the call is refused (`FederatedTokenInvalid`).
+
 ## Session Shape
 
 For an unlinked Telegram user:
@@ -208,7 +242,22 @@ const socket = io(platformBaseUrl, {
 
 Socket.IO verifies token integrity, Redis registration, scope, and backing
 session before accepting the connection. After that, `data_bus.publish` uses
-normal actor/reply metadata from the admitted session.
+normal actor/reply metadata from the admitted session. Chat events are refused
+with `transport_not_allowed`: the token is for the application's Data Bus.
+
+A refused token is named in `connect_error`:
+
+| Message | Meaning |
+| --- | --- |
+| `federated_token_expired` | its time is over; claim a new one |
+| `federated_token_invalid` | not for this application, not registered any more, or its session is gone |
+| `federated_token_unavailable` | it could not be checked now; try again later |
+
+**The upstream proof itself never opens a live connection.** Ingress ignores
+Telegram's `initData` and a webhook's signature or key on a Socket.IO connect:
+a proof is for one request, and the connection outlasts it. Send `initData` in
+a header of the HTTPS claim. In an address it counts nowhere, for logs keep
+addresses.
 
 ## Link Flow Reconnect
 

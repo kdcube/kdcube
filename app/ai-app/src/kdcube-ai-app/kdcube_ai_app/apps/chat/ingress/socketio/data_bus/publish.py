@@ -13,6 +13,7 @@ from connection_hub.delegated_credentials.live_grant import (
     live_grants_for_resource,
     resolve_live_grant_for,
 )
+from kdcube_ai_app.apps.chat.ingress.socketio.socket_scope import DATA_BUS, TRANSPORT_NOT_ALLOWED, transport_allowed
 from kdcube_ai_app.apps.utils.request_trace import normalize_request_id, request_id_or_new
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.card_pass import (
     PASS_FIELD,
@@ -260,6 +261,9 @@ class DataBusSocketIOIngress:
         data: Any,
         reply_transport: str = "socketio",
     ) -> dict[str, Any]:
+        if not transport_allowed(socket_session, DATA_BUS):
+            return self._ack(status="rejected", rejected=[{
+                "index": None, "error": TRANSPORT_NOT_ALLOWED, "error_type": TRANSPORT_NOT_ALLOWED, "status": 403}])
         if not isinstance(data, Mapping):
             return self._ack(status="rejected", rejected=[{"index": None, "error": "payload must be an object"}])
         try:

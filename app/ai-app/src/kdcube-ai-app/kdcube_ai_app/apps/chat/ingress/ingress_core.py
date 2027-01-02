@@ -21,6 +21,7 @@ from kdcube_ai_app.apps.chat.sdk.config import get_settings
 from kdcube_ai_app.apps.chat.external_events import build_conversation_external_event_source
 from kdcube_ai_app.apps.chat.sdk.util import _iso
 from kdcube_ai_app.auth.sessions import RequestContext, UserType, UserSession, session_user_data
+from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.authentication_surface import without_request_proofs
 from kdcube_ai_app.apps.chat.emitters import ChatRelayCommunicator, ChatCommunicator
 from kdcube_ai_app.apps.chat.sdk.protocol import (
     ExternalEventPayload, ExternalEventMeta, ExternalEventRouting, ExternalEventActor, ExternalEventUser,
@@ -2349,12 +2350,14 @@ async def resolve_socket_caller_session(*, gateway_adapter, environ: dict, auth:
 
     Runs the gateway's request-auth resolver over the connection's ASGI scope: its cookies
     and headers, plus a bearer or id token sent in the Socket.IO auth payload when the
-    headers carry none. No credential resolves to the anonymous session of the
+    headers carry none. A provider's proof of one request (``without_request_proofs``) counts
+    nowhere here. No credential resolves to the anonymous session of the
     connection's own client address and user agent.
     """
     scope = environ.get("asgi.scope") if isinstance(environ, dict) else None
     if not isinstance(scope, dict):
         raise AuthenticationError("Socket.IO connection carries no request scope")
+    scope = without_request_proofs(scope)
     headers = list(scope.get("headers") or [])
     present = {bytes(name).lower() for name, _ in headers}
     bearer, id_token = extract_auth_tokens_from_socket_auth(auth)

@@ -18,6 +18,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Mapping, Optional
 
 import socketio
+from socketio.exceptions import ConnectionRefusedError
 
 from kdcube_ai_app.apps.utils.request_trace import (
     bind_trace,
@@ -32,12 +33,16 @@ from kdcube_ai_app.auth.sessions import UserSession, UserType, RequestContext
 from kdcube_ai_app.auth.session_record import request_context_storage_record
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.federated_tokens.data_bus import (
     FederatedTokenError,
+    FederatedTokenExpired,
     verify_federated_data_bus_token,
 )
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.live_sessions import (
     DataBusLiveSessionRegistry,
 )
 from kdcube_ai_app.apps.chat.ingress.socketio.origin import socket_origin_allowed
+from kdcube_ai_app.apps.chat.ingress.socketio.socket_scope import (
+    CHAT, DATA_BUS, TOKEN_EXPIRED, TRANSPORTS, LinkSocketEnds, is_link_scope, transport_allowed, transport_refused,
+)
 from kdcube_ai_app.apps.chat.ingress.socketio.live_lease import DataBusSocketLeases, close_rights_transport
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.connection_rights import CAPABILITY, CONFIRM_EVENT
 
@@ -229,6 +234,8 @@ class SocketIOChatHandler:
         @self.sio.on("data_bus.room.join")
         async def _on_data_bus_room_join(sid, data):
             socket_session = await self.sio.get_session(sid)
+            if not transport_allowed(socket_session, DATA_BUS):
+                return transport_refused()
             return await self._data_bus_rooms().join(sid=sid, socket_session=socket_session or {}, data=data)
 
         @self.sio.on("data_bus.room.send")
@@ -283,6 +290,12 @@ class SocketIOChatHandler:
             self._data_bus_rooms()
             links = self._links = DataBusLinkIngress(self)
         return links
+
+    def _link_socket_ends(self):
+        ends = getattr(self, "_link_ends", None)
+        if ends is None:
+            ends = self._link_ends = LinkSocketEnds(self.sio)
+        return ends
 
     def _authority_changes(self):
         changes = getattr(self, "_changes", None)
@@ -533,6 +546,7 @@ class SocketIOChatHandler:
                     bundle_id=bundle_id,
                     redis=redis,
                     session_manager=self.gateway_adapter.gateway.session_manager,
+                    transports=TRANSPORTS,
                 )
                 session = verified.session
                 federated_claims = verified.claims
@@ -543,6 +557,8 @@ class SocketIOChatHandler:
                     "project": project,
                     "bundle_id": bundle_id,
                     "expires_at": int(federated_claims.get("exp") or 0),
+                    "allowed_transports": list(federated_claims.get("allowed_transports") or ()),
+                    "link_purposes": list(federated_claims.get("link_purposes") or ()),
                 }
                 logger.info(
                     "WS federated connect verified sid=%s tenant=%s project=%s bundle_id=%s session_id=%s user_id=%s user_type=%s",
@@ -554,12 +570,15 @@ class SocketIOChatHandler:
                     session.user_id,
                     session.user_type.value if hasattr(session.user_type, "value") else session.user_type,
                 )
+            except FederatedTokenExpired as e:
+                logger.warning("WS connect rejected: federated token expired: %s", e)
+                raise ConnectionRefusedError(TOKEN_EXPIRED) from None
             except FederatedTokenError as e:
                 logger.warning("WS connect rejected: federated token invalid: %s", e)
-                return False
+                raise ConnectionRefusedError("federated_token_invalid") from None
             except Exception as e:
                 logger.error("WS connect failed during federated token verification: %s", e)
-                return False
+                raise ConnectionRefusedError("federated_token_unavailable") from None
 
             if user_session_id and user_session_id != session.session_id:
                 logger.warning("WS connect rejected: federated token session mismatch")
@@ -667,8 +686,11 @@ class SocketIOChatHandler:
 
             await self.sio.save_session(sid, socket_meta)
 
-            # join room for *current* session (could be upgraded)
-            await self.sio.enter_room(sid, session.session_id)
+            # join room for *current* session (could be upgraded). A connection for links alone stays out of it, so it
+            # hears nothing the session's other windows are told.
+            link_only = is_link_scope(data_bus_scope)
+            if not link_only:
+                await self.sio.enter_room(sid, session.session_id)
 
             # track sid → session_id and ensure Redis subscription
             self._sid_to_session_id[sid] = session.session_id
@@ -692,7 +714,10 @@ class SocketIOChatHandler:
             # the routing index only after its room and Redis subscription are
             # ready, otherwise a concurrent event can be reported as delivered
             # while it has nowhere to fan out.
-            if isinstance(data_bus_scope, Mapping):
+            if link_only:
+                # Not a live route of the application: nothing is sent to it but the messages of its links.
+                self._link_socket_ends().started(sid, expires_at=data_bus_scope["expires_at"])
+            elif isinstance(data_bus_scope, Mapping):
                 principal = str(
                     getattr(session, "rate_limit_subject", None)
                     or session.user_id
@@ -769,6 +794,8 @@ class SocketIOChatHandler:
                 self._right_sockets.disconnected(sid)
             if getattr(self, "_card_passes", None) is not None:
                 self._card_passes.disconnected(sid)
+            if getattr(self, "_link_ends", None) is not None:
+                self._link_ends.stopped(sid)
             if getattr(self, "_live_leases", None) is not None:
                 await self._live_leases.stop(sid)
             if isinstance(data_bus_scope, Mapping) and live_session is not None:
@@ -816,6 +843,8 @@ class SocketIOChatHandler:
             traffic.disconnected(sid)
         if getattr(self, "_rooms", None) is not None:
             await self._rooms.disconnect_owner_clients(sid)
+        if getattr(self, "_link_ends", None) is not None:
+            self._link_ends.stopped(sid)
         if getattr(self, "_links", None) is not None:
             await self._links.disconnected(sid)
         if getattr(self, "_access_changed", None) is not None:
@@ -891,6 +920,8 @@ class SocketIOChatHandler:
 
         try:
             socket_session = await self.sio.get_session(sid)
+            if not transport_allowed(socket_session, CHAT):
+                return transport_refused()
             ctx_data = (socket_session or {}).get("request_context")
 
             user_session_data = (socket_session or {}).get("user_session", {})
@@ -1103,6 +1134,8 @@ class SocketIOChatHandler:
     # ---------- subscr ----------
     async def _handle_conv_status_subscribe(self, data, sid):
         socket_session = await self.sio.get_session(sid)
+        if not transport_allowed(socket_session, CHAT):
+            return transport_refused()
         user_session = (socket_session or {}).get("user_session", {})
 
         session = UserSession(
