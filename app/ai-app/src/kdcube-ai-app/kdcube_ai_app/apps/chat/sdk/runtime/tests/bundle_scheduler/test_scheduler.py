@@ -14,6 +14,8 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
+import pytest
+
 from kdcube_ai_app.apps.chat.sdk.runtime.bundle_scheduler import (
     BundleSchedulerManager,
     _JobKey,
@@ -245,6 +247,21 @@ def test_reconcile_disabled_job_not_scheduled():
         assert len(mgr._tasks) == 0
         await mgr.shutdown()
     _run(_t())
+
+
+@pytest.mark.parametrize("said", ["disable", "Disabled", " off ", "false", "0", ""])
+def test_a_schedule_that_says_it_is_off_is_no_fault(said, caplog):
+    manifest = _make_manifest([_make_job_spec(alias="job", cron_expression="0 2 * * *", expr_config="routines.cron")])
+    pm, pp, ph = _patches(manifest, props={"routines": {"cron": said}})
+
+    async def _t():
+        with pm, pp, ph:
+            mgr = BundleSchedulerManager(redis=None, tenant="t", project="p", instance_id="i1")
+            await mgr.reconcile(_make_registry("demo.bundle"))
+        assert len(mgr._tasks) == 0
+        await mgr.shutdown()
+    _run(_t())
+    assert "Invalid cron" not in caplog.text
 
 
 def test_reconcile_cancels_job_removed_from_registry():

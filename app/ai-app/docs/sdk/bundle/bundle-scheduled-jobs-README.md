@@ -103,7 +103,7 @@ remain inactive" and starts none of them. The built-in admin bundle
 ## Cron source rules
 
 1. If `expr_config` is set — resolve the dot-path against bundle props/config.
-   - Missing / blank / exactly `"disable"` (case-insensitive) → job **not** scheduled.
+   - Missing / blank / `"disable"`, `"disabled"`, `"off"`, `"false"` or `"0"` (any case) → job **not** scheduled, and no error in the log.
    - Do **not** fall back to `cron_expression`.
 2. Else if `cron_expression` is set — use it.
 3. Else — inert; nothing is scheduled.

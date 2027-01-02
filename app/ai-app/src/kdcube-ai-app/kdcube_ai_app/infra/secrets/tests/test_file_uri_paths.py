@@ -1,6 +1,6 @@
 import os
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 import pytest
 
@@ -76,7 +76,7 @@ def test_s3_secrets_locator_keeps_encoded_prefix_and_key():
 @pytest.mark.parametrize("name", ["author@home", "with space", "literal%40"])
 def test_missing_physical_store_never_reads_or_moves_legacy_encoded_sibling(tmp_path, name):
     target = tmp_path / name / "synthetic.yaml"
-    encoded_path = Path(urlparse(target.as_uri()).path)
+    encoded_path = tmp_path / quote(name) / "synthetic.yaml"   # inside tmp_path, whatever its own name is
     assert encoded_path != target
     encoded_path.parent.mkdir()
     encoded_path.write_text("fixture: synthetic misplaced value\n")
