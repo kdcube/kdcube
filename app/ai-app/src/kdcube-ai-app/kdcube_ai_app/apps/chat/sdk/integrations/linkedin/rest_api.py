@@ -39,7 +39,7 @@ LINKEDIN_RESTLI_PROTOCOL_VERSION = "2.0.0"
 # Shipped default for the descriptor template. LinkedIn sunsets dated
 # versions; deployments override via the bundle prop
 # `integrations.linkedin.api_version`.
-DEFAULT_LINKEDIN_API_VERSION = "202601"
+DEFAULT_LINKEDIN_API_VERSION = "202611"
 
 LINKEDIN_POST_MAX_CHARS = 3000
 # One image goes under content.media; 2..20 under content.multiImage. Same

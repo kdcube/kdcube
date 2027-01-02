@@ -174,7 +174,7 @@ async def test_text_post_sends_the_versioned_posts_request(granted, sent):
 
     method, url, kwargs = next(item for item in sent if "/rest/posts" in item[1])
     assert method == "POST"
-    assert kwargs["headers"]["LinkedIn-Version"] == rest_api.DEFAULT_LINKEDIN_API_VERSION
+    assert kwargs["headers"]["LinkedIn-Version"] == "202611"
     assert kwargs["headers"]["X-Restli-Protocol-Version"] == "2.0.0"
     assert kwargs["json"]["author"] == "urn:li:person:dE5aOhH-ap"
     assert "content" not in kwargs["json"]
