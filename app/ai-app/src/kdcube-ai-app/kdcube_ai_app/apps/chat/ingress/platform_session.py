@@ -354,6 +354,18 @@ def create_platform_session_router(
         apply_cookie(response, flow.cookies.clear_attempt_cookie())
         return response
 
+    def attempt_refused(
+        flow: BrowserSessionFlow, request: Request, reason: str, detail: str, *, status_code: int = 400,
+    ) -> Response:
+        page = sign_in_url_for(request)
+        if page == SIGN_IN_PAGE_ROUTE:
+            response = _failure_page(reason, detail, retry_url=LOGIN_ROUTE, status_code=status_code)
+        else:
+            # The attempt was not verified, so start again without its destination.
+            response = RedirectResponse(_refusal_url(page, reason, None), status_code=302, headers=NO_STORE)
+        apply_cookie(response, flow.cookies.clear_attempt_cookie())
+        return response
+
     async def turnstile_refusal(request: Request, body: dict[str, Any]) -> TurnstileRefused | None:
         """Check the step's Turnstile token when Turnstile is on; the refusal, or ``None``."""
         verifier = turnstile_for(request)
@@ -613,10 +625,13 @@ def create_platform_session_router(
         try:
             done = await flow.complete_login(dict(request.query_params), attempt_binding=binding)
         except OneTimeStateUnavailable as exc:
-            return _failure_page(exc.code, exc.reason, retry_url=LOGIN_ROUTE, status_code=503)
+            return attempt_refused(flow, request, exc.code, exc.reason, status_code=503)
         except LoginAttemptRejected as exc:
             logger.info("platform session sign-in refused: %s", exc.reason)
-            return _failure_page(exc.reason, "The sign-in attempt is unknown, expired, or was started in another browser.", retry_url=LOGIN_ROUTE)
+            return attempt_refused(
+                flow, request, exc.reason,
+                "The sign-in attempt is unknown, expired, or was started in another browser.",
+            )
         except LoginRejected as exc:
             reason = _signup_refusal(exc.detail)
             logger.warning("platform session sign-in rejected by the authenticator: %s", reason)
