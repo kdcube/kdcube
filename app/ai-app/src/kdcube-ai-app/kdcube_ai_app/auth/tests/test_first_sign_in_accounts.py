@@ -40,7 +40,7 @@ def store(monkeypatch):
     made = AccountsStore(people={"provider:two": "two@example.test"}, places=5)
     ended = []
 
-    async def end_sessions(accounts):
+    async def end_sessions(accounts, **_more):
         ended.append(list(accounts))
         return len(accounts)
     made.ended, made.followed = ended, []

@@ -69,7 +69,7 @@ async def _one(store: FirstSignInStore, owed: Owed, *, sessions: Any, redis: Any
     cache = DelegatedCardRuntimeCache(redis, tenant=store.tenant, project=store.project)
     if owed.kept_out:
         await hold_grantor(cache, cards, subjects=owed.forms, source=HOLD_SOURCE)
-        await sessions.invalidate_user(owed.subject)
+        await sessions.invalidate_user(owed.subject, only_off=True)
     elif owed.forms:
         await lift_grantor(cache, cards, subjects=owed.forms, source=HOLD_SOURCE)
 

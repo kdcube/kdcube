@@ -198,8 +198,9 @@ class FirstSignInStore:
                         await connection.execute(
                             f"""UPDATE {self.schema}.first_sign_in_people SET pending = gen_random_uuid()::text
                                 WHERE kept_out""")
-                        # Their accounts were switched off by this list, without a note of it, and a let-in switched
-                        # them on. The note keeps it that way: the usual press still brings them back.
+                        # Until now a let-in switched on every account it let in, whoever had switched it off, and
+                        # nothing recorded who did. That rule stays for those on the list as taken off now: one that
+                        # somebody else had switched off as well comes back with the press too.
                         users = f"{bundle_session_schema(tenant=self.tenant, project=self.project)}.{TABLE_USERS}"
                         if await connection.fetchval("SELECT to_regclass($1)", users) is not None:
                             await connection.execute(
@@ -439,6 +440,16 @@ class FirstSignInStore:
             raise FirstSignInStoreError(REASON_UNAVAILABLE) from None
         return sorted(row["subject"] for row in rows)
 
+    async def address_kept_out(self, address: str) -> bool:
+        try:
+            async with self._pool.acquire() as connection:
+                return await connection.fetchval(
+                    f"SELECT 1 FROM {self.schema}.first_sign_in_addresses WHERE address_norm = $1 AND state = 'kept_out'",
+                    norm(address)) is not None
+        except Exception as exc:
+            logger.error("first sign-in list: address read failed (%s)", type(exc).__name__)
+            raise FirstSignInStoreError(REASON_UNAVAILABLE) from None
+
     async def _set_disabled_on(self, connection: Any, accounts: list[str], disabled: bool) -> int:
         """The platform switch of these accounts, on records that already exist. It never makes a record.
 
@@ -464,6 +475,22 @@ class FirstSignInStore:
                   AND state = 'active' AND {which}""",
             self.tenant, self.project, DISABLED_BY_THIS_LIST, list(accounts),
         )
+        return int(status.split()[-1]) if status else 0
+
+    async def _end_sessions_on(self, connection: Any, accounts: list[str]) -> int:
+        """Ends their sessions with the take-off itself, so a let-in right after it can't bring an old one back. What
+        other processes keep of a session goes with ``invalidate_user`` afterwards."""
+        bundle_schema = bundle_session_schema(tenant=self.tenant, project=self.project)
+        # The person's row first, then their sessions, as everywhere.
+        await connection.execute(
+            f"""UPDATE {bundle_schema}.{TABLE_USERS}
+                SET session_version = session_version + 1, revision = revision + 1, updated_at = now()
+                WHERE tenant = $1 AND project = $2 AND subject = ANY($3::text[]) AND state = 'active'""",
+            self.tenant, self.project, accounts)
+        status = await connection.execute(
+            f"""UPDATE {bundle_schema}.{TABLE_SESSIONS}
+                SET state = 'revoked', revision = revision + 1, revoked_at = now(), updated_at = now()
+                WHERE subject = ANY($1::text[]) AND state = 'active'""", accounts)
         return int(status.split()[-1]) if status else 0
 
     async def _let_in_on(self, connection: Any, accounts: list[str], mail: str) -> tuple[int, int]:
@@ -660,7 +687,8 @@ class FirstSignInStore:
         """The mark step, one transaction: the address (if any) and every account in ``subjects`` are marked.
 
         ``was_in`` counts the accounts that were in: those with no row yet, and rows not kept out, each once.
-        ``place_freed`` is true when a place held by one of them is given up. ``_marked`` names every account marked now. ``{"error": "unknown_person"}`` writes
+        ``place_freed`` is true when a place held by one of them is given up. ``_marked`` names every account marked now,
+        ``_ended`` is how many of their sessions ended with it. ``{"error": "unknown_person"}`` writes
         nothing. ``spared`` are accounts with the same address that stay as they are.
         """
 
@@ -723,14 +751,15 @@ class FirstSignInStore:
                     account, row_email, actor,
                 )
             await self._set_disabled_on(connection, list(subjects), True)
+            ended = await self._end_sessions_on(connection, list(subjects))
             await self._log(connection, actor, {"kind": "taken_off", "address": row_email or None,
                                                 "subject": subject, "accounts": len(subjects)})
             state_now = await self._state_on(connection)
             person = {"was_in": len(was_in) > 0, "count": len(was_in)}
             if address:
                 return {"address": {"address": address_norm, "invited": bool(invited), "kept_out_now": True},
-                        "person": person, "place_freed": freed, "state": state_now, "_marked": marked}
-            return {"person": person, "place_freed": freed, "state": state_now, "_marked": marked}
+                        "person": person, "place_freed": freed, "state": state_now, "_marked": marked, "_ended": ended}
+            return {"person": person, "place_freed": freed, "state": state_now, "_marked": marked, "_ended": ended}
 
         return await self._write(work)
 

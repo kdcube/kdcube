@@ -215,20 +215,25 @@ async def _left_to_follow(store: FirstSignInStore, follow: Any, *, only: list[st
 
 
 async def _end_sessions_and_check(store: FirstSignInStore, answer: dict[str, Any], end_sessions: Any) -> dict[str, Any]:
-    """Ends the live sessions of the accounts taken off, then once more after the second read of their accounts.
+    """The sessions ended with the marks; now what processes keep of them goes, once more after a second read of the
+    accounts, and the sessions of whoever signed in with the address meanwhile.
 
     The marks are already saved. A failure here answers ``failed_step: "sessions"`` and keeps the marks; the same
     press, repeated, ends the sessions again. Nothing is written per sign-in or per request.
     """
     accounts, spared = list(answer.pop("_accounts", [])), set(answer.pop("_spared", []))
+    ended = int(answer.pop("_ended", 0))
     if end_sessions is None:
         return _flat(answer, {"sessions_ended": None, "failed_step": "sessions"})
-    ended = 0
     try:
         ended += int(await end_sessions(accounts))
-        again = sorted({*accounts, *(await store.accounts_for_email(answer["address"]["address"]))
-                        } - spared if "address" in answer and answer.get("address") else set(accounts))
-        ended += int(await end_sessions(again))
+        ended += int(await end_sessions(accounts))
+        address = (answer.get("address") or {}).get("address")
+        # Who signed in with this address while it was marked has no mark and is not switched off; the next sign-in is
+        # refused. Not when the address was let in again meanwhile.
+        late = sorted({*await store.accounts_for_email(address)} - {*accounts} - spared) if address else []
+        if late and await store.address_kept_out(address):
+            ended += int(await end_sessions(late, only_off=False))
     except Exception as exc:  # noqa: BLE001 - kinds only in the log, never an address
         logger.error("first sign-in list: ending sessions failed (%s)", type(exc).__name__)
         return _flat(answer, {"sessions_ended": None, "failed_step": "sessions"})
@@ -251,8 +256,10 @@ async def _administrator(request: Any) -> tuple[bool, str, str | None]:
     return True, norm(session.email), str(session.subject or "") or None
 
 
-async def _end_sessions(accounts: list[str]) -> int:
-    """Ends every live session of these accounts through the bound session store. Raises if it cannot."""
+async def _end_sessions(accounts: list[str], *, only_off: bool = True) -> int:
+    """Ends every live session of these accounts through the bound session store. Raises if it cannot.
+
+    Only while an account is switched off: a let-in that came meanwhile, and the sign-in after it, stay."""
     from kdcube_ai_app.auth.session_authority_runtime import bundle_session_store_for
 
     store = bundle_session_store_for(tenant=None, project=None)
@@ -260,7 +267,7 @@ async def _end_sessions(accounts: list[str]) -> int:
         raise RuntimeError("no session store bound")
     total = 0
     for account in accounts:
-        total += int(await store.invalidate_user(account) or 0)
+        total += int(await store.invalidate_user(account, only_off=only_off) or 0)
     return total
 
 
@@ -272,7 +279,8 @@ async def _follow(store: FirstSignInStore, *, only: list[str] | None = None) -> 
     sessions = bundle_session_store_for(tenant=None, project=None)
     if sessions is None:
         raise RuntimeError("no session store bound")
-    return await follow(store, sessions=sessions, redis=get_async_redis_client(_platform_settings().REDIS_URL))
+    return await follow(store, sessions=sessions, redis=get_async_redis_client(_platform_settings().REDIS_URL),
+                        only=only)
 
 
 def _bound_store() -> FirstSignInStore | None:

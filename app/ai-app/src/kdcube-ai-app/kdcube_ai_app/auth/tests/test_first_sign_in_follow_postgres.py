@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import os
 import time
+from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
@@ -21,7 +22,7 @@ from kdcube_ai_app.auth.bundle import first_sign_in_follow as module
 from kdcube_ai_app.auth.bundle.first_sign_in import FirstSignIn
 from kdcube_ai_app.auth.bundle.first_sign_in_store import FirstSignInStore, platform_subject_forms
 from kdcube_ai_app.auth.bundle.session_schema import TABLE_USERS
-from kdcube_ai_app.auth.bundle.sessions import BundleSessionAuthority
+from kdcube_ai_app.auth.bundle.sessions import BundleSessionAuthority, BundleSessionError
 from kdcube_ai_app.auth.tests.test_bound_session_issuance_store import store  # noqa: F401
 from kdcube_ai_app.auth.tests.test_bundle_sessions import FakeRedis
 
@@ -46,8 +47,8 @@ class _World:
         return await module.follow(people or self.people, sessions=self.sessions, redis=self.redis, only=only)
 
     async def take_off(self, **who):
-        async def end(accounts):
-            return sum([await self.sessions.invalidate_user(one) for one in accounts])
+        async def end(accounts, **more):
+            return sum([await self.sessions.invalidate_user(one, **({"only_off": True} | more)) for one in accounts])
 
         return await admin.take_off(self.people, ACTOR, end_sessions=end, follow=self.follow, **who)
 
@@ -307,7 +308,7 @@ async def test_all_accounts_of_an_address_are_held_at_once_even_when_files_and_s
         await asyncio.sleep(0.5)
         await write(*given)
 
-    async def slow_sessions(accounts):
+    async def slow_sessions(accounts, **_more):
         await asyncio.sleep(1)
         return 0
 
@@ -354,6 +355,137 @@ async def test_the_id_alone_is_not_held_where_it_is_somebody_elses_account(world
     await world.take_off(address="second@example.test")
     await world.let_in(address=MAIL)
     assert await world.held(PERSON) is False and await world.held("one") is True and await world.held("other:one") is True
+
+
+@pytest_asyncio.fixture
+async def pressed(world, monkeypatch):
+    """The world through the same two adapters as the administrator's press, with the sessions' copy in Redis between."""
+    from kdcube_ai_app.auth import session_authority_runtime
+    from kdcube_ai_app.auth.bundle.session_projection import ProjectedBundleSessionStore, RedisBundleSessionProjection
+    from kdcube_ai_app.infra.redis import client
+
+    world.sessions = ProjectedBundleSessionStore(authority=world.sessions, projection=RedisBundleSessionProjection(
+        world.redis, tenant=world.people.tenant, project=world.people.project, generation_id="one"))
+    world.authority = BundleSessionAuthority(
+        tenant=world.people.tenant, project=world.people.project, authority_store=world.sessions, redis=FakeRedis(),
+        secret="test")
+    monkeypatch.setattr(session_authority_runtime, "bundle_session_store_for", lambda **_scope: world.sessions)
+    monkeypatch.setattr(client, "get_async_redis_client", lambda *_given, **_more: world.redis)
+    monkeypatch.setattr(admin, "_platform_settings", lambda: SimpleNamespace(REDIS_URL=""))
+
+    async def press(**who):
+        return await admin.take_off(world.people, ACTOR, end_sessions=admin._end_sessions, follow=admin._follow, **who)
+
+    async def let_in(**who):
+        return await admin.add_address(world.people, ACTOR, follow=admin._follow, **who)
+
+    world.press, world.press_in = press, let_in
+    return world
+
+
+async def test_the_real_press_waits_for_nothing_owed_for_somebody_else(pressed, monkeypatch):
+    one, asked = module._one, []
+
+    async def never_for_the_old(store, owed, **more):
+        asked.append(owed.subject)
+        if owed.subject == "provider:old":
+            await asyncio.Event().wait()
+        return await one(store, owed, **more)
+
+    await pressed.register("provider:old", "old@example.test")
+    monkeypatch.setattr(module, "_one", never_for_the_old)
+    await pressed.people.take_off(address="old@example.test", subject=None, subjects=["provider:old"], actor=ACTOR)
+    backlog = asyncio.create_task(pressed.follow())
+    await _until(lambda: _async(asked))
+    session = await pressed.authority.login(sub=PERSON, ttl_seconds=300)
+    began = time.monotonic()
+    said = await pressed.press(address=MAIL)
+    assert time.monotonic() - began < 2 and said["failed_step"] is None and said["sessions_ended"] == 1
+    assert asked == ["provider:old", PERSON] and await pressed.held(PERSON) is True
+    with pytest.raises(BundleSessionError):
+        await pressed.authority.validate_token(session.token)
+    backlog.cancel()
+
+
+@pytest.mark.parametrize("late", ["the admin's own", "the one that follows"])
+async def test_a_late_end_of_sessions_leaves_the_sign_in_after_a_let_in(pressed, monkeypatch, late):
+    """The take-off is saved, its ending of the sessions hangs, and meanwhile the person is let in and signs in."""
+    began, go_on, end = asyncio.Event(), asyncio.Event(), pressed.sessions.invalidate_user
+    calls = []
+
+    async def slow(subject, **more):
+        calls.append(subject)
+        if len(calls) == (1 if late == "the admin's own" else 2):
+            began.set()
+            await go_on.wait()
+        return await end(subject, **more)
+
+    old = await pressed.authority.login(sub=PERSON, ttl_seconds=300)
+    monkeypatch.setattr(pressed.sessions, "invalidate_user", slow)
+    if late == "the admin's own":
+        press = asyncio.create_task(pressed.press(address=MAIL))
+    else:
+        await pressed.people.take_off(address=MAIL, subject=None, subjects=[PERSON], actor=ACTOR)
+        calls.append("counted")
+        press = asyncio.create_task(admin._follow(pressed.people, only=[PERSON]))
+    await asyncio.wait_for(began.wait(), 5)
+    let_in = asyncio.create_task(pressed.press_in(address=MAIL))
+    await _until(lambda: _is_on(pressed))
+    fresh = await pressed.authority.login(sub=PERSON, ttl_seconds=300)
+    go_on.set()
+    await asyncio.gather(press, let_in)
+    assert await pressed.authority.validate_token(fresh.token)
+    with pytest.raises(BundleSessionError):
+        await pressed.authority.validate_token(old.token)
+    assert await pressed.held(PERSON) is False
+
+
+async def _async(value):
+    return value
+
+
+async def _is_on(world):
+    async with world.people._pool.acquire() as connection:
+        return await connection.fetchval(
+            f"SELECT NOT disabled FROM {world.sessions._authority.schema}.{TABLE_USERS} WHERE subject = $1", PERSON)
+
+
+async def test_somebody_who_signs_in_with_the_address_while_it_is_taken_off_loses_the_session(pressed, monkeypatch):
+    look, sessions = pressed.people.accounts_for_email, []
+
+    async def one_more(address):
+        found = await look(address)
+        if len(sessions) == 0 and await pressed.people.address_kept_out(address):
+            await pressed.register("provider:late", MAIL)
+            sessions.append(await pressed.authority.login(sub="provider:late", ttl_seconds=300))
+            found = await look(address)
+        return found
+
+    monkeypatch.setattr(pressed.people, "accounts_for_email", one_more)
+    assert (await pressed.press(address=MAIL))["sessions_ended"] == 1
+    with pytest.raises(BundleSessionError):
+        await pressed.authority.validate_token(sessions[0].token)
+
+
+async def test_two_workers_that_start_together_change_an_older_list_once(world):
+    """And an account that somebody else had switched off as well keeps the older rule: the press lets it in."""
+    await world.register("provider:both", "both@example.test", disabled=True)
+    await world.take_off(address="both@example.test")
+    async with world.sessions._pool.acquire() as connection:
+        await connection.execute(f"ALTER TABLE {world.people.schema}.first_sign_in_people DROP COLUMN pending")
+        await connection.execute(f"UPDATE {world.sessions.schema}.{TABLE_USERS} SET record = record - 'disabled_by'")
+        row = f"SELECT revision, record->>'disabled_by' FROM {world.sessions.schema}.{TABLE_USERS} WHERE subject = $1"
+        before = await connection.fetchval(row, "provider:both")
+    workers = [FirstSignInStore(pool=world.sessions._pool, tenant=world.people.tenant, project=world.people.project)
+               for _ in range(2)]
+    await asyncio.gather(*(one.ensure_schema() for one in workers))
+    async with world.sessions._pool.acquire() as connection:
+        after = await connection.fetchrow(row, "provider:both")
+    assert after[0] == before + 1 and after[1]
+    assert await asyncio.gather(*(world.follow(one) for one in workers)) == [0, 0]
+    assert await world.held("provider:both") is True
+    assert "still_off" not in await world.let_in(address="both@example.test")
+    assert await world.off("provider:both") is False and await world.held("provider:both") is False
 
 
 async def test_the_forms_of_an_id():
