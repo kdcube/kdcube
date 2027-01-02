@@ -238,6 +238,31 @@ async def test_workers_share_bounded_failure_delays_but_changed_inputs_run_immed
     assert attempts == 4 and output.read_text(encoding="utf-8") == "new build"
 
 
+@pytest.mark.asyncio
+async def test_failure_written_before_a_clock_correction_allows_a_retry(tmp_path, monkeypatch):
+    clock = 3600.0
+    monkeypatch.setattr(bundle_once.time, "time", lambda: clock)
+
+    async def fail():
+        raise RuntimeError("build failed")
+
+    async def run():
+        return await run_once_for_shared_bundle_storage(
+            storage_root=tmp_path, operation="demo", signature_path=tmp_path / "demo.signature",
+            signature="unchanged", ready=lambda: False, action=fail, failure_retry_delays=(60, 120),
+        )
+
+    with pytest.raises(RuntimeError, match="build failed"):
+        await run()
+
+    clock -= 3600
+    with pytest.raises(RuntimeError, match="build failed"):
+        await run()
+    with pytest.raises(SharedStorageOnceBackoff) as blocked:
+        await run()
+    assert blocked.value.retry_after == 60
+
+
 def test_run_once_for_shared_bundle_storage_heartbeat_keeps_live_lock_fresh(tmp_path):
     storage_root = tmp_path / "storage"
     signature_path = storage_root / ".demo.signature"

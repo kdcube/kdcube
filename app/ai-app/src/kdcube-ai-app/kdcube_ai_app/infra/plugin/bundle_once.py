@@ -68,6 +68,7 @@ _LOCK_OWNER_FILE = "owner.json"
 # busy or blocked loop cannot make a live holder look dead.
 _DEAD_AFTER_INTERVALS = 3.0
 _DEAD_AFTER_FLOOR_SECONDS = 15.0
+_FAILURE_CLOCK_SKEW_SECONDS = 1.0
 
 # Locks this process holds, path -> owner token, so an interpreter exit that
 # skips the action's finally still releases them.
@@ -158,8 +159,10 @@ def _read_failure(path: pathlib.Path, fingerprint: str, delays: tuple[float, ...
             count, at = state["count"], state["at"]
             if (type(count) is int and 0 < count <= len(delays)
                     and type(at) in (float, int) and math.isfinite(at)):
-                age = max(0.0, time.time() - at)
-                return count, delays[count - 1] - age
+                age = time.time() - at
+                # A clock correction must not extend a shared retry delay indefinitely.
+                if age >= -_FAILURE_CLOCK_SKEW_SECONDS:
+                    return count, delays[count - 1] - max(0.0, age)
     except (OSError, ValueError, KeyError, TypeError, OverflowError):
         pass
     return 0, 0
