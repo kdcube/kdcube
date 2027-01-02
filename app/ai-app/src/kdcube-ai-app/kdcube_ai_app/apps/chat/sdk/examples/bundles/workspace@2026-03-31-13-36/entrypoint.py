@@ -1210,6 +1210,10 @@ class WorkspaceEntrypoint(BaseEntrypointWithEconomics):
                             "src_folder": "npm://components-react/src/canvas",
                             "target": "_shared/components-react/canvas",
                         },
+                        "components_react_scene": {
+                            "src_folder": "npm://components-react/src/scene",
+                            "target": "_shared/components-react/scene",
+                        },
                         "components_core_canvas": {
                             "src_folder": "npm://components-core/src/canvas",
                             "target": "_shared/components-core/canvas",

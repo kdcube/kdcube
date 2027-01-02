@@ -64,6 +64,12 @@ const materializedComponentsReactScene = path.resolve(__dirname, '_shared/compon
 const sceneShellEntry = fs.existsSync(materializedComponentsReactScene)
   ? materializedComponentsReactScene
   : findInWorkspace(__dirname, 'npm/packages/components-react/src/scene/index.ts')
+if (!sceneShellEntry) {
+  throw new Error(
+    'Workspace scene source is missing. Set ui.main_view.shared_sources.components_react_scene ' +
+    'to src_folder npm://components-react/src/scene and target _shared/components-react/scene.'
+  )
+}
 const sceneShellCss = path.resolve(path.dirname(sceneShellEntry), 'sceneHost.css')
 // The canvas stylesheet sits next to the component entry; resolve the subpath
 // explicitly so the `@import '@kdcube/components-react/canvas/canvasBoard.css'` in

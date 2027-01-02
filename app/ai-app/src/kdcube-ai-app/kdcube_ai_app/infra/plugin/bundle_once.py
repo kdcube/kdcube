@@ -7,9 +7,11 @@ import asyncio
 import atexit
 import contextlib
 import fcntl
+import hashlib
 import inspect
 import json
 import logging
+import math
 import os
 import pathlib
 import shutil
@@ -47,6 +49,14 @@ class SharedStorageOnceResult:
 
 class SharedStorageOnceTimeout(TimeoutError):
     pass
+
+
+class SharedStorageOnceBackoff(RuntimeError):
+    """The same input failed recently and another attempt is deferred."""
+
+    def __init__(self, operation: str, retry_after: float) -> None:
+        self.retry_after = retry_after
+        super().__init__(f"{operation} build retry deferred for {retry_after:.0f} seconds after a failed attempt")
 
 
 _LOCK_HEARTBEAT_FILE = "heartbeat"
@@ -118,7 +128,8 @@ async def _signature_current(
 
 
 def _publish_signature_if_owner(
-    lock_path: pathlib.Path, token: str, signature_path: pathlib.Path, signature: str
+    lock_path: pathlib.Path, token: str, signature_path: pathlib.Path, signature: str,
+    failure_path: pathlib.Path | None = None,
 ) -> bool:
     """Write the success signature only while the lock is still this holder's."""
 
@@ -127,6 +138,9 @@ def _publish_signature_if_owner(
         if not _still_owner(lock_path, token):
             return False
         _write_signature(signature_path, signature)
+        if failure_path is not None:
+            with contextlib.suppress(OSError):
+                failure_path.unlink(missing_ok=True)
         return True
 
 
@@ -135,6 +149,28 @@ def _write_signature(signature_path: pathlib.Path, signature: str) -> None:
     tmp_path = signature_path.with_name(f".{signature_path.name}.tmp.{os.getpid()}.{time.time_ns()}")
     tmp_path.write_text(f"{signature}\n", encoding="utf-8")
     tmp_path.replace(signature_path)
+
+
+def _read_failure(path: pathlib.Path, fingerprint: str, delays: tuple[float, ...]) -> tuple[int, float]:
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+        if state["signature"] == fingerprint:
+            count, at = state["count"], state["at"]
+            if (type(count) is int and 0 < count <= len(delays)
+                    and type(at) in (float, int) and math.isfinite(at)):
+                age = max(0.0, time.time() - at)
+                return count, delays[count - 1] - age
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        pass
+    return 0, 0
+
+
+def _record_failure_if_owner(
+    lock_path: pathlib.Path, token: str, path: pathlib.Path, fingerprint: str, count: int,
+) -> None:
+    with _ownership_guard(lock_path):
+        if _still_owner(lock_path, token):
+            _write_signature(path, json.dumps({"signature": fingerprint, "count": count, "at": time.time()}))
 
 
 def _lock_freshness_mtime(lock_path: pathlib.Path) -> float:
@@ -568,6 +604,7 @@ async def run_once_for_shared_bundle_storage(
     poll_interval_seconds: float = 0.25,
     allow_existing_while_locked: bool = False,
     allow_existing_on_timeout: bool = True,
+    failure_retry_delays: tuple[float, ...] = (),
     log_prefix: str = "[bundle.once]",
 ) -> SharedStorageOnceResult:
     """
@@ -583,6 +620,11 @@ async def run_once_for_shared_bundle_storage(
     identity only inside the lock. The initial ``signature`` still controls
     admission to the action; after a successful action the callback's value is
     written while the lock is held.
+
+    With ``failure_retry_delays``, a failed action records a bounded retry delay
+    for its input. Waiters check it under the same lock, and other inputs can
+    run immediately. A deferral raises ``SharedStorageOnceBackoff`` so the
+    caller does not publish an unbuilt generation as ready.
 
     The lock is a directory under `<storage_root>/.kdcube.once/`, which works for
     local filesystems and shared mounts such as EFS. Filesystem operations run
@@ -608,6 +650,7 @@ async def run_once_for_shared_bundle_storage(
     )
     op = _sanitize_segment(operation)
     lock_path = root / ".kdcube.once" / f"{op}.lock"
+    failure_path = lock_path.with_suffix(".failure") if failure_retry_delays else None
 
     if await _signature_current(signature_path=sig_path, signature=signature, ready=ready):
         _logger_log(logger, f"{log_prefix} skipped: signature cache hit op={op} storage={root}", "INFO")
@@ -728,16 +771,35 @@ async def run_once_for_shared_bundle_storage(
             name=f"bundle-once-heartbeat:{op}",
         )
         heartbeat.start()
-        await _run_action(action)
-        if not await _run_ready(ready):
-            raise RuntimeError(f"{op} action completed but ready() is false for storage={root}")
+        attempts, fingerprint = 0, ""
+        if failure_path is not None:
+            fingerprint = hashlib.sha256(signature.encode("utf-8")).hexdigest()
+            attempts, retry_after = await asyncio.to_thread(
+                _read_failure, failure_path, fingerprint, failure_retry_delays,
+            )
+            if retry_after > 0:
+                raise SharedStorageOnceBackoff(op, retry_after)
+        try:
+            await _run_action(action)
+            if not await _run_ready(ready):
+                raise RuntimeError(f"{op} action completed but ready() is false for storage={root}")
+        except Exception:
+            if failure_path is not None:
+                try:
+                    await asyncio.to_thread(
+                        _record_failure_if_owner, lock_path, owner_token, failure_path, fingerprint,
+                        min(attempts + 1, len(failure_retry_delays)),
+                    )
+                except OSError:
+                    _logger_log(logger, f"{log_prefix} could not record retry delay op={op} storage={root}", "WARNING")
+            raise
         committed_signature = (
             signature_after_action() if signature_after_action is not None else signature
         )
         if not isinstance(committed_signature, str):
             raise TypeError("signature_after_action must return a string")
         published = await asyncio.to_thread(
-            _publish_signature_if_owner, lock_path, owner_token, sig_path, committed_signature
+            _publish_signature_if_owner, lock_path, owner_token, sig_path, committed_signature, failure_path,
         )
         if not published:
             # Waiters judged this holder dead and took the lock; the output it

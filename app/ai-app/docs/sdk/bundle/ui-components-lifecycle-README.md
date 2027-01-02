@@ -679,6 +679,9 @@ Correct behavior depends on these rules:
   complete registry
 - only one worker holds a given shared-storage build lock at a time
 - waiting workers re-check the signature while waiting
+- a failed build of the same inputs can run again after 1, 2, 4, 8, then
+  10 minutes. Workers share the retry time under the build lock. A different
+  source or build configuration can run at its first preparation attempt.
 - completed builds write a signature only after `index.html` exists
 - final output is swapped atomically from a temporary output folder
 - shared resource lock heartbeats expire after a hard owner crash
@@ -700,6 +703,7 @@ What is shared:
 - bundle storage root
 - built UI output
 - UI signatures
+- UI build retry state
 - UI locks
 - Redis/Postgres-backed platform state
 
