@@ -283,9 +283,10 @@ If shutdown still begins, proc switches from "avoid selection" to "finish cleanl
 
 In [web_app.py](../../../src/kdcube-ai-app/kdcube_ai_app/apps/chat/proc/web_app.py):
 
+- each worker stops new intake (`processor.stop_claiming()`) and `/health` returns unhealthy; other requests are still
+  answered for `service.answer_while_leaving_sec` seconds ([processor-arch-README.md](processor-arch-README.md), section 7)
 - the app marks itself draining
-- `/health` returns unhealthy
-- `processor.stop_processing()` stops new intake and waits for active tasks
+- `processor.stop_processing()` waits for active tasks
 
 In [processor.py](../../../src/kdcube-ai-app/kdcube_ai_app/apps/chat/processor.py), drain means:
 

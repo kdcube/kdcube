@@ -504,13 +504,13 @@ UI builds are keyed per output:
 
 ```text
 main UI:
-  <bundle-storage>/ui
-  <bundle-storage>/.ui.signature
+  <bundle-storage>/.ui.pages/main/<fingerprint>
+  <bundle-storage>/.ui.pages/main/.<fingerprint>.signature
   operation: ui-main-view
 
 widget UI:
-  <bundle-storage>/ui/widgets/<alias>
-  <bundle-storage>/.ui.widgets/<alias>.signature
+  <bundle-storage>/.ui.pages/widget.<alias>/<fingerprint>
+  <bundle-storage>/.ui.pages/widget.<alias>/.<fingerprint>.signature
   operation: ui-widget-<alias>
 ```
 
@@ -753,13 +753,14 @@ Filesystem shape:
             ui-widget-<alias>.lock/
               owner.json                # widget build owner/wait metadata
 
-          .ui.signature                 # main UI build signature
-          .ui.widgets/
-            <alias>.signature           # widget build signature
-          ui/
-            index.html                  # main UI built output
-            widgets/
-              <alias>/
+          .ui.pages/
+            main/
+              .<fingerprint>.signature  # main UI build signature
+              <fingerprint>/
+                index.html              # main UI built output
+            widget.<alias>/
+              .<fingerprint>.signature  # widget build signature
+              <fingerprint>/
                 index.html              # widget built output
 ```
 

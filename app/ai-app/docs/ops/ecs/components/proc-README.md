@@ -165,8 +165,10 @@ Once ECS actually starts stopping the container, task protection is no longer th
 
 At that point proc:
 
-- marks itself draining
 - stops accepting new work
+- goes on answering requests for `service.answer_while_leaving_sec` seconds (default 25), until the proxy no longer
+  sends it any, then closes its port
+- marks itself draining
 - waits for active tasks via `processor.stop_processing()`
 - relies on the configured container stop window
 

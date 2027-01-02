@@ -1210,7 +1210,7 @@ npx tsc --noEmit
 Runtime checks:
 
 - edit `ui/main`, not the built runtime storage directory
-- do not run `OUTDIR=<bundle_storage_root>/ui npm run build` as the fix
+- do not run `npm run build` into a folder of `<bundle_storage_root>` as the fix
 - request the custom UI HTML through `/api/integrations/static/{tenant}/{project}/{bundle_id}`
 - verify the bundle UI loader refreshes the built files when the source signature changed
 - verify the bundle UI receives `baseUrl`, tenant, project, auth headers, `streamId`, and `defaultAppBundleId` from the runtime config bridge

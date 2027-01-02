@@ -152,6 +152,7 @@ from kdcube_ai_app.infra.plugin.app_readiness import (
     ApplicationReadinessSnapshot,
     application_readiness_registry,
 )
+from kdcube_ai_app.infra.plugin import ui_pages
 from kdcube_ai_app.infra.plugin.bundle_registry import ADMIN_BUNDLE_ID
 from kdcube_ai_app.apps.chat.sdk.solutions.chat import DEFAULT_CHAT_WIDGET_ALIAS
 from kdcube_ai_app.apps.chat.proc.app_deployment.coordinator import (
@@ -173,8 +174,8 @@ from kdcube_ai_app.apps.chat.proc.app_deployment.policy import (
     static_widget_explicitly_disabled as _static_widget_explicitly_disabled,
 )
 from kdcube_ai_app.apps.chat.proc.app_deployment.storage import (
+    built_page_root,
     deployed_widget_target_is_file,
-    invalidate_deployment_manifest,
     load_deployment_manifest,
     read_deployed_widget_text,
     resolve_deployed_widget_target,
@@ -1819,6 +1820,13 @@ async def _resolve_bundle_spec_from_runtime(
         raise HTTPException(status_code=503, detail={"code": exc.code, "message": str(exc)}) from exc
 
 
+def serving_generation(readiness: Any) -> Optional[str]:
+    """The version whose pages this process serves: the prepared one, or the one before it until that is prepared."""
+    if readiness is None:
+        return None
+    return readiness.desired_generation if readiness.ready else readiness.serving_generation
+
+
 def running_site_spec(catalog: Any, site: Any) -> BundleSpec:
     """The code a site's pages run. The catalog names the wanted version; its present one may still be serving."""
     from kdcube_ai_app.infra.plugin.bundle_snapshot import running_entry
@@ -2515,11 +2523,6 @@ async def set_bundle_props(
     except HTTPException:
         raise
 
-    await _invalidate_deployed_widget_manifests(
-        tenant=tenant_id,
-        project=project_id,
-        bundle_ids={bundle_id},
-    )
     await _reconcile_local_application_lifecycle(
         request,
         tenant=tenant_id,
@@ -2581,11 +2584,6 @@ async def reset_bundle_props_from_code(
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve)) from ve
 
-    await _invalidate_deployed_widget_manifests(
-        tenant=tenant_id,
-        project=project_id,
-        bundle_ids={bundle_id},
-    )
     await _reconcile_local_application_lifecycle(
         request,
         tenant=tenant_id,
@@ -2995,7 +2993,11 @@ async def _internal_bundle_status_one(request: Request, *, tenant_id: str, proje
         project=project_id,
         ensure=False,
     )
-    widget_manifest = await load_deployment_manifest(storage_root)
+    widget_manifest = await load_deployment_manifest(
+        storage_root,
+        serving_generation(application_readiness_registry.snapshot(
+            tenant=tenant_id, project=project_id, application_id=bundle_id)),
+    )
     widget = None
     if widget_manifest is not None:
         widget = {
@@ -3008,7 +3010,6 @@ async def _internal_bundle_status_one(request: Request, *, tenant_id: str, proje
 
     # What this process's request path, peer calls and Data Bus load for the app (this
     # process only; another proc process answers for itself).
-    from kdcube_ai_app.infra.plugin.app_readiness import application_readiness_registry
     from kdcube_ai_app.infra.plugin.bundle_snapshot import pinned_snapshot_path
 
     prepared = application_readiness_registry.snapshot(tenant=tenant_id, project=project_id, application_id=bundle_id)
@@ -3207,26 +3208,6 @@ async def internal_retry_application_preparation(
         project=payload.project or settings.PROJECT,
         application_id=str(payload.bundle_id or "").strip(),
     )
-
-
-async def _invalidate_deployed_widget_manifests(
-        *,
-        tenant: str,
-        project: str,
-        bundle_ids: Set[str] | List[str],
-) -> None:
-    if static_widget_delivery_mode() == "legacy":
-        return
-    from kdcube_ai_app.infra.plugin.bundle_storage import bundle_storage_dir
-
-    for bundle_id in sorted(str(value).strip() for value in bundle_ids if str(value).strip()):
-        storage_root = bundle_storage_dir(
-            bundle_id=bundle_id,
-            tenant=tenant,
-            project=project,
-            ensure=False,
-        )
-        await invalidate_deployment_manifest(storage_root)
 
 
 async def _versions_kept_serving(
@@ -3433,11 +3414,6 @@ async def _do_set_bundles(
                 project=project_id,
             )
 
-    await _invalidate_deployed_widget_manifests(
-        tenant=tenant_id,
-        project=project_id,
-        bundle_ids=[bundle_id for bundle_id in changed_bundle_ids if bundle_id not in kept_serving],
-    )
     await _reconcile_local_application_lifecycle(
         request,
         tenant=tenant_id,
@@ -3721,12 +3697,6 @@ async def _do_reload_bundles_from_authority(
                 os.getpid(),
             )
 
-    await _invalidate_deployed_widget_manifests(
-        tenant=tenant_id,
-        project=project_id,
-        bundle_ids=[bundle_id for bundle_id in changed_bundle_ids if bundle_id not in kept_serving],
-    )
-
     if tenant_id == settings.TENANT and project_id == settings.PROJECT:
         lifecycle = getattr(request.app.state, "application_lifecycle", None)
         if lifecycle is not None:
@@ -3880,12 +3850,6 @@ async def _do_remove_bundle_from_authority(
         lifecycle = getattr(request.app.state, "application_lifecycle", None)
         if lifecycle is not None:
             await lifecycle.retire(bundle_id, registry)
-
-    await _invalidate_deployed_widget_manifests(
-        tenant=tenant_id,
-        project=project_id,
-        bundle_ids=[bundle_id],
-    )
 
     message = {
         "type": "bundles.update",
@@ -4220,7 +4184,7 @@ async def serve_static_asset(
 ):
     """
         Serve static assets published by supervised application preparation.
-        Files are read from <bundle_storage_root>/ui/<path>.
+        Files are read from the folder this version's main view was built into.
 
         URL: GET /api/integrations/static/{tenant}/{project}/{bundle_id}/{path}
 
@@ -4235,7 +4199,7 @@ async def serve_static_asset(
     from kdcube_ai_app.infra.plugin.bundle_storage import storage_for_spec
 
     tenant_id, project_id = _resolve_path_scope(tenant=tenant, project=project)
-    _require_application_ready(
+    readiness = _require_application_ready(
         tenant=tenant_id,
         project=project_id,
         application_id=bundle_id,
@@ -4252,9 +4216,14 @@ async def serve_static_asset(
         raise HTTPException(status_code=404, detail=f"Bundle '{bundle_id}' not found")
 
     storage_root = storage_for_spec(spec=spec, tenant=tenant_id, project=project_id, ensure=False)
-    ui_root = storage_root / "ui" if storage_root else None
+    ui_root = await built_page_root(
+        storage_root, page=ui_pages.MAIN_PAGE, application_generation=serving_generation(readiness),
+    ) if storage_root else None
 
     if not ui_root or not ui_root.exists():
+        if ui_root and not ui_root.name.startswith(".") and ui_pages.PAGES_DIRNAME in ui_root.parts:
+            # This version has the page, and its folder is gone: no other version's page instead.
+            raise HTTPException(status_code=503, detail={"code": "main_view_artifact_missing", "bundle_id": bundle_id})
         raise HTTPException(status_code=404, detail=f"Bundle '{bundle_id}' does not have a built UI")
 
     # Prevent path traversal
@@ -4264,6 +4233,13 @@ async def serve_static_asset(
     # Directory → try index.html
     if target.is_dir():
         target = target / "index.html"
+
+    # A file of a page that came from a server of another version
+    if not target.exists():
+        other = await asyncio.to_thread(ui_pages.asset_of_another_build, storage_root, ui_pages.MAIN_PAGE, path)
+        if other is not None:
+            return FileResponse(
+                str(other), headers={"Cache-Control": f"{cache_scope}, max-age=31536000, immutable"})
 
     status_code = 200
     if not target.exists():
@@ -5309,9 +5285,14 @@ _DEPLOYED_STATIC_WIDGET_MISS = object()
 
 @dataclass(frozen=True)
 class WidgetBuildRoot:
-    """A widget's build directory (it holds ``index.html`` and ``assets/``), after the widget's checks passed."""
+    """A widget's build directory (it holds ``index.html`` and ``assets/``), after the widget's checks passed.
+
+    With ``storage_root`` and ``page``, a file it lacks is looked for in the page's other builds.
+    """
 
     path: Path
+    storage_root: Path | None = None
+    page: str = ""
 
 
 def _deployed_widget_unavailable(
@@ -5363,12 +5344,14 @@ async def _try_serve_deployed_static_widget_app(
         session: UserSession,
         public: bool = False,
         application_generation: str | None = None,
+        present_generation: str | None = None,
         asset_root_only: bool = False,
 ):
     """Serve a predeployed widget without importing or instantiating the app.
 
-    ``application_generation`` is the prepared version whose pages must be there; without it every record that doesn't
-    match is a miss. With ``asset_root_only`` every check above the file lookup runs unchanged, and the widget's
+    Each version has a record of its own. ``application_generation`` is the prepared version whose pages must be there;
+    without it every record that doesn't match is a miss, and ``present_generation`` names the version that still
+    answers while another one is prepared. With ``asset_root_only`` every check above the file lookup runs unchanged, and the widget's
     build root is returned (``WidgetBuildRoot``) instead of a file, for the asset route.
 
     A miss falls back to the legacy loader. A manifest policy denial remains a
@@ -5388,7 +5371,7 @@ async def _try_serve_deployed_static_widget_app(
         project=project_id,
         ensure=False,
     )
-    manifest = await load_deployment_manifest(storage_root)
+    manifest = await load_deployment_manifest(storage_root, application_generation or present_generation)
     if manifest is None:
         if application_generation:
             raise _deployed_widget_unavailable(
@@ -5485,7 +5468,7 @@ async def _try_serve_deployed_static_widget_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="Invalid widget path") from exc
-        return WidgetBuildRoot(ui_root)
+        return WidgetBuildRoot(ui_root, storage_root, ui_pages.widget_page(widget.alias))
 
     try:
         ui_root, target = await resolve_deployed_widget_target(
@@ -5495,6 +5478,12 @@ async def _try_serve_deployed_static_widget_app(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="Invalid widget path") from exc
+    if target.name == "index.html":
+        other = await asyncio.to_thread(
+            _widget_asset_of_another_build, storage_root, ui_root, widget.alias, widget_path)
+        target = other or target
+    else:
+        other = None
     if not await deployed_widget_target_is_file(target):
         if application_generation:
             raise _deployed_widget_unavailable(
@@ -5522,12 +5511,21 @@ async def _try_serve_deployed_static_widget_app(
             },
         )
 
-    rel_parts = target.relative_to(ui_root).parts
+    rel_parts = target.relative_to(ui_root).parts if other is None else ("assets",)
     cache_scope = "public" if public else "private"
     headers = {**delivery_headers, "Cache-Control": f"{cache_scope}, max-age=3600"}
     if rel_parts and rel_parts[0] == "assets":
         headers["Cache-Control"] = f"{cache_scope}, max-age=31536000, immutable"
     return FileResponse(str(target), headers=headers)
+
+
+def _widget_asset_of_another_build(
+        storage_root: Path, ui_root: Path, widget_alias: str, widget_path: str) -> Path | None:
+    """The file of a page that came from a server of another version, when this version's build lacks it."""
+    path = str(widget_path or "").strip().lstrip("/")
+    if not path.startswith("assets/") or (ui_root / path).exists():
+        return None
+    return ui_pages.asset_of_another_build(storage_root, ui_pages.widget_page(widget_alias), path)
 
 
 async def _serve_legacy_static_widget_app(
@@ -5540,6 +5538,7 @@ async def _serve_legacy_static_widget_app(
         request: Request,
         session: UserSession,
         public: bool = False,
+        generation: str | None = None,
         asset_root_only: bool = False,
 ):
     from kdcube_ai_app.infra.plugin.bundle_storage import storage_for_spec
@@ -5619,25 +5618,31 @@ async def _serve_legacy_static_widget_app(
     spec = spec_resolved
 
     storage_root = storage_for_spec(spec=spec, tenant=tenant_id, project=project_id, ensure=False)
-    ui_root = storage_root / "ui" / "widgets" / widget_spec.alias if storage_root else None
+    page = ui_pages.widget_page(widget_spec.alias)
+    ui_root = await built_page_root(
+        storage_root, page=page, application_generation=generation) if storage_root else None
     cleaned_path = str(widget_path or "index.html").strip().lstrip("/") or "index.html"
 
     if not ui_root or not ui_root.exists():
         raise HTTPException(status_code=404, detail=f"Bundle widget '{widget_alias}' does not have a built UI")
     if asset_root_only:
-        return WidgetBuildRoot(ui_root)
+        return WidgetBuildRoot(ui_root, storage_root, page)
 
     target = _inside(ui_root, ui_root / cleaned_path, "Invalid widget path")
 
     if target.is_dir():
         target = target / "index.html"
 
+    other = await asyncio.to_thread(
+        _widget_asset_of_another_build, storage_root, ui_root, widget_spec.alias, cleaned_path)
+    target = other or target
     if not target.exists():
         target = ui_root / "index.html"
         if not target.exists():
             raise HTTPException(status_code=404, detail="Not found")
 
-    _inside(ui_root, target, "Invalid widget path")
+    if other is None:   # a file of another version lies beside this build, and was looked up there without following a link
+        _inside(ui_root, target, "Invalid widget path")
     if target.name == "index.html":
         base_route = "public/widgets" if public else "widgets"
         base_href = f"/api/integrations/bundles/{tenant}/{project}/{bundle_id}/{base_route}/{widget_spec.alias}/"
@@ -5649,7 +5654,7 @@ async def _serve_legacy_static_widget_app(
             extra_headers={"Cache-Control": "no-cache" if public else "private, no-cache"},
         )
 
-    rel_parts = target.relative_to(ui_root).parts
+    rel_parts = target.relative_to(ui_root).parts if other is None else ("assets",)
     cache_scope = "public" if public else "private"
     headers = {"Cache-Control": f"{cache_scope}, max-age=3600"}
     if rel_parts and rel_parts[0] == "assets":
@@ -5688,11 +5693,12 @@ async def _serve_static_widget_app(
             request=request,
             session=session,
             public=public,
-            # While another version is prepared, the pages on disk may be of either one and the settings may already be
-            # the new ones: a record that doesn't match then sends the page to the version that serves, never away.
+            # While another version is prepared, the settings may already be the new ones: a record that doesn't match
+            # then sends the page to the version that serves, never away.
             application_generation=(
                 readiness.desired_generation if readiness is not None and readiness.ready else None
             ),
+            present_generation=serving_generation(readiness),
             asset_root_only=asset_root_only,
         )
         if deployed_response is not _DEPLOYED_STATIC_WIDGET_MISS:
@@ -5707,6 +5713,7 @@ async def _serve_static_widget_app(
         request=request,
         session=session,
         public=public,
+        generation=serving_generation(readiness),
         asset_root_only=asset_root_only,
     )
     if isinstance(response, Response):

@@ -120,6 +120,7 @@ from kdcube_ai_app.infra.availability.shutdown_diagnostics import (
     install_uvicorn_shutdown_diagnostics,
     log_shutdown_diagnostics,
 )
+from kdcube_ai_app.infra.availability.leaving import AnswerWhileLeaving, close_listeners_with_workers
 
 # Ensure per-replica instance id is set (do not override explicit env)
 os.environ.setdefault("INSTANCE_ID", f"proc-{uuid.uuid4().hex[:8]}")
@@ -222,16 +223,29 @@ def _get_proc_container_stop_timeout_sec() -> int:
         return 120
 
 
+def _get_proc_answer_while_leaving_sec() -> float:
+    """
+    How long a worker goes on answering requests after its stop signal.
+
+    The proxy finds proc by its DNS name and keeps an address after the server behind it began to stop. Never more than
+    a third of the stop window: the rest belongs to the running turns and the shutdown.
+    """
+    return min(
+        get_settings().PLATFORM.SERVICE.ANSWER_WHILE_LEAVING_SEC,
+        _get_proc_container_stop_timeout_sec() / 3,
+    )
+
+
 def _get_proc_graceful_shutdown_timeout_sec() -> int:
     """
-    Uvicorn graceful shutdown budget.
+    Uvicorn graceful shutdown budget, from the moment the worker stops answering.
 
-    By default we keep a small buffer below the task/container stop window so
-    the app shutdown path finishes before ECS hard-stops the container. Set
+    By default we keep a small buffer below the task/container stop window, less the time the worker went on
+    answering, so the app shutdown path finishes before ECS hard-stops the container. Set
     PROC_UVICORN_GRACEFUL_SHUTDOWN_TIMEOUT_SEC explicitly only if deployment
     stopTimeout has been raised accordingly.
     """
-    container_stop_timeout = _get_proc_container_stop_timeout_sec()
+    container_stop_timeout = _get_proc_container_stop_timeout_sec() - int(_get_proc_answer_while_leaving_sec())
     try:
         configured = os.getenv("PROC_UVICORN_GRACEFUL_SHUTDOWN_TIMEOUT_SEC")
         timeout = int(configured) if configured is not None else max(5, container_stop_timeout - 10)
@@ -247,7 +261,7 @@ def _get_proc_graceful_shutdown_timeout_sec() -> int:
         adjusted = max(5, container_stop_timeout - 10)
         logger.warning(
             "PROC_UVICORN_GRACEFUL_SHUTDOWN_TIMEOUT_SEC=%s must stay below "
-            "PROC_CONTAINER_STOP_TIMEOUT_SEC=%s; using %s",
+            "PROC_CONTAINER_STOP_TIMEOUT_SEC less the time of answering while leaving (%s); using %s",
             timeout,
             container_stop_timeout,
             adjusted,
@@ -268,6 +282,14 @@ async def _safe_shutdown_step(name: str, coro, timeout: float = 5.0) -> None:
         logger.exception("Shutdown step failed: %s", name)
 
 
+def _begin_leaving(app: FastAPI) -> None:
+    """The stop signal arrived: no new turn from the queue, and /health says so. Requests are still answered."""
+    app.state.leaving = True
+    processor = getattr(app.state, "processor", None)
+    if processor is not None:
+        processor.stop_claiming()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info(
@@ -279,6 +301,10 @@ async def lifespan(app: FastAPI):
     )
     app.state.shutting_down = False
     app.state.draining = False
+    app.state.leaving = False
+    answer_while_leaving = AnswerWhileLeaving(
+        seconds=_get_proc_answer_while_leaving_sec(), on_leaving=lambda: _begin_leaving(app), logger=logger)
+    answer_while_leaving.install()
 
     # Platform key presence, read through the selected secrets provider (never a value).
     await log_secret_statuses_async(force=True)
@@ -759,7 +785,8 @@ async def lifespan(app: FastAPI):
 
     yield
 
-    # mark draining so /health returns 503 during graceful shutdown window
+    # The server stopped answering (or was told not to go on): from here on every request gets 503.
+    answer_while_leaving.uninstall()
     app.state.draining = True
     app.state.shutting_down = True
     if getattr(app.state, "loop_lag_task", None):
@@ -1037,7 +1064,7 @@ app.add_middleware(RequestTraceMiddleware)
 @app.get("/health")
 async def health():
     settings = get_settings()
-    draining = getattr(app.state, "draining", False)
+    draining = getattr(app.state, "draining", False) or getattr(app.state, "leaving", False)
     aggregate = application_readiness_registry.aggregate(
         tenant=settings.TENANT,
         project=settings.PROJECT,
@@ -1128,6 +1155,7 @@ if __name__ == "__main__":
     # Enable faulthandler to capture native crashes and dump tracebacks.
     faulthandler.enable()
     install_uvicorn_shutdown_diagnostics(uvicorn, logger, component="chat-proc")
+    close_listeners_with_workers(logger)
 
     workers = _get_uvicorn_workers_from_config()
     reload_enabled = get_settings().PLATFORM.SERVICE.UVICORN_RELOAD

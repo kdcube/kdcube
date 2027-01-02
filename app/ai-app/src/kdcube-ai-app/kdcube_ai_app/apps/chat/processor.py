@@ -671,6 +671,10 @@ class EnhancedChatRequestProcessor:
             )
             raise
 
+    def stop_claiming(self) -> None:
+        """Take no new turn from the queues. Running turns go on; ``stop_processing`` waits for them."""
+        self._stop_event.set()
+
     async def stop_processing(self):
         self._stop_event.set()
         await self._await_background_task_exit(self._processor_task, name="chat-processing-loop")

@@ -28,14 +28,19 @@ from kdcube_ai_app.apps.chat.proc.app_deployment.policy import (
 )
 from kdcube_ai_app.apps.chat.proc.app_deployment.storage import (
     app_resources_signature_path,
+    deployment_directory,
     deployment_manifest_ready,
     deployment_signature_path,
+    keep_recent_versions,
     load_deployment_manifest,
+    recorded_pages,
+    renew_version,
     resolve_app_storage_root,
     write_deployment_manifest,
 )
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
 from kdcube_ai_app.apps.chat.sdk.runtime.agent_capability_control import LOADED_GENERATION_IS_CURRENT
+from kdcube_ai_app.infra.plugin import ui_pages
 from kdcube_ai_app.infra.plugin.bundle_loader import (
     BundleSpec,
     apply_bundle_overrides,
@@ -294,6 +299,39 @@ async def _invoke_on_app_deploy(
     await hook(**select_hook_kwargs(hook, kwargs))
 
 
+STATIC_SURFACES_OPERATION = "app-deploy-static-surfaces"
+
+
+def _page_relpath(page: str, build_signature: str | None) -> str:
+    """The folder this version's page is built into. A page the SDK doesn't build lies where its app puts it."""
+    return ui_pages.page_relpath(page, build_signature) if build_signature else ui_pages.earlier_relpath(page)
+
+
+def _as_built_sync(storage_root: pathlib.Path, manifest: AppStaticSurfaceManifest) -> AppStaticSurfaceManifest:
+    """The record with the folders that are there: an app with its own build step may still fill ``ui/``."""
+
+    def found(page: str, relpath: str | None) -> str | None:
+        earlier = ui_pages.earlier_relpath(page)
+        if not ui_pages.has_page(storage_root, relpath) and ui_pages.has_page(storage_root, earlier):
+            return earlier
+        return relpath
+
+    return manifest.model_copy(update={
+        "main_view_relpath": found(ui_pages.MAIN_PAGE, manifest.main_view_relpath),
+        "widgets": {
+            alias: widget.model_copy(update={
+                "artifact_relpath": found(ui_pages.widget_page(alias), widget.artifact_relpath)})
+            for alias, widget in manifest.widgets.items()
+        },
+    })
+
+
+def _main_view_relpath_sync(workflow: Any) -> str | None:
+    compute_signature = getattr(workflow, "compute_ui_main_view_signature", None)
+    signature = compute_signature() if callable(compute_signature) else None
+    return ui_pages.page_relpath(ui_pages.MAIN_PAGE, signature) if signature else None
+
+
 def _surface_projection_sync(
     *,
     workflow: Any,
@@ -324,7 +362,9 @@ def _surface_projection_sync(
             ),
             enabled=is_widget_enabled(props, widget),
             static=static_cfg is not None,
-            artifact_relpath=f"ui/widgets/{widget.alias}" if static_cfg is not None else None,
+            artifact_relpath=(
+                _page_relpath(ui_pages.widget_page(widget.alias), build_signature) if static_cfg is not None else None
+            ),
             build_signature=build_signature,
         )
     return is_bundle_enabled(props), list(bundle_manifest.allowed_roles), widgets
@@ -542,6 +582,7 @@ async def _reconcile_static_surfaces(
         "props_fingerprint": descriptor_props_hash,
         "bundle_enabled": bundle_enabled,
         "bundle_allowed_roles": bundle_allowed_roles,
+        "main_view_relpath": await asyncio.to_thread(_main_view_relpath_sync, workflow),
         "widgets": {alias: surface.model_dump(mode="json") for alias, surface in sorted(widgets.items())},
     }
     deployment_signature = hashlib.sha256(
@@ -568,23 +609,30 @@ async def _reconcile_static_surfaces(
             result = ensure_ui_build()
             if inspect.isawaitable(result):
                 await result
-        await write_deployment_manifest(storage_root, manifest)
+        # Last: whoever reads this record finds every page it names.
+        await write_deployment_manifest(storage_root, await asyncio.to_thread(_as_built_sync, storage_root, manifest))
         logger.log(
             f"[bundle.deploy.ui] done: bundle={bundle_id} tenant={tenant} project={project} "
             f"widgets={sorted(widgets)} signature={deployment_signature[:12]}",
             level="INFO",
         )
+        removed = await keep_recent_versions(storage_root, application_generation)
+        if removed:
+            logger.log(f"[bundle.deploy.ui] older versions removed: bundle={bundle_id} {removed}", level="INFO")
 
     async def _deployment_ready() -> bool:
         return await deployment_manifest_ready(
             storage_root,
+            application_generation=application_generation,
             expected_signature=deployment_signature,
         )
 
+    # Before the look whether it is there: a clean-up that runs now leaves it alone.
+    await renew_version(storage_root, application_generation)
     await run_once_for_shared_bundle_storage(
         storage_root=storage_root,
-        operation="app-deploy-static-surfaces",
-        signature_path=deployment_signature_path(storage_root),
+        operation=STATIC_SURFACES_OPERATION,
+        signature_path=deployment_signature_path(storage_root, application_generation),
         signature=deployment_signature,
         ready=_deployment_ready,
         action=_deploy,
@@ -600,7 +648,45 @@ async def _reconcile_static_surfaces(
         allow_existing_on_timeout=False,
         log_prefix="[bundle.deploy]",
     )
-    return await load_deployment_manifest(storage_root)
+    deployed = await load_deployment_manifest(storage_root, application_generation or "unversioned")
+    if deployed is not None:
+        await _serve_earlier_servers(
+            storage_root=storage_root, pages=recorded_pages(deployed), bundle_id=bundle_id, logger=logger, lock_ttl=lock_ttl)
+    return deployed
+
+
+async def _serve_earlier_servers(
+    *, storage_root: pathlib.Path, pages: dict[str, str], bundle_id: str, logger: AgentLogger, lock_ttl: int
+) -> None:
+    """A server from before pages had folders of their own may run beside this one, or come back: give it the files.
+
+    At every preparation, because such a server empties its folder when it builds. Nothing to do costs one look.
+    """
+    async def _lay() -> None:
+        refused = await asyncio.to_thread(ui_pages.lay_beside_earlier_pages, storage_root, pages)
+        if refused:
+            logger.log(f"[bundle.deploy.ui] files of an earlier server stay, with other content: bundle={bundle_id} {refused}",
+                       level="WARNING")
+
+    async def _complete() -> bool:
+        return not await asyncio.to_thread(ui_pages.earlier_page_lacks_files, storage_root, pages)
+
+    if await _complete():
+        return
+    await run_once_for_shared_bundle_storage(
+        storage_root=storage_root,
+        operation=STATIC_SURFACES_OPERATION,  # the same lock: that server takes it to build
+        signature_path=deployment_directory(storage_root) / "beside-earlier-pages.v1.signature",
+        signature="1",
+        ready=_complete,
+        action=_lay,
+        logger=logger,
+        owner_metadata={"kind": "app-deployment-beside-earlier", "bundle_id": bundle_id},
+        lock_wait_seconds=float(lock_ttl),
+        lock_ttl_seconds=float(lock_ttl),
+        allow_existing_on_timeout=True,
+        log_prefix="[bundle.deploy]",
+    )
 
 
 async def deploy_registry_bundle_app_resources(

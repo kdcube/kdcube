@@ -533,3 +533,42 @@ async def test_deprovision_failure_remains_closed_and_records_failure(
         project="project-a",
         application_id="stable@1-0",
     ).ready
+
+
+@pytest.mark.asyncio
+async def test_a_running_server_renews_the_versions_it_serves(monkeypatch, tmp_path) -> None:
+    """The pages of a version that answers stay, however long its server runs (``app_deployment/storage.py``)."""
+    source = tmp_path / "app"
+    source.mkdir()
+    _patch_preparation(monkeypatch)
+    renewed: list[tuple[Path, str]] = []
+    done = asyncio.Event()
+
+    async def _storage(**_):
+        return tmp_path / "storage"
+
+    async def _renew(storage_root, generation):
+        renewed.append((storage_root, generation))
+        done.set()
+
+    monkeypatch.setattr(runtime, "resolve_app_storage_root", _storage)
+    monkeypatch.setattr(runtime, "renew_version", _renew)
+    monkeypatch.setattr(runtime, "RENEW_SERVED_VERSIONS_SECONDS", 0.01)
+    readiness = SimpleNamespace(ready=True, desired_generation="new", serving_generation=None)
+    lifecycle = _lifecycle(ApplicationReadinessRegistry())
+    monkeypatch.setattr(lifecycle.registry, "snapshot", lambda **_: readiness)
+    await lifecycle._prepare(ApplicationPreparation(
+        application_id="app@1-0", generation="new", readiness=ApplicationReadinessMode.INDEPENDENT,
+        payload=_registry(source).bundles["app@1-0"]))
+    await asyncio.wait_for(done.wait(), 5)
+    assert renewed[0] == (tmp_path / "storage", "new")
+
+    # While the next version is prepared, the present one is the one that answers.
+    readiness.ready, readiness.desired_generation, readiness.serving_generation = False, "next", "new"
+    renewed.clear()
+    await lifecycle._renew_served_versions()
+    assert {generation for _root, generation in renewed} == {"new"}
+
+    await lifecycle.shutdown()
+    with pytest.raises(asyncio.CancelledError):
+        await lifecycle._renewing

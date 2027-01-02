@@ -110,8 +110,12 @@ def _trusted_proxy_hops(value: Any) -> int:
     return value
 
 
+# A proxy that finds proc by name keeps an address for its own 10 s and, behind it, the resolver for the record's 10 s.
+DEFAULT_ANSWER_WHILE_LEAVING_SEC = 25.0
+
+
 def _log_seconds(value: Any, default: float, name: str) -> float:
-    """A diagnostics threshold in seconds, from the descriptor.
+    """A number of seconds, from the descriptor.
 
     Unset gives ``default``; a number gives itself, with zero or less meaning
     off (0.0). Anything else is logged and gives ``default``.
@@ -1448,6 +1452,9 @@ class Settings(PLATFORM_CONFIG):
                 DATA_BUS_ROOM_ALLOWED_ORIGINS=_room_origins(_load_assembly_plain(f"{svc_p}.data_bus_room_allowed_origins")),
                 DATA_BUS_ROOM_TIMING_ENABLED=_load_assembly_plain(f"{svc_p}.data_bus_room_timing_enabled") is True,
                 TRUSTED_PROXY_HOPS=_trusted_proxy_hops(_load_assembly_plain(f"{svc_p}.trusted_proxy_hops")),
+                ANSWER_WHILE_LEAVING_SEC=_log_seconds(
+                    _load_assembly_plain(f"{svc_p}.answer_while_leaving_sec"), DEFAULT_ANSWER_WHILE_LEAVING_SEC,
+                    "service.answer_while_leaving_sec"),
                 **redis_pool_policy,
                 UVICORN_RELOAD=self._resolve_bool("UVICORN_RELOAD", f"{svc_p}.uvicorn_reload", False),
                 HEARTBEAT_INTERVAL=self._resolve_int("HEARTBEAT_INTERVAL", f"{svc_p}.heartbeat_interval", 5),

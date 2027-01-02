@@ -496,7 +496,21 @@ If a running task gets cancelled during shutdown:
 
 The current shutdown sequence is drain-first.
 
-On shutdown:
+**First proc goes on answering** for `platform.services.proc.service.answer_while_leaving_sec` seconds (default `25`).
+During an update an old and a new server run side by side, and the proxy finds proc by its DNS name: it keeps the old
+address for its own cache time, and the resolver behind it for the life of the record. A server that closed its door at
+once would take calls nobody answers. In this time:
+
+- each worker stops claiming queue messages at once, so a running turn loses nothing of its time to finish
+- `/health` returns `503`; `/health/live` and every other address are answered as before
+- it never takes more than a third of `PROC_CONTAINER_STOP_TIMEOUT_SEC`, and Uvicorn's graceful shutdown gets that much
+  less, so the whole stop stays in the container's window
+- then all processes close the listening socket, the main one too: a later call is refused at once and does not wait
+
+Set it to `0` where only one server runs, as in the local Docker Compose stacks. It must be longer than the proxy's DNS
+cache and the life of the record together. The mechanism: `infra/availability/leaving.py`.
+
+Then, on shutdown:
 
 1. proc marks the service as draining
 2. `/health` returns `503`

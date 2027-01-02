@@ -29,6 +29,7 @@ from kdcube_ai_app.apps.chat.proc.app_deployment.delegated_catalog import (
 from kdcube_ai_app.apps.chat.proc.app_deployment.modes import (
     static_widget_runtime_generation,
 )
+from kdcube_ai_app.apps.chat.proc.app_deployment.storage import renew_version, resolve_app_storage_root
 from kdcube_ai_app.apps.chat.proc.app_lifecycle.supervisor import (
     ApplicationLifecycleSupervisor,
     ApplicationPreparation,
@@ -75,6 +76,9 @@ APP_PREPARATION_SCHEMA_VERSION = 1
 # How long a replaced version's code stays loaded after the switch, for the calls that still run in it. Not a setting:
 # a call that outlives it is told to come back, as after any reload (bundle_loader.evicted_generation_not_ready).
 REPLACED_VERSION_GRACE_SECONDS = 60.0
+# How often this process says which versions it serves, so that their pages stay (``app_deployment/storage.py`` keeps what
+# was used within a day). One touch of a file for each app.
+RENEW_SERVED_VERSIONS_SECONDS = 3600.0
 
 
 def _stable_json(value: Any) -> str:
@@ -224,6 +228,8 @@ class ProcApplicationLifecycle:
         self._replaced: dict[tuple[str, str], tuple[BundleSpec, asyncio.TimerHandle]] = {}
         self._served: dict[str, ServingVersion] = {}
         self._pruning: dict[str, asyncio.Task[None]] = {}
+        self._page_storage: dict[str, Path] = {}
+        self._renewing: asyncio.Task[None] | None = None
         self._ready_callback: Callable[[ApplicationPreparation], Awaitable[None]] | None = None
         self._authority_discovery_lock = asyncio.Lock()
         self._authority_discovery_registry_revision = 0
@@ -315,6 +321,25 @@ class ProcApplicationLifecycle:
             return
         if removed:
             self.logger.info("Old exported versions removed: application=%s commits=%s", application_id, removed)
+
+    async def _renew_served_versions(self) -> None:
+        """Renew the version each app answers with now, the present one while a new one is prepared."""
+        for application_id, storage_root in tuple(self._page_storage.items()):
+            readiness = self.registry.snapshot(
+                tenant=self.tenant, project=self.project, application_id=application_id)
+            if readiness is None:
+                continue
+            generation = readiness.desired_generation if readiness.ready else readiness.serving_generation
+            if generation:
+                await renew_version(storage_root, generation)
+
+    async def _keep_served_versions(self) -> None:
+        while True:
+            await asyncio.sleep(RENEW_SERVED_VERSIONS_SECONDS)
+            try:
+                await self._renew_served_versions()
+            except Exception:
+                self.logger.warning("Served versions were not renewed", exc_info=True)
 
     def _drop_replaced(self, application_id: str, path: str | None = None) -> None:
         """Drop the code of an app's replaced versions, or of the one in ``path``. Never of the one it serves."""
@@ -499,6 +524,7 @@ class ProcApplicationLifecycle:
             self._release_served_version(application_id)
             await self.supervisor.retire(application_id)
             self._loaded_sources.pop(application_id, None)
+            self._page_storage.pop(application_id, None)
 
     async def _reconcile_delegated_catalog(
         self,
@@ -630,6 +656,7 @@ class ProcApplicationLifecycle:
                 raise
 
             self._loaded_sources.pop(application_id, None)
+            self._page_storage.pop(application_id, None)
             served = self._served.pop(application_id, None)
             self._drop_replaced(application_id)
             if served is not None:
@@ -762,6 +789,12 @@ class ProcApplicationLifecycle:
             source_identity=source_identity,
             effective_props_transform=effective_props_transform,
         )
+        storage_root = await resolve_app_storage_root(
+            spec=bundle_spec, tenant=self.tenant, project=self.project, ensure=False)
+        if storage_root is not None:
+            self._page_storage[resolved_entry.id] = storage_root
+            if self._renewing is None:
+                self._renewing = asyncio.create_task(self._keep_served_versions())
         self._loaded_sources[resolved_entry.id] = {
             "source": source_identity,
             "source_generation": source_generation_for_spec(bundle_spec),
@@ -822,5 +855,7 @@ class ProcApplicationLifecycle:
         self._replaced.clear()
         for task in self._pruning.values():
             task.cancel()
+        if self._renewing is not None:
+            self._renewing.cancel()
         await cancel_bundle_background_tasks(tenant=self.tenant, project=self.project)
         await self.supervisor.shutdown()

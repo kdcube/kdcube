@@ -191,15 +191,6 @@ def test_internal_reload_authority_evicts_requested_bundle_scope(monkeypatch, tm
     monkeypatch.setattr(bundle_loader, "clear_bundle_loader_caches", fake_clear_bundle_loader_caches)
     monkeypatch.setattr(bundle_loader, "evict_bundle_scope", fake_evict_bundle_scope)
 
-    async def fake_invalidate_deployed(**kwargs):
-        calls["deployed"] = kwargs
-
-    monkeypatch.setattr(
-        integrations,
-        "_invalidate_deployed_widget_manifests",
-        fake_invalidate_deployed,
-    )
-
     client = TestClient(app)
     response = client.post("/internal/bundles/reload-authority", json={"bundle_id": "demo.bundle@1.0.0"})
 
@@ -212,11 +203,6 @@ def test_internal_reload_authority_evicts_requested_bundle_scope(monkeypatch, tm
         "module": "demo.entrypoint",
         "singleton": True,
         "drop_sys_modules": True,
-    }
-    assert calls["deployed"] == {
-        "tenant": "demo-tenant",
-        "project": "demo-project",
-        "bundle_ids": ["demo.bundle@1.0.0"],
     }
     assert calls["lifecycle"][1] == {"demo.bundle@1.0.0"}
     assert "cleared" not in calls
@@ -286,9 +272,6 @@ def test_internal_remove_retires_only_descriptor_absent_bundle(monkeypatch):
         calls["stopped_sidecars"] = kwargs
         return 1
 
-    async def fake_invalidate_deployed(**kwargs):
-        calls["invalidated_deployed"] = kwargs
-
     app.state.redis_async = _Redis()
     app.state.application_lifecycle = _Lifecycle()
     monkeypatch.setattr(
@@ -302,7 +285,6 @@ def test_internal_remove_retires_only_descriptor_absent_bundle(monkeypatch):
         "describe_authoritative_bundle_store",
         lambda tenant, project: {"kind": "bundles-yaml"},
     )
-    monkeypatch.setattr(integrations, "_invalidate_deployed_widget_manifests", fake_invalidate_deployed)
 
     import kdcube_ai_app.apps.chat.sdk.runtime.local_sidecars as local_sidecars
     import kdcube_ai_app.infra.plugin.bundle_loader as bundle_loader
@@ -570,16 +552,12 @@ def test_internal_bundle_update_targets_changed_app_and_schedules_preparation(mo
         calls.setdefault("invalidated", []).append(kwargs)
         return 1
 
-    async def _invalidate_deployed(**kwargs):
-        calls["deployed"] = kwargs
-
     monkeypatch.setattr(
         integrations,
         "get_settings",
         lambda: SimpleNamespace(TENANT="demo-tenant", PROJECT="demo-project"),
     )
     monkeypatch.setattr(integrations, "_LOCALHOST", {"testclient", "127.0.0.1", "::1"})
-    monkeypatch.setattr(integrations, "_invalidate_deployed_widget_manifests", _invalidate_deployed)
 
     import kdcube_ai_app.infra.plugin.bundle_store as bundle_store
     import kdcube_ai_app.infra.plugin.bundle_registry as bundle_registry
@@ -653,9 +631,6 @@ def _reload_two_apps(monkeypatch, *, changed: set[str], payload: dict, lifecycle
     async def _set(registry, default_bundle_id, **kwargs):
         held.update(registry)
 
-    async def _manifests(*, tenant, project, bundle_ids):
-        seen["manifests"] = list(bundle_ids)
-
     async def _activation(entry, **_):
         return None, {"mode": "mounted", "path": entry["path"]}
 
@@ -697,7 +672,6 @@ def _reload_two_apps(monkeypatch, *, changed: set[str], payload: dict, lifecycle
         lambda: SimpleNamespace(TENANT="demo-tenant", PROJECT="demo-project", INSTANCE_ID="proc-test"),
     )
     monkeypatch.setattr(integrations, "_LOCALHOST", {"testclient"})
-    monkeypatch.setattr(integrations, "_invalidate_deployed_widget_manifests", _manifests)
     monkeypatch.setattr(bundle_store, "reload_registry_from_authority", _reload)
     monkeypatch.setattr(bundle_registry, "set_registry_async", _set)
     monkeypatch.setattr(bundle_registry, "get_all", lambda: dict(held))
@@ -712,7 +686,7 @@ def test_a_reload_of_only_what_changed_leaves_the_other_apps_serving(monkeypatch
 
     assert response.status_code == 200
     assert response.json()["changed_bundle_ids"] == ["two@1-0"]
-    assert (seen["force"], seen["announced"], seen["manifests"]) == ({"two@1-0"}, ["two@1-0"], ["two@1-0"])
+    assert (seen["force"], seen["announced"]) == ({"two@1-0"}, ["two@1-0"])
     assert seen["evicted"] == ["/bundles/old/two@1-0", "/bundles/new/two@1-0"]
     assert seen["cleared"] is False
     assert seen["discovery"] == 1
@@ -727,7 +701,6 @@ def test_a_reload_removes_nothing_of_a_version_that_goes_on_answering(monkeypatc
     assert (seen["force"], seen["keep_serving"]) == ({"two@1-0"}, {"two@1-0"})
     # The new version's code is loaded fresh; the old one's code and its pages stay until the switch.
     assert seen["evicted"] == ["/bundles/new/two@1-0"]
-    assert seen["manifests"] == []
 
 
 def test_a_reload_of_everything_keeps_no_old_version(monkeypatch):

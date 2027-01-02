@@ -729,8 +729,8 @@ def configuration(self):
    app-resource barrier. Their UI ensure is signature-protected and:
    - resolves `src_folder` relative to the bundle root
    - runs `build_command` (with `<VI_BUILD_DEST_ABSOLUTE_PATH>` substituted)
-   - stores the build output under `<bundle_storage_root>/ui/`
-   - writes a `.ui.signature` file so the build is skipped on subsequent loads if nothing changed
+   - stores the build output under `<bundle_storage_root>/.ui.pages/`, in a folder named after the source's content
+   - writes a signature beside it, so the build is skipped on subsequent loads if nothing changed
 
 If an entrypoint subclasses `BaseEntrypoint` or a derived memory/economics
 entrypoint and overrides `on_bundle_load(...)`, it must keep the base lifecycle:
@@ -761,8 +761,8 @@ becoming ready when configured UI cannot be prepared.
 GET /api/integrations/static/{tenant}/{project}/{bundle_id}/{path}
 ```
 
-The endpoint checks application readiness and serves files from the stable
-`<bundle_storage_root>/ui/` subtree. Missing client-side routes may fall back to
+The endpoint checks application readiness and serves files from the
+folder the main view was built into. Missing client-side routes may fall back to
 `index.html`; the request does not inspect source or run build commands.
 
 ### Notes
