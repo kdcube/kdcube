@@ -131,6 +131,41 @@ def test_what_looks_alike_but_is_not_the_same_is_described_anew(nothing_kept):
     assert len({repr(one) for one in answers}) == 5 and len(nothing_kept) == 5
 
 
+def test_a_function_marked_as_awaited_is_told_from_the_same_one_unmarked(nothing_kept):
+    """The mark stands on the function, not in its code, and decides how a call is made."""
+    def build(marked):
+        def later(a: int) -> int:
+            async def answer():
+                return a + 1
+            return answer() if marked else a + 1
+        return inspect.markcoroutinefunction(later) if marked else later
+
+    for marked in (False, True, False, True):
+        server = KDCubeMCPServer("one request")
+        server.add_tool(build(marked))
+        tool = server._tool_manager.get_tool("later")
+        assert tool.is_async is marked and asyncio.run(tool.run({"a": 1}, None)) == 2
+    assert nothing_kept == ["later", "later"]
+
+
+def _greets(word: Any, times: Any) -> Any:
+    def greet(a: str = "hello", *, b: int = 1) -> str:
+        return a * b
+    greet.__defaults__, greet.__kwdefaults__ = (word,), {"b": times}
+    return greet, ("hello", "good day", 1, 2)
+
+
+def test_defaults_given_at_run_time_each_have_their_own_description(nothing_kept):
+    """Also those equal to a constant of the program, which are kept, and one that equals it in another type."""
+    for word, times in (("hello", 1), ("good day", 2), ("hello", 2), ("from outside", 1), ("hello", True)) * 2:
+        fn = _greets("".join(list(word)), times)[0]
+        said = module.described(fn).parameters["properties"]
+        assert (said["a"]["default"], said["b"]["default"]) == (word, times)
+        assert type(said["b"]["default"]) is type(times)
+    kept = globals()[module._KEPT]
+    assert len(kept) == 4 and "from outside" not in repr(kept)
+
+
 def test_a_module_loaded_anew_starts_with_nothing(nothing_kept):
     text = "from typing import Literal\nKind = Literal[{}]\n" \
            "def build():\n    def pick(kind: 'Kind') -> 'str':\n        return kind\n    return pick\n"

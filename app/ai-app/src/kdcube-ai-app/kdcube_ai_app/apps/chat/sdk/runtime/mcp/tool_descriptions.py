@@ -7,8 +7,9 @@ An app's MCP server is built anew for every request, with its tools as functions
 making the schemas is most of that work. ``described`` keeps the result in the function's own module, so it goes when
 the app is loaded anew, and only under proof that nothing of a request is in it (``_from_the_program``):
 
-- the function stands inside another one of the module, and the texts of its types and its default values are constants
-  written there;
+- the function stands inside another one of the module, and the texts of its types and its default values are equal to
+  constants written there. Where a value came from can't be seen; each value has a description of its own, and what is
+  kept says no more than the program does;
 - the types are built-in ones, put together with names of the module. What each name stands for is part of the key, so
   a name that means something else gives another description.
 
@@ -109,8 +110,9 @@ def _look_of(fn: Any) -> tuple[Any, ...] | None:
     defaults = [*enumerate(fn.__defaults__ or ()), *(fn.__kwdefaults__ or {}).items()]
     if any(type(value) not in _PLAIN for _, value in defaults):
         return None
+    # Whether it is awaited: ``markcoroutinefunction`` marks the function and leaves its code as it is.
     return (id(fn.__code__), tuple(types_of), tuple(stand_for),
-            tuple((where, type(value), repr(value)) for where, value in defaults))
+            tuple((where, type(value), repr(value)) for where, value in defaults), inspect.iscoroutinefunction(fn))
 
 
 def _told_by(value: Any) -> tuple[int, str]:
