@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+from contextvars import ContextVar
 from importlib import import_module
 from typing import Any
 
@@ -18,7 +19,7 @@ from kdcube_ai_app.auth.AuthManager import (
     PAID_ROLES,
     ensure_platform_registered_role,
 )
-from kdcube_ai_app.auth.sessions import UserType
+from kdcube_ai_app.auth.sessions import RequestContext, UserType
 
 
 _core = import_module("connection_hub.request_auth")
@@ -45,6 +46,31 @@ def _roles_user_type(roles: list[str] | None) -> UserType:
     return UserType.REGISTERED
 
 
+_checking_sign_in: ContextVar[RequestContext | None] = ContextVar("checking_sign_in", default=None)
+
+
+class _ObservedAuthManager:
+    """Record an unavailable verification before the portable authenticator falls back."""
+
+    def __init__(self, manager: Any, authentication_errors: tuple[type[BaseException], ...]) -> None:
+        self._manager = manager
+        self._authentication_errors = authentication_errors
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._manager, name)
+
+    async def authenticate_with_both(self, access_token: str, id_token: str | None) -> Any:
+        try:
+            return await self._manager.authenticate_with_both(access_token, id_token)
+        except self._authentication_errors:
+            raise
+        except Exception:
+            context = _checking_sign_in.get()
+            if context is not None:
+                context.sign_in_check_unavailable = True
+            raise
+
+
 class PlatformTokenAuthenticator(_core.PlatformTokenAuthenticator):
     def __init__(self, *, auth_manager: Any, **kwargs: Any) -> None:
         # Keywords this wrapper does not handle go to the portable class unchanged.
@@ -52,7 +78,18 @@ class PlatformTokenAuthenticator(_core.PlatformTokenAuthenticator):
         kwargs.setdefault("user_type_resolver", _roles_user_type)
         kwargs.setdefault("authentication_errors", (AuthenticationError,))
         kwargs.setdefault("debug_enabled", _auth_debug_enabled)
-        super().__init__(auth_manager=auth_manager, **kwargs)
+        observed_manager = (
+            _ObservedAuthManager(auth_manager, tuple(kwargs["authentication_errors"] or ()))
+            if auth_manager else auth_manager
+        )
+        super().__init__(auth_manager=observed_manager, **kwargs)
+
+    async def __call__(self, request: Any, context: RequestContext, session_factory: SessionFactory) -> Any:
+        checking = _checking_sign_in.set(context)
+        try:
+            return await super().__call__(request, context, session_factory)
+        finally:
+            _checking_sign_in.reset(checking)
 
 
 class RequestAuthResolver(_core.RequestAuthResolver):

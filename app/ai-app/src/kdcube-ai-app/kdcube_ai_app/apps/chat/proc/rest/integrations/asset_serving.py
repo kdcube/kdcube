@@ -34,7 +34,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from kdcube_ai_app.apps.middleware.asset_route import AssetRoute
-from kdcube_ai_app.auth.http_refusals import SignInRequired
+from kdcube_ai_app.auth.http_refusals import refusal_for_caller
 from kdcube_ai_app.auth.sessions import UserSession, UserType
 
 logger = logging.getLogger(__name__)
@@ -251,7 +251,7 @@ async def _site_assets_dir(request: Request, route: AssetRoute, session: UserSes
 
     private = site.auth_mode == rest.SITE_AUTH_PLATFORM_SESSION
     if private and _is_anonymous(session):
-        raise SignInRequired()
+        raise refusal_for_caller(session, 401, "User is required.")
     if site.target is None or not site.target.path:
         raise HTTPException(status_code=503, detail=f"Application site owner '{site.application_id}' is unavailable")
     rest._require_application_ready(
@@ -274,7 +274,7 @@ async def _widget_assets_dir(
     from kdcube_ai_app.apps.chat.proc.rest.integrations import integrations as rest
 
     if _is_anonymous(session):
-        raise SignInRequired()
+        raise refusal_for_caller(session, 401, "User is required.")
     denial = rest.enforce_protected_widget_user(request, session)
     if denial is not None:
         # A browser-navigation redirect makes no sense for a file; the same denial, as a status.

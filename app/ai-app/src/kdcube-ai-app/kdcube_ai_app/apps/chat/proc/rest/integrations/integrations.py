@@ -51,7 +51,7 @@ from kdcube_ai_app.apps.middleware.request_trace import (
 )
 from kdcube_ai_app.auth.AuthManager import RequireRoles, RequireUser
 from kdcube_ai_app.auth.role_hierarchy import roles_satisfy_any
-from kdcube_ai_app.auth.http_refusals import SignInRequired, refusal_for_caller
+from kdcube_ai_app.auth.http_refusals import refusal_for_caller
 from kdcube_ai_app.auth.sessions import RequestContext, UserSession, UserType
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
 from kdcube_ai_app.infra.service_hub.inventory import (
@@ -5918,7 +5918,7 @@ def _ensure_operations_session_authorized(session: UserSession) -> None:
     user_type = getattr(session, "user_type", None)
     user_type_value = getattr(user_type, "value", user_type)
     if str(user_type_value or "").lower() == UserType.ANONYMOUS.value:
-        raise SignInRequired()
+        raise refusal_for_caller(session, 401, "User is required.")
     if not getattr(session, "roles", None):
         raise HTTPException(status_code=403, detail="User has no roles assigned.")
 

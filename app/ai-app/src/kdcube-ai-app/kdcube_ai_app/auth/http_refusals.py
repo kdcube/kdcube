@@ -4,6 +4,8 @@
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from kdcube_ai_app.auth.sessions import can_report_sign_in_required
+
 SIGN_IN_REQUIRED = "sign_in_required"
 
 
@@ -18,8 +20,7 @@ class SignInRequired(HTTPException):
 
 
 def refusal_for_caller(caller, status_code: int, detail: str) -> HTTPException:
-    user_type = getattr(caller, "user_type", None)
-    if caller is None or str(getattr(user_type, "value", user_type)).lower() == "anonymous":
+    if can_report_sign_in_required(caller):
         return SignInRequired(status_code, detail)
     return HTTPException(status_code=status_code, detail=detail)
 

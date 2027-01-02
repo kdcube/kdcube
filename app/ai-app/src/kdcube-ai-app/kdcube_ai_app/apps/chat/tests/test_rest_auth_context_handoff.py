@@ -27,9 +27,9 @@ from kdcube_ai_app.apps.chat.sdk.infra.auth_context import (
 )
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.request_auth import RequestAuthResolver
 from kdcube_ai_app.apps.middleware.gateway import STATE_SESSION
-from kdcube_ai_app.auth.AuthManager import AuthManager, AuthenticationError, User
+from kdcube_ai_app.auth.AuthManager import AuthManager, AuthenticationError, AuthorizationError, RequireUser, User
 from kdcube_ai_app.auth.http_refusals import SignInRequired, sign_in_required_handler
-from kdcube_ai_app.auth.sessions import UserSession, UserType
+from kdcube_ai_app.auth.sessions import RequestContext, UserSession, UserType
 from kdcube_ai_app.infra.plugin.bundle_loader import api
 
 
@@ -233,6 +233,46 @@ async def test_missing_or_forged_cookie_cannot_create_context(mounted, headers):
     assert response.json() == {"detail": "User is required.", "code": "sign_in_required"}
     assert mounted.probe.calls == []
     assert get_current_auth_context() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [RuntimeError, ConnectionError])
+async def test_unavailable_cookie_check_keeps_gateway_refusal_plain(mounted, monkeypatch, error_type):
+    authenticate = TokenTableIdP.authenticate
+
+    async def unavailable_for_alice(self, token):
+        if token == "synthetic-alice-token":
+            raise error_type("synthetic authentication store outage")
+        return await authenticate(self, token)
+
+    monkeypatch.setattr(TokenTableIdP, "authenticate", unavailable_for_alice)
+    async with client_for(mounted) as client:
+        response = await client.post(path(), headers=cookie(), json={"data": {}})
+        signed_out = await client.post(path(), json={"data": {}})
+    assert response.status_code == signed_out.status_code == 403
+    assert response.json() == {"detail": "User is required."}
+    assert signed_out.json() == {"detail": "User is required.", "code": "sign_in_required"}
+    assert mounted.probe.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [AuthenticationError, ConnectionError])
+async def test_native_gateway_distinguishes_invalid_and_unavailable_sign_in(mounted, monkeypatch, error_type):
+    class RefusingIdP(TokenTableIdP):
+        async def authenticate(self, token):
+            raise error_type("synthetic authentication verdict")
+
+    gateway = mounted.gateway_adapter.gateway
+    monkeypatch.setattr(gateway, "auth_manager", RefusingIdP())
+    monkeypatch.setattr(gateway, "get_or_create_session_with_econ_role", fresh_session)
+    context = RequestContext("192.0.2.10", "test agent", authorization_header="Bearer synthetic-alice-token")
+    with pytest.raises(AuthorizationError) as exc_info:
+        await gateway.process_request(context, requirements=[RequireUser()], bypass_gate=True)
+    assert exc_info.value.message == "User is required."
+    assert exc_info.value.sign_in_required is (error_type is AuthenticationError)
+    assert "sign_in_check_unavailable" not in (await fresh_session(
+        context, UserType.ANONYMOUS, None,
+    )).serialize_to_dict()["request_context"]
 
 
 @pytest.mark.asyncio

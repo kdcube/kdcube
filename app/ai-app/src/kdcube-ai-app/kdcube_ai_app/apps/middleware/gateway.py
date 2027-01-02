@@ -19,7 +19,7 @@ from kdcube_ai_app.infra.gateway.backpressure import BackpressureError
 from kdcube_ai_app.infra.gateway.rate_limiter import RateLimitError
 from kdcube_ai_app.infra.gateway.definitions import GatewayError
 from kdcube_ai_app.auth.http_refusals import SignInRequired
-from kdcube_ai_app.auth.sessions import UserType, UserSession, RequestContext
+from kdcube_ai_app.auth.sessions import UserType, UserSession, RequestContext, can_report_sign_in_required
 from kdcube_ai_app.auth.AuthManager import RequirementBase, AuthenticationError, AuthorizationError, RequireUser, \
     RequireRoles
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
@@ -258,7 +258,7 @@ class FastAPIGatewayAdapter:
         if not user_session_id:
             return
         if not session.user_id:
-            raise _refusal(401, "No user in session", sign_in_required=session.user_type == UserType.ANONYMOUS)
+            raise _refusal(401, "No user in session", sign_in_required=can_report_sign_in_required(session))
         requested = await self.gateway.session_manager.get_session_by_id(user_session_id)
         if not requested:
             raise _refusal(401, "Unknown session")

@@ -831,6 +831,9 @@ widgets and application pages, with React bindings in
 navigations to protected widget and management routes bounce to
 `/api/platform/session/login` on this lane, and to the application site's
 `/signin/` page otherwise (`sign_in_bounce_path`).
+Protected JSON endpoints can return `code: "sign_in_required"` beside their usual
+401 or 403 `detail` when sign-in is missing or rejected. A temporary verification
+failure or a permission denial for a signed-in caller has no sign-in code.
 
 ### A website on another origin of the same site
 

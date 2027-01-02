@@ -9,7 +9,7 @@ from urllib.parse import quote, urlencode
 from fastapi import Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
-from kdcube_ai_app.auth.http_refusals import SignInRequired
+from kdcube_ai_app.auth.http_refusals import refusal_for_caller
 from kdcube_ai_app.auth.sessions import UserSession, UserType
 
 
@@ -142,7 +142,7 @@ def enforce_platform_session_user(
         return None
     if is_browser_html_navigation(request):
         return platform_sign_in_redirect(request, return_path=return_path)
-    raise SignInRequired()
+    raise refusal_for_caller(session, 401, "User is required.")
 
 
 __all__ = [
