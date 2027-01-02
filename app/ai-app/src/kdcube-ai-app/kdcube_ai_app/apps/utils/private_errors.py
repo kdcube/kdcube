@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import os
+import re
 import traceback
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -97,6 +99,38 @@ def is_private(error: BaseException) -> bool:
 def error_kinds(error: BaseException) -> str:
     """The kinds of the error and of those behind it, the outermost first."""
     return " < ".join(type(item).__name__ for item in _related(error))
+
+
+_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,79}")
+_MAX_ORIGINS = 600
+
+
+def _plain(name: str, suffix: str = "") -> str:
+    """A name as code has it. Anything else, such as an address, isn't repeated."""
+    return name if name.endswith(suffix) and _NAME.fullmatch(name.removesuffix(suffix)) else "?"
+
+
+def error_origins(error: BaseException) -> str:
+    """For one line of a log: each kind with the file, line and function that raised it, the outermost first.
+
+    Never an error's own text, and no folder: an app's folder can be called anything. It reads no source and never
+    raises, because it is used where an error must not stop the work.
+    """
+    try:
+        return " < ".join(_origin(item) for item in _related(error))[:_MAX_ORIGINS]
+    except Exception:
+        return "?"
+
+
+def _origin(error: BaseException) -> str:
+    kind, raised = _plain(type(error).__name__), error.__traceback__
+    while raised is not None and raised.tb_next is not None:
+        raised = raised.tb_next
+    if raised is None:
+        return kind
+    code = raised.tb_frame.f_code
+    return (f"{kind} at {_plain(os.path.basename(code.co_filename), '.py')}:{raised.tb_lineno} in"
+            f" {_plain(code.co_name.strip('<>'))}")
 
 
 def told_to_caller(error: BaseException, what: str) -> str:
