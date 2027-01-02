@@ -13,6 +13,8 @@ from types import SimpleNamespace
 import pytest
 import pytest_asyncio
 
+pytest.importorskip("connection_hub.delegated_credentials.cards.holds", reason="this Connection Hub can't hold a person yet")
+
 from connection_hub.delegated_credentials.cards.cache import DelegatedCardRuntimeCache
 from connection_hub.delegated_credentials.cards.holds import also_held_by, hold_grantor, rebuild_holds
 from connection_hub.delegated_credentials.cards.store import BundleStorageDelegatedCardStore, subject_hash_for

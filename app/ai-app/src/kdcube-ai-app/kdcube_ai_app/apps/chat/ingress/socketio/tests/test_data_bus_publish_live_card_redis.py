@@ -12,6 +12,8 @@ import uuid
 
 import pytest
 
+pytest.importorskip("connection_hub.delegated_credentials.cards.holds", reason="this Connection Hub can't hold a person yet")
+
 from connection_hub.delegated_credentials.cards.cache import HOLDS_KNOWN, DelegatedCardRuntimeCache
 from connection_hub.delegated_credentials.cards.model import CardAuthority, ControlCardBinding, NamedServiceSelection
 from connection_hub.delegated_credentials.controls.model import new_credentialless_card

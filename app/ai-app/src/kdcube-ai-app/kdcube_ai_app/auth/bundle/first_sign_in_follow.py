@@ -33,11 +33,27 @@ AGAIN_SECONDS = (1.0, 2.0, 4.0, 8.0, 15.0, 30.0)  # then every 30 seconds
 _again: dict[str, asyncio.Task[None]] = {}  # the list's schema -> the task that tries again
 
 
-def known_to_hub(store: FirstSignInStore) -> None:
-    """From now on this process's Hub counts everybody the list has taken off as held. Before it answers a call."""
-    from connection_hub.delegated_credentials.cards.holds import also_held_by
+def _hub_holds() -> Any:
+    """Connection Hub's part that holds a person; None with a version from before it had one."""
+    try:
+        from connection_hub.delegated_credentials.cards import holds
+    except ImportError:
+        return None
+    return holds
 
-    also_held_by(HOLD_SOURCE, store.held_now)
+
+def known_to_hub(store: FirstSignInStore) -> None:
+    """From now on this process's Hub counts everybody the list has taken off as held. Before it answers a call.
+
+    An older Connection Hub can't hold anybody. The server starts all the same: a take-off ends the person's own
+    sessions, its answer says that their connections are still owed, and the first start with a newer one does it.
+    """
+    holds = _hub_holds()
+    if holds is None:
+        logger.error("This Connection Hub can't hold a person yet: agents of somebody taken off the first-sign-in list "
+                     "keep their access until connection-hub is updated")
+        return
+    holds.also_held_by(HOLD_SOURCE, store.held_now)
 
 
 async def follow(store: FirstSignInStore, *, sessions: Any, redis: Any, only: Iterable[str] | None = None) -> int:
@@ -50,28 +66,30 @@ async def follow(store: FirstSignInStore, *, sessions: Any, redis: Any, only: It
             _one(store, owed, sessions=sessions, redis=redis), ONE_CHANGE_SECONDS), only=only)
     except FirstSignInStoreError:
         left = 1  # nobody knows how many
-    if left:
+    if left and _hub_holds() is not None:  # without it, trying again can't help before the next start
         _try_again(store, sessions=sessions, redis=redis)
     return left
 
 
 async def _one(store: FirstSignInStore, owed: Owed, *, sessions: Any, redis: Any) -> None:
     from connection_hub.delegated_credentials.cards.cache import DelegatedCardRuntimeCache
-    from connection_hub.delegated_credentials.cards.holds import hold_grantor, lift_grantor
 
     from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.serving import (
         delegated_card_store,
     )
 
+    holds = _hub_holds()
+    if holds is None:
+        raise RuntimeError("this Connection Hub can't hold a person")
     cards = delegated_card_store(tenant=store.tenant, project=store.project)
     if cards is None:
         raise RuntimeError("the Cards' storage is not available")
     cache = DelegatedCardRuntimeCache(redis, tenant=store.tenant, project=store.project)
     if owed.kept_out:
-        await hold_grantor(cache, cards, subjects=owed.forms, source=HOLD_SOURCE)
+        await holds.hold_grantor(cache, cards, subjects=owed.forms, source=HOLD_SOURCE)
         await sessions.invalidate_user(owed.subject, only_off=True)
     elif owed.forms:
-        await lift_grantor(cache, cards, subjects=owed.forms, source=HOLD_SOURCE)
+        await holds.lift_grantor(cache, cards, subjects=owed.forms, source=HOLD_SOURCE)
 
 
 def _try_again(store: FirstSignInStore, *, sessions: Any, redis: Any) -> None:
