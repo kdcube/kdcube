@@ -5,6 +5,7 @@
 
 from .declaration import CLEAR, DELETE, KEEP, Declaration, Match, Rule, Table, Via
 from .look import LookResult, PersonIdentities, look
+from .remove import Removed, remove_rows
 
-__all__ = ["CLEAR", "DELETE", "KEEP", "Declaration", "LookResult", "Match", "PersonIdentities", "Rule", "Table",
-           "Via", "look"]
+__all__ = ["CLEAR", "DELETE", "KEEP", "Declaration", "LookResult", "Match", "PersonIdentities", "Removed", "Rule",
+           "Table", "Via", "look", "remove_rows"]

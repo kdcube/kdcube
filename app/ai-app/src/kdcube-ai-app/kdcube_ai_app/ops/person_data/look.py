@@ -155,19 +155,23 @@ async def _columns(connection: Any, schema: str) -> dict[str, dict[str, str]]:
     return found
 
 
-async def look(connection: Any, *, schema: str, person: PersonIdentities,
-               declarations: Iterable[Declaration]) -> LookResult:
-    """One read-only, repeatable look at the whole schema."""
-    declared: Sequence[Declaration] = tuple(declarations)
+def collected(declarations: Iterable[Declaration]) -> tuple[dict[str, Table], dict[str, str]]:
+    """Every declared table by its name, and the prefixes of tables another command deletes."""
     tables: dict[str, Table] = {}
     elsewhere: dict[str, str] = {}
-    for declaration in declared:
+    for declaration in declarations:
         for table in declaration.tables:
             if table.name in tables:
                 raise ValueError(f"two components declare {table.name}")
             tables[table.name] = table
         elsewhere.update(declaration.elsewhere)
+    return tables, elsewhere
 
+
+async def look(connection: Any, *, schema: str, person: PersonIdentities,
+               declarations: Iterable[Declaration]) -> LookResult:
+    """One read-only, repeatable look at the whole schema."""
+    tables, elsewhere = collected(declarations)
     result = LookResult()
     async with connection.transaction(isolation="repeatable_read", readonly=True):
         types = await _columns(connection, schema)
