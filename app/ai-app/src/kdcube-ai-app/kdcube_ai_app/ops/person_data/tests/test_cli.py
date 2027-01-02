@@ -15,6 +15,7 @@ from kdcube_ai_app.ops.person_data import cli
 from kdcube_ai_app.ops.person_data.part import Part, joined
 from kdcube_ai_app.ops.person_data.person import BrokeOff
 from kdcube_ai_app.ops.person_data.remove import RemovalRefused
+from kdcube_ai_app.ops.person_data.stores import StoreRefused
 from kdcube_ai_app.ops.person_data.tests.test_person import DSN, PLACES, world  # noqa: F401 - the same made-up people
 
 needs_database = pytest.mark.skipif(not DSN, reason="needs KDCUBE_TEST_POSTGRES_DSN")
@@ -90,4 +91,24 @@ def test_what_went_wrong_is_said_without_the_person(monkeypatch, capsys, raised,
 def test_no_id_or_two_are_refused(monkeypatch, typed):
     monkeypatch.setattr("sys.stdin", io.StringIO(typed))
     monkeypatch.setattr(cli.logging, "disable", lambda level: None)
+    monkeypatch.setattr(cli, "_inside", lambda *_: pytest.fail("it went on"))
     assert cli.main(["look", "--tenant", "t", "--project", "p"]) == cli.REFUSED
+
+
+@needs_database
+@pytest.mark.asyncio
+async def test_what_is_left_and_what_stops_after_the_hold_is_never_called_done(world):  # noqa: F811
+    async def nothing(person):
+        return 0
+
+    world.store.remove = nothing
+    code, said = await _run(world, _parts(world), delete=True, expect=6)
+    assert (code, said["done"], said["outside_left"]) == (cli.LEFT, False, {"box": 2})
+
+    async def refuses(person):
+        raise StoreRefused("an id")
+
+    world.store.remove = refuses
+    with pytest.raises(BrokeOff, match="an id"):
+        await _run(world, _parts(world), delete=True, expect=2)
+    assert world.hold.held == {"google:ann"}
