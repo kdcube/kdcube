@@ -11,6 +11,8 @@ import copy
 import json
 import pathlib
 
+import pytest
+
 from kdcube_ai_app.apps.chat.sdk.pub.model import INDEX_SCHEMA, PublicContentItem
 from kdcube_ai_app.apps.chat.sdk.pub.registry import PublicContentRegistry
 from kdcube_ai_app.apps.chat.sdk.pub.service import (
@@ -494,6 +496,48 @@ def test_presentation_rejects_unsafe_theme_tokens():
         "theme": {"ink": "#111}</style><script>x()</script>"},
     }
     assert "news" not in resolve_alias_configs(props)
+
+
+def _with_page_script(value):
+    props = copy.deepcopy(_PROPS)
+    props["public_content"]["news"]["page_script"] = value
+    return props
+
+
+def test_page_script_stands_once_in_the_head_of_every_page(tmp_path):
+    _seed(tmp_path)
+    props = _with_page_script("/assets/visits.js?v=2")
+    tag = '<script src="/assets/visits.js?v=2" defer></script>'
+    item = "news/kdcube/blogs/2026-07-02-beta"
+    for path, query in (("news/kdcube/blogs", {}), ("news/kdcube/blogs", {"q": "alpha"}), (item, {})):
+        page = _serve(tmp_path, path, props=props, query_params=query).content.decode("utf-8")
+        assert page.count(tag) == 1 and page.index(tag) < page.index("</head>")
+        # Nothing else of the page changes.
+        before = _serve(tmp_path, path, query_params=query).content.decode("utf-8")
+        assert page.replace(tag + "\n" if path == item else tag, "") == before
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_an_empty_page_script_is_no_script(tmp_path, value):
+    _seed(tmp_path)
+    page = _serve(tmp_path, "news/kdcube/blogs", props=_with_page_script(value)).content
+    assert page == _serve(tmp_path, "news/kdcube/blogs").content
+
+
+@pytest.mark.parametrize("value", [
+    "https://elsewhere.example/a.js", "HTTPS://elsewhere.example/a.js", "//elsewhere.example/a.js",
+    "/\\elsewhere.example/a.js", "\\\\elsewhere.example/a.js", "/\t/elsewhere.example/a.js", "/\n/elsewhere.example/a.js",
+    " //elsewhere.example/a.js", "/a.js\n", "data:text/javascript,x", "javascript:x//a.js", "assets/a.js", "/", "/a.css",
+    '/a.js"></script><script>x()//.js', "/a.js#x", ["/a.js"], {"src": "/a.js"}, True,
+])
+def test_page_script_takes_only_a_path_on_the_own_address(value):
+    assert "news" not in resolve_alias_configs(_with_page_script(value))
+
+
+def test_the_log_says_which_setting_is_wrong(caplog):
+    resolve_alias_configs(_with_page_script("https://elsewhere.example/a.js"))
+    assert "alias=news" in caplog.text and "page_script: " in caplog.text
+    assert "elsewhere.example" not in caplog.text
 
 
 def test_empty_fold_renders_deliberate_empty_state(tmp_path):

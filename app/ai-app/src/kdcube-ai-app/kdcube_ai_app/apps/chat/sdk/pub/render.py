@@ -129,6 +129,11 @@ def build_breadcrumbs_jsonld(
     return {"@context": "https://schema.org", "@type": "BreadcrumbList", "itemListElement": elements}
 
 
+def page_script_tag(config: PublicContentAliasConfig) -> str:
+    """The site's own script for the head of a public page; empty without one."""
+    return f'<script src="{_esc(config.page_script)}" defer></script>' if config.page_script else ""
+
+
 def render_item_page(
     item: PublicContentItem,
     *,
@@ -202,6 +207,8 @@ def render_item_page(
         payload = json.dumps(doc, ensure_ascii=False).replace("</", "<\\/")
         head_parts.append(f'<script type="application/ld+json">{payload}</script>')
 
+    if config.page_script:
+        head_parts.append(page_script_tag(config))
     if head_extra:
         head_parts.append(head_extra)
     head = "\n".join(part for part in head_parts if part)
