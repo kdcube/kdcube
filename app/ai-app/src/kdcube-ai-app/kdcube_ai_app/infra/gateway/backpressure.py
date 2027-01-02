@@ -9,6 +9,7 @@ import os
 from typing import Set, Dict, Any, Tuple
 
 from kdcube_ai_app.auth.sessions import UserSession, UserType, RequestContext
+from kdcube_ai_app.infra.availability.health_and_heartbeat import takes_work
 from kdcube_ai_app.infra.gateway.config import GatewayConfiguration
 from kdcube_ai_app.infra.gateway.definitions import GatewayError, DynamicCapacityCalculator, QueueStats
 import logging
@@ -67,7 +68,7 @@ async def _get_capacity_from_process_index(
     await redis.zremrangebyscore(index_key, "-inf", stale_before)
     keys = await redis.zrange(index_key, 0, -1)
 
-    healthy_count = 0
+    working_count = 0
     actual_capacity = 0
     for key in keys or []:
         try:
@@ -88,18 +89,16 @@ async def _get_capacity_from_process_index(
                 await redis.zrem(index_key, key)
                 continue
 
-            health_status = str(heartbeat.get("health_status") or "").upper()
-            is_healthy = "HEALTHY" in health_status
-            if is_healthy:
-                healthy_count += 1
-                max_cap = int(heartbeat.get("max_capacity") or 0)
+            max_cap = int(heartbeat.get("max_capacity") or 0)
+            if takes_work(heartbeat, max_cap):
+                working_count += 1
                 effective = int(max_cap * (1 - capacity_buffer))
                 queue_cap = int(max_cap * queue_depth_multiplier)
                 actual_capacity += effective + queue_cap
         except Exception as e:
             logger.debug("Error parsing indexed process heartbeat %s: %s", key, e)
 
-    return healthy_count, actual_capacity
+    return working_count, actual_capacity
 
 
 async def _get_alive_instances_from_process_index(

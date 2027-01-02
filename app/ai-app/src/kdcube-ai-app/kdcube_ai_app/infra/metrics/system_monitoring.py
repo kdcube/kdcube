@@ -22,7 +22,7 @@ import logging
 
 from kdcube_ai_app.apps.chat.ingress.resolvers import get_pg_pool
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
-from kdcube_ai_app.infra.availability.health_and_heartbeat import get_expected_services, ServiceConfig
+from kdcube_ai_app.infra.availability.health_and_heartbeat import get_expected_services, ServiceConfig, takes_work
 from kdcube_ai_app.infra.gateway.config import load_gateway_config_raw, parse_gateway_config_for_component
 from kdcube_ai_app.infra.gateway.definitions import (
     ActualProcessInfo,
@@ -173,7 +173,8 @@ def _build_actual_processes_data(
                 service_type, service_name = service_key.split("_", 1)
             else:
                 service_type, service_name = "chat", service_key
-            healthy_count = sum(1 for p in procs if p.get("status") == "healthy")
+            # As the gateway counts: a busy process works, one that is gone or ending doesn't.
+            healthy_count = sum(1 for p in procs if p.get("status") != "stale" and takes_work(p, p.get("capacity")))
             total_load = sum(int(p.get("load") or 0) for p in procs)
             total_capacity = sum(int(p.get("capacity") or 0) for p in procs)
             result[instance_id].append(
