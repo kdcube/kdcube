@@ -298,6 +298,15 @@ commands keep their own processes: running the whole tree as one `importlib`
 process collects it, but tests that pass in the five separate runs then fail
 (on 2026-10-16, sixteen of them, mostly the REST auth context handoff tests).
 
+`consider_namespace_packages = true` in `setup.cfg` makes pytest name a package
+by its whole path. Without it, `infra/secrets/host_vault` is loaded as
+`secrets.host_vault`, and `infra/secrets` takes the place of Python's own
+`secrets` module for every later test of the process.
+
+A test that replaces something in a shared module, such as `get_settings`, uses
+`monkeypatch.setattr`, never a plain assignment: an assignment stays for every
+later test of the process, and those fail far away from their cause.
+
 ```bash
 export REACT_V2_TOOLS="$KDCUBE_SRC/kdcube_ai_app/apps/chat/sdk/solutions/react/v2/tools/tests"
 export REACT_V3_TOOLS="$KDCUBE_SRC/kdcube_ai_app/apps/chat/sdk/solutions/react/v3/tools/tests"

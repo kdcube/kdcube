@@ -27,7 +27,7 @@ from kdcube_ai_app.apps.chat.sdk.runtime.harness.workspace import artifact_outdi
 
 
 @pytest.mark.asyncio
-async def test_rehost_files_from_timeline_base64(tmp_path):
+async def test_rehost_files_from_timeline_base64(tmp_path, monkeypatch):
     runtime = RuntimeCtx(turn_id="turn_ctx", outdir=str(tmp_path), workdir=str(tmp_path))
     ctx = FakeBrowser(runtime)
     ctx._turn_logs["turn_prev"] = {
@@ -50,7 +50,7 @@ async def test_rehost_files_from_timeline_base64(tmp_path):
     class _Settings:
         STORAGE_PATH = str(tmp_path)
     import kdcube_ai_app.apps.chat.sdk.config as cfg
-    cfg.get_settings = lambda: _Settings()
+    monkeypatch.setattr(cfg, "get_settings", lambda: _Settings())
     res = await rehost_files_from_timeline(ctx_browser=ctx, paths=["turn_prev/files/old.txt"], outdir=tmp_path)
     assert "turn_prev/files/old.txt" in res.get("rehosted", [])
     artifact_outdir = artifact_outdir_for(tmp_path)
@@ -58,7 +58,7 @@ async def test_rehost_files_from_timeline_base64(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_rehost_outputs_from_timeline_exact_file(tmp_path):
+async def test_rehost_outputs_from_timeline_exact_file(tmp_path, monkeypatch):
     runtime = RuntimeCtx(turn_id="turn_ctx", outdir=str(tmp_path), workdir=str(tmp_path))
     ctx = FakeBrowser(runtime)
     ctx._turn_logs["turn_prev"] = {
@@ -83,7 +83,7 @@ async def test_rehost_outputs_from_timeline_exact_file(tmp_path):
         STORAGE_PATH = str(tmp_path)
 
     import kdcube_ai_app.apps.chat.sdk.config as cfg
-    cfg.get_settings = lambda: _Settings()
+    monkeypatch.setattr(cfg, "get_settings", lambda: _Settings())
 
     res = await rehost_files_from_timeline(
         ctx_browser=ctx,
@@ -97,7 +97,7 @@ async def test_rehost_outputs_from_timeline_exact_file(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_rehost_files_from_timeline_expands_directory_prefix(tmp_path):
+async def test_rehost_files_from_timeline_expands_directory_prefix(tmp_path, monkeypatch):
     runtime = RuntimeCtx(turn_id="turn_ctx", outdir=str(tmp_path), workdir=str(tmp_path))
     ctx = FakeBrowser(runtime)
     ctx._turn_logs["turn_prev"] = {
@@ -155,7 +155,7 @@ async def test_rehost_files_from_timeline_expands_directory_prefix(tmp_path):
         STORAGE_PATH = str(tmp_path)
 
     import kdcube_ai_app.apps.chat.sdk.config as cfg
-    cfg.get_settings = lambda: _Settings()
+    monkeypatch.setattr(cfg, "get_settings", lambda: _Settings())
 
     res = await rehost_files_from_timeline(
         ctx_browser=ctx,
@@ -873,7 +873,7 @@ async def test_react_checkout_resolves_source_without_prior_pull(tmp_path, monke
 
 
 @pytest.mark.asyncio
-async def test_react_checkout_copies_pulled_paths_into_current_turn_custom(tmp_path):
+async def test_react_checkout_copies_pulled_paths_into_current_turn_custom(tmp_path, monkeypatch):
     runtime = RuntimeCtx(turn_id="turn_ctx", outdir=str(tmp_path), workdir=str(tmp_path))
     ctx = FakeBrowser(runtime)
     ctx._turn_logs["turn_prev"] = {
@@ -912,7 +912,7 @@ async def test_react_checkout_copies_pulled_paths_into_current_turn_custom(tmp_p
 
     import kdcube_ai_app.apps.chat.sdk.config as cfg
 
-    cfg.get_settings = lambda: _Settings()
+    monkeypatch.setattr(cfg, "get_settings", lambda: _Settings())
     artifact_outdir = artifact_outdir_for(tmp_path)
     pulled_root = artifact_outdir / "turn_prev" / "git" / "projects" / "projectA"
     (pulled_root / "src").mkdir(parents=True, exist_ok=True)
@@ -998,7 +998,7 @@ async def test_react_checkout_copies_pulled_paths_into_current_turn_git(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_react_checkout_overlay_overwrites_selected_file_without_clearing_workspace(tmp_path):
+async def test_react_checkout_overlay_overwrites_selected_file_without_clearing_workspace(tmp_path, monkeypatch):
     runtime = RuntimeCtx(turn_id="turn_ctx", outdir=str(tmp_path), workdir=str(tmp_path))
     ctx = FakeBrowser(runtime)
     ctx._turn_logs["turn_prev"] = {
@@ -1024,7 +1024,7 @@ async def test_react_checkout_overlay_overwrites_selected_file_without_clearing_
 
     import kdcube_ai_app.apps.chat.sdk.config as cfg
 
-    cfg.get_settings = lambda: _Settings()
+    monkeypatch.setattr(cfg, "get_settings", lambda: _Settings())
     artifact_outdir = artifact_outdir_for(tmp_path)
     pulled_root = artifact_outdir / "turn_prev" / "git" / "projects" / "projectA" / "src"
     pulled_root.mkdir(parents=True, exist_ok=True)
@@ -1262,6 +1262,12 @@ async def test_hydrate_workspace_paths_git_exact_binary_pull_requires_hosting_ar
     )
     ctx = FakeBrowser(runtime)
 
+    class _Settings:
+        STORAGE_PATH = str(tmp_path)
+
+    import kdcube_ai_app.apps.chat.sdk.config as cfg
+    monkeypatch.setattr(cfg, "get_settings", lambda: _Settings())
+
     result = await hydrate_workspace_paths(
         ctx_browser=ctx,
         paths=["turn_prev/git/projects/projectA/assets/logo.bin"],
@@ -1316,7 +1322,7 @@ async def test_hydrate_workspace_paths_git_exact_binary_pull_falls_back_to_hosti
         STORAGE_PATH = str(tmp_path)
 
     import kdcube_ai_app.apps.chat.sdk.config as cfg
-    cfg.get_settings = lambda: _Settings()
+    monkeypatch.setattr(cfg, "get_settings", lambda: _Settings())
 
     result = await hydrate_workspace_paths(
         ctx_browser=ctx,
