@@ -99,6 +99,16 @@ def error_kinds(error: BaseException) -> str:
     return " < ".join(type(item).__name__ for item in _related(error))
 
 
+def error_origins(error: BaseException) -> str:
+    """For one line of a log: each kind with the place that raised it, the outermost first. Never an error's own text."""
+    told = []
+    for item in _related(error):
+        frames = traceback.extract_tb(item.__traceback__)
+        place = f" at {'/'.join(frames[-1].filename.split('/')[-2:])}:{frames[-1].lineno} in {frames[-1].name}" if frames else ""
+        told.append(type(item).__name__ + place)
+    return " < ".join(told)
+
+
 def told_to_caller(error: BaseException, what: str) -> str:
     """The error's text for its caller, or the plain answer with the request's id when it is private."""
     return failed_answer(what) if is_private(error) else str(error)
