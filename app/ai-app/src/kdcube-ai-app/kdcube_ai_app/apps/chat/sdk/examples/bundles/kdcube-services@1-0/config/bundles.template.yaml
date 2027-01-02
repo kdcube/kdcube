@@ -62,7 +62,7 @@ bundles:
             # LinkedIn requires a dated version header on every /rest call and
             # sunsets old versions. Raise this when LinkedIn retires the
             # configured one; see the LinkedIn integration recipe.
-            api_version: "202601"
+            api_version: "202611"
           # Telegram notify: this app SENDS to the caller's connected account
           # through the deployment bot the workspace app runs on. The row
           # references the SAME bot the Connection Hub authenticates (secret
