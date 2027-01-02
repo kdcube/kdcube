@@ -177,7 +177,7 @@ def test_sparse_and_full_caches_attest_the_same_app_without_mutating_each_other(
         finally:
             held.remove("file")
 
-    async def env():
+    async def env(*, git_url):
         return None
 
     async def normalize(url):

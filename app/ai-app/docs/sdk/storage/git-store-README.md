@@ -100,7 +100,7 @@ That means:
 Accepted remote forms:
 
 - `https://github.com/org/repo.git`
-- `http://...` where intentionally used
+- `http://...` where intentionally used, always without the server's key
 - `git@github.com:org/repo.git`
 - `ssh://git@github.com/org/repo.git`
 
@@ -127,6 +127,31 @@ to:
 
 So a descriptor may still contain an SSH-style remote while the effective git
 transport becomes HTTPS because PAT auth was configured. That is intentional.
+
+### Where the key may go
+
+The server's git key is sent only to the hosts in
+`platform.services.proc.bundles.git.git_hosts` of `assembly.yaml`. Not set means
+`github.com`; an empty list means no host. A host with a port of its own is
+written with it, such as `git.example.org:8443`.
+
+- **Only over https,** and also after a redirect: git asks for the key again with
+  the new address, and the askpass script answers only for a host in the list.
+- **Another https host** gets no key. A public repository there still works; a
+  private one fails, and the log names the setting.
+- **SSH:** the promise above is for the https token. An SSH key never leaves the
+  machine, so a host can't take it. `build_git_env(...)` only looks at the
+  address: for a host or port outside the list it raises `GitHostNotAllowed`
+  when an SSH key or an SSH command is configured. An address without a port, or
+  with 22, is the plain host name; another port is written with it. Where an SSH
+  configuration or a rewritten address leads isn't checked.
+- **The askpass script** lies in a folder of the running process that nobody else
+  can write to. When that can't be had, git gets no token.
+- **Callers name the address:** `build_git_env(git_url=...)`. Then the environment
+  of git holds the token only when that address may have it.
+
+A deployment that reads private repositories from another host adds that host
+to `git_hosts` before it takes this version.
 
 ### SSH path
 
