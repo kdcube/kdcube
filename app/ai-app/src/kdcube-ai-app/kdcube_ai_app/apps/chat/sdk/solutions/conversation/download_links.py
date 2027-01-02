@@ -26,7 +26,9 @@ from typing import Any, Dict
 TOKEN_VERSION = 1
 DEFAULT_TTL_SECONDS = 900
 MIN_TTL_SECONDS = 60
+DEFAULT_MAX_TTL_SECONDS = 3600
 MAX_TTL_SECONDS = 86400
+_TTL_LIMIT_SETTING = "storage.download_links.max_ttl_seconds"
 
 
 def _b64url_encode(data: bytes) -> str:
@@ -44,12 +46,20 @@ def _as_secret(secret: Any) -> bytes:
     return str(secret or "").encode("utf-8")
 
 
-def _clamp_ttl(ttl_seconds: int) -> int:
+def _clamp_ttl(ttl_seconds: int, *, writes: bool) -> int:
+    limit = MAX_TTL_SECONDS
+    if not writes:
+        from kdcube_ai_app.apps.chat.sdk.config_scopes import _load_assembly_plain
+
+        configured = _load_assembly_plain(_TTL_LIMIT_SETTING)
+        limit = DEFAULT_MAX_TTL_SECONDS if configured is None else configured
+        if type(limit) is not int or not MIN_TTL_SECONDS <= limit <= MAX_TTL_SECONDS:
+            raise ValueError(f"{_TTL_LIMIT_SETTING} must be an integer from {MIN_TTL_SECONDS} to {MAX_TTL_SECONDS}")
     try:
         ttl = int(ttl_seconds)
     except Exception:
         ttl = DEFAULT_TTL_SECONDS
-    return max(MIN_TTL_SECONDS, min(ttl, MAX_TTL_SECONDS))
+    return max(MIN_TTL_SECONDS, min(ttl, limit))
 
 
 def mint_file_download_token(
@@ -91,7 +101,7 @@ def mint_file_download_token(
     if not key:
         raise ValueError("download token signing secret is not configured")
     issued = int(now if now is not None else time.time())
-    expires_at = issued + _clamp_ttl(ttl_seconds)
+    expires_at = issued + _clamp_ttl(ttl_seconds, writes=writes)
     payload = {
         "v": TOKEN_VERSION,
         "fi_ref": str(fi_ref or "").strip(),

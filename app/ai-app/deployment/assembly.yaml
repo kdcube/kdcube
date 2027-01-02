@@ -200,6 +200,8 @@ infra:
 storage:
   kdcube: null            # KDCUBE_STORAGE_PATH; null/omitted => CLI tenant/project local default
   bundles: null           # CB_BUNDLE_STORAGE_URL; null/omitted => CLI tenant/project local default
+  download_links:
+    max_ttl_seconds: 3600 # Maximum lifetime for newly issued signed download links
   workspace:
     type: local           # REACT_WORKSPACE_IMPLEMENTATION: local | git
     repo: ""              # REACT_WORKSPACE_GIT_REPO; used only when type=git
