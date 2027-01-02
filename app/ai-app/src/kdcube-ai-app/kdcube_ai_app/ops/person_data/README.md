@@ -1,0 +1,42 @@
+# Delete one person's data
+
+One command deletes everything a deployment keeps of one person: rows, files, secrets, keys in Redis, recent and archived
+conversations, and what each app adds. It runs inside the container that runs the apps.
+
+```bash
+printf %s "$ID" | python -m kdcube_ai_app.ops.person_data.cli look   --tenant T --project P
+printf %s "$ID" | python -m kdcube_ai_app.ops.person_data.cli delete --tenant T --project P --expect N
+```
+
+`look` changes nothing. Its `total` is the `N` that `delete` wants to hear. The id comes from standard input only and stands
+in no output: no output names a person.
+
+| Exit | It means |
+| --- | --- |
+| 0 | nothing of the person is left |
+| 1 | something is left, or it broke off. The person stays out; look again, then run `delete` again |
+| 2 | refused, and nothing was changed |
+
+## What to read in the look
+
+- `complete: false`: a table or column nobody declared. Nothing can be deleted until its component declares it.
+- `apps_that_say_nothing`: apps without a part. What they keep outside the project's schema isn't known.
+- `schemas_nobody_looked_into`: another project's schemas belong here; a schema of one of your apps would be a gap.
+- `mentioned`: rows that belong to somebody else and only name the person. They stay.
+- `elsewhere_rows`: tables that another command deletes (`--elsewhere PREFIX=WHOSE`) still name the person. Run that
+  command first. Is the rest meant to stay, say `--others-done`.
+
+## The order
+
+1. **Hold:** the account is switched off, its sessions end, and each app keeps the person from acting.
+2. **Outside the database:** conversations, files, secrets, Redis.
+3. **The rows,** all in one transaction, and only when nothing is left outside: they say which agents are the person's.
+4. **Look again.** Is nothing left, the apps' holds are lifted.
+
+It can't be undone. Backups and logs outside the deployment are not touched.
+
+## An app's own part
+
+An app that keeps something of a person has `async def person_data(self, context)` on its entrypoint and returns a `Part`:
+its tables (`Declaration`), what lies outside the database (`stores`), what keeps the person from acting (`holds`), and
+schemas of its own (`more_schemas`). `declaration.py`, `stores.py` and `part.py` say how each is written.

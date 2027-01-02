@@ -38,6 +38,7 @@ async def test_look_says_the_number_that_delete_wants_and_nothing_names_them(wor
     before = await world.everything()
     code, said = await _run(world, _parts(world))
     assert (code, said["total"], said["apps_that_say_nothing"]) == (cli.LEFT, 6, ["quiet"])
+    assert world.schema not in said["schemas_nobody_looked_into"]
     assert await world.everything() == before
     with pytest.raises(RemovalRefused, match="finds 6 now, not 5"):
         await _run(world, _parts(world), delete=True, expect=5)
@@ -47,6 +48,17 @@ async def test_look_says_the_number_that_delete_wants_and_nothing_names_them(wor
     assert (await _run(world, _parts(world)))[0] == cli.DONE
     for name in ("google:ann", "agent:1", "ann@example.org", "google:bob"):
         assert name not in json.dumps([said, done]).lower()
+
+
+@needs_database
+@pytest.mark.asyncio
+async def test_a_schema_nobody_speaks_of_is_named(world):  # noqa: F811
+    await world.connection.execute(f"CREATE SCHEMA {world.schema}_more; CREATE TABLE {world.schema}_more.things (who text)")
+    try:
+        _, said = await _run(world, _parts(world))
+        assert f"{world.schema}_more" in said["schemas_nobody_looked_into"]
+    finally:
+        await world.connection.execute(f"DROP SCHEMA {world.schema}_more CASCADE")
 
 
 @needs_database

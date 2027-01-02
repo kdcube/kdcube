@@ -48,13 +48,23 @@ def told(report: Report, found: Found, parts: Parts) -> dict[str, Any]:
     return answer
 
 
+async def other_schemas(connection: Any, parts: Parts) -> list[str]:
+    """Schemas with tables that no part speaks of. Another project's belong there; an app's own would be a gap."""
+    rows = await connection.fetch(
+        """SELECT DISTINCT n.nspname AS name FROM pg_catalog.pg_class k JOIN pg_catalog.pg_namespace n ON n.oid = k.relnamespace
+            WHERE k.relkind IN ('r', 'p', 'm', 'f') AND n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
+            ORDER BY 1""")
+    return [row["name"] for row in rows if row["name"] not in parts.places]
+
+
 async def run(connection: Any, parts: Parts, *, tenant: str, project: str, subject: str, delete: bool,
               expect: int | None = None, others_done: bool = False, say: Callable[[dict[str, Any]], None],
               **timing: Any) -> int:
     found = await find_person(connection, tenant=tenant, project=project, subject=subject)
     report = await look_at_person(connection, places=parts.places, found=found, stores=parts.stores)
+    others = {"schemas_nobody_looked_into": await other_schemas(connection, parts)}
     if not delete:
-        say(told(report, found, parts))
+        say(told(report, found, parts) | others)
         return DONE if report.before.complete and not total(report) else LEFT
     if expect != total(report):
         raise RemovalRefused(f"the look finds {total(report)} now, not {expect}: look again first")
@@ -62,7 +72,7 @@ async def run(connection: Any, parts: Parts, *, tenant: str, project: str, subje
         raise RemovalRefused("another command's tables still name them: run that one first, or say --others-done")
     report = await delete_person(connection, places=parts.places, found=found, stores=parts.stores, holds=parts.holds,
                                  **timing)
-    say(told(report, found, parts))
+    say(told(report, found, parts) | others)
     return DONE if report.done else LEFT
 
 
