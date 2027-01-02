@@ -363,3 +363,17 @@ async def test_accounts_go_after_the_sessions_that_point_to_them(world):
     assert report.done and report.removed.deleted["kdcube_bundle_sessions"] == 2
     assert [row["subject"] for row in await world.connection.fetch(
         f"SELECT subject FROM {world.schema}.kdcube_bundle_sessions")] == ["google:bob"]
+
+
+async def test_an_agent_without_a_recorded_owner_is_found_by_its_id_and_only_by_its_own_person(world):
+    for subject in ("ann", "google:ann", "x:ann"):
+        if subject != "google:ann":
+            await world.user(subject)
+        await world.user(f"integration:app:{subject}", provider="integration")
+        await world.connection.execute(
+            f"UPDATE {world.schema}.{TABLE_USERS} SET record = record || '{{\"provider_subject\": null}}' "
+            "WHERE subject = $1", f"integration:app:{subject}")
+    await world.user("integration:app:lent:google:ann", provider="integration", own="google:bob")
+    assert (await world.find("google:ann")).person.agents == ("agent:1", "integration:app:google:ann")
+    assert (await world.find("ann")).person.agents == ("integration:app:ann",)
+    assert (await world.find("x:ann")).person.agents == ("integration:app:x:ann",)

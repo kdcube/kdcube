@@ -61,7 +61,7 @@ def _nothing_left(result: LookResult, outside: dict[str, int]) -> bool:
 
 
 async def find_person(connection: Any, *, tenant: str, project: str, subject: str) -> Found:
-    """Only the id is given. Agents are theirs by their recorded owner, an address because their own record has it."""
+    """Only the id is given. Agents are theirs by their recorded owner or by their id, an address because their own record has it."""
     users = f"{bundle_session_schema(tenant=tenant, project=project)}.{TABLE_USERS}"
     people = f"{list_schema(tenant=tenant, project=project)}.first_sign_in_people"
     # A deployment whose sign-in list never stood has no such table; then nobody has an address there.
@@ -71,8 +71,17 @@ async def find_person(connection: Any, *, tenant: str, project: str, subject: st
         f"SELECT lower(record->>'email') AS mail, record->'metadata'->>'email_verified' AS confirmed, "
         f"record->>'provider' AS provider FROM {users} WHERE {where} AND subject = $3", tenant, project, subject)
     agents = await connection.fetch(
-        f"SELECT subject FROM {users} WHERE {where} AND record->>'provider' = 'integration' "
-        "AND record->>'provider_subject' = $3 AND subject <> $3 ORDER BY subject", tenant, project, subject)
+        # An account made together with its Card records no owner. Its id ends with the owner's; of two people whose ids
+        # both fit, the longer one is meant.
+        f"""SELECT a.subject FROM {users} a WHERE a.tenant = $1 AND a.project = $2
+               AND a.record->>'provider' = 'integration' AND a.subject <> $3
+               AND (a.record->>'provider_subject' = $3
+                    OR coalesce(a.record->>'provider_subject', '') = '' AND a.subject LIKE 'integration:%'
+                       AND right(a.subject, length($3) + 1) = ':' || $3
+                       AND NOT EXISTS (SELECT 1 FROM {users} o WHERE o.tenant = $1 AND o.project = $2
+                            AND coalesce(o.record->>'provider', '') <> 'integration' AND length(o.subject) > length($3)
+                            AND right(a.subject, length(o.subject) + 1) = ':' || o.subject))
+             ORDER BY a.subject""", tenant, project, subject)
     mails = {str(row["mail"]).strip() for row in await connection.fetch(
         f"SELECT email_norm AS mail FROM {people} WHERE subject = $1", subject) if row["mail"]} if listed else set()
     if own is not None and own["mail"] and own["confirmed"] != "false":

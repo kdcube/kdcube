@@ -48,4 +48,5 @@ the account back. An address that is then known nowhere else has to be looked fo
 
 An app that keeps something of a person has `async def person_data(self, context)` on its entrypoint and returns a `Part`:
 its tables (`Declaration`), what lies outside the database (`stores`), what keeps the person from acting (`holds`), and
-schemas of its own (`more_schemas`). `declaration.py`, `stores.py` and `part.py` say how each is written.
+schemas of its own (`more_schemas`). The app is opened without `on_bundle_load`: what that hook switches on and the part
+needs, `person_data` switches on itself. `declaration.py`, `stores.py` and `part.py` say how each is written.
