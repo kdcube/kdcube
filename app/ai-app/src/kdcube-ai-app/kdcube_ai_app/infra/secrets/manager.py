@@ -1144,7 +1144,7 @@ class SecretsFileSecretsManager(ISecretsManager):
         runtime_root = Path(self._runtime_secrets_root).resolve()
         for uri in (self._global_uri, self._bundle_uri):
             parsed = urlparse(uri or "")
-            if parsed.scheme == "file" and runtime_root == Path(parsed.path).resolve().parent:
+            if parsed.scheme == "file" and runtime_root == Path(local_file_uri_path(uri)).resolve().parent:
                 raise SecretsManagerWriteError("runtime_secret_storage_must_be_separate")
         return UserSecretFileStore(root=self._runtime_secrets_root)
 
@@ -1276,7 +1276,7 @@ class SecretsFileSecretsManager(ISecretsManager):
         runtime_root = Path(self._runtime_secrets_root).resolve()
         for uri in (self._global_uri, self._bundle_uri):
             parsed = urlparse(uri or "")
-            if parsed.scheme == "file" and runtime_root == Path(parsed.path).resolve().parent:
+            if parsed.scheme == "file" and runtime_root == Path(local_file_uri_path(uri)).resolve().parent:
                 raise SecretsManagerWriteError("runtime_secret_storage_must_be_separate")
         # <root>/<owner bundle or platform>/<namespace>/<ref>.json.
         return RuntimeFileStore(

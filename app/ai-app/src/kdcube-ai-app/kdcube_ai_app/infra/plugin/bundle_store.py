@@ -30,6 +30,7 @@ from kdcube_ai_app.infra.secrets.manager import (
     _write_yaml_mapping_to_storage,
 )
 from kdcube_ai_app.storage.observed_file_locks import observed_file_lock
+from kdcube_ai_app.storage.uri import local_file_uri_path
 from kdcube_ai_app.infra.plugin.example_bundle_discovery import declared_example_bundle_id
 
 REDIS_KEY_FMT = namespaces.CONFIG.BUNDLES.BUNDLE_MAPPING_KEY_FMT
@@ -1579,7 +1580,7 @@ class _FileBundleDescriptorStore:
         if not raw:
             return None
         if raw.startswith("file://"):
-            raw = raw[len("file://"):]
+            raw = local_file_uri_path(raw)
         try:
             path = Path(raw)
         except Exception:
@@ -1626,7 +1627,7 @@ class _FileBundleDescriptorStore:
     def _descriptor_local_path(self) -> Path | None:
         raw = str(self._bundles_yaml_uri or "").strip()
         if raw.startswith("file://"):
-            raw = raw[len("file://"):]
+            raw = local_file_uri_path(raw)
         try:
             path = Path(raw)
         except Exception:
@@ -1895,7 +1896,7 @@ def _resolve_bundles_descriptor_authority_uri(*, allow_missing: bool = False) ->
             continue
         path_text = value
         if value.startswith("file://"):
-            path_text = value[len("file://"):]
+            path_text = local_file_uri_path(value)
         path = Path(path_text).expanduser()
         if path.exists() and path.is_file():
             return path.resolve().as_uri()
@@ -1958,7 +1959,7 @@ def describe_authoritative_bundle_store(
     if provider == "file" and bundles_yaml_uri:
         raw = bundles_yaml_uri
         if raw.startswith("file://"):
-            raw = raw[len("file://"):]
+            raw = local_file_uri_path(raw)
         path = Path(raw).expanduser()
         label = path.name or "bundle descriptor file"
         return {
@@ -2807,7 +2808,7 @@ def _load_env_json(strict: bool) -> Optional[Dict[str, Any]]:
     if authority_uri:
         authority_raw = authority_uri
         if authority_raw.startswith("file://"):
-            authority_raw = authority_raw[len("file://"):]
+            authority_raw = local_file_uri_path(authority_raw)
         loaded = _load_bundle_descriptor_payload(
             authority_raw,
             strict=strict,

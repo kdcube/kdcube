@@ -598,7 +598,7 @@ first_sign_in:
 ```
 
 - **A person this deployment has a record of** (an identity edge in Connection Hub's storage, or a row in the user registry) signs in as before, whatever the list says.
-- **A new person** comes in only with a listed address that the identity provider calls verified. The whole address counts, in any case.
+- **A new person** comes in only with a listed address that the identity provider calls verified. The whole address counts. A to Z count in either case; every other letter counts as it is written (`auth/addresses.py`), so a letter that only looks like a plain one never makes two addresses the same.
 - **Everybody else** is refused with `FirstSignInRefused` (reason `not_invited`), an `AuthenticationError`, before an edge, a user, a role or a session is made. Their account at the identity provider is not touched.
 - **Both doors of the selected provider ask the rule:** the sign-in page, and a token of an accepted pool shown directly. A directly shown token doesn't say whether the address is verified, so a new person signs in on the page first.
 - **Each entry has a rule of its own.** The Google and Telegram sign-ins an app hosts read it from their own provider entry, not from the selected one: whoever has such entries sets it there too. Telegram has no address, so only known people come in; its own row about the person is written before the refusal.

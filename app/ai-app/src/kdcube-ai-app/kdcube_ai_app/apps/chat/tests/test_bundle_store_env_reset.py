@@ -1209,6 +1209,19 @@ def test_describe_authoritative_bundle_store_reports_bundles_yaml(monkeypatch, t
     }
 
 
+@pytest.mark.parametrize("folder", ["author@home", "with space", "literal%40", "café"])
+def test_the_descriptor_is_found_in_a_folder_whose_name_an_address_writes_differently(monkeypatch, tmp_path: Path, folder):
+    descriptor_path = tmp_path / folder / "bundles.yaml"
+    descriptor_path.parent.mkdir()
+    descriptor_path.write_text("bundles:\n  version: '1'\n  items: []\n")
+    monkeypatch.setattr(bundle_store, "get_settings", lambda: SimpleNamespace(BUNDLES_DESCRIPTOR_PROVIDER="file"))
+    for named in (str(descriptor_path), descriptor_path.as_uri()):
+        monkeypatch.setenv("BUNDLES_YAML_DESCRIPTOR_PATH", named)
+        assert bundle_store._resolve_bundles_descriptor_authority_uri() == descriptor_path.resolve().as_uri()
+        assert bundle_store.describe_authoritative_bundle_store("demo", "p")["detail"] == str(descriptor_path.resolve())
+        assert bundle_store._load_env_json(strict=True) is not None
+
+
 def test_authoritative_bundle_store_uses_aws_sm_when_explicitly_selected(monkeypatch):
     monkeypatch.setenv("BUNDLES_DESCRIPTOR_PROVIDER", "aws-sm")
     monkeypatch.setattr(

@@ -32,6 +32,7 @@ from connection_hub.hub.edges import (
 from connection_hub.server_side_login.model import VerifiedIdentity
 
 from kdcube_ai_app.auth.AuthManager import AuthenticationError, User
+from kdcube_ai_app.auth.addresses import address_key
 from kdcube_ai_app.auth.bundle.first_sign_in import FirstSignInFull, FirstSignInRefused
 from kdcube_ai_app.auth.bundle.first_sign_in_store import (
     REASON_ASKED,
@@ -90,7 +91,7 @@ class PlatformPrincipalResolver:
         never_kept_out: frozenset[str] = frozenset(),
     ) -> None:
         self._sign_in_list = sign_in_list
-        self._never_kept_out = frozenset(_str(one).strip().lower() for one in never_kept_out)
+        self._never_kept_out = frozenset(address_key(one) for one in never_kept_out)
         self._open_sign_in = open_sign_in
         self._authority = authority
         self._edge_store = edge_store
@@ -204,7 +205,7 @@ class PlatformPrincipalResolver:
     def _protected(self, identity: VerifiedIdentity) -> bool:
         """A verified address the settings file never keeps out. Read at each sign-in; no list is asked for it, and
         it holds also when the list cannot answer. An unverified address never counts."""
-        mail = _str(identity.email).strip().lower()
+        mail = address_key(identity.email)
         return identity.email_verified is True and bool(mail) and mail in self._never_kept_out
 
     async def resolve(self, identity: VerifiedIdentity) -> PlatformPrincipalResolution:

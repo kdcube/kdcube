@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from kdcube_ai_app.auth.AuthManager import AuthenticationError
+from kdcube_ai_app.auth.addresses import address_key
 
 REASON = "not_invited"
 REASON_FULL = "no_place_left"
@@ -63,7 +64,7 @@ class FirstSignIn:
 
     def listed(self, *, email: Any, email_verified: Any) -> bool:
         """Listed and verified by the identity provider. ``email_verified`` counts only as the flag ``True``."""
-        return email_verified is True and str(email or "").strip().lower() in self.addresses
+        return email_verified is True and address_key(email) in self.addresses
 
     def takes_place(self, *, email: Any, email_verified: Any) -> bool:
         """A new person who may take one of the places: verified, not listed, and places are set."""
@@ -106,9 +107,9 @@ def first_sign_in(provider: Mapping[str, Any] | None) -> FirstSignIn:
         places = value
     return FirstSignIn(
         known_only=said["known_only"],
-        addresses=frozenset(one.strip().lower() for one in addresses),
+        addresses=frozenset(address_key(one) for one in addresses),
         places=places,
-        never_kept_out=frozenset(one.strip().lower() for one in protected),
+        never_kept_out=frozenset(address_key(one) for one in protected),
     )
 
 
@@ -122,7 +123,7 @@ def server_accounts(provider: Mapping[str, Any] | None) -> frozenset[str]:
     if not isinstance(said, (list, tuple)) or not all(isinstance(one, str) and one.strip() for one in said):
         raise ValueError("server_accounts must be a list of e-mail addresses or account ids")
     named = {one.strip() for one in said}
-    return frozenset(named | {one.lower() for one in named if "@" in one})
+    return frozenset(named | {address_key(one) for one in named if "@" in one})
 
 
 __all__ = [

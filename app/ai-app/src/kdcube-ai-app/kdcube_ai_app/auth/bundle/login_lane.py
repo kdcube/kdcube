@@ -53,6 +53,7 @@ from connection_hub.one_time_state import (
 )
 
 from kdcube_ai_app.auth.AuthManager import AuthenticationError
+from kdcube_ai_app.auth.addresses import address_key
 from kdcube_ai_app.auth.bundle.sign_in_look import SignInLook, sign_in_look
 from kdcube_ai_app.auth.bundle.sessions import (
     BundleSessionAuthority,
@@ -162,7 +163,7 @@ class PlatformSessionBackend:
         never_kept_out: frozenset[str] = frozenset(),
     ) -> None:
         self._authority = authority
-        self._never_kept_out = frozenset(str(one).strip().lower() for one in never_kept_out)
+        self._never_kept_out = frozenset(address_key(one) for one in never_kept_out)
         self._grants = grants
         self._principal_resolver = principal_resolver or _default_principal_resolver
         self._policy = policy
@@ -192,7 +193,7 @@ class PlatformSessionBackend:
         now = int(time.time())
         principal = await self._principal_resolver(identity)
         sub = principal.user_id
-        email = identity.email.lower()
+        email = address_key(identity.email)
         username = email or f"{identity.provider}_{identity.subject}"
         roles, permissions, binding_source = self._grants(identity, sub)
         # A protected verified address is switched on at every sign-in; any other sign-in leaves the switch as it is.
