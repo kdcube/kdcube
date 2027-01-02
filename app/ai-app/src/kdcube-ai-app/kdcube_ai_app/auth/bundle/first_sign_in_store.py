@@ -138,11 +138,11 @@ def platform_subject_forms(subject: str, *, provider: str = "") -> frozenset[str
 
 
 # The id without its provider's name, as in ``platform_subject_forms``.
-_ENDING = "substr(person.subject, position(':' in person.subject) + 1)"
+_ENDING = "substr({0}.subject, position(':' in {0}.subject) + 1)"
 
 
 def _held_forms(row: Any) -> frozenset[str]:
-    """The ids to hold for a person of ``_owed_rows``. The id alone is left out where it is somebody else's account."""
+    """The ids to hold for a person of ``_owed_rows``. The id alone is left out where it can be somebody else's."""
     forms = platform_subject_forms(row["subject"], provider=row["provider"] or "")
     return forms & {row["subject"]} if row["ending_is_anothers"] else forms
 
@@ -198,6 +198,19 @@ class FirstSignInStore:
                         await connection.execute(
                             f"""UPDATE {self.schema}.first_sign_in_people SET pending = gen_random_uuid()::text
                                 WHERE kept_out""")
+                        # Their accounts were switched off by this list, without a note of it, and a let-in switched
+                        # them on. The note keeps it that way: the usual press still brings them back.
+                        users = f"{bundle_session_schema(tenant=self.tenant, project=self.project)}.{TABLE_USERS}"
+                        if await connection.fetchval("SELECT to_regclass($1)", users) is not None:
+                            await connection.execute(
+                                f"""UPDATE {users}
+                                    SET record = record || jsonb_build_object('{DISABLED_BY}', $3::text),
+                                        revision = revision + 1, updated_at = now()
+                                    WHERE tenant = $1 AND project = $2 AND state = 'active' AND disabled
+                                      AND NOT record ? '{DISABLED_BY}'
+                                      AND subject IN (SELECT subject FROM {self.schema}.first_sign_in_people
+                                                      WHERE kept_out)""",
+                                self.tenant, self.project, DISABLED_BY_THIS_LIST)
         except Exception as exc:
             logger.error("first sign-in list: schema setup failed (%s)", type(exc).__name__)
             raise FirstSignInStoreError(REASON_UNAVAILABLE) from None
@@ -455,8 +468,7 @@ class FirstSignInStore:
 
     async def _let_in_on(self, connection: Any, accounts: list[str], mail: str) -> tuple[int, int]:
         """Clears the marks of these accounts and of everybody with this address, and switches on again the accounts
-        that this list had switched off. An account that is off for another reason stays off, and one that an older
-        version took off too: nothing says who did it. Returns how many were let in, and how many of them stay off."""
+        that this list had switched off. An account that is off for another reason stays off. Returns how many were let in, and how many of them stay off."""
         rows = await connection.fetch(
             f"""UPDATE {self.schema}.first_sign_in_people
                 SET kept_out = FALSE, kept_out_by = '', kept_out_at = NULL, pending = gen_random_uuid()::text
@@ -725,16 +737,18 @@ class FirstSignInStore:
     # ---- What has to follow a take-off or a let-in outside this database. ----
 
     async def _owed_rows(self, connection: Any, where: str, *values: Any) -> list[Any]:
-        """Rows of the list with what their forms depend on: the provider on the account, and whether the id alone is an
-        account of another provider, so somebody else's. ``values`` are $3 and after."""
+        """Rows of the list with what their forms depend on: the provider on the account, and whether an account of
+        another provider has the same id, so that the id alone can be somebody else's. ``values`` are $3 and after."""
         users = f"{bundle_session_schema(tenant=self.tenant, project=self.project)}.{TABLE_USERS}"
         return await connection.fetch(
             f"""SELECT person.*, account.record->>'provider' AS provider,
                        person.subject LIKE '%:%' AND EXISTS (
                            SELECT 1 FROM {users} AS other
-                           WHERE other.tenant = $1 AND other.project = $2 AND other.subject = {_ENDING}
-                             AND COALESCE(other.record->>'provider', '') <> ''
-                             AND lower(other.record->>'provider') <> lower(split_part(person.subject, ':', 1))
+                           WHERE other.tenant = $1 AND other.project = $2
+                             AND {_ENDING.format("other")} = {_ENDING.format("person")}
+                             AND lower(CASE WHEN other.subject LIKE '%:%' THEN split_part(other.subject, ':', 1)
+                                            ELSE COALESCE(other.record->>'provider', '') END)
+                                 NOT IN ('', lower(split_part(person.subject, ':', 1)))
                        ) AS ending_is_anothers
                 FROM {self.schema}.first_sign_in_people AS person
                 LEFT JOIN {users} AS account
@@ -784,7 +798,7 @@ class FirstSignInStore:
                 """SELECT pg_advisory_xact_lock(key) FROM (
                        SELECT DISTINCT hashtext($1 || ending) AS key FROM unnest($2::text[]) AS ending ORDER BY key
                    ) AS keys""", f"first_sign_in_settle:{self.schema}:", endings)
-            rows = await self._owed_rows(connection, f"{_ENDING} = ANY($3::text[])", endings)
+            rows = await self._owed_rows(connection, f"{_ENDING.format('person')} = ANY($3::text[])", endings)
             # Two rows can be one person under both forms of the id: one let in never frees the other.
             kept = {form for row in rows if row["kept_out"] for form in _held_forms(row)}
             owed = [row for row in rows if row["pending"] and row["subject"] in subjects]

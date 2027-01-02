@@ -198,6 +198,7 @@ async def test_ids_of_two_providers_with_one_ending_stay_apart(world):
     await world.register("other:one", "second@example.test")
     await world.take_off(address=MAIL)
     assert (await world.held(PERSON), await world.held("other:one")) == (True, False)
+    assert await world.held("one") is False  # it can be either of the two, so nobody loses an agent by it
     await world.take_off(address="second@example.test")
     await world.let_in(address=MAIL)
     assert (await world.held(PERSON), await world.held("other:one")) == (False, True)
@@ -224,9 +225,11 @@ async def test_let_in_before_the_take_off_was_followed_ends_let_in(world, monkey
 
 async def test_a_list_from_before_owes_its_holds_once(world):
     await world.take_off(address=MAIL)
+    await world.register("provider:elsewhere", "elsewhere@example.test", disabled=True)  # off, and not by the list
     async with world.sessions._pool.acquire() as connection:
         await connection.execute(f"ALTER TABLE {world.people.schema}.first_sign_in_people "
                                  "DROP COLUMN pending")
+        await connection.execute(f"UPDATE {world.sessions.schema}.{TABLE_USERS} SET record = record - 'disabled_by'")
     await world.redis.delete(world.cache.holds_key())
     for path in (world.cards.root / "holds").rglob("*.json"):
         path.unlink()
@@ -236,10 +239,12 @@ async def test_a_list_from_before_owes_its_holds_once(world):
     assert world.has_file(PERSON) and world.has_file("one")
     await world.people.ensure_schema()
     assert (await world.row(PERSON))["unfinished"] is False  # the second start owes nothing
+    said = await world.let_in(address=MAIL)  # the usual press brings back whom the older version took off
+    assert await world.off(PERSON) is False and "still_off" not in said and await world.held(PERSON) is False
     async with world.sessions._pool.acquire() as connection:
-        await connection.execute(f"UPDATE {world.sessions.schema}.{TABLE_USERS} SET record = record - 'disabled_by'")
-    said = await world.let_in(address=MAIL)
-    assert await world.off(PERSON) is True and said["still_off"] == 1  # nothing says who switched it off: it stays off
+        assert await connection.fetchval(f"SELECT record ? 'disabled_by' FROM {world.sessions.schema}.{TABLE_USERS} "
+                                         "WHERE subject = 'provider:elsewhere'") is False
+    assert await world.off("provider:elsewhere") is True
 
 
 async def test_of_two_accounts_with_one_address_the_protected_one_stays(world):
