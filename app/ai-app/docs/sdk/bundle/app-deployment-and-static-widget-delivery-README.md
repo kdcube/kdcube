@@ -123,18 +123,21 @@ Each app receives generated state under its normal storage root:
 During a rolling update an old and a new server run side by side on the same bundle storage:
 
 - **Each version has its own record,** and a server reads only that of the version it serves. A new version never
-  changes the record or the pages of another one.
+  changes the record or the pages of another one. Is a folder gone that the record names, the page answers 503; another
+  version's page is never given instead. The next preparation builds it again.
 - **A page's folder is named after the content it is built from.** A page that didn't change keeps its folder and isn't
   built again, and the way back to an earlier version builds nothing.
 - **A page can come from one server and the request for its files reach the other.** A file under `assets/` that the
   own build lacks is looked for in the other builds of the same page, after the same access checks. Give these files a
-  content hash in their name, as Vite does.
+  content hash in their name, as Vite does. No link is followed in that search.
 - **Old versions go when a new one is recorded.** The last three versions stay, and whatever was used within the last
-  24 hours. A page folder stays as long as a kept record names it.
+  24 hours. A running server renews the versions it serves once an hour, so they stay however many others are
+  deployed. A page folder stays as long as a kept record names it.
 
 `ui/` and `static-widget-surfaces.v1.json` come from platform releases before this layout. They are neither changed nor
-removed, so that such a server can still run, or be started again. Once, the first build lays its `assets/` files beside
-the ones in `ui/`, without replacing any. An app that fills `ui/` with a build step of its own is still served from there.
+removed, so that such a server can still run, or be started again. At each preparation the `assets/` files of this version
+are laid beside the ones in `ui/` where they are missing, without replacing any; they go again with their build. An app
+that fills `ui/` with a build step of its own is still served from there.
 
 Local deployments use configured local bundle storage. Shared proc deployments
 use the shared filesystem mounted as bundle storage, such as EFS. Static app

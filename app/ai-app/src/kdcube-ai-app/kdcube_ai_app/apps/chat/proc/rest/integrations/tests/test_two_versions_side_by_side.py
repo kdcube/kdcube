@@ -7,7 +7,10 @@ Each version is deployed by the real deployment and served by the real routes; o
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,10 +18,10 @@ import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
-from kdcube_ai_app.apps.chat.proc.app_deployment import coordinator
+from kdcube_ai_app.apps.chat.proc.app_deployment import coordinator, storage
 from kdcube_ai_app.apps.chat.proc.rest.integrations import asset_serving, integrations
 from kdcube_ai_app.apps.chat.sdk.solutions.chatbot.entrypoint import BaseEntrypoint
-from kdcube_ai_app.infra.plugin import bundle_storage
+from kdcube_ai_app.infra.plugin import bundle_storage, ui_pages
 from kdcube_ai_app.infra.plugin.bundle_loader import BundleInterfaceManifest, BundleSpec, UIWidgetSpec
 
 T, P, APP = "tenant-a", "project-a", "app@1-0"
@@ -55,6 +58,7 @@ class Servers:
             return SimpleNamespace(ready=True, desired_generation=self.server, serving_generation=None)
 
         monkeypatch.setattr(coordinator, "static_widget_deployment_enabled", lambda: True)
+        monkeypatch.setattr(storage, "static_widget_deployment_enabled", lambda: True)
         monkeypatch.setattr(coordinator, "get_bundle_props_from_authority", props)
         monkeypatch.setattr(coordinator, "resolve_app_storage_root", storage_root)
         monkeypatch.setattr(coordinator, "get_settings", lambda: SimpleNamespace(PLATFORM=SimpleNamespace(
@@ -140,17 +144,136 @@ async def test_the_way_back_builds_nothing(servers) -> None:
 
 @pytest.mark.asyncio
 async def test_a_version_that_was_never_deployed_is_not_given_anothers_page(servers) -> None:
+    earlier_pages(servers)
     await servers.deploy("old")
     with pytest.raises(HTTPException) as refused:
         await servers.ask("unknown", "list", "index.html")
     assert refused.value.status_code == 503 and refused.value.detail["state"] == "widget_artifact_missing"
+    with pytest.raises(HTTPException) as refused:
+        await servers.ask("unknown", "main", "index.html")
+    assert refused.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_a_page_whose_folder_is_gone_is_not_replaced_by_another_versions(servers) -> None:
+    earlier_pages(servers)
+    await servers.deploy("old")
+    gone = servers.storage / ui_pages.current_pages(servers.storage)["main"]
+    await servers.deploy("new")
+    shutil.rmtree(gone)
+    with pytest.raises(HTTPException) as refused:
+        await servers.ask("old", "main", "index.html")
+    assert refused.value.status_code == 503 and refused.value.detail["code"] == "main_view_artifact_missing"
+    assert await servers.ask("new", "main", "index.html") == "assets/main-new.js"
+    # The route for a site's files looks at the same folder.
+    assert await storage.built_page_root(servers.storage, page="main", application_generation="old") == gone
+    await servers.deploy("old")   # prepared again, it is there again
+    assert await servers.ask("old", "main", "index.html") == "assets/main-old.js"
+
+
+def earlier_pages(servers) -> Path:
+    """What a server from before pages had folders of their own built."""
+    for folder, name in (("ui", "main-earlier"), ("ui/widgets/list", "list-earlier")):
+        (servers.storage / folder / "assets").mkdir(parents=True, exist_ok=True)
+        (servers.storage / folder / "index.html").write_text(f"<script src=assets/{name}.js></script>")
+        (servers.storage / folder / "assets" / f"{name}.js").write_text(name)
+    return servers.storage / "ui"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("links", [True, False], ids=["hard links", "no hard links"])
+async def test_an_earlier_server_has_the_files_of_every_new_build(servers, monkeypatch, links) -> None:
+    if not links:
+        def refuse(*_, **__):
+            raise PermissionError("this storage has no hard links")
+        monkeypatch.setattr(ui_pages.os, "link", refuse)
+    ui = earlier_pages(servers)
+    await servers.deploy("one")
+    await servers.deploy("two")
+    for name in ("earlier", "one", "two"):
+        assert (ui / "assets" / f"main-{name}.js").read_text().strip() == f"main-{name}"
+        assert (ui / "widgets/list/assets" / f"list-{name}.js").read_text().strip() == f"list-{name}"
+    assert "main-earlier" in (ui / "index.html").read_text()
+    # A way back: the earlier server builds its pages anew and empties its folder. Then version two comes again.
+    shutil.rmtree(ui)
+    earlier_pages(servers)
+    await servers.deploy("two")
+    assert (ui / "assets/main-two.js").exists() and (ui / "widgets/list/assets/list-two.js").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_file_of_the_earlier_server_is_never_replaced(servers) -> None:
+    ui = earlier_pages(servers)
+    (ui / "assets/main-one.js").write_text("its own")
+    await servers.deploy("one")
+    assert (ui / "assets/main-one.js").read_text() == "its own"
+    for path in (servers.storage / ".ui.pages").rglob("*"):
+        os.utime(path, (1, 1))
+    ui_pages.publish_current(servers.storage, {})
+    assert ui_pages.prune(servers.storage, ())
+    assert (ui / "assets/main-one.js").read_text() == "its own"       # not ours, so it stays
+    assert not (ui / "widgets/list/assets/list-one.js").exists()      # ours goes with its build
+    assert (ui / "assets/main-earlier.js").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_version_that_is_served_for_long_stays(servers) -> None:
+    def days_pass() -> None:
+        for path in servers.storage.rglob("*"):
+            os.utime(path, (path.stat().st_mtime - 2 * 24 * 3600,) * 2)
+
+    for version in ("serving", "unused"):
+        await servers.deploy(version)
+    for version in ("a", "b", "c", "d"):
+        days_pass()
+        await storage.renew_version(servers.storage, "serving")   # as its server does every hour
+        await servers.deploy(version)
+    assert await servers.ask("serving", "main", "index.html") == "assets/main-serving.js"
+    assert await servers.ask("serving", "list", "index.html") == "assets/list-serving.js"
+    assert await storage.load_deployment_manifest(servers.storage, "unused") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["page", "record"])
+async def test_a_version_taken_into_use_during_the_clean_up_stays(servers, monkeypatch, kind) -> None:
+    await servers.deploy("old")
+    page = servers.storage / ui_pages.current_pages(servers.storage)["main"]
+    for version in ("a", "b", "c"):
+        await servers.deploy(version)
+    record = storage.deployment_manifest_path(servers.storage, "old")
+    for path in servers.storage.rglob("*"):
+        os.utime(path, (time.time() - 2 * 24 * 3600,) * 2)
+    wanted = page if kind == "page" else record
+    rename = Path.rename
+
+    def used_at_that_moment(self, target):
+        if self == wanted:
+            os.utime(self)
+        return rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", used_at_that_moment)
+    await storage.keep_recent_versions(servers.storage, "c")
+    assert wanted.exists()
+    if kind == "record":
+        assert await servers.ask("old", "main", "index.html") == "assets/main-old.js"
+    assert not list(servers.storage.rglob(".removed.*"))
+
+
+@pytest.mark.asyncio
+async def test_no_linked_folder_is_searched(servers, tmp_path) -> None:
+    await servers.deploy("old")
+    outside = tmp_path / "outside"
+    (outside / "assets").mkdir(parents=True)
+    (outside / "assets/secret.js").write_text("secret")
+    (servers.storage / ".ui.pages/main/linked").symlink_to(outside)
+    (servers.storage / "ui").symlink_to(outside)
+    assert ui_pages.asset_of_another_build(servers.storage, "main", "assets/secret.js") is None
+    assert ui_pages.asset_of_another_build(servers.storage, "main", "assets/main-old.js") is not None
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["assets/../../../secret.js", "assets/nowhere.js", "../secret.js", "secret.js"])
 async def test_only_files_of_the_pages_other_builds_are_found(servers, path) -> None:
-    from kdcube_ai_app.infra.plugin import ui_pages
-
     await servers.deploy("old")
     (servers.storage / "secret.js").write_text("secret")
     (servers.storage / ".ui.pages" / "secret.js").write_text("secret")
@@ -165,8 +288,6 @@ async def test_only_files_of_the_pages_other_builds_are_found(servers, path) -> 
 
 @pytest.mark.asyncio
 async def test_the_asset_route_finds_the_other_builds_file(servers) -> None:
-    from kdcube_ai_app.infra.plugin import ui_pages
-
     await servers.deploy("old")
     await servers.deploy("new")
     sent: list[dict] = []

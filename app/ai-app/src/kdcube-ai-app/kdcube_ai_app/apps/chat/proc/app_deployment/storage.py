@@ -11,6 +11,7 @@ import re
 import time
 
 from kdcube_ai_app.apps.chat.proc.app_deployment.models import AppStaticSurfaceManifest
+from kdcube_ai_app.apps.chat.proc.app_deployment.modes import static_widget_deployment_enabled
 from kdcube_ai_app.infra.plugin import ui_pages
 from kdcube_ai_app.infra.plugin.bundle_storage import storage_for_spec
 
@@ -89,15 +90,20 @@ def _recorded_page(manifest: AppStaticSurfaceManifest | None, page: str) -> str 
 
 
 def _built_page_root_sync(storage_root: pathlib.Path, page: str, application_generation: str | None) -> pathlib.Path:
-    manifest = (_load_deployment_manifest_sync(storage_root, application_generation)
-                if application_generation else None)
-    return ui_pages.page_root(pathlib.Path(storage_root), page, _recorded_page(manifest, page))
+    if application_generation:
+        manifest = _load_deployment_manifest_sync(storage_root, application_generation)
+        if manifest is not None or static_widget_deployment_enabled():
+            return ui_pages.recorded_page_root(pathlib.Path(storage_root), page, _recorded_page(manifest, page))
+    return ui_pages.page_root(pathlib.Path(storage_root), page)
 
 
 async def built_page_root(
     storage_root: pathlib.Path, *, page: str, application_generation: str | None
 ) -> pathlib.Path:
-    """The folder a page of this version is served from. It need not exist."""
+    """The folder a page of this version is served from. It need not exist: another version's is never given instead.
+
+    Only where apps are not deployed (delivery mode ``legacy``) no version has a record, and all share the last build.
+    """
     return await asyncio.to_thread(_built_page_root_sync, storage_root, page, application_generation)
 
 
@@ -120,35 +126,52 @@ async def write_deployment_manifest(
     return await asyncio.to_thread(_write_deployment_manifest_sync, storage_root, manifest)
 
 
+def recorded_pages(manifest: AppStaticSurfaceManifest) -> dict[str, str]:
+    """Each page of a version with its folder."""
+    pages = {ui_pages.widget_page(alias): widget.artifact_relpath for alias, widget in manifest.widgets.items()}
+    return {page: relpath for page, relpath in {ui_pages.MAIN_PAGE: manifest.main_view_relpath, **pages}.items() if relpath}
+
+
+def _renew_version_sync(storage_root: pathlib.Path, application_generation: str | None) -> None:
+    try:
+        os.utime(deployment_manifest_path(storage_root, application_generation))
+    except OSError:
+        pass
+
+
+async def renew_version(storage_root: pathlib.Path, application_generation: str | None) -> None:
+    """A server uses this version now: it stays for another day, however many others are deployed."""
+    await asyncio.to_thread(_renew_version_sync, storage_root, application_generation)
+
+
 def _keep_recent_versions_sync(storage_root: pathlib.Path, application_generation: str | None) -> list[str]:
     root = pathlib.Path(storage_root)
     used = deployment_manifest_path(root, application_generation)
-    try:
-        os.utime(used)
-    except OSError:
-        pass
+    _renew_version_sync(root, application_generation)
     limit = time.time() - ui_pages.KEEP_UNUSED_SECONDS
     pages: set[str] = set()
     removed: list[str] = []
     for position, path in enumerate(_deployment_manifest_paths(root)):
-        try:
-            recent = position < KEEP_VERSIONS or path == used or path.stat().st_mtime > limit
-        except OSError:
-            continue
-        if not recent:
-            path.with_suffix(".signature").unlink(missing_ok=True)
-            path.unlink(missing_ok=True)
-            removed.append(path.name)
-            continue
+        if position >= KEEP_VERSIONS and path != used:
+            hidden = ui_pages.set_aside_if_unused(path, limit=limit)
+            if hidden is not None:
+                hidden.unlink(missing_ok=True)
+                if not path.exists():
+                    path.with_suffix(".signature").unlink(missing_ok=True)
+                    removed.append(path.name)
+                    continue
+        # After the decision: a record that was taken into use meanwhile keeps its pages too.
         manifest = _read_manifest(path)
         if manifest is not None:
-            pages.update(filter(None, (manifest.main_view_relpath,
-                                       *(widget.artifact_relpath for widget in manifest.widgets.values()))))
+            pages.update(recorded_pages(manifest).values())
     return removed + ui_pages.prune(root, pages)
 
 
 async def keep_recent_versions(storage_root: pathlib.Path, application_generation: str | None) -> list[str]:
-    """This version is used now. Older records and pages go: all but the last three and what was used within a day."""
+    """This version is used now. Older records and pages go: all but the last three and what was used within a day.
+
+    Called with the lock of the publication held.
+    """
     return await asyncio.to_thread(_keep_recent_versions_sync, storage_root, application_generation)
 
 

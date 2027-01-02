@@ -4205,6 +4205,9 @@ async def serve_static_asset(
     ) if storage_root else None
 
     if not ui_root or not ui_root.exists():
+        if ui_root and not ui_root.name.startswith(".") and ui_pages.PAGES_DIRNAME in ui_root.parts:
+            # This version has the page, and its folder is gone: no other version's page instead.
+            raise HTTPException(status_code=503, detail={"code": "main_view_artifact_missing", "bundle_id": bundle_id})
         raise HTTPException(status_code=404, detail=f"Bundle '{bundle_id}' does not have a built UI")
 
     # Prevent path traversal

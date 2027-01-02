@@ -2703,7 +2703,8 @@ class BaseEntrypoint:
         if pages or ui_pages.current_pages(storage_root):
             await asyncio.to_thread(ui_pages.publish_current, storage_root, pages)
         if not self._ui_build_owned_by_app_deployment():
-            # Otherwise the deployment does it, which knows the pages of every version.
+            # Otherwise the deployment does both, which knows the pages of every version.
+            await asyncio.to_thread(ui_pages.lay_beside_earlier_pages, storage_root, pages)
             await asyncio.to_thread(ui_pages.prune, storage_root, ())
 
     def bundle_storage_root(self) -> Optional[pathlib.Path]:
