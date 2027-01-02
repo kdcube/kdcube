@@ -180,11 +180,14 @@ An application can give a person a short link to one stored attachment of a conv
 
 ## Signed file URLs
 
-The SDK issues signed URLs for fetching or uploading one file. The
+The SDK issues signed URLs for fetching or uploading one file. For downloads, the
 `storage.download_links.max_ttl_seconds` setting in `assembly.yaml` caps the
 lifetime of each newly issued URL at one hour by default. A caller that requests
 more time gets a link that expires at the cap. The SDK still requests 15 minutes
 when the caller supplies no lifetime.
+
+Upload-only URLs use the lifetime requested by their issuing route, up to 24
+hours. A route may allow time for a person to approve an upload.
 
 Set the cap to a whole number from 60 to 86,400 seconds. An omitted or null
 setting uses the default. Other values outside the allowed range or type

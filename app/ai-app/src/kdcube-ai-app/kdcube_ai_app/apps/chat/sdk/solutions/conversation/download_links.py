@@ -46,14 +46,15 @@ def _as_secret(secret: Any) -> bytes:
     return str(secret or "").encode("utf-8")
 
 
-def _clamp_ttl(ttl_seconds: int) -> int:
-    from kdcube_ai_app.apps.chat.sdk.config_scopes import _load_assembly_plain
+def _clamp_ttl(ttl_seconds: int, *, writes: bool) -> int:
+    limit = MAX_TTL_SECONDS
+    if not writes:
+        from kdcube_ai_app.apps.chat.sdk.config_scopes import _load_assembly_plain
 
-    limit = _load_assembly_plain(_TTL_LIMIT_SETTING)
-    if limit is None:
-        limit = DEFAULT_MAX_TTL_SECONDS
-    if type(limit) is not int or not MIN_TTL_SECONDS <= limit <= MAX_TTL_SECONDS:
-        raise ValueError(f"{_TTL_LIMIT_SETTING} must be an integer from {MIN_TTL_SECONDS} to {MAX_TTL_SECONDS}")
+        configured = _load_assembly_plain(_TTL_LIMIT_SETTING)
+        limit = DEFAULT_MAX_TTL_SECONDS if configured is None else configured
+        if type(limit) is not int or not MIN_TTL_SECONDS <= limit <= MAX_TTL_SECONDS:
+            raise ValueError(f"{_TTL_LIMIT_SETTING} must be an integer from {MIN_TTL_SECONDS} to {MAX_TTL_SECONDS}")
     try:
         ttl = int(ttl_seconds)
     except Exception:
@@ -100,7 +101,7 @@ def mint_file_download_token(
     if not key:
         raise ValueError("download token signing secret is not configured")
     issued = int(now if now is not None else time.time())
-    expires_at = issued + _clamp_ttl(ttl_seconds)
+    expires_at = issued + _clamp_ttl(ttl_seconds, writes=writes)
     payload = {
         "v": TOKEN_VERSION,
         "fi_ref": str(fi_ref or "").strip(),
@@ -132,11 +133,14 @@ def verify_file_download_token(
     now: int | None = None,
     require_user_scope: bool = True,
     writes: bool = False,
+    allow_unmarked_write: bool = False,
 ) -> Dict[str, Any]:
     """Verify a download token and return its payload dict.
 
     Checks signature, expiry, and that the token was minted for exactly this
     ``fi_ref``. Raises ValueError on any mismatch — the caller maps that to a 4xx.
+    ``allow_unmarked_write`` is for existing upload routes whose old signer
+    omitted the use marker. Only use it with an upload-specific file reference.
     """
     key = _as_secret(secret)
     if not key:
@@ -156,7 +160,8 @@ def verify_file_download_token(
         raise ValueError("download token payload is invalid")
     if str(payload.get("fi_ref") or "") != str(fi_ref or "").strip():
         raise ValueError("download token does not match the requested file")
-    if payload.get("use") != ("write" if writes else None):
+    allowed_uses = ("write", None) if writes and allow_unmarked_write else ("write" if writes else None,)
+    if payload.get("use") not in allowed_uses:
         raise ValueError("token is not for this use")
     try:
         expires_at = int(payload.get("exp") or 0)
