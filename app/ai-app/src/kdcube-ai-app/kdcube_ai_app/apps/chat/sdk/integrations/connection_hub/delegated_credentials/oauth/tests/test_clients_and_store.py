@@ -43,13 +43,15 @@ class FakeRedis:
 
     It models a Redis whose current run has already been swept against durable
     Cards (connection_hub cards/reconcile.py): INFO reports ``RUN_ID`` and every
-    ``...:cards-epoch`` key reads as that run unless a test sets it.
+    ``...:cards-epoch`` key reads as that run unless a test sets it. Its set of
+    held people (cards/holds.py) is known and empty until a test fills ``held``.
     """
 
     RUN_ID = "fake-redis-run"
 
     def __init__(self):
         self.values: dict[str, str] = {}
+        self.held: set[str] = {"known"}
         self.ttls: dict[str, int] = {}
 
     async def info(self, section=None):
@@ -81,6 +83,9 @@ class FakeRedis:
         if key.endswith(":cards-epoch") and key not in self.values:
             return self.RUN_ID
         return self.values.get(key)
+
+    async def smismember(self, _key, members):
+        return [int(member in self.held) for member in members]
 
     async def delete(self, *keys):
         removed = 0
@@ -153,6 +158,10 @@ class _FakePipeline:
 
     def get(self, key):
         self._calls.append(lambda: self._redis.get(key))
+        return self
+
+    def smismember(self, key, members):
+        self._calls.append(lambda: self._redis.smismember(key, members))
         return self
 
     async def execute(self):

@@ -91,6 +91,9 @@ STILL_UPDATING_RETRY_SECONDS = 60.0
 # read is asked again too.
 _UPDATING = AUTHORITY_UPDATE_REASONS | {"card_version_effects_pending", "control_card_dependency_changed",
                                         "control_card_lookup_unavailable"}
+# The person may not use the deployment now (Connection Hub's ``cards/holds.py``). Their Card is unchanged, but none of
+# their connections stays open.
+_GRANTOR_HELD = "grantor_held"
 _READ_BLOCK_MS = 5000
 _RETRY_SECONDS = 1.0
 Scope = tuple[str, str]  # (tenant, project)
@@ -263,6 +266,9 @@ class CardPasses:
                 expected_delegate_subject=_text(data_bus_scope.get("delegate_identity")),
                 card_store=delegated_card_store(tenant=tenant, project=project))
         except LiveGrantCardError as exc:
+            if exc.reason == _GRANTOR_HELD:
+                await self._close(sid, reason=exc.reason)
+                return False
             await self._forget_pass(sid)
             if exc.reason in _UPDATING:
                 LOGGER.debug("[card_passes] Card in a change sid=%s reason=%s; no pass yet", sid, exc.reason)

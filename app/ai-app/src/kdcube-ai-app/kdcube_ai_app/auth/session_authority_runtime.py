@@ -417,6 +417,12 @@ async def prepare_configured_session_authority(
                 generation_id=config.generation_id,
             ),
         )
+    if sign_in_list is not None:
+        # Before this process answers anybody: what an earlier one, stopped in the middle, still owed. Never stops a start.
+        from kdcube_ai_app.auth.bundle.first_sign_in_follow import follow, known_to_hub
+
+        known_to_hub(sign_in_list)
+        await follow(sign_in_list, sessions=bundle_store, redis=projection_redis)
     return activate_session_authority_stores(
         tenant=scope[0],
         project=scope[1],

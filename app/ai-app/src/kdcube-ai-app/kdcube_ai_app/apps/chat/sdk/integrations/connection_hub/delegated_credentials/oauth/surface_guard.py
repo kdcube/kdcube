@@ -196,6 +196,10 @@ def _live_grant_refusal(reason: str) -> JSONResponse:
             f"The agent's permissions are being updated (up to about {AUTHORITY_UPDATE_RETRY_SECONDS // 60} "
             "minutes); this tool is unavailable for now. Try again later.",
             headers={"Retry-After": str(AUTHORITY_UPDATE_RETRY_SECONDS)}, reason=updating)
+    if reason == "grantor_held":
+        return _json_response(503, "temporarily_unavailable",
+                              "The person this agent works for can't use this deployment now.",
+                              headers={"Retry-After": "300"}, reason=reason)
     return _json_response(503, "temporarily_unavailable", "Current delegated authorization state is unavailable",
                           reason=f"live_grant_{reason}")
 

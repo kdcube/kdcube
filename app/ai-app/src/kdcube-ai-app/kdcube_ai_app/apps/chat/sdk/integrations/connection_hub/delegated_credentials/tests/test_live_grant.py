@@ -41,10 +41,14 @@ def _projections_swept(monkeypatch):
     async def _ready(self):
         return True
 
-    async def _read_in_current_run(self, access_id):
+    async def _read_in_current_run(self, access_id, *, call_of=""):
         return True, await self.read(access_id)
 
+    async def _nobody_is_held(self, subject_hash):
+        return False
+
     monkeypatch.setattr(CardProjectionEpochGate, "is_ready", _ready)
+    monkeypatch.setattr(_CardCache, "grantor_is_held", _nobody_is_held)
     monkeypatch.setattr(
         _CardCache, "read_in_current_run", _read_in_current_run
     )

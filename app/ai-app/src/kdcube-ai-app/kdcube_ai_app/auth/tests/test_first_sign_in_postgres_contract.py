@@ -105,7 +105,7 @@ async def test_removal_of_an_existing_account_ends_sessions_and_relisting_restor
         assert (await admit(signup_list, subject, old_address)).admitted_by == "place"
     session = await authority.login(sub=subject, ttl_seconds=300)
 
-    async def end_sessions(accounts):
+    async def end_sessions(accounts, **_more):
         return sum([await store.invalidate_user(account) for account in accounts])
 
     removed = await admin.take_off(signup_list, ACTOR, address=address, end_sessions=end_sessions)

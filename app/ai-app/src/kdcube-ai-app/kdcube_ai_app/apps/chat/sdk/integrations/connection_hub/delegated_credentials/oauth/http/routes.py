@@ -3666,6 +3666,8 @@ _TRANSIENT_LIVE_GRANT_REASONS = {
     "control_card_dependency_changed": 5,
     "durable_card_unreadable": 30,
     "durable_card_history_unreadable": 30,
+    # The person may not use the deployment now. The login stays good: it works again once they are let in.
+    "grantor_held": 300,
 }
 
 

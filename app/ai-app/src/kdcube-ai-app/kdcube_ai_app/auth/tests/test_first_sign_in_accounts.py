@@ -40,10 +40,15 @@ def store(monkeypatch):
     made = AccountsStore(people={"provider:two": "two@example.test"}, places=5)
     ended = []
 
-    async def end_sessions(accounts):
+    async def end_sessions(accounts, **_more):
         ended.append(list(accounts))
         return len(accounts)
-    made.ended = ended
+    made.ended, made.followed = ended, []
+
+    async def follow(of, *, only=None):
+        made.followed.append(of)
+        return 0
+    monkeypatch.setattr(admin, "_follow", follow)
     monkeypatch.setattr(admin, "_bound_store", lambda: made)
     monkeypatch.setattr(admin, "_never_kept_out", lambda: frozenset({"founder@example.test"}))
     monkeypatch.setattr(admin, "_server_accounts", lambda: frozenset({"robot@example.test"}))
@@ -82,6 +87,19 @@ async def test_the_apps_yes_never_replaces_the_persons_own_signed_in_browser(mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("door", ["app", "signed call"])
+async def test_the_agents_of_a_person_follow_through_every_door(store, signed, door):
+    async def ask(action):
+        given = {"person": "provider:two"}
+        if door == "app":
+            return await admin.first_sign_in_for_app(browser(), action, allowed=True, given=given)
+        return await admin.first_sign_in_for_signed_call(action, **SIGNED, given=given)
+
+    assert "error" not in await ask("take_off") and store.followed == [store]
+    assert "error" not in await ask("add_address") and store.followed == [store, store]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("action,given", [
     ("take_off", {"address": "founder@example.test", "protected": frozenset()}),
     ("take_off", {"address": "two@example.test", "actor_subject": "provider:somebody"}),
@@ -106,7 +124,7 @@ async def test_the_protection_of_taking_off_holds_for_an_app_too(store):
     assert store.addresses == {} and store.ended == []
     done = await take_off("two@example.test")
     assert done["failed_step"] is None and store.addresses == {"two@example.test": "kept_out"}
-    assert store.ended == [["provider:two"], ["provider:two"]]
+    assert store.ended == [["provider:two"]]
 
 
 @pytest.mark.asyncio

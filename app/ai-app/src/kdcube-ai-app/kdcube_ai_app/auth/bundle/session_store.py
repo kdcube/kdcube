@@ -12,6 +12,7 @@ from kdcube_ai_app.auth.bundle.session_issuance_store import (
     SessionIssuanceReservation,
 )
 from kdcube_ai_app.auth.bundle.session_schema import (
+    DISABLED_BY,
     TABLE_ISSUANCES,
     TABLE_SESSIONS,
     TABLE_USERS,
@@ -216,7 +217,7 @@ class BundleSessionStore(Protocol):
 
     async def revoke_session(self, session_id: str) -> bool: ...
 
-    async def invalidate_user(self, sub: str) -> int: ...
+    async def invalidate_user(self, sub: str, *, only_off: bool = False) -> int: ...
 
     async def delete_user(self, sub: str) -> bool: ...
 
@@ -554,6 +555,8 @@ class PostgresBundleSessionStore:
                 existing = existing_record or initial
                 merged = dict(existing)
                 merged.update(dict(updates))
+                if "disabled" in updates:  # set by this caller now: the account is no longer off because of another
+                    merged.pop(DISABLED_BY, None)
                 merged["sub"] = subject
                 merged["created_at"] = int(existing.get("created_at") or timestamp)
                 merged["disabled"] = bool(merged.get("disabled") or False)
@@ -847,7 +850,9 @@ class PostgresBundleSessionStore:
                 )
         return _affected_rows(status) > 0
 
-    async def invalidate_user(self, sub: str) -> int:
+    async def invalidate_user(self, sub: str, *, only_off: bool = False) -> int:
+        """End every session. With ``only_off`` only while the account is switched off, decided on its locked row: an
+        older take-off that comes late can't end a session begun after the person was let in again."""
         subject = str(sub or "").strip()
         if not subject:
             return 0
@@ -857,10 +862,11 @@ class PostgresBundleSessionStore:
                     f"""
                     SELECT subject
                     FROM {self.schema}.{TABLE_USERS}
-                    WHERE subject = $1 AND state = 'active'
+                    WHERE subject = $1 AND state = 'active' AND (disabled OR NOT $2::boolean)
                     FOR UPDATE
                     """,
                     subject,
+                    only_off,
                 )
                 if user is None:
                     return 0

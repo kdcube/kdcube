@@ -66,6 +66,9 @@ class FakeStore:
         self._check()
         return self.people.get(subject)
 
+    async def end_late_sessions(self, address, accounts):
+        return len(accounts) if self.addresses.get(address) == "kept_out" else 0
+
     async def accounts_for_email(self, email):
         self._check()
         return [one for one, mail in self.people.items() if mail == email]
@@ -128,7 +131,7 @@ async def test_setting_places_answers_the_state():
 
 @pytest.mark.asyncio
 async def test_taking_off_an_address_answers_its_parts_and_the_state_flat():
-    async def ended(accounts):
+    async def ended(accounts, **_more):
         return len(accounts)
     got = await admin.take_off(FakeStore(), ACTOR, address="ana@example.test", end_sessions=ended)
     assert got["address"]["kept_out_now"] is True
@@ -139,7 +142,7 @@ async def test_taking_off_an_address_answers_its_parts_and_the_state_flat():
 
 @pytest.mark.asyncio
 async def test_a_failed_session_ending_keeps_the_marks_and_says_sessions():
-    async def broken(accounts):
+    async def broken(accounts, **_more):
         raise RuntimeError("down")
     store = FakeStore(people={"cognito:ana": "ana@example.test"})
     got = await admin.take_off(store, ACTOR, address="ana@example.test", end_sessions=broken)

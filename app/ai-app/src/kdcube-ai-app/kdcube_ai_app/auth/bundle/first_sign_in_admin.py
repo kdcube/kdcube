@@ -14,6 +14,7 @@ browser made and whose signature it has proven, ``first_sign_in_for_signed_call`
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Mapping
 from typing import Any
@@ -84,8 +85,11 @@ async def accounts(store: FirstSignInStore, actor: str, *, query: str = "", page
 
 
 async def add_address(store: FirstSignInStore, actor: str, *, address: str | None = None,
-                      person: str | None = None) -> dict[str, Any]:
-    """An address is listed again (its marks clear, the people with it come back), or one person is let in again."""
+                      person: str | None = None, follow: Any = None) -> dict[str, Any]:
+    """An address is listed again (its marks clear, the people with it come back), or one person is let in again.
+
+    ``follow`` lets their agents work again. The person is in either way: what fails there is tried again by itself.
+    """
     if (address is None) == (person is None):
         return {"error": ERROR_ADDRESS_INVALID}
     try:
@@ -95,7 +99,7 @@ async def add_address(store: FirstSignInStore, actor: str, *, address: str | Non
                 return {"error": ERROR_UNKNOWN_PERSON}
             if answer["outcome"] == "no_place_left":
                 return {"error": ERROR_NO_PLACE_LEFT}
-            return _flat(answer)
+            return await _followed(store, _flat(answer), follow)
         target = norm(address)
         if not _valid_address(target):
             return {"error": ERROR_ADDRESS_INVALID}
@@ -106,7 +110,7 @@ async def add_address(store: FirstSignInStore, actor: str, *, address: str | Non
         return {"error": ERROR_UNAVAILABLE}
     if not answer["added"] and not answer["cleared"]:
         return {"error": ERROR_ALREADY_THERE}
-    return _flat(answer)
+    return await _followed(store, _flat(answer), follow if answer["cleared"] else None)
 
 
 async def refuse(store: FirstSignInStore, actor: str, *, address: str | None = None) -> dict[str, Any]:
@@ -139,11 +143,14 @@ async def set_places(store: FirstSignInStore, actor: str, *, places: Any) -> dic
 
 async def take_off(store: FirstSignInStore, actor: str, *, address: str | None = None,
                    person: str | None = None, protected: frozenset[str] = frozenset(),
-                   actor_subject: str | None = None, end_sessions: Any = None) -> dict[str, Any]:
+                   actor_subject: str | None = None, end_sessions: Any = None,
+                   follow: Any = None) -> dict[str, Any]:
     """Accounts are found on the session store's users table, by the mail they record and by the list's own rows.
 
-    The check for ``yourself`` and ``protected`` covers every account behind the address, and the administrator's
-    own subject, so that a row with another address cannot take an administrator off.
+    The check for ``yourself`` covers every account behind the address, and the administrator's own subject, so that a
+    row with another address cannot take an administrator off. ``protected`` is decided for each account: one with a
+    protected address of its own stays as it is, and the others behind the same address are taken off. It refuses when
+    the given address or person is protected, or when no account would be left to take off.
     """
     if (address is None) == (person is None):
         return {"error": ERROR_ADDRESS_INVALID}
@@ -161,42 +168,72 @@ async def take_off(store: FirstSignInStore, actor: str, *, address: str | None =
                 accounts = sorted({*accounts, *await store.accounts_for_email(mail)})
         # The checks cover every mail of every account, from the users table and from the list: a row without an
         # address is asked by its subject, and yourself is asked of each account of the administrator's own mail.
-        mails = await store.mails_of(accounts)
-        if address is not None:
-            mails = sorted({*mails, norm(address)})
-        if any(mail in protected for mail in mails):
+        mails = {account: set(await store.mails_of([account])) for account in accounts}
+        spared = [account for account in accounts if mails[account] & protected]
+        if address is not None and target in protected or person in spared or accounts and spared == accounts:
             return {"error": ERROR_PROTECTED}
-        if norm(actor) in mails or (actor_subject is not None and actor_subject in accounts):
+        if (norm(actor) in {mail for own in mails.values() for mail in own}
+                or address is not None and norm(actor) == target
+                or (actor_subject is not None and actor_subject in accounts)):
             return {"error": ERROR_YOURSELF}
-        if address is not None:
-            answer = await store.take_off(address=target, subject=None, subjects=accounts, actor=norm(actor))
-        else:
-            answer = await store.take_off(address=None, subject=person, subjects=accounts, actor=norm(actor))
-        answer["_accounts"] = accounts
+        accounts = [account for account in accounts if account not in spared]
+        answer = await store.take_off(
+            address=None if address is None else target, subject=person, subjects=accounts, actor=norm(actor),
+            **({"spared": spared} if spared else {}))
+        answer["_accounts"], answer["_spared"] = accounts, spared
     except FirstSignInStoreUncertain:
         raise
     except FirstSignInStoreError:
         return {"error": ERROR_UNAVAILABLE}
     if answer.get("error") == "unknown_person":
         return {"error": ERROR_UNKNOWN_PERSON}
-    return await _end_sessions_and_check(store, answer, end_sessions)
+    marked = answer.pop("_marked", accounts)
+    # Together: agents lose their access at once, whatever ending the sessions takes, and the other way round.
+    left, answer = await asyncio.gather(
+        _left_to_follow(store, follow, only=marked), _end_sessions_and_check(store, answer, end_sessions))
+    return _with_what_is_left(answer, left)
+
+
+async def _followed(store: FirstSignInStore, answer: dict[str, Any], follow: Any) -> dict[str, Any]:
+    """The connections of the person's agents follow the saved change. ``failed_step: "connections"`` when some don't yet."""
+    return _with_what_is_left(answer, await _left_to_follow(store, follow))
+
+
+def _with_what_is_left(answer: dict[str, Any], left: int) -> dict[str, Any]:
+    return {**answer, "failed_step": answer.get("failed_step") or "connections"} if left else answer
+
+
+async def _left_to_follow(store: FirstSignInStore, follow: Any, *, only: list[str] | None = None) -> int:
+    """``only``: just the changes of these accounts, which then wait for nobody else's."""
+    if follow is None:
+        return 0
+    try:
+        return await follow(store, only=only)
+    except Exception as exc:  # noqa: BLE001 - kinds only in the log
+        logger.error("first sign-in list: agents' connections did not follow (%s)", type(exc).__name__)
+        return 1
 
 
 async def _end_sessions_and_check(store: FirstSignInStore, answer: dict[str, Any], end_sessions: Any) -> dict[str, Any]:
-    """Ends the live sessions of the accounts taken off, then once more after the second read of their accounts.
+    """The sessions ended with the marks; now what processes keep of them goes, once more after a second read of the
+    accounts, and the sessions of whoever signed in with the address meanwhile.
 
     The marks are already saved. A failure here answers ``failed_step: "sessions"`` and keeps the marks; the same
     press, repeated, ends the sessions again. Nothing is written per sign-in or per request.
     """
-    accounts = list(answer.pop("_accounts", []))
+    accounts, spared = list(answer.pop("_accounts", [])), set(answer.pop("_spared", []))
+    ended = int(answer.pop("_ended", 0))
     if end_sessions is None:
         return _flat(answer, {"sessions_ended": None, "failed_step": "sessions"})
-    ended = 0
     try:
         ended += int(await end_sessions(accounts))
-        again = sorted({*accounts, *(await store.accounts_for_email(answer["address"]["address"]))
-                        } if "address" in answer and answer.get("address") else set(accounts))
-        ended += int(await end_sessions(again))
+        address = (answer.get("address") or {}).get("address")
+        # Who signed in with this address while it was marked has no mark and is not switched off; the next sign-in is
+        # refused. Decided and done on the address's locked row: not when it was let in again meanwhile.
+        late = sorted({*await store.accounts_for_email(address)} - {*accounts} - spared) if address else []
+        if late:
+            ended += await store.end_late_sessions(address, late)
+            await end_sessions(late)  # what other processes keep of them
     except Exception as exc:  # noqa: BLE001 - kinds only in the log, never an address
         logger.error("first sign-in list: ending sessions failed (%s)", type(exc).__name__)
         return _flat(answer, {"sessions_ended": None, "failed_step": "sessions"})
@@ -220,7 +257,9 @@ async def _administrator(request: Any) -> tuple[bool, str, str | None]:
 
 
 async def _end_sessions(accounts: list[str]) -> int:
-    """Ends every live session of these accounts through the bound session store. Raises if it cannot."""
+    """Ends every live session of these accounts through the bound session store. Raises if it cannot.
+
+    Only while an account is switched off: a let-in that came meanwhile, and the sign-in after it, stay."""
     from kdcube_ai_app.auth.session_authority_runtime import bundle_session_store_for
 
     store = bundle_session_store_for(tenant=None, project=None)
@@ -228,8 +267,20 @@ async def _end_sessions(accounts: list[str]) -> int:
         raise RuntimeError("no session store bound")
     total = 0
     for account in accounts:
-        total += int(await store.invalidate_user(account) or 0)
+        total += int(await store.invalidate_user(account, only_off=True) or 0)
     return total
+
+
+async def _follow(store: FirstSignInStore, *, only: list[str] | None = None) -> int:
+    from kdcube_ai_app.auth.bundle.first_sign_in_follow import follow
+    from kdcube_ai_app.auth.session_authority_runtime import bundle_session_store_for
+    from kdcube_ai_app.infra.redis.client import get_async_redis_client
+
+    sessions = bundle_session_store_for(tenant=None, project=None)
+    if sessions is None:
+        raise RuntimeError("no session store bound")
+    return await follow(store, sessions=sessions, redis=get_async_redis_client(_platform_settings().REDIS_URL),
+                        only=only)
 
 
 def _bound_store() -> FirstSignInStore | None:
@@ -286,7 +337,7 @@ async def first_sign_in_state(request: Any) -> dict[str, Any]:
 
 async def first_sign_in_add_address(request: Any, *, address: str | None = None,
                                     person: str | None = None) -> dict[str, Any]:
-    return await _call(request, add_address, address=address, person=person)
+    return await _call(request, add_address, address=address, person=person, follow=_follow)
 
 
 async def first_sign_in_refuse(request: Any, *, address: str | None = None) -> dict[str, Any]:
@@ -307,7 +358,7 @@ async def first_sign_in_take_off(request: Any, *, address: str | None = None,
     if protected is None or store is None:
         return {"error": ERROR_UNAVAILABLE}
     return await take_off(store, actor, address=address, person=person, protected=protected,
-                          actor_subject=subject, end_sessions=_end_sessions)
+                          actor_subject=subject, end_sessions=_end_sessions, follow=_follow)
 
 
 async def first_sign_in_accounts(request: Any, *, query: str = "", page: int = 1) -> dict[str, Any]:
@@ -443,6 +494,8 @@ async def _for_app(action: str, given: Mapping[str, Any] | None, *, actor: str, 
         fields.update(protected=_never_kept_out(), actor_subject=subject, end_sessions=_end_sessions)
         if fields["protected"] is None:
             return {"error": ERROR_UNAVAILABLE}
+    if action in ("add_address", "take_off"):
+        fields["follow"] = _follow
     return await _FOR_APPS[action][0](store, actor, **fields)
 
 

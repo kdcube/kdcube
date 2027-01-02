@@ -12,7 +12,9 @@ import uuid
 
 import pytest
 
-from connection_hub.delegated_credentials.cards.cache import DelegatedCardRuntimeCache
+pytest.importorskip("connection_hub.delegated_credentials.cards.holds", reason="this Connection Hub can't hold a person yet")
+
+from connection_hub.delegated_credentials.cards.cache import HOLDS_KNOWN, DelegatedCardRuntimeCache
 from connection_hub.delegated_credentials.cards.model import CardAuthority, ControlCardBinding, NamedServiceSelection
 from connection_hub.delegated_credentials.controls.model import new_credentialless_card
 
@@ -50,6 +52,7 @@ class _World:
 
     async def start(self):
         await self.redis.set(self.cache.projection_epoch_key(), (await self.redis.info("server"))["run_id"])
+        await self.redis.sadd(self.cache.holds_key(), HOLDS_KNOWN)
         await self.save(self.card)
         await self.save(self.control)
         return self

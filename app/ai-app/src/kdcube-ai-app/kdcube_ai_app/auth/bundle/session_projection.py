@@ -317,8 +317,8 @@ class ProjectedBundleSessionStore:
         await self._projection.delete(session_id)
         return revoked
 
-    async def invalidate_user(self, sub: str) -> int:
-        count = await self._authority.invalidate_user(sub)
+    async def invalidate_user(self, sub: str, *, only_off: bool = False) -> int:
+        count = await self._authority.invalidate_user(sub, only_off=only_off)
         await self._projection.delete_user(sub)
         return count
 
