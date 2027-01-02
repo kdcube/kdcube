@@ -14,10 +14,10 @@ python-engineio>=4.12.0
 python-socketio==5.16.4
 redis==6.2.0
 # Delegated-access authority shared with the Connection Hub application.
-connection-hub>=2026.12.30.1800,<2027
+connection-hub>=2026.12.30.1800,<2028
 # Index/vector-store primitives the conversation search imports at startup
 # (kdcube_ai_app.infra.index re-exports app_foundation.index).
-app-foundation>=2026.12.30.1800,<2027
+app-foundation>=2026.12.30.1800,<2028
 
 requests==2.32.5
 uvicorn==0.37.0
