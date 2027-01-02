@@ -9,6 +9,7 @@ import hashlib
 import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Sequence
+from urllib.parse import quote
 
 from .declaration import ADDRESS, HASH, ID, PERSON, Declaration, Match, Rule, Table, Via
 
@@ -46,8 +47,9 @@ class PersonIdentities:
         return sorted({value.strip().lower() for value in self.addresses})
 
     def needles(self) -> list[str]:
-        """Every form as it may stand inside a longer text."""
-        return list(dict.fromkeys(self.values(ID) + self.values(HASH) + self.values(ADDRESS)))
+        """Every form as it may stand inside a longer text. In a link ``google:1`` is written ``google%3A1``."""
+        plain = self.values(ID) + self.values(ADDRESS)
+        return list(dict.fromkeys(plain + self.values(HASH) + [quote(value, safe="") for value in plain]))
 
 
 @dataclass

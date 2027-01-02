@@ -128,3 +128,23 @@ async def test_an_address_goes_however_it_was_written(database):
     removed = await _remove(database, Table("asked", (theirs, pressed)))
     assert (removed.deleted, removed.cleared) == ({"asked": 1}, {"asked": 1})
     assert await _all(database, "asked") == [("joann@example.org", NOBODY)]
+
+
+async def test_the_record_of_an_archived_file_stays_and_its_path_names_nobody_also_as_a_link(database):
+    from kdcube_ai_app.ops.person_data.platform import CONVERSATIONS
+
+    tables = [table for table in CONVERSATIONS if table.name.startswith("conv_archive_deletion")]
+    await database.run("CREATE TABLE @.conv_archive_deletions (deletion_id text PRIMARY KEY, actor text, scope jsonb, "
+                       "reason text, error text, state text)")
+    await database.run("CREATE TABLE @.conv_archive_deletion_objects (deletion_id text REFERENCES "
+                       "@.conv_archive_deletions, key text, kind text, sha256 text, state text, PRIMARY KEY (deletion_id, key))")
+    await database.run("""INSERT INTO @.conv_archive_deletions VALUES ('d1','job','{"user_id":"google:1"}','','','completed'),
+                       ('d2','job','{"user_id":"google:12"}','','','completed')""")
+    await database.run("""INSERT INTO @.conv_archive_deletion_objects SELECT d, key, 'body', '', 'deleted' FROM (VALUES
+                       ('d1','c/google:1/talk/a.json'),('d1','c/google:1/talk/b.json'),('d1','s3://b/google%3A1/talk/c.json'),
+                       ('d2','c/google:12/talk/a.json'),('d2','s3://b/google%3A12/talk/c.json')) v(d, key)""")
+    removed = await _remove(database, *tables, person=PersonIdentities("google:1"))
+    assert removed.cleared == {"conv_archive_deletion_objects": 3, "conv_archive_deletions": 1}
+    assert [row[1] for row in await _all(database, "conv_archive_deletion_objects", "1, 2")] == [
+        f"c/{NOBODY}/talk/a.json", f"c/{NOBODY}/talk/b.json", f"s3://b/{NOBODY}/talk/c.json",
+        "c/google:12/talk/a.json", "s3://b/google%3A12/talk/c.json"]
