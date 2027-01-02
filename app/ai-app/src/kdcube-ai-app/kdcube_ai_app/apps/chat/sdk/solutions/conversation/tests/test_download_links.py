@@ -55,12 +55,30 @@ def test_mint_requires_secret():
         mint_file_download_token("", fi_ref="conv:fi:a", user_id="u1", now=1000)
 
 
-def test_ttl_is_clamped():
-    # Below the floor and above the ceiling both clamp into range.
+def test_ttl_is_clamped(monkeypatch, tmp_path):
+    monkeypatch.setenv("ASSEMBLY_YAML_DESCRIPTOR_PATH", str(tmp_path / "assembly.yaml"))
     _, low = mint_file_download_token("s", fi_ref="conv:fi:a", user_id="u", ttl_seconds=1, now=0)
     _, high = mint_file_download_token("s", fi_ref="conv:fi:a", user_id="u", ttl_seconds=10**9, now=0)
     assert low == 60
-    assert high == 86400
+    assert high == 3600
+
+
+@pytest.mark.parametrize("limit", [600, 7200])
+def test_assembly_sets_the_file_link_maximum(monkeypatch, tmp_path, limit):
+    descriptor = tmp_path / "assembly.yaml"
+    descriptor.write_text(f"storage:\n  download_links:\n    max_ttl_seconds: {limit}\n")
+    monkeypatch.setenv("ASSEMBLY_YAML_DESCRIPTOR_PATH", str(descriptor))
+    _, end = mint_file_download_token("s", fi_ref="conv:fi:a", user_id="u", ttl_seconds=86400, now=1000)
+    assert end == 1000 + limit
+
+
+@pytest.mark.parametrize("limit", ["false", "59", "86401", "60.5"])
+def test_invalid_assembly_maximum_refuses_to_issue_a_link(monkeypatch, tmp_path, limit):
+    descriptor = tmp_path / "assembly.yaml"
+    descriptor.write_text(f"storage:\n  download_links:\n    max_ttl_seconds: {limit}\n")
+    monkeypatch.setenv("ASSEMBLY_YAML_DESCRIPTOR_PATH", str(descriptor))
+    with pytest.raises(ValueError, match="storage.download_links.max_ttl_seconds"):
+        mint_file_download_token("s", fi_ref="conv:fi:a", user_id="u", now=1000)
 
 
 def test_a_token_for_a_third_party_carries_no_identity() -> None:

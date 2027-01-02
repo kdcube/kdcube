@@ -26,7 +26,9 @@ from typing import Any, Dict
 TOKEN_VERSION = 1
 DEFAULT_TTL_SECONDS = 900
 MIN_TTL_SECONDS = 60
+DEFAULT_MAX_TTL_SECONDS = 3600
 MAX_TTL_SECONDS = 86400
+_TTL_LIMIT_SETTING = "storage.download_links.max_ttl_seconds"
 
 
 def _b64url_encode(data: bytes) -> str:
@@ -45,11 +47,18 @@ def _as_secret(secret: Any) -> bytes:
 
 
 def _clamp_ttl(ttl_seconds: int) -> int:
+    from kdcube_ai_app.apps.chat.sdk.config_scopes import _load_assembly_plain
+
+    limit = _load_assembly_plain(_TTL_LIMIT_SETTING)
+    if limit is None:
+        limit = DEFAULT_MAX_TTL_SECONDS
+    if type(limit) is not int or not MIN_TTL_SECONDS <= limit <= MAX_TTL_SECONDS:
+        raise ValueError(f"{_TTL_LIMIT_SETTING} must be an integer from {MIN_TTL_SECONDS} to {MAX_TTL_SECONDS}")
     try:
         ttl = int(ttl_seconds)
     except Exception:
         ttl = DEFAULT_TTL_SECONDS
-    return max(MIN_TTL_SECONDS, min(ttl, MAX_TTL_SECONDS))
+    return max(MIN_TTL_SECONDS, min(ttl, limit))
 
 
 def mint_file_download_token(
