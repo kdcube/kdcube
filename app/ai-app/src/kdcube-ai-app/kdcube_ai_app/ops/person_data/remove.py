@@ -31,10 +31,24 @@ class Removed:
     cleared: dict[str, int] = field(default_factory=dict)   # table -> rows that stay without the name
 
 
-def _children_first(tables: dict[str, Table]) -> list[Table]:
+async def _foreign_keys(connection: Any, schema: str) -> set[tuple[str, str]]:
+    """(table, the table it points to), as the database itself keeps them."""
+    return {(row["child"], row["parent"]) for row in await connection.fetch(
+        "SELECT child.relname AS child, parent.relname AS parent FROM pg_constraint k "
+        "JOIN pg_class child ON child.oid = k.conrelid JOIN pg_class parent ON parent.oid = k.confrelid "
+        "JOIN pg_namespace n ON n.oid = child.relnamespace "
+        "WHERE k.contype = 'f' AND n.nspname = $1 AND parent.relnamespace = child.relnamespace "
+        "AND k.conrelid <> k.confrelid", schema)}
+
+
+def _children_first(tables: dict[str, Table], foreign_keys: Iterable[tuple[str, str]] = ()) -> list[Table]:
+    """What is declared to hang on a row, and what the database won't let outlive it, goes before that row."""
     order: list[Table] = []
     hanging = {name: {place.parent for rule in table.rules for place in rule.where if isinstance(place, Via)}
                for name, table in tables.items()}
+    for child, parent in foreign_keys:
+        if child in tables and parent in tables:
+            hanging[child].add(parent)
     left = dict(tables)
     while left:
         parents = {parent for name in left for parent in hanging[name]}
@@ -93,7 +107,7 @@ async def remove_rows(connection: Any, *, schema: str, person: PersonIdentities,
     removed, eraser = Removed(), _Eraser(person)
     async with connection.transaction():
         types = await _columns(connection, schema)
-        for table in _children_first(tables):
+        for table in _children_first(tables, await _foreign_keys(connection, schema)):
             if table.name in types and table.rules:
                 await _one_table(connection, schema, person, tables, types, table, eraser, removed)
     return removed

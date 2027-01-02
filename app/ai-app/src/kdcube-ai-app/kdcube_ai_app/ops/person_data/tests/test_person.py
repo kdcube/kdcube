@@ -339,3 +339,27 @@ async def test_an_app_hands_in_its_part_and_one_that_says_nothing_is_named(world
     assert (both.stores, both.silent) == ((world.store,), ("quiet",))
     with pytest.raises(ValueError, match="same name"):
         joined(world.schema, [part, part])
+
+
+async def test_a_deployment_that_never_had_the_sign_in_list_finds_the_person_by_their_record(world):
+    for table in ("first_sign_in_people", "first_sign_in_log"):
+        await world.connection.execute(f"DROP TABLE {world.schema}.{table} CASCADE")
+    found = await world.find()
+    assert found.person.addresses == ("ann@example.org",) and found.person.agents == ("agent:1",)
+    await world.user("google:cat", "ann@example.org")
+    found = await world.find()
+    assert found.person.addresses == () and found.shared_addresses == 1
+
+
+async def test_accounts_go_after_the_sessions_that_point_to_them(world):
+    """The account is declared first here; the database itself says which one has to go first."""
+    for number, subject in enumerate(("google:ann", "agent:1", "google:bob")):
+        await world.connection.execute(
+            f"INSERT INTO {world.schema}.kdcube_bundle_sessions (session_id, subject, token_sha256, record,"
+            " issued_at, idle_expires_at, hard_expires_at, last_seen_at)"
+            " VALUES ($1,$2,$3,'{}'::jsonb,now(),now() + interval '1 hour',now() + interval '1 day',now())",
+            f"s{number}", subject, str(number) * 64)
+    report = await world.delete()
+    assert report.done and report.removed.deleted["kdcube_bundle_sessions"] == 2
+    assert [row["subject"] for row in await world.connection.fetch(
+        f"SELECT subject FROM {world.schema}.kdcube_bundle_sessions")] == ["google:bob"]

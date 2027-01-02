@@ -63,6 +63,8 @@ async def find_person(connection: Any, *, tenant: str, project: str, subject: st
     """Only the id is given. Agents are theirs by their recorded owner, an address because their own record has it."""
     users = f"{bundle_session_schema(tenant=tenant, project=project)}.{TABLE_USERS}"
     people = f"{list_schema(tenant=tenant, project=project)}.first_sign_in_people"
+    # A deployment whose sign-in list never stood has no such table; then nobody has an address there.
+    listed = await connection.fetchval("SELECT to_regclass($1) IS NOT NULL", people)
     where = "tenant = $1 AND project = $2"
     own = await connection.fetchrow(
         f"SELECT lower(record->>'email') AS mail, record->'metadata'->>'email_verified' AS confirmed, "
@@ -71,13 +73,14 @@ async def find_person(connection: Any, *, tenant: str, project: str, subject: st
         f"SELECT subject FROM {users} WHERE {where} AND record->>'provider' = 'integration' "
         "AND record->>'provider_subject' = $3 AND subject <> $3 ORDER BY subject", tenant, project, subject)
     mails = {str(row["mail"]).strip() for row in await connection.fetch(
-        f"SELECT email_norm AS mail FROM {people} WHERE subject = $1", subject) if row["mail"]}
+        f"SELECT email_norm AS mail FROM {people} WHERE subject = $1", subject) if row["mail"]} if listed else set()
     if own is not None and own["mail"] and own["confirmed"] != "false":
         mails.add(own["mail"].strip())
     theirs = [subject, *(row["subject"] for row in agents)]
     others = {str(row["mail"]).strip() for row in await connection.fetch(
-        f"SELECT lower(record->>'email') AS mail FROM {users} WHERE {where} AND NOT subject = ANY($3::text[]) "
-        f"UNION SELECT email_norm FROM {people} WHERE NOT subject = ANY($3::text[])", tenant, project, theirs)
+        f"SELECT lower(record->>'email') AS mail FROM {users} WHERE {where} AND NOT subject = ANY($3::text[])"
+        + (f" UNION SELECT email_norm FROM {people} WHERE NOT subject = ANY($3::text[])" if listed else ""),
+        tenant, project, theirs)
         if row["mail"]}
     return Found(PersonIdentities(subject, tuple(theirs[1:]), tuple(sorted(mails - others))), own is not None,
                  len(mails & others), str((own and own["provider"]) or subject.partition(":")[0]))
