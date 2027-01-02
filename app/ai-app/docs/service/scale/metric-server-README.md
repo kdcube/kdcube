@@ -212,11 +212,14 @@ Supported descriptor paths:
 - `platform.services.metrics.export.cloudwatch.namespace`
 - `platform.services.metrics.export.cloudwatch.region`
 - `platform.services.metrics.export.cloudwatch.dimensions_json`
+- `platform.services.metrics.export.cloudwatch.also_regions` (descriptor only)
 - `platform.services.metrics.export.prometheus.push_enabled`
 - `platform.services.metrics.export.prometheus.pushgateway_url`
 - `platform.services.metrics.export.prometheus.job_name`
 - `platform.services.metrics.export.prometheus.grouping_labels_json`
 - `platform.services.metrics.export.prometheus.scrape_ttl_sec`
+- `platform.services.metrics.export.service_up.min_ingress_processes` (descriptor only)
+- `platform.services.metrics.export.service_up.min_proc_processes` (descriptor only)
 
 Backward-compatibility note:
 - env vars with the existing `METRICS_*` names still work as fallbacks
@@ -293,6 +296,33 @@ Operational note:
 | `METRICS_CLOUDWATCH_NAMESPACE` | Namespace (default `KDCube/Metrics`). |
 | `METRICS_CLOUDWATCH_REGION` | AWS region. |
 | `METRICS_CLOUDWATCH_DIMENSIONS_JSON` | JSON dict of dimensions (tenant/project/env). For compatibility it also accepts ECS-style arrays such as `[{"Name":"Environment","Value":"staging"}]`. |
+
+**More regions.** `cloudwatch.also_regions: [us-east-1]` sends the same metrics to those regions as well, so that a
+reader elsewhere still has them when the first region is away. CloudWatch bills custom metrics in each region.
+
+### When an export fails
+An error or a reading that hangs for a minute ends that round only; the next one goes out at its time. Every
+destination (each region, the Pushgateway) is tried even when another one fails, and each failure is logged.
+`GET /metrics/export` still answers with an error when one of them failed.
+
+### Is the service well?
+`service.up` (in CloudWatch `service/up`) is 1 when at least the configured number of ingress and proc processes
+report, and 0 when fewer do. It is off until a minimum is set:
+
+```yaml
+platform:
+  services:
+    metrics:
+      export:
+        service_up:
+          min_ingress_processes: 2   # instances x processes of the smallest normal deployment
+          min_proc_processes: 2
+```
+
+The minimum is a setting because a server that is gone also disappears from the running instances. Take the smallest
+number autoscaling may run, or a normal scale-in reads as an outage. A process reports until its heartbeat is 45
+seconds old; a busy one still counts. Without a reading no value is sent, so a reader treats a missing value as "not
+known to be well".
 
 ### Prometheus
 | Env | Meaning |

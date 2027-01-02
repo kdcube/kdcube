@@ -339,6 +339,12 @@ class PLATFORM_CONFIG(BaseSettings):
             return val
         return str(val).strip().lower() in {"1", "true", "yes", "y", "on"}
 
+    def _assembly_str_list(self, path: str) -> list[str]:
+        """A list of names, or one name; empty entries and repeats are left out."""
+        value = _load_assembly_plain(path)
+        items = value if isinstance(value, list) else [value]
+        return list(dict.fromkeys(str(item).strip() for item in items if item is not None and str(item).strip()))
+
     def _assembly_bundle_allowlist(self, path: str) -> list[str] | None:
         value = _load_assembly_plain(path)
         if value is None:
@@ -591,6 +597,13 @@ class MetricsCloudWatchConfig(BaseModel):
     METRICS_CLOUDWATCH_NAMESPACE: str = "KDCube/Metrics"
     METRICS_CLOUDWATCH_REGION: str | None = None
     METRICS_CLOUDWATCH_DIMENSIONS_JSON: str | None = None
+    ALSO_REGIONS: list[str] = Field(default_factory=list)   # descriptor only
+
+
+class MetricsServiceUpConfig(BaseModel):
+    """How many processes must report for ``service.up`` to be 1; 0 leaves a service out. Descriptor only."""
+    MIN_INGRESS_PROCESSES: int = 0
+    MIN_PROC_PROCESSES: int = 0
 
 
 class MetricsPrometheusConfig(BaseModel):
@@ -609,6 +622,7 @@ class MetricsExportConfig(BaseModel):
     METRICS_MAPPING_JSON: str | None = None
     CLOUDWATCH: MetricsCloudWatchConfig = Field(default_factory=MetricsCloudWatchConfig)
     PROMETHEUS: MetricsPrometheusConfig = Field(default_factory=MetricsPrometheusConfig)
+    SERVICE_UP: MetricsServiceUpConfig = Field(default_factory=MetricsServiceUpConfig)
 
 
 class MetricsConfig(BaseModel):

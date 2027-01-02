@@ -669,6 +669,7 @@ def test_settings_reads_metrics_service_config_from_assembly(monkeypatch, tmp_pa
                                     "namespace": "Demo/Metrics",
                                     "region": "eu-west-1",
                                     "dimensions_json": '{"env":"dev"}',
+                                    "also_regions": ["us-east-1", " us-east-1 ", ""],
                                 },
                                 "prometheus": {
                                     "push_enabled": True,
@@ -677,6 +678,7 @@ def test_settings_reads_metrics_service_config_from_assembly(monkeypatch, tmp_pa
                                     "grouping_labels_json": '{"tenant":"demo"}',
                                     "scrape_ttl_sec": 17,
                                 },
+                                "service_up": {"min_ingress_processes": 1, "min_proc_processes": 2},
                             },
                         }
                     }
@@ -720,6 +722,9 @@ def test_settings_reads_metrics_service_config_from_assembly(monkeypatch, tmp_pa
     assert metrics.EXPORT.PROMETHEUS.METRICS_PROM_JOB_NAME == "demo_metrics"
     assert metrics.EXPORT.PROMETHEUS.METRICS_PROM_GROUPING_LABELS_JSON == '{"tenant":"demo"}'
     assert metrics.EXPORT.PROMETHEUS.METRICS_PROM_SCRAPE_TTL_SEC == 17
+    assert metrics.EXPORT.CLOUDWATCH.ALSO_REGIONS == ["us-east-1"]
+    assert metrics.EXPORT.SERVICE_UP.MIN_INGRESS_PROCESSES == 1
+    assert metrics.EXPORT.SERVICE_UP.MIN_PROC_PROCESSES == 2
 
 
 def test_export_managed_env_includes_fargate_settings_from_assembly(monkeypatch, tmp_path):

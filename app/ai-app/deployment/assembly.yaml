@@ -615,6 +615,7 @@ platform:
           namespace: "KDCube/Metrics"      # METRICS_CLOUDWATCH_NAMESPACE
           region: ""                       # METRICS_CLOUDWATCH_REGION
           dimensions_json: ""              # METRICS_CLOUDWATCH_DIMENSIONS_JSON
+          also_regions: []                 # Send the same metrics to these regions too; each region is billed
 
         prometheus:
           push_enabled: false              # METRICS_EXPORT_PROMETHEUS_PUSH
@@ -622,6 +623,10 @@ platform:
           job_name: "kdcube_metrics"       # METRICS_PROM_JOB_NAME
           grouping_labels_json: ""         # METRICS_PROM_GROUPING_LABELS_JSON
           scrape_ttl_sec: 10               # METRICS_PROM_SCRAPE_TTL_SEC
+
+        service_up:                        # Sends service.up: 1 when at least so many processes report, else 0
+          min_ingress_processes: 0         # 0 leaves the service out; both 0: the value is not sent
+          min_proc_processes: 0
 
     address_service:                       # Tells an end its own outside address (STUN); descriptor only, a process of its own
       service:

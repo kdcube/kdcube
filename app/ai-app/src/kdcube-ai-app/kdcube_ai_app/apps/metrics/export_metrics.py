@@ -29,6 +29,30 @@ def parse_json_dict(raw: str) -> Dict[str, str]:
     return {}
 
 
+def service_up(ingress: Optional[Dict[str, Any]], proc: Optional[Dict[str, Any]], *,
+               min_ingress: int, min_proc: int) -> Optional[float]:
+    """1 when at least the configured number of processes of each watched service reports, otherwise 0.
+
+    The minimum comes from the settings, not from the running instances: a server that is gone is missing from
+    those too. None when nothing is watched or a watched service's reading is absent: absent is not "down".
+    """
+    watched = [(data, name, minimum) for data, name, minimum in
+               ((ingress, "ingress", min_ingress), (proc, "proc", min_proc)) if minimum > 0]
+    if not watched:
+        return None
+    up = True
+    for data, name, minimum in watched:
+        components = data.get("components") if isinstance(data, dict) else None
+        entry = components.get(name) if isinstance(components, dict) else None
+        if not isinstance(entry, dict) or not isinstance(entry.get("instances"), list):
+            return None
+        # A busy process still reports; only one whose heartbeat is too old counts as gone.
+        reporting = sum(1 for instance in entry["instances"] for status in instance.get("statuses") or []
+                        if status != "stale")
+        up = up and reporting >= minimum
+    return 1.0 if up else 0.0
+
+
 def extract_metrics(ingress: Optional[Dict[str, Any]], proc: Optional[Dict[str, Any]]) -> Dict[str, float]:
     metrics: Dict[str, float] = {}
 
