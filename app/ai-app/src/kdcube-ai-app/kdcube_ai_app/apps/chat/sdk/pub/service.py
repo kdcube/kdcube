@@ -25,6 +25,8 @@ import re
 import logging
 from typing import Any, Dict, List, Mapping, Optional
 
+from pydantic import ValidationError
+
 from kdcube_ai_app.apps.chat.sdk.pub.model import (
     INDEX_SCHEMA,
     ROOT_REDIRECT_NEWEST,
@@ -54,6 +56,13 @@ _JSON = "application/json; charset=utf-8"
 _NEWEST_REDIRECT_CACHE_CONTROL = "public, max-age=60"
 
 
+def _why(exc: Exception) -> str:
+    """Which settings are wrong, and what each must be."""
+    if isinstance(exc, ValidationError):
+        return "; ".join(f"{'.'.join(map(str, one['loc']))}: {one['msg']}" for one in exc.errors())
+    return type(exc).__name__
+
+
 def resolve_alias_configs(props: Optional[Dict[str, Any]]) -> Dict[str, PublicContentAliasConfig]:
     """Read the ``public_content`` block from app props.
 
@@ -69,8 +78,8 @@ def resolve_alias_configs(props: Optional[Dict[str, Any]]) -> Dict[str, PublicCo
             continue
         try:
             configs[str(alias)] = PublicContentAliasConfig(alias=str(alias), **raw)
-        except Exception:
-            _log.warning("[pub.service] invalid public_content config for alias=%s (skipped)", alias)
+        except Exception as exc:
+            _log.warning("[pub.service] invalid public_content config for alias=%s (skipped): %s", alias, _why(exc))
     return configs
 
 

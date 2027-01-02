@@ -136,7 +136,9 @@ public_content:
   results included. Without it the pages are as before. Item pages don't get it.
 - Only a path on the page's own address is accepted, ending in `.js` or `.mjs`,
   with an optional query such as `?v=2`. Anything else (`https://…`, `//…`) is a
-  configuration error, like an unsafe theme token.
+  configuration error, like an unsafe theme token: the alias's pages are not
+  served until it is corrected, and the log names the setting
+  (`invalid public_content config`).
 - It is loaded with `defer`: after the page is read, and it doesn't hold the
   page up.
 - KDCube checks where the script comes from, not what it does. What it loads or

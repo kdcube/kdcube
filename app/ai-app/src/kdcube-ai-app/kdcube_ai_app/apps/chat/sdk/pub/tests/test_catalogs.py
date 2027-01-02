@@ -535,6 +535,12 @@ def test_list_script_takes_only_a_path_on_the_own_address(value):
     assert "news" not in resolve_alias_configs(_with_list_script(value))
 
 
+def test_the_log_says_which_setting_is_wrong(caplog):
+    resolve_alias_configs(_with_list_script("https://elsewhere.example/a.js"))
+    assert "alias=news" in caplog.text and "list_script: " in caplog.text
+    assert "elsewhere.example" not in caplog.text
+
+
 def test_empty_fold_renders_deliberate_empty_state(tmp_path):
     _seed(tmp_path)
     props = copy.deepcopy(_PROPS)
