@@ -23,7 +23,9 @@ from kdcube_ai_app.apps.chat.sdk.context.vector.conv_cold import (
 )
 from kdcube_ai_app.apps.chat.sdk.context.vector.conv_index import ConvIndex
 from kdcube_ai_app.apps.chat.sdk.context.vector.conv_retention import (
+    ConversationDeleteIncomplete,
     ConversationRetention,
+    MessageAgeWindow,
     cold_turn_catalog,
     hot_cutoff,
 )
@@ -115,21 +117,37 @@ class _Con:
                 })
             return out
         if q.startswith("SELECT DISTINCT b.batch_id, b.day") and "FROM kdcube_test_conv_retention.conv_archive_conversations c" in q:
-            if "c.max_ts >= $3" in q:
+            if "c.min_ts < $5" in q:
+                user_id, conversation_id, bundle, from_ts, until = args
+                rest = [bundle]
+            elif "c.max_ts >= $3" in q:
                 user_id, conversation_id, from_ts, *rest = args
+                until = None
             else:  # a deletion: every batch of the conversation, whatever its age
                 user_id, conversation_id, *rest = args
-                from_ts = None
+                from_ts = until = None
             bundle = rest[0] if "c.bundle_id = $" in q and rest else None
             hits = {
                 c["batch_id"] for c in self.db.live_conversations()
                 if c["user_id"] == user_id and c["conversation_id"] == conversation_id
                 and (from_ts is None or c["max_ts"] >= from_ts)
+                and (until is None or c["min_ts"] < until)
                 and (bundle is None or c["bundle_id"] == bundle)
             }
             return [b for b in self.db.sorted_batches() if b["batch_id"] in hits]
         if q.startswith("SELECT hosted_uri FROM kdcube_test_conv_retention.conv_messages WHERE user_id = $1"):
             return [{"hosted_uri": r["hosted_uri"]} for r in self._scope(q, args)]
+        if q.startswith("SELECT DISTINCT hosted_uri FROM kdcube_test_conv_retention.conv_messages"):
+            user, conversation, uris, bundle, start, end = args
+            return [{"hosted_uri": row["hosted_uri"]} for row in self.db.messages
+                    if row["user_id"] == user and row["conversation_id"] == conversation and row["hosted_uri"] in uris
+                    and (row["bundle_id"] != bundle or not start <= row["ts"] < end)]
+        if q.startswith("SELECT DISTINCT b.manifest_key FROM kdcube_test_conv_retention.conv_archive_conversations"):
+            user, conversation, excluded = args
+            live = {row["batch_id"] for row in self.db.live_conversations()
+                    if row["user_id"] == user and row["conversation_id"] == conversation}
+            return [batch for batch in self.db.sorted_batches()
+                    if batch["batch_id"] in live and batch["batch_id"] not in excluded]
         if q.startswith("DELETE FROM kdcube_test_conv_retention.conv_messages WHERE user_id = $1"):
             hit = self._scope(q, args)
             self.db.delete_ids({r["id"] for r in hit})
@@ -147,25 +165,36 @@ class _Con:
         if q.startswith("SELECT kind, key FROM kdcube_test_conv_retention.conv_archive_deletion_objects"):
             return [{"kind": o["kind"], "key": o["key"]} for o in sorted(self.db.objects, key=lambda o: o["key"])
                     if o["deletion_id"] == args[0] and o["state"] == "planned"]
-        if q.startswith("SELECT DISTINCT o.deletion_id FROM kdcube_test_conv_retention.conv_archive_deletion_objects"):
-            user, conv, current = args
-            open_ids = {d["deletion_id"] for d in self.db.deletions
-                        if d["state"] in ("started", "failed") and d["deletion_id"] != current
-                        and json.loads(d["scope"])["user_id"] == user
-                        and json.loads(d["scope"])["conversation_id"] == conv}
-            return [{"deletion_id": i} for i in sorted({o["deletion_id"] for o in self.db.objects
-                                                        if o["state"] == "planned"} & open_ids)]
+        if q.startswith("SELECT d.deletion_id, EXISTS (") and "AS planned" in q:
+            user, conv, current, *age_scope = args
+            open_ids = set()
+            for deletion in self.db.deletions:
+                scope = json.loads(deletion["scope"])
+                if (deletion["state"] not in ("started", "failed") or deletion["deletion_id"] == current
+                        or scope["user_id"] != user or scope["conversation_id"] != conv):
+                    continue
+                if age_scope:
+                    app, window = age_scope
+                    if scope.get("bundle_id") != app or scope.get("age_window") != json.loads(window):
+                        continue
+                elif "age_window" in scope:
+                    continue
+                open_ids.add(deletion["deletion_id"])
+            planned = {o["deletion_id"] for o in self.db.objects if o["state"] == "planned"}
+            return [{"deletion_id": i, "planned": i in planned} for i in sorted(open_ids)]
         raise AssertionError(f"unexpected fetch: {q}")
 
     def _scope(self, q: str, args) -> list[dict]:
         user_id, conversation_id, *rest = args
         bundle = rest.pop(0) if "bundle_id = $3" in q else None
         tags = rest.pop(0) if "tags @>" in q else None
+        start, end = rest if "AND ts >= $4" in q else (None, None)
         return [
             r for r in self.db.messages
             if r["user_id"] == user_id and r["conversation_id"] == conversation_id
             and (bundle is None or r["bundle_id"] == bundle)
             and (tags is None or set(tags) <= set(r["tags"]))
+            and (start is None or start <= r["ts"] < end)
         ]
 
     async def fetchval(self, query: str, *args):
@@ -194,6 +223,11 @@ class _Con:
             return max(stamps) if stamps else None
         if q.startswith("SELECT count(*) FROM kdcube_test_conv_retention.conv_archive_deletion_objects"):
             return sum(1 for o in self.db.objects if o["deletion_id"] == args[0] and o["state"] == "planned")
+        if "NOT (COALESCE(" in q and q.startswith("SELECT 1 FROM kdcube_test_conv_retention.conv_"):
+            user, conversation, apps = args
+            rows = self.db.live_conversations() if "conv_archive_conversations" in q else self.db.messages
+            return next((1 for row in rows if row["user_id"] == user and row["conversation_id"] == conversation
+                         and (row["bundle_id"] or "") not in apps), None)
         raise AssertionError(f"unexpected fetchval: {q}")
 
     async def fetchrow(self, query: str, *args):
@@ -445,6 +479,75 @@ async def test_deleting_a_scope_removes_hot_rows_bodies_and_cold_lines_and_recor
     assert deletion["state"] == "completed" and deletion["cold_rows"] == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupt_after", ["plan", "bodies", "hot", "cold"])
+async def test_age_deletion_recovers_its_exact_scope_and_removes_superseded_files(monkeypatch, interrupt_after):
+    db, backend, archive, store, retention = _setup()
+    db.messages = [_msg(1, days_ago=200), _msg(2, days_ago=200, bundle="b2")]
+    await retention.archive_before(NOW - timedelta(days=14))
+    (old_part,) = db.sorted_batches()
+    db.messages.extend([_msg(3, days_ago=200), _msg(4, days_ago=2), _msg(5, days_ago=200, bundle="b2")])
+    window = MessageAgeWindow(NOW - timedelta(days=201), NOW - timedelta(days=199))
+    options = dict(actor="system", user_id="u1", conversation_id="c1", bundle_id="b1", age_window=window)
+
+    def interrupt(method):
+        async def run(*args, **kwargs):
+            await method(*args, **kwargs)
+            raise RuntimeError("interrupted")
+        return run
+
+    target, method = {
+        "plan": (retention, "_plan_objects"),
+        "bodies": (retention, "_delete_planned"),
+        "hot": (retention, "_apply_cold_deletion"),
+        "cold": (retention, "_rewrite_cold_batch"),
+    }[interrupt_after]
+    with monkeypatch.context() as interrupted:
+        if interrupt_after == "hot":
+            async def fail_before_cold(*args, **kwargs):
+                raise RuntimeError("interrupted")
+            interrupted.setattr(target, method, fail_before_cold)
+        else:
+            interrupted.setattr(target, method, interrupt(getattr(target, method)))
+        with pytest.raises(ConversationDeleteIncomplete, match="interrupted"):
+            await retention.delete_messages(**options)
+
+    scope = json.loads(db.deletions[0]["scope"])
+    assert scope["bundle_id"] == "b1" and scope["age_window"] == window.ledger_value()
+    assert scope["bundle_ids"] == []
+    await retention.delete_messages(**options)
+    assert [r["id"] for r in db.messages] == [4, 5]
+    assert [r["id"] for r in await retention.fetch_cold(from_ts=window.start)] == [2]
+    assert store.deleted == ["cb/x/1.json", "cb/x/3.json"]
+    assert not await backend.exists_a(old_part["part_key"])
+    assert not await backend.exists_a(old_part["manifest_key"])
+    assert all(d["state"] == "completed" for d in db.deletions)
+    assert all(o["state"] in ("deleted", "absent") for o in db.objects)
+
+
+@pytest.mark.asyncio
+async def test_age_deletion_leaves_a_body_still_referenced_in_either_tier():
+    db, _, _, store, retention = _setup()
+    expired_cold = _msg(1, days_ago=200)
+    expired_hot = _msg(2, days_ago=200)
+    later_cold = _msg(3, days_ago=30, bundle="b2")
+    later_cold["hosted_uri"] = expired_cold["hosted_uri"]
+    later_hot = _msg(4, days_ago=5)
+    later_hot["hosted_uri"] = expired_hot["hosted_uri"]
+    db.messages = [expired_cold, later_cold, later_hot]
+    await retention.archive_before(NOW - timedelta(days=14))
+    db.messages.append(expired_hot)
+
+    done = await retention.delete_messages(
+        actor="system", user_id="u1", conversation_id="c1", bundle_id="b1",
+        age_window=MessageAgeWindow(NOW - timedelta(days=201), NOW - timedelta(days=199)),
+    )
+    assert (done["hot_rows"], done["cold_rows"], done["body_objects"]) == (1, 1, 0)
+    assert [row["id"] for row in db.messages] == [4]
+    assert [row["id"] for row in await retention.fetch_cold(from_ts=NOW - timedelta(days=100))] == [3]
+    assert store.deleted == []
+
+
 def test_cold_catalog_entries_carry_the_hot_catalog_shape():
     records = [
         {"id": 1, "role": "user", "text": "hello", "ts": "2026-01-01T00:00:00+00:00", "tags": [], "turn_id": "t1"},
@@ -667,6 +770,42 @@ async def test_the_daily_archive_runs_unless_the_setting_turns_it_off(monkeypatc
     monkeypatch.setattr(admin, "get_settings", lambda: SimpleNamespace(CONVERSATION_ARCHIVE_ENABLED=True, CONVERSATION_HOT_DAYS=90))
     await admin.AdminBundleEntrypoint.archive_conversations(owner)
     assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_nightly_job_counts_expired_messages_after_archiving(monkeypatch):
+    from types import SimpleNamespace
+
+    import kdcube_ai_app.infra.plugin.admin_bundle.entrypoint as admin
+    import kdcube_ai_app.apps.chat.sdk.context.vector.conv_index as conv_index_module
+
+    calls = []
+
+    class _Retention:
+        async def archive_before(self, cutoff):
+            calls.append("archive")
+            return {"resumed": 0, "batches": 0, "rows": 0}
+
+        async def count_app_message_expiry(self, *, bundle_id, cutoff, max_days):
+            assert bundle_id == "example@1-0" and max_days == 2
+            calls.append("count")
+            return {"hot_rows": 0, "cold_rows": 0, "body_objects": 0}
+
+    retention = _Retention()
+    monkeypatch.setattr(conv_index_module.ConvIndex, "retention", lambda self, store=None: retention)
+    monkeypatch.setattr(admin, "get_settings", lambda: SimpleNamespace(
+        CONVERSATION_ARCHIVE_ENABLED=True, CONVERSATION_HOT_DAYS=14, TENANT="t", PROJECT="p",
+        CONVERSATION_MESSAGE_EXPIRY={"bundle_id": "example@1-0", "keep_days": 365, "max_days": 2},
+    ))
+    owner = object.__new__(admin.AdminBundleEntrypoint)
+    owner.pg_pool, owner.redis = _Pool(_Db()), None
+
+    async def client():
+        return SimpleNamespace(idx=SimpleNamespace(retention=lambda store: retention), store=object())
+
+    owner.get_ctx_client = client
+    await owner.archive_conversations()
+    assert calls == ["archive", "count"]
 
 
 # Opening and listing conversations reach the cold tier (A2): an archived

@@ -66,10 +66,13 @@ class AdminBundleEntrypoint(BaseEntrypoint):
         from kdcube_ai_app.apps.chat.sdk.context.vector.conv_retention import hot_cutoff, valid_hot_days
 
         settings = get_settings()
+        expiry_policy = getattr(settings, "CONVERSATION_MESSAGE_EXPIRY", None)
         if not settings.CONVERSATION_ARCHIVE_ENABLED:
             # Turned off by the assembly property
             # routines.conversation_store.archive_enabled: false.
             logger.info("[conversation-archive] off (routines.conversation_store.archive_enabled is false)")
+            if expiry_policy is not None:
+                await self._expire_app_messages(settings, expiry_policy)
             return
         hot_days = valid_hot_days(settings.CONVERSATION_HOT_DAYS)
         if hot_days is None:
@@ -100,6 +103,38 @@ class AdminBundleEntrypoint(BaseEntrypoint):
             )
         finally:
             await index.close()
+        if expiry_policy is not None:
+            await self._expire_app_messages(settings, expiry_policy)
+
+    async def _expire_app_messages(self, settings: Any, policy: Any) -> None:
+        """Run the assembly's optional single-app expiry after the archive pass."""
+        from kdcube_ai_app.apps.chat.sdk.context.vector.conv_retention import hot_cutoff, valid_hot_days
+        from kdcube_ai_app.apps.chat.sdk.solutions.conversation.message_expiry import expire_app_messages
+
+        if not isinstance(policy, dict):
+            logger.error("[app-message-expiry] message_expiry must be a mapping")
+            return
+        bundle_id = policy.get("bundle_id")
+        keep_days = valid_hot_days(policy.get("keep_days"))
+        max_days = valid_hot_days(policy.get("max_days"))
+        mode = policy.get("mode", "count")
+        if (not isinstance(bundle_id, str) or not bundle_id or bundle_id.strip() != bundle_id
+                or keep_days is None or max_days is None or mode not in ("count", "delete")):
+            logger.error("[app-message-expiry] use one bundle_id, positive keep_days and max_days, and count or delete mode")
+            return
+        if mode == "delete" and self.redis is None:
+            logger.warning("[app-message-expiry] Redis unavailable")
+            return
+        client = await self.get_ctx_client()
+        retention = client.idx.retention(store=client.store) if client is not None else None
+        if retention is None:
+            logger.warning("[app-message-expiry] conversation storage unavailable")
+            return
+        summary = await expire_app_messages(
+            retention=retention, redis=self.redis, tenant=settings.TENANT, project=settings.PROJECT,
+            bundle_id=bundle_id, cutoff=hot_cutoff(keep_days), max_days=max_days, count_only=mode == "count",
+        )
+        logger.info("[app-message-expiry] bundle=%s mode=%s counts=%s", bundle_id, mode, summary)
 
     @cron(alias="conversation-deletion-resume", cron_expression="*/10 * * * *", span="system")
     async def finish_unfinished_conversation_deletions(self) -> None:

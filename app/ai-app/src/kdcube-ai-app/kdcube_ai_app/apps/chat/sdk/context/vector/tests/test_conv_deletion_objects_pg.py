@@ -11,14 +11,17 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
 from kdcube_ai_app.apps.chat.sdk.context.vector.conv_cold import ConversationColdArchive
+from kdcube_ai_app.apps.chat.sdk.context.vector.conv_index import ConvIndex
 from kdcube_ai_app.apps.chat.sdk.context.vector.conv_retention import (
     ConversationDeleteIncomplete,
     ConversationRetention,
+    MessageAgeWindow,
 )
 from kdcube_ai_app.apps.chat.sdk.storage.conversation_store import ConversationStore
 
@@ -91,6 +94,299 @@ async def _deletions(pool, schema):
     async with pool.acquire() as con:
         return [dict(r) for r in await con.fetch(
             f"SELECT deletion_id, state, error, body_objects FROM {schema}.conv_archive_deletions ORDER BY created_at")]
+
+
+def _older_attachments(root, keys, day):
+    for key in keys:
+        os.utime(root / key, (day.timestamp(), day.timestamp()))
+
+
+@pytest.mark.asyncio
+async def test_nightly_expiry_counts_only_the_oldest_days_and_replays_a_failed_age_scope(env, monkeypatch):
+    pool, schema, store, retention_for, root = env
+    retention = retention_for("p")
+    # Start with the check constraint installed by the previous table definition.
+    async with pool.acquire() as con:
+        await con.execute(f"""
+            ALTER TABLE {schema}.conv_archive_deletion_objects
+                DROP CONSTRAINT conv_deletion_object_kind,
+                ADD CONSTRAINT conv_archive_deletion_objects_kind_check CHECK (kind IN ('attachment', 'body'))
+        """)
+        migration = (Path(__file__).parents[1] / "conv_index.sql").read_text().replace("<SCHEMA>", schema)
+        await con.execute(migration)
+        await con.execute(migration)
+    app = "app@1-0"
+    day = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=35)
+    bodies = {}
+
+    async def put(name, at, bundle=app):
+        uri, _, _ = await store.put_message(
+            tenant="t", project="p", user="u1", fingerprint=None, conversation_id="c1",
+            turn_id=name, role="user", text=name, bundle_id=bundle,
+        )
+        bodies[name] = uri
+        async with pool.acquire() as con:
+            await con.execute(
+                f"""
+                INSERT INTO {schema}.conv_messages (user_id, bundle_id, conversation_id, role, text, hosted_uri, ts)
+                VALUES ('u1', $1, 'c1', 'user', $2, $3, $4)
+                """,
+                bundle, name, uri, at,
+            )
+
+    await put("old cold", day)
+    await put("other app", day, "b2")
+    await put("next UTC day", day + timedelta(days=1))
+    await retention.archive_before(day + timedelta(days=2))
+    await put("old hot", day + timedelta(hours=12))
+    await put("at cutoff", day + timedelta(days=2))
+    attachments = await _conversation(pool, schema, store, turns=1, files=1, bundle="b2")
+
+    cutoff = day + timedelta(days=2)
+    window, candidates, deferred = await retention.plan_app_message_expiry(bundle_id=app, cutoff=cutoff, max_days=1)
+    assert window == MessageAgeWindow(day, day + timedelta(days=1))
+    assert candidates == [("u1", "c1")]
+    no_deferred = {"skipped_open_deletions": 0, "overdue_open_deletions": 0}
+    assert deferred == no_deferred
+    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    assert await retention.count_app_message_expiry(bundle_id=app, cutoff=cutoff, max_days=1) == {
+        "hot_rows": 1, "cold_rows": 1, "body_objects": 2, **no_deferred,
+    }
+    assert await _deletions(pool, schema) == []
+    assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
+
+    async def interrupt(*args, **kwargs):
+        raise RuntimeError("interrupted after hot deletion")
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(retention, "_apply_cold_deletion", interrupt)
+        with pytest.raises(ConversationDeleteIncomplete, match="interrupted after hot deletion"):
+            await retention.delete_messages(
+                actor="system", user_id="u1", conversation_id="c1", bundle_id=app, age_window=window,
+            )
+
+    (pending,) = await retention.unfinished_conversation_deletions()
+    assert (pending["user_id"], pending["conversation_id"], pending["bundle_id"], pending["age_window"]) == (
+        "u1", "c1", app, window,
+    )
+    await retention.delete_messages(
+        actor="system", user_id=pending["user_id"], conversation_id=pending["conversation_id"],
+        bundle_id=pending["bundle_id"], age_window=pending["age_window"],
+    )
+    async with pool.acquire() as con:
+        hot = await con.fetch(f"SELECT text FROM {schema}.conv_messages")
+    assert {row["text"] for row in hot} == {"at cutoff", "message 0"}
+    cold = await retention.fetch_cold(from_ts=day)
+    assert {row["text"] for row in cold} == {"other app", "next UTC day"}
+    for name in ("old cold", "old hot"):
+        assert not await store.backend.exists_a(store._rel_from_uri_or_path(bodies[name]))
+    for name in ("other app", "next UTC day", "at cutoff"):
+        assert await store.backend.exists_a(store._rel_from_uri_or_path(bodies[name]))
+    for key in attachments:
+        assert await store.backend.exists_a(key)
+    assert await retention.unfinished_conversation_deletions() == []
+    assert await retention.plan_app_message_expiry(bundle_id=app, cutoff=cutoff, max_days=1) == (
+        MessageAgeWindow(day + timedelta(days=1), cutoff), [("u1", "c1")], no_deferred,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("survivor", [None, "hot", "cold"])
+async def test_age_expiry_takes_attachments_only_after_the_last_message_in_either_tier(env, survivor):
+    pool, schema, store, retention_for, root = env
+    retention = retention_for("p")
+    day = datetime(2026, 9, 1, tzinfo=timezone.utc)
+    next_day = day + timedelta(days=1)
+    attachments = await _conversation(pool, schema, store, turns=1)
+    _older_attachments(root, attachments, day)
+    other_project = await _conversation(pool, schema, store, project="other", user="neighbor", turns=1)
+    async with pool.acquire() as con:
+        await con.execute(f"UPDATE {schema}.conv_messages SET ts = $1 WHERE user_id = 'u1'", day)
+
+    if survivor == "cold":
+        await _conversation(pool, schema, store, turns=1, files=0, bundle="other@1-0")
+        async with pool.acquire() as con:
+            await con.execute(f"UPDATE {schema}.conv_messages SET ts = $1 WHERE bundle_id = 'other@1-0'", day)
+    await retention.archive_before(next_day)
+    if survivor == "hot":
+        await _conversation(pool, schema, store, turns=1, files=0, bundle="other@1-0")
+
+    result = await retention.delete_messages(actor="system", user_id="u1", conversation_id="c1",
+                                             bundle_id="app@1-0", age_window=MessageAgeWindow(day, next_day))
+    assert result["cold_rows"] == 1
+    expected_attachments = attachments if survivor is None else []
+    assert result["attachment_objects"] == len(expected_attachments)
+    ledger = await _objects(pool, schema, result["deletion_id"])
+    assert [row["key"] for row in ledger if row["kind"] == "attachment" and row["state"] == "deleted"] == expected_attachments
+    for key in attachments:
+        assert await store.backend.exists_a(key) == (survivor is not None)
+    for key in other_project:
+        assert await store.backend.exists_a(key)
+
+
+@pytest.mark.asyncio
+async def test_age_expiry_preserves_an_upload_indexed_while_listing_the_final_attachments(env, monkeypatch):
+    pool, schema, store, retention_for, root = env
+    retention = retention_for("p")
+    index = ConvIndex(pool=pool, schema=schema)
+    day = datetime(2026, 9, 1, tzinfo=timezone.utc)
+    (old_key,) = await _conversation(pool, schema, store, turns=1, files=1)
+    _older_attachments(root, [old_key], day)
+    async with pool.acquire() as con:
+        await con.execute(f"UPDATE {schema}.conv_messages SET ts = $1", day)
+
+    list_files = store.backend.list_files_a
+    incoming_key = None
+
+    async def list_during_upload(folder):
+        nonlocal incoming_key
+        if incoming_key is None:
+            state_uri, _, _ = await store.put_message(
+                tenant="t", project="p", user="u1", fingerprint=None, conversation_id="c1",
+                turn_id="conv", role="artifact", text="", bundle_id="other@1-0",
+            )
+            new_state = await index.try_set_conversation_state_cas(
+                user_id="u1", conversation_id="c1", new_state="in_progress", hosted_uri=state_uri,
+                now_ts=datetime.now(timezone.utc).isoformat(), bundle_id="other@1-0", last_turn_id="incoming",
+            )
+            assert new_state["ok"]
+            _, incoming_key, _ = await store.put_attachment(
+                tenant="t", project="p", user="u1", fingerprint=None, conversation_id="c1",
+                turn_id="incoming", filename="fresh.txt", data=b"fresh upload", origin="user",
+            )
+        return await list_files(folder)
+
+    monkeypatch.setattr(store.backend, "list_files_a", list_during_upload)
+    result = await retention.delete_messages(actor="system", user_id="u1", conversation_id="c1",
+                                             bundle_id="app@1-0", age_window=MessageAgeWindow(day, day + timedelta(days=1)))
+    assert result["hot_rows"] == 1
+    assert result["attachment_objects"] == 0
+    assert incoming_key is not None and await store.backend.exists_a(incoming_key)
+    assert await store.backend.exists_a(old_key)
+    assert await index.open_conversation_deletion(user_id="u1", conversation_id="c1") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("eventually_indexed", [True, False])
+async def test_age_expiry_defers_a_file_written_before_its_first_row(env, eventually_indexed):
+    pool, schema, store, retention_for, root = env
+    retention = retention_for("p")
+    index = ConvIndex(pool=pool, schema=schema)
+    day = datetime(2026, 9, 1, tzinfo=timezone.utc)
+    (old_key,) = await _conversation(pool, schema, store, turns=1, files=1)
+    _older_attachments(root, [old_key], day)
+    async with pool.acquire() as con:
+        await con.execute(f"UPDATE {schema}.conv_messages SET ts = $1", day)
+    _, incoming_key, _ = await store.put_attachment(
+        tenant="t", project="p", user="u1", fingerprint=None, conversation_id="c1",
+        turn_id="incoming", filename="fresh.txt", data=b"fresh upload", origin="user",
+    )
+    scope = dict(actor="system", user_id="u1", conversation_id="c1", bundle_id="app@1-0",
+                 age_window=MessageAgeWindow(day, day + timedelta(days=1)))
+
+    with pytest.raises(ConversationDeleteIncomplete, match="recent attachments are still waiting for a turn"):
+        await retention.delete_messages(**scope)
+    assert await index.open_conversation_deletion(user_id="u1", conversation_id="c1") is None
+    assert len(await retention.unfinished_conversation_deletions()) == 1
+    assert await store.backend.exists_a(old_key)
+    assert await store.backend.exists_a(incoming_key)
+    assert not any(row["kind"] == "attachment" for row in await _objects(pool, schema))
+
+    if eventually_indexed:
+        await _conversation(pool, schema, store, turns=1, files=0, bundle="other@1-0")
+    else:
+        _older_attachments(root, [incoming_key], datetime.now(timezone.utc) - timedelta(minutes=11))
+    result = await retention.delete_messages(**scope)
+    assert result["attachment_objects"] == (0 if eventually_indexed else 2)
+    assert await retention.unfinished_conversation_deletions() == []
+    assert await store.backend.exists_a(old_key) == eventually_indexed
+    assert await store.backend.exists_a(incoming_key) == eventually_indexed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("storage_operation", ["list_files_a", "delete_a"])
+async def test_age_expiry_retries_folder_cleanup_after_the_last_row_is_gone(env, monkeypatch, storage_operation):
+    pool, schema, store, retention_for, root = env
+    retention = retention_for("p")
+    index = ConvIndex(pool=pool, schema=schema)
+    day = datetime(2026, 9, 1, tzinfo=timezone.utc)
+    attachments = await _conversation(pool, schema, store, turns=1)
+    _older_attachments(root, attachments, day)
+    async with pool.acquire() as con:
+        await con.execute(f"UPDATE {schema}.conv_messages SET ts = $1", day)
+    scope = dict(actor="system", user_id="u1", conversation_id="c1", bundle_id="app@1-0",
+                 age_window=MessageAgeWindow(day, day + timedelta(days=1)))
+
+    original = getattr(store.backend, storage_operation)
+
+    async def unavailable(path):
+        if "/attachments/" in path:
+            raise OSError("temporary attachment storage failure")
+        return await original(path)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(store.backend, storage_operation, unavailable)
+        with pytest.raises(ConversationDeleteIncomplete, match="temporary attachment storage failure"):
+            await retention.delete_messages(**scope)
+    async with pool.acquire() as con:
+        assert await con.fetchval(f"SELECT count(*) FROM {schema}.conv_messages") == 0
+    for key in attachments:
+        assert await store.backend.exists_a(key)
+    active = await index.open_conversation_deletion(user_id="u1", conversation_id="c1")
+    assert bool(active) == (storage_operation == "delete_a")
+    assert await index.open_conversation_deletion(user_id="neighbor", conversation_id="c1") is None
+
+    result = await retention.delete_messages(**scope)
+    assert result["hot_rows"] == result["cold_rows"] == 0
+    ledger = await _objects(pool, schema)
+    assert sorted(row["key"] for row in ledger if row["kind"] == "attachment" and row["state"] == "deleted") == attachments
+    assert await retention.unfinished_conversation_deletions() == []
+    assert await index.open_conversation_deletion(user_id="u1", conversation_id="c1") is None
+    for key in attachments:
+        assert not await store.backend.exists_a(key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("oldest_in_archive", [False, True])
+async def test_an_open_deletion_is_counted_but_does_not_pin_the_oldest_day(env, oldest_in_archive):
+    pool, schema, store, retention_for, _ = env
+    retention = retention_for("p")
+    day = datetime(2026, 9, 1, tzinfo=timezone.utc)
+    next_eligible = day + timedelta(days=3)
+    cutoff = next_eligible + timedelta(days=1)
+    await _conversation(pool, schema, store, conversation="blocked", turns=1, files=0)
+    await _conversation(pool, schema, store, conversation="eligible", turns=1, files=0)
+    async with pool.acquire() as con:
+        await con.execute(f"UPDATE {schema}.conv_messages SET ts = $1 WHERE conversation_id = 'blocked'", day)
+        await con.execute(f"UPDATE {schema}.conv_messages SET ts = $1 WHERE conversation_id = 'eligible'", next_eligible)
+        for attempt in ("first", "second"):
+            await con.execute(
+                f"INSERT INTO {schema}.conv_archive_deletions (deletion_id, actor, scope, state, created_at)"
+                " VALUES ($1, 'system', $2::jsonb, 'failed', now() - interval '25 hours')",
+                attempt, json.dumps({"user_id": "u1", "conversation_id": "blocked", "tags_all": []}),
+            )
+    if oldest_in_archive:
+        await retention.archive_before(next_eligible)
+
+    window, candidates, deferred = await retention.plan_app_message_expiry(
+        bundle_id="app@1-0", cutoff=cutoff, max_days=1,
+    )
+    assert (window, candidates) == (MessageAgeWindow(next_eligible, cutoff), [("u1", "eligible")])
+    assert deferred == {"skipped_open_deletions": 1, "overdue_open_deletions": 1}
+    assert await retention.count_app_message_expiry(bundle_id="app@1-0", cutoff=cutoff, max_days=1) == {
+        "hot_rows": 1, "cold_rows": 0, "body_objects": 1, **deferred,
+    }
+    blocked = await retention.delete_messages(actor="system", user_id="u1", conversation_id="blocked",
+                                              bundle_id="app@1-0", age_window=MessageAgeWindow(day, cutoff),
+                                              skip_open_deletion=True)
+    assert blocked == {"skipped_open_deletion": True}
+    await retention.delete_messages(actor="system", user_id="u1", conversation_id="eligible",
+                                    bundle_id="app@1-0", age_window=window, skip_open_deletion=True)
+    assert await retention.plan_app_message_expiry(bundle_id="app@1-0", cutoff=cutoff, max_days=1) == (None, [], deferred)
+    assert await retention.count_app_message_expiry(bundle_id="app@1-0", cutoff=cutoff, max_days=1) == {
+        "hot_rows": 0, "cold_rows": 0, "body_objects": 0, **deferred,
+    }
+    assert len(await _deletions(pool, schema)) == 3
 
 
 @pytest.mark.asyncio

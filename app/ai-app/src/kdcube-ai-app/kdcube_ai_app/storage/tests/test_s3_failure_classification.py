@@ -5,6 +5,7 @@ a throttle, a timeout and a dropped connection raise StorageUnavailableError,
 carrying the original exception as its cause and saying whether a retry can help.
 """
 import asyncio
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -87,8 +88,8 @@ async def _drain(iterator):
     return [chunk async for chunk in iterator]
 
 
-def _all_seven(backend):
-    """Every failure site: read, size and modified time (sync and async), and the streaming read."""
+def _failure_calls(backend):
+    """Every read, size, timestamp and streaming failure site."""
     return [
         ("read_bytes", lambda: backend.read_bytes("a/b.json")),
         ("get_size", lambda: backend.get_size("a/b.json")),
@@ -96,13 +97,14 @@ def _all_seven(backend):
         ("read_bytes_a", lambda: asyncio.run(backend.read_bytes_a("a/b.json"))),
         ("get_size_a", lambda: asyncio.run(backend.get_size_a("a/b.json"))),
         ("get_modified_time_a", lambda: asyncio.run(backend.get_modified_time_a("a/b.json"))),
+        ("get_modified_time_utc_a", lambda: asyncio.run(backend.get_modified_time_utc_a("a/b.json"))),
         ("iter_bytes_a", lambda: asyncio.run(_drain(backend.iter_bytes_a("a/b.json")))),
     ]
 
 
 @pytest.mark.parametrize("failure", MISSING_KEY, ids=lambda f: f.response["Error"]["Code"])
 def test_only_a_missing_key_is_reported_as_a_missing_file(monkeypatch, failure):
-    for name, call in _all_seven(_backend(monkeypatch, failure)):
+    for name, call in _failure_calls(_backend(monkeypatch, failure)):
         with pytest.raises(FileNotFoundError) as raised:
             call()
         assert not isinstance(raised.value, StorageUnavailableError), name
@@ -118,7 +120,7 @@ def _failure_id(value) -> str:
 
 @pytest.mark.parametrize("failure,retryable", UNAVAILABLE, ids=_failure_id)
 def test_an_unreachable_store_is_never_reported_as_a_missing_file(monkeypatch, failure, retryable):
-    for name, call in _all_seven(_backend(monkeypatch, failure)):
+    for name, call in _failure_calls(_backend(monkeypatch, failure)):
         with pytest.raises(StorageUnavailableError) as raised:
             call()
         assert not isinstance(raised.value, FileNotFoundError), name
@@ -137,10 +139,22 @@ def test_a_missing_bucket_is_a_configuration_failure_not_absence(monkeypatch):
 
 def test_an_unclassified_failure_raises_as_itself(monkeypatch):
     failure = ValueError("synthetic bug in a caller-supplied body")
-    for name, call in _all_seven(_backend(monkeypatch, failure)):
+    for name, call in _failure_calls(_backend(monkeypatch, failure)):
         with pytest.raises(ValueError) as raised:
             call()
         assert raised.value is failure, name
+
+
+def test_s3_exposes_utc_modification_time_without_changing_the_existing_value(monkeypatch):
+    backend = _backend(monkeypatch, RuntimeError("unexpected request"))
+    stamp = datetime(2026, 12, 31, 15, tzinfo=timezone(timedelta(hours=3)))
+
+    async def head(_self, **_):
+        return {"LastModified": stamp}
+
+    monkeypatch.setattr(_AsyncClient, "head_object", head)
+    assert asyncio.run(backend.get_modified_time_a("a/b.json")) == stamp.replace(tzinfo=None)
+    assert asyncio.run(backend.get_modified_time_utc_a("a/b.json")) == datetime(2026, 12, 31, 12, tzinfo=timezone.utc)
 
 
 class _StreamingBody:
