@@ -129,6 +129,43 @@ def test_a_404_page_of_an_application_that_is_no_site_changes_nothing(browse) ->
     assert (answer.status_code, "home" in answer.text) == (200, True)
 
 
+@pytest.mark.parametrize("linked, address", [
+    ("404.html", "site-root/nothing-here"), ("guide/index.html", "site-root/guide/"), ("index.html", "site-root"),
+])
+def test_a_page_that_links_outside_the_built_files_is_refused(browse, tmp_path, linked, address) -> None:
+    browse(_catalog(), "site-root", not_found_page=True)
+    (tmp_path / "private.html").write_text("<html><head></head><body>not of this site</body></html>", encoding="utf-8")
+    (tmp_path / "ui" / linked).unlink()
+    (tmp_path / "ui" / linked).symlink_to(tmp_path / "private.html")
+
+    answer = browse(_catalog(), address)
+
+    assert answer.status_code == 400
+    assert "not of this site" not in answer.text
+
+
+def test_the_one_page_fallback_that_links_outside_is_refused(browse, tmp_path) -> None:
+    (tmp_path / "private.html").write_text("<html><head></head><body>not of this site</body></html>", encoding="utf-8")
+    (tmp_path / "ui" / "index.html").unlink()
+    (tmp_path / "ui" / "index.html").symlink_to(tmp_path / "private.html")
+
+    assert browse(_catalog(), "site-root/client/route").status_code == 400
+
+
+def test_an_address_no_file_can_have_is_refused(browse) -> None:
+    assert browse(_catalog(), "site-root/a%00b").status_code == 400
+
+
+def test_a_link_inside_the_built_files_is_served_as_the_page_it_is(browse, tmp_path) -> None:
+    browse(_catalog(), "site-root", not_found_page=True)
+    (tmp_path / "ui" / "404.html").rename(tmp_path / "ui" / "missing.html")
+    (tmp_path / "ui" / "404.html").symlink_to(tmp_path / "ui" / "missing.html")
+
+    answer = browse(_catalog(), "site-root/nothing-here")
+
+    assert (answer.status_code, "no such page" in answer.text) == (404, True)
+
+
 @pytest.fixture(autouse=True)
 def _the_static_route_finds_its_application(monkeypatch):
     async def _spec(**_kwargs):

@@ -4196,6 +4196,16 @@ def _index_html_response(
     return HTMLResponse(content=content, headers=headers)
 
 
+def _inside(root: Path, file: Path, detail: str) -> Path:
+    """The real path of a file to serve. Refused outside the built folder, a link that leads out of it included."""
+    try:
+        resolved = file.resolve()
+        resolved.relative_to(root.resolve())
+    except ValueError:
+        raise HTTPException(status_code=400, detail=detail)
+    return resolved
+
+
 async def serve_static_asset(
         tenant: str,
         project: str,
@@ -4248,11 +4258,8 @@ async def serve_static_asset(
         raise HTTPException(status_code=404, detail=f"Bundle '{bundle_id}' does not have a built UI")
 
     # Prevent path traversal
-    try:
-        target = (ui_root / path).resolve()
-        target.relative_to(ui_root.resolve())
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid path")
+    ui_root = ui_root.resolve()
+    target = _inside(ui_root, ui_root / path, "Invalid path")
 
     # Directory → try index.html
     if target.is_dir():
@@ -4269,6 +4276,9 @@ async def serve_static_asset(
             target = ui_root / "index.html"
         if not target.exists():
             raise HTTPException(status_code=404, detail="Not found")
+
+    # The file chosen instead of the one asked for may be a link, too
+    _inside(ui_root, target, "Invalid path")
 
     # Site pages need a public base and runtime context on every HTML document;
     # regular app main views retain the historical index-only behavior.
@@ -5617,11 +5627,7 @@ async def _serve_legacy_static_widget_app(
     if asset_root_only:
         return WidgetBuildRoot(ui_root)
 
-    try:
-        target = (ui_root / cleaned_path).resolve()
-        target.relative_to(ui_root.resolve())
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid widget path")
+    target = _inside(ui_root, ui_root / cleaned_path, "Invalid widget path")
 
     if target.is_dir():
         target = target / "index.html"
@@ -5631,6 +5637,7 @@ async def _serve_legacy_static_widget_app(
         if not target.exists():
             raise HTTPException(status_code=404, detail="Not found")
 
+    _inside(ui_root, target, "Invalid widget path")
     if target.name == "index.html":
         base_route = "public/widgets" if public else "widgets"
         base_href = f"/api/integrations/bundles/{tenant}/{project}/{bundle_id}/{base_route}/{widget_spec.alias}/"
