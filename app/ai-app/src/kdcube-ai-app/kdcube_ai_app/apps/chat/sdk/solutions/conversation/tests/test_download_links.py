@@ -84,20 +84,6 @@ def test_write_only_link_uses_the_upload_maximum(monkeypatch, tmp_path):
         verify_file_download_token("s", token, fi_ref="staged:fixture", now=end)
 
 
-def test_legacy_upload_verification_is_explicit(monkeypatch, tmp_path):
-    monkeypatch.setenv("ASSEMBLY_YAML_DESCRIPTOR_PATH", str(tmp_path / "assembly.yaml"))
-    token, end = mint_file_download_token("s", fi_ref="staged:fixture", user_id="u", now=1000)
-    with pytest.raises(ValueError, match="not for this use"):
-        verify_file_download_token("s", token, fi_ref="staged:fixture", now=end, writes=True)
-    assert verify_file_download_token(
-        "s", token, fi_ref="staged:fixture", now=end, writes=True, allow_unmarked_write=True,
-    )["user_id"] == "u"
-    with pytest.raises(ValueError, match="does not match"):
-        verify_file_download_token(
-            "s", token, fi_ref="staged:other", now=end, writes=True, allow_unmarked_write=True,
-        )
-
-
 @pytest.mark.parametrize("limit", ["false", "59", "86401", "60.5"])
 def test_invalid_assembly_maximum_refuses_to_issue_a_link(monkeypatch, tmp_path, limit):
     descriptor = tmp_path / "assembly.yaml"

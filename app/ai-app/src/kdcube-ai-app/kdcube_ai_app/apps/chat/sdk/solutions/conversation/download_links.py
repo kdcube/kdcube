@@ -133,14 +133,11 @@ def verify_file_download_token(
     now: int | None = None,
     require_user_scope: bool = True,
     writes: bool = False,
-    allow_unmarked_write: bool = False,
 ) -> Dict[str, Any]:
     """Verify a download token and return its payload dict.
 
     Checks signature, expiry, and that the token was minted for exactly this
     ``fi_ref``. Raises ValueError on any mismatch — the caller maps that to a 4xx.
-    ``allow_unmarked_write`` is for existing upload routes whose old signer
-    omitted the use marker. Only use it with an upload-specific file reference.
     """
     key = _as_secret(secret)
     if not key:
@@ -160,8 +157,7 @@ def verify_file_download_token(
         raise ValueError("download token payload is invalid")
     if str(payload.get("fi_ref") or "") != str(fi_ref or "").strip():
         raise ValueError("download token does not match the requested file")
-    allowed_uses = ("write", None) if writes and allow_unmarked_write else ("write" if writes else None,)
-    if payload.get("use") not in allowed_uses:
+    if payload.get("use") != ("write" if writes else None):
         raise ValueError("token is not for this use")
     try:
         expires_at = int(payload.get("exp") or 0)
