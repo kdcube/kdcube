@@ -9,7 +9,7 @@
 ``look`` counts and changes nothing. Its ``total`` is the number that ``delete`` wants to hear again: so nobody deletes
 a person they haven't looked at. The person's id comes from standard input only, and stands in no output.
 
-Exit 0: nothing is left. 1: something is left, or it broke off; the person stays out, and the same command goes on.
+Exit 0: nothing is left of what it deletes; ``stays_with_their_name`` says what is kept on purpose, how much and why. 1: something is left, or it broke off; the person stays out, and the same command goes on.
 2: refused, nothing was changed.
 """
 
@@ -40,6 +40,7 @@ def told(report: Report, found: Found, parts: Parts) -> dict[str, Any]:
     answer: dict[str, Any] = {
         "account": found.known, "agents": report.agents, "shared_addresses": report.shared_addresses,
         "signs_in_with": found.provider,
+        "stays_with_their_name": (report.after or report.before).stays,
         "total": total(report), "database": report.before.to_dict(), "outside": report.outside_before,
         "why_outside": {store.name: store.why for store in parts.stores}, "apps_that_say_nothing": list(parts.silent)}
     if report.removed is not None:

@@ -1,6 +1,6 @@
 # Delete one person's data
 
-One command deletes everything a deployment keeps of one person: rows, files, secrets, keys in Redis, recent and archived
+One command deletes what a deployment keeps of one person: rows, files, secrets, keys in Redis, recent and archived
 conversations, and what each app adds. It runs inside the container that runs the apps.
 
 ```bash
@@ -13,7 +13,7 @@ in no output: no output names a person.
 
 | Exit | It means |
 | --- | --- |
-| 0 | nothing of the person is left |
+| 0 | nothing is left of what the command deletes. `stays_with_their_name` says what is kept on purpose |
 | 1 | something is left, or it broke off. The person stays out; look again, then run `delete` again |
 | 2 | refused, and nothing was changed |
 
@@ -22,6 +22,9 @@ in no output: no output names a person.
 - `complete: false`: a table or column nobody declared. Nothing can be deleted until its component declares it.
 - `apps_that_say_nothing`: apps without a part. What they keep outside the project's schema isn't known.
 - `schemas_nobody_looked_into`: another project's schemas belong here; a schema of one of your apps would be a gap.
+- `stays_with_their_name`: rows a component keeps on purpose although they name the person, by table, with their number
+  and the reason. While it isn't empty, nobody may be told that everything is deleted. The number can be too high, never
+  too low: a longer id that contains theirs is counted too.
 - `mentioned`: rows that belong to somebody else and only name the person. They stay.
 - `elsewhere_rows`: tables that another command deletes (`--elsewhere PREFIX=WHOSE`) still name the person. Run that
   command first. Is the rest meant to stay, say `--others-done`.

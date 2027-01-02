@@ -184,3 +184,12 @@ async def test_every_table_and_column_the_platform_makes_is_declared(database):
     result = await look(database.connection, schema=database.schema, person=ANN, declarations=[PLATFORM])
     assert result.complete, result.to_dict()
     assert result.rows == {}
+
+
+async def test_rows_that_stay_on_purpose_are_counted_once_each_with_their_reason(database):
+    await database.run("CREATE TABLE @.log (scope text, entry text)")
+    await database.run("INSERT INTO @.log VALUES ('ann-1','by ann-1'),('x','for Ann@Example.org'),('bob','bob')")
+    result = await database.look(Table("log", (), ("scope", "entry"), stays="it is sealed"))
+    assert result.complete and result.total(DELETE) == 0
+    assert result.stays == {"log": {"rows": 2, "why": "it is sealed"}}
+    assert (await database.look(Table("log", (), ("scope", "entry")))).stays == {}

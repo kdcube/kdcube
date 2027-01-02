@@ -71,6 +71,7 @@ class Table:
     rules: tuple[Rule, ...] = ()
     may_name: tuple[str, ...] = ()   # free text or JSON: searched, and reported when a row that stays names the person
     never: tuple[str, ...] = ()      # holds no person: searched all the same, and a find there is a fault
+    stays: str = ""                  # why rows that name the person stay all the same: counted and said in every answer
 
     @property
     def columns(self) -> frozenset[str]:

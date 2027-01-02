@@ -57,6 +57,7 @@ class LookResult:
     rows: dict[str, dict[str, int]] = field(default_factory=dict)       # table -> what -> rows
     why: dict[str, dict[str, str]] = field(default_factory=dict)        # table -> what -> the reasons
     mentioned: dict[str, int] = field(default_factory=dict)             # table.column -> rows no rule is about
+    stays: dict[str, dict[str, Any]] = field(default_factory=dict)      # table -> rows that stay with the name, and why
     unknown_tables: list[str] = field(default_factory=list)
     unknown_columns: list[str] = field(default_factory=list)
     wrongly_never: list[str] = field(default_factory=list)              # declared to name nobody, and does
@@ -74,7 +75,7 @@ class LookResult:
         return sum(found.get(what, 0) for found in self.rows.values())
 
     def to_dict(self) -> dict[str, Any]:
-        return {"complete": self.complete, "rows": self.rows, "why": self.why, "mentioned": self.mentioned,
+        return {"complete": self.complete, "rows": self.rows, "why": self.why, "mentioned": self.mentioned, "stays": self.stays,
                 "unknown_tables": self.unknown_tables, "unknown_columns": self.unknown_columns,
                 "wrongly_never": self.wrongly_never,
                 "missing_columns": self.missing_columns, "missing_tables": self.missing_tables,
@@ -82,7 +83,7 @@ class LookResult:
 
     def add(self, other: "LookResult", schema: str) -> None:
         """A further schema's result. Its tables carry the schema's name, so that none hides another."""
-        for name in ("rows", "why", "mentioned"):
+        for name in ("rows", "why", "mentioned", "stays"):
             getattr(self, name).update({f"{schema}.{key}": value for key, value in getattr(other, name).items()})
         for name in ("unknown_tables", "unknown_columns", "wrongly_never", "missing_columns", "missing_tables"):
             getattr(self, name).extend(f"{schema}.{key}" for key in getattr(other, name))
@@ -238,6 +239,9 @@ async def _count(connection: Any, schema: str, person: PersonIdentities, tables:
                f"{'' if column in table.never else f' AND NOT ({ruled})'})" for column in searched]
     if not wanted:
         return
+    if table.stays:   # by row: one row may name them in several columns
+        named = " OR ".join(query.mentions(table.name, column) for column in searched if column not in table.never) or "FALSE"
+        wanted.append(f"count(*) FILTER (WHERE ({named}) AND NOT ({ruled}))")
     row = await connection.fetchrow(f"SELECT {', '.join(wanted)} FROM {query.source(table.name)} t", *query.arguments)
     for index, rule in enumerate(table.rules):
         if row[index]:
@@ -250,3 +254,5 @@ async def _count(connection: Any, schema: str, person: PersonIdentities, tables:
                 result.wrongly_never.append(f"{table.name}.{column}")
             else:
                 result.mentioned[f"{table.name}.{column}"] = row[index]
+    if table.stays and row[len(wanted) - 1]:
+        result.stays[table.name] = {"rows": row[len(wanted) - 1], "why": table.stays}
