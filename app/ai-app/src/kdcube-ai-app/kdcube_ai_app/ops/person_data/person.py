@@ -138,7 +138,9 @@ async def _delete(connection: Any, places: Places, person: PersonIdentities, sto
     for _ in range(tries):
         await asyncio.sleep(settle_seconds)   # work that had begun before the hold comes to its end
         _add(report.outside_removed, await remove_all(stores, person))
-        await _remove(connection, places, person, removed)
+        # Only the rows say which agents are theirs. While anything of them lies outside, the rows stay.
+        if not any((await count_all(stores, person)).values()):
+            await _remove(connection, places, person, removed)
         report.after = await _look(connection, places, person)
         report.outside_after = await count_all(stores, person)
         if report.done:

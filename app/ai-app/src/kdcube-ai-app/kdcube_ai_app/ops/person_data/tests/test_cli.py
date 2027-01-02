@@ -103,12 +103,12 @@ async def test_what_is_left_and_what_stops_after_the_hold_is_never_called_done(w
 
     world.store.remove = nothing
     code, said = await _run(world, _parts(world), delete=True, expect=6)
-    assert (code, said["done"], said["outside_left"]) == (cli.LEFT, False, {"box": 2})
+    assert (code, said["done"], said["outside_left"], said["deleted"]) == (cli.LEFT, False, {"box": 2}, {})
 
     async def refuses(person):
         raise StoreRefused("an id")
 
     world.store.remove = refuses
     with pytest.raises(BrokeOff, match="an id"):
-        await _run(world, _parts(world), delete=True, expect=2)
+        await _run(world, _parts(world), delete=True, expect=6)   # the same number: the agent is still known
     assert world.hold.held == {"google:ann"}
