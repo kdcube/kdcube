@@ -194,7 +194,7 @@ def test_callback_without_the_binding_cookie_is_refused_and_the_attempt_is_spent
     assert refused.status_code == 400
     assert "binding_mismatch" in refused.text
     assert "__Secure-LATC" not in _cookies(refused)
-    assert _cookies(refused)["__Host-kdcube-login"]["max-age"] == "0"
+    assert "__Host-kdcube-login" not in _cookies(refused)
 
     client.cookies.set("__Host-kdcube-login", binding)
     replay = client.get("/api/platform/session/callback", params={"state": state, "code": "abc"}, follow_redirects=False)
@@ -491,8 +491,31 @@ def test_unfinished_callback_returns_to_the_configured_sign_in_page(harness, fai
     assert parse_qs(location.query) == {"lang": ["en"], "refused": [reason]}
     assert refused.headers["cache-control"] == "no-store"
     cookies = _cookies(refused)
-    assert cookies["__Host-kdcube-login"]["max-age"] == "0"
+    assert "__Host-kdcube-login" not in cookies
     assert "__Secure-LATC" not in cookies
+
+
+def test_late_callback_preserves_the_newer_sign_in(harness):
+    client, _, state = harness
+    state["sign_in_url"] = "/app/sign-in"
+
+    def start(next_path):
+        response = client.get("/api/platform/session/login", params={"next": next_path}, follow_redirects=False)
+        return parse_qs(urlsplit(response.headers["location"]).query)["state"][0]
+
+    def complete(attempt):
+        return client.get(
+            "/api/platform/session/callback", params={"state": attempt, "code": "test"}, follow_redirects=False,
+        )
+
+    older, newer = start("/old"), start("/new")
+    refused = complete(older)
+    assert refused.headers["location"] == "/app/sign-in?refused=binding_mismatch"
+    assert "__Host-kdcube-login" not in _cookies(refused)
+
+    completed = complete(newer)
+    assert completed.status_code == 302 and completed.headers["location"] == "/new"
+    assert "__Secure-LATC" in _cookies(completed)
 
 
 @pytest.mark.parametrize("route", ["login", "callback"])
@@ -517,7 +540,7 @@ def test_an_unavailable_attempt_store_answers_a_coded_safe_page(harness, route):
     assert "/api/platform/session/login" in response.text
     assert "Connection refused" not in response.text
     if route == "callback":
-        assert _cookies(response)["__Host-kdcube-login"]["max-age"] == "0"
+        assert "__Host-kdcube-login" not in _cookies(response)
     assert "Traceback" not in response.text
 
 

@@ -432,11 +432,11 @@ or per-record cost is involved. Login-attempt payloads are deliberately **not**
 kept in the deployment's secret provider: a secret manager has no expiry and
 bills each record for a month, so abandoned attempts would accumulate there.
 
-When the attempt store itself fails (Redis unreachable or erroring, or the
-session signing secret missing), the login and callback routes answer `503`
-with the stable reason code `login_attempt_store_unavailable`, a short sentence
-asking the person to start the sign-in again, and a retry link. The underlying
-error is logged by type only and never shown.
+When the attempt store itself fails (Redis unavailable or the session signing
+secret missing), the login route and the built-in callback page answer `503`
+with `login_attempt_store_unavailable` and a retry link. A callback with a
+configured sign-in page redirects there with the same reason code. The
+underlying error is logged by type only.
 
 **Moving a deployment from an older release.** Older releases wrote one
 payload record per attempt to the `login-attempts` runtime namespace of the
@@ -445,8 +445,9 @@ purges it either: the purge used to run through the attempt store, and the
 Redis store has nothing to purge.
 
 - **Attempts in flight during the move:** an attempt started before the move
-  and completed after it is refused with `attempt_missing` and the usual retry
-  link. The person signs in again. No action is needed.
+  and completed after it is refused with `attempt_missing`. The built-in
+  page offers a retry link, and a configured page receives the reason code.
+  The person signs in again.
 - **The leftover records:** the deployment's operator owns them and removes
   them once, after the release is live there.
   - **On AWS,** list the secrets named
@@ -620,12 +621,17 @@ first_sign_in:
 |---|---|
 | `GET /api/platform/session/login?next=<same-origin path>` | Starts a one-time attempt, sets the attempt cookie (`__Host-kdcube-login`), redirects to the identity provider. `next` must be a same-origin absolute path, else `/`. |
 | `GET /api/platform/require-session` | Internal proxy check for control-plane page entry. A verified platform user receives `204`. A signed-out request receives `401` plus `X-KDCube-Login-Location`, containing the login route and the safely encoded original path and query. When the server-held lane is not configured, it returns `204` so the deployment's existing frontend authentication can run. |
-| `GET /api/platform/session/callback?code=&state=` | Takes the attempt (once), requires the attempt cookie of the browser that started it, exchanges the code, verifies the ID token (signature, issuer, audience, nonce), writes the platform user record and the session, sets the session cookie, redirects to `next`. A refused sign-in is a small page with a reason code and a retry link. |
+| `GET /api/platform/session/callback?code=&state=` | Takes the attempt (once), requires the attempt cookie of the browser that started it, exchanges the code, verifies the ID token (signature, issuer, audience, nonce), writes the platform user record and the session, sets the session cookie, redirects to `next`. A refused sign-in returns the reason code to a configured page or shows the built-in retry page. |
 | `GET /api/platform/session/signed-out` | The identity provider's post-logout target, one fixed URL per origin. Reads and clears the return cookie set by the logout and redirects to that same-origin path, else `/`. |
 | `GET /api/platform/session/status` | Whether the lane is configured, its routes and lifetimes. |
 | `POST /api/platform/logout?next=` | Ends the session and clears the cookies as before, stores the validated `next` in the return cookie, and answers `upstreamLogoutUrl`: the stable response field carrying the identity provider's sign-out URL. A client navigates there to end that provider session too. |
 
 ### The platform's own sign-in page
+
+When a callback cannot verify its login attempt, it leaves the browser's
+attempt cookie alone. The cookie may belong to a newer sign-in in another tab.
+A configured page receives the refusal code alone and can wait for the person
+to start again.
 
 With `issuer.login_page: own` (a Cognito authenticator only), the login route
 sends the browser to the platform's own sign-in page instead of the
