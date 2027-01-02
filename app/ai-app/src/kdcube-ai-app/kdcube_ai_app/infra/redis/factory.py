@@ -30,6 +30,10 @@ logger = logging.getLogger(__name__)
 DEFAULT_REDIS_CONNECT_TIMEOUT_SEC = 5.0
 DEFAULT_REDIS_HEALTH_CHECK_INTERVAL_SEC = 30
 DEFAULT_REDIS_SOCKET_KEEPALIVE = True
+# A connection whose other end is gone without a word (a network that was cut, a server that was replaced) is given up
+# after this long. The system's own limit is about a quarter of an hour, and a command waits that long: no heartbeat,
+# no scheduled job, every request refused, while the container still counts as healthy.
+DEFAULT_REDIS_SILENCE_LIMIT_SEC = 20
 
 
 class RedisTopology(str, Enum):
@@ -162,6 +166,20 @@ def _bounded_first_exchange(limit: float) -> Callable[[Any], Any]:
     return connect
 
 
+def _silence_limit(seconds: int) -> dict[int, int]:
+    """Socket options that end a connection nobody acknowledges any more, whether something was sent on it or not.
+
+    The other end's system acknowledges, not the Redis server: a blocking command or a long script is never cut short.
+    Names a system doesn't have are left out; it then keeps its own limits.
+    """
+    half = max(1, seconds // 2)
+    wanted = {
+        "TCP_USER_TIMEOUT": seconds * 1000,  # something was sent
+        "TCP_KEEPIDLE": half, "TCP_KEEPINTVL": max(1, half // 2), "TCP_KEEPCNT": 2,  # only waiting, as in a blocking read
+    }
+    return {getattr(socket, name): value for name, value in wanted.items() if hasattr(socket, name)}
+
+
 def _set_shared_marker(client: Any, shared: bool) -> None:
     with contextlib.suppress(Exception):
         setattr(client, "_kdcube_shared", shared)
@@ -264,6 +282,8 @@ class RedisClientFactory:
             options.setdefault("redis_connect_func", _bounded_first_exchange(options["socket_connect_timeout"]))
         options.setdefault("health_check_interval", DEFAULT_REDIS_HEALTH_CHECK_INTERVAL_SEC)
         options.setdefault("socket_keepalive", DEFAULT_REDIS_SOCKET_KEEPALIVE)
+        if options["socket_keepalive"]:
+            options.setdefault("socket_keepalive_options", _silence_limit(DEFAULT_REDIS_SILENCE_LIMIT_SEC))
         options.setdefault("retry_on_timeout", True)
         options["client_name"] = request.client_name or options.get("client_name") or build_redis_client_name(
             request.client_name_kind
