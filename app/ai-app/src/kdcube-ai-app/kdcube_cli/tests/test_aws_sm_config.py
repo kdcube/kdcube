@@ -433,6 +433,123 @@ def test_pairs_the_folder_does_not_touch_are_not_checked():
     assert aws_sm.check_pairs(_cli(store), PREFIX, VALUES, write_rule="overwrite") == ()
 
 
+ORDERS_SIGNATURE = "bundles.orders@1-0.secrets.billing.signing_secret"
+BILLING_SIGNATURE = "bundles.billing@1-0.secrets.callers.orders.signing_secret"
+SIGNATURE = ("request signature", ORDERS_SIGNATURE, BILLING_SIGNATURE)
+
+
+def _declare(folder: Path, app: str, matched) -> Path:
+    folder.mkdir(mode=0o700, exist_ok=True)
+    items = [{"id": "plain@1-0"}, {"id": app, "config": {"matched_secrets": matched}}]
+    (folder / "bundles.yaml").write_text(yaml.safe_dump({"bundles": {"version": "1", "items": items}}))
+    return folder
+
+
+def test_an_application_declares_its_pairs_in_bundles_yaml(tmp_path):
+    assert aws_sm.declared_pairs(tmp_path) == ()  # no file
+    folder = _declare(tmp_path / "in", "orders@1-0", [{"name": SIGNATURE[0], "keys": list(SIGNATURE[1:])}])
+    assert aws_sm.declared_pairs(folder) == (SIGNATURE,)
+
+
+@pytest.mark.parametrize(
+    "matched, why",
+    [
+        ({"name": "x"}, "must be a list"),
+        (["x"], "needs exactly a name and keys"),
+        ([{"name": "x", "keys": [ORDERS_SIGNATURE, BILLING_SIGNATURE], "value": "never"}], "needs exactly a name and keys"),
+        ([{"name": " ", "keys": [ORDERS_SIGNATURE, BILLING_SIGNATURE]}], "has no name"),
+        ([{"name": "x", "keys": [ORDERS_SIGNATURE]}], "needs two keys"),
+        ([{"name": "x", "keys": [ORDERS_SIGNATURE, ORDERS_SIGNATURE]}], "needs two different keys"),
+        ([{"name": "x", "keys": [ORDERS_SIGNATURE, "billing.signing_secret"]}], "needs two different keys"),
+        ([{"name": "x", "keys": [APP, BILLING_SIGNATURE]}], "names no key of this application"),
+        ([{"name": "x", "keys": [ORDERS_SIGNATURE, BILLING_SIGNATURE]}] * 2, "twice: x"),
+    ],
+)
+def test_a_declaration_that_cannot_be_read_is_refused(tmp_path, matched, why):
+    folder = _declare(tmp_path / "in", "orders@1-0", matched)
+    with pytest.raises(aws_sm.AwsSecretsError, match=why) as caught:
+        aws_sm.declared_pairs(folder)
+    assert "never" not in str(caught.value)
+
+
+_PAIR = [{"name": SIGNATURE[0], "keys": list(SIGNATURE[1:])}]
+_RIGHT = {"id": "orders@1-0", "config": {"matched_secrets": _PAIR}}
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"bundles": {"items": {"orders@1-0": {"config": {"matched_secrets": _PAIR}}}}},  # items as a mapping
+        {"bundles": [_RIGHT]},
+        {"items": [_RIGHT]},  # without bundles
+        [_RIGHT],
+        {"matched_secrets": _PAIR},
+        {"bundles": {"items": [{"id": "orders@1-0", "matched_secrets": _PAIR}]}},  # beside config
+        {"bundles": {"items": [{"id": "orders@1-0", "config": [{"matched_secrets": _PAIR}]}]}},
+        {"bundles": {"items": [{"id": "orders@1-0", "config": {"secrets": {"matched_secrets": _PAIR}}}]}},
+        {"bundles": {"items": [_RIGHT], "matched_secrets": []}},  # one right, one wrong
+    ],
+)
+def test_a_declaration_in_the_wrong_place_is_refused_never_passed_over(tmp_path, document):
+    (tmp_path / "bundles.yaml").write_text(yaml.safe_dump(document))
+    with pytest.raises(aws_sm.AwsSecretsError, match="in a place where it isn't read"):
+        aws_sm.declared_pairs(tmp_path)
+
+
+def test_a_broken_bundles_yaml_is_refused_without_its_text(tmp_path):
+    (tmp_path / "bundles.yaml").write_text("bundles: [secret-material")
+    with pytest.raises(aws_sm.AwsSecretsError, match="can't be read") as caught:
+        aws_sm.declared_pairs(tmp_path)
+    assert "secret-material" not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "incoming, said",
+    [
+        ({ORDERS_SIGNATURE: "one"}, "would have a value on one side only after the import: request signature."),
+        ({ORDERS_SIGNATURE: "one", BILLING_SIGNATURE: "two"}, "would differ after the import: request signature."),
+    ],
+)
+def test_a_declared_pair_that_is_not_equal_refuses_before_any_write(incoming, said):
+    store = FakeAwsCli()
+    with pytest.raises(aws_sm.AwsSecretsPairMismatch) as caught:
+        aws_sm.apply_import(_cli(store), PREFIX, {**incoming, APP: "a"}, write_rule="overwrite", declared=[SIGNATURE])
+    assert said in str(caught.value) and "one" not in str(caught.value).replace("one side", "")
+    assert store.data == {} and store.puts() == []
+
+
+def test_a_declared_pair_that_is_equal_is_written():
+    store = FakeAwsCli()
+    both = {ORDERS_SIGNATURE: "same", BILLING_SIGNATURE: "same"}
+    result = aws_sm.apply_import(_cli(store), PREFIX, both, write_rule="overwrite", declared=[SIGNATURE])
+    assert [(pair.name, pair.status, pair.declared) for pair in result.pairs] == [("request signature", "match", True)]
+    assert result.written_keys == 2
+
+
+def test_the_fixed_pairs_and_the_same_ones_declared_are_one_list(tmp_path):
+    """An environment that declares the three fixed pairs gets the same pairs, each once and with the stricter rule."""
+    folder = _declare(tmp_path / "in", "connection-hub@1-0",
+                      [{"name": name, "keys": keys} for name, *keys in aws_sm.MATCHED_PAIRS])
+    declared = aws_sm.declared_pairs(folder)
+    assert declared == aws_sm.MATCHED_PAIRS
+    one_side = {left: "v" for _name, left, _right in aws_sm.MATCHED_PAIRS}
+    fixed = aws_sm.check_pairs(_cli(FakeAwsCli()), PREFIX, one_side, write_rule="overwrite")
+    strict = aws_sm.check_pairs(_cli(FakeAwsCli()), PREFIX, one_side, write_rule="overwrite", declared=declared)
+    assert [(pair.name, pair.status) for pair in strict] == [(pair.name, pair.status) for pair in fixed]
+    assert [pair.refused for pair in fixed] == [False] * 3 and [pair.refused for pair in strict] == [True] * 3
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_the_import_reads_the_declared_pairs_of_its_folder(monkeypatch, tmp_path, capsys, dry_run):
+    store = FakeAwsCli()
+    folder = _declare(tmp_path / "in", "orders@1-0", [{"name": SIGNATURE[0], "keys": list(SIGNATURE[1:])}])
+    aws_sm.write_values_to_descriptors(folder, {ORDERS_SIGNATURE: "orders-value"}, replace=False)
+    flags = ["--dry-run"] if dry_run else ["--yes", "--no-runtime-writers"]
+    with pytest.raises(SystemExit, match="one side only after the import: request signature"):
+        _main(monkeypatch, store, tmp_path, "import", "--descriptors-location", str(folder), *flags)
+    assert "orders-value" not in capsys.readouterr().out and store.data == {}
+
+
 def test_the_dry_run_shows_a_differing_pair_and_fails(monkeypatch, tmp_path, capsys):
     store = FakeAwsCli()
     aws_sm.apply_import(_cli(store), PREFIX, {PB_PROOF: "proof-old"}, write_rule="overwrite")
@@ -443,7 +560,7 @@ def test_the_dry_run_shows_a_differing_pair_and_fails(monkeypatch, tmp_path, cap
     with pytest.raises(SystemExit, match="peer proof"):
         _main(monkeypatch, store, tmp_path, "import", "--descriptors-location", str(folder), "--dry-run", "--json")
     report = json.loads(capsys.readouterr().out)
-    assert report["pairs"] == [{"name": "peer proof", "status": "differs"}]
+    assert report["pairs"] == [{"name": "peer proof", "status": "differs", "declared": False}]
     assert "proof-new" not in json.dumps(report) and store.puts() == []
 
 

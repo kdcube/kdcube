@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 from kdcube_ai_app.apps.chat.sdk.runtime.comm_ctx import get_current_user_identity
 from kdcube_ai_app.apps.chat.sdk.runtime.tool_module_bindings import get_bound_context
@@ -27,6 +27,27 @@ from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_to_kdcube
 )
 
 logger = logging.getLogger(__name__)
+
+
+def accounts_of_caller(provider_id: str, accounts: Iterable[Any], *, claim: str = "") -> list[Any]:
+    """Of a person's accounts at one provider, those the calling agent may use, with ``claim`` when one is named.
+
+    The person's own tools see every account. An agent sees only the accounts its access names, so an agent
+    without an entry for this provider sees none.
+    """
+    from connection_hub.agent_account_scope import account_claim_scope_for
+
+    scope = account_claim_scope_for(provider_id)
+    if scope is None:
+        return list(accounts)
+    out = []
+    for account in accounts:
+        claims = scope.get(str(account.account_id or "").strip())
+        if claims is None:
+            claims = scope.get("*", ())
+        if claims and (not claim or claim in claims or "*" in claims):
+            out.append(account)
+    return out
 
 
 def _clean(value: Any) -> str:
@@ -715,6 +736,7 @@ async def run_with_connected_account_retry(
 
 __all__ = [
     "ConnectedAccountCredential",
+    "accounts_of_caller",
     "connected_account_auth_failure",
     "provider_auth_failed",
     "refresh_connected_account_claim",

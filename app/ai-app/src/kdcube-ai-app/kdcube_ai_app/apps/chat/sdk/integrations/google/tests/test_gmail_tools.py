@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 
 import httpx
@@ -344,3 +345,59 @@ def test_send_gmail_draft_posts_drafts_send_with_the_send_claim(monkeypatch):
     method, path, body = calls[0]
     assert method == "POST" and path.endswith("/drafts/send") and b'"id": "r123"' in body or b'"id":"r123"' in body
     assert asyncio.run(tools.send_gmail_draft(draft_id=""))["error"]["code"] == "draft_id_required"
+
+
+def test_the_head_of_a_message_never_fetches_its_text(monkeypatch):
+    import asyncio
+
+    asked, real_client = [], httpx.AsyncClient
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url)
+        if request.url.path.endswith("/gone"):
+            return httpx.Response(404, json={"error": {"code": 404, "message": "Not found"}})
+        if request.url.path.endswith("/twice"):
+            return httpx.Response(200, json={"id": "twice", "payload": {"headers": [
+                {"name": "From", "value": "Boss <boss@firm.example>"}, {"name": "From", "value": "Evil <evil@else.example>"}]}})
+        return httpx.Response(200, json={"id": "m1", "snippet": "a secret", "payload": {"headers": [
+            {"name": "From", "value": "Rosa <rosa@books.example>"}, {"name": "Subject", "value": "Damp books"}]}})
+    monkeypatch.setattr(gmail_tools.httpx, "AsyncClient", lambda **more: real_client(transport=httpx.MockTransport(answer), **more))
+    tools = gmail_tools.GmailTools()
+
+    async def credential(**_):
+        return ConnectedAccountCredential(ok=True, provider_id="google", access_token="t", account_id="acct-1")
+    tools._credential = credential  # type: ignore[method-assign]
+    found = asyncio.run(tools.read_gmail_head(message_id="m1", account_id="acct-1"))
+    assert found["ret"] == {"from_address": "rosa@books.example", "from_name": "Rosa", "subject": "Damp books", "date": "", "account_id": "acct-1"}
+    assert asked[0].params["format"] == "metadata" and set(asked[0].params.get_list("metadataHeaders")) == {"From", "Subject", "Date"}
+    assert asyncio.run(tools.read_gmail_head(message_id="gone"))["ok"] is False
+    assert asyncio.run(tools.read_gmail_head(message_id="../labels"))["ok"] is False and len(asked) == 2, "no other address is asked"
+    assert asyncio.run(tools.read_gmail_head(message_id="twice"))["ret"]["from_address"] == ""
+
+
+def test_gmail_passes_attachment_filter_to_google_before_result_limit(monkeypatch):
+    seen = []
+
+    def reply(request):
+        seen.append(request)
+        if request.url.path.endswith("/messages"):
+            assert request.url.params["q"] == "has:attachment subject:receipt"
+            assert request.url.params["maxResults"] == "1"
+            return httpx.Response(200, json={"messages": [{"id": "m1"}]})
+        assert request.url.path.endswith("/messages/m1")
+        return httpx.Response(200, json={"payload": {"headers": [{"name": "Subject", "value": "Receipt"}]}})
+
+    factory = httpx.AsyncClient
+    monkeypatch.setattr(gmail_tools.httpx, "AsyncClient", lambda **kw: factory(transport=httpx.MockTransport(reply), **kw))
+    tools = gmail_tools.GmailTools()
+
+    async def credential(**_):
+        return ConnectedAccountCredential(
+            ok=True, provider_id="google", connector_app_id="gmail", access_token="synthetic", account_id="acct-fixture",
+            claim="gmail:read", tool_name="gmail.search_gmail", tenant="test", project="test",
+        )
+
+    monkeypatch.setattr(tools, "_credential", credential)
+    answer = asyncio.run(tools.search_gmail(query="has:attachment subject:receipt", max_results=1))
+    assert answer["ok"] and answer["ret"]["messages"][0]["subject"] == "Receipt"
+    assert len(seen) == 2

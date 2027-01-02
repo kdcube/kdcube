@@ -1269,8 +1269,10 @@ async def test_the_app_hard_delete_goes_through_retention_with_the_user_as_actor
 
     class _Retention:
         async def delete_messages(self, **scope):
+            sweep = scope.pop("sweep")
             calls.append(scope)
-            return {"hot_rows": 1, "cold_rows": 2, "body_objects": 3, "whole_conversation": whole}
+            return {"hot_rows": 1, "cold_rows": 2, "body_objects": 3, "whole_conversation": whole,
+                    "swept": await sweep() if whole else {}}
 
     class _Idx:
         def retention(self, *, store):
@@ -1297,6 +1299,96 @@ async def test_the_app_hard_delete_goes_through_retention_with_the_user_as_actor
     assert calls == [("store", store), {"actor": "u1", "user_id": "u1", "conversation_id": "c1", "bundle_id": None,
                                         "bundle_ids": ["b1"], "reason": "user delete", "lock_wait_s": 30.0,
                                         "storage_owner": "u1"}]
+
+
+@pytest.mark.asyncio
+async def test_a_deletion_is_finished_only_when_the_rest_of_the_conversations_files_is_gone():
+    from kdcube_ai_app.apps.chat.sdk.context.vector.conv_retention import ConversationDeleteIncomplete
+    from kdcube_ai_app.storage.storage import StorageUnavailableError
+
+    db, _, _, _, retention = _setup()
+    db.messages = [_msg(1, days_ago=10)]
+
+    async def unavailable():
+        raise StorageUnavailableError("executions", retryable=True, code="SlowDown")
+
+    with pytest.raises(ConversationDeleteIncomplete):
+        await retention.delete_messages(actor="u1", user_id="u1", conversation_id="c1", sweep=unavailable)
+    assert db.deletions[0]["state"] == "failed"
+
+    async def done():
+        return {"messages": 0, "attachments": 0, "executions": 2}
+
+    result = await retention.delete_messages(actor="u1", user_id="u1", conversation_id="c1", sweep=done)
+    assert result["swept"] == {"messages": 0, "attachments": 0, "executions": 2}
+    assert db.deletions[1]["state"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_a_deletion_of_a_part_never_sweeps_the_whole_conversation():
+    db, _, _, _, retention = _setup()
+    db.messages = [_msg(1, days_ago=10)]
+
+    async def never():
+        raise AssertionError("the rest of the conversation stays")
+
+    result = await retention.delete_messages(actor="u1", user_id="u1", conversation_id="c1", tags_all=["x"], sweep=never)
+    assert result["whole_conversation"] is False and result["swept"] == {}
+
+
+@pytest.mark.asyncio
+async def test_a_file_the_store_could_not_look_for_stays_planned_and_the_deletion_open():
+    """Read as "not there", an outage would mark the file absent and close the deletion."""
+    from kdcube_ai_app.apps.chat.sdk.context.vector.conv_retention import ConversationDeleteIncomplete
+    from kdcube_ai_app.storage.storage import StorageUnavailableError
+
+    db, _, _, store, retention = _setup()
+    db.messages = [_msg(1, days_ago=10)]
+
+    async def unavailable(uri):
+        raise StorageUnavailableError(uri, retryable=True, code="SlowDown")
+
+    store.delete_message = unavailable
+    with pytest.raises(ConversationDeleteIncomplete):
+        await retention.delete_messages(actor="u1", user_id="u1", conversation_id="c1")
+    assert db.deletions[0]["state"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_a_turns_files_go_before_its_index_rows():
+    from types import SimpleNamespace
+
+    from kdcube_ai_app.apps.chat.sdk.solutions.conversation.ctx_rag import ContextRAGClient
+    from kdcube_ai_app.storage.storage import StorageUnavailableError
+
+    steps, failing = [], [True]
+
+    class _Idx:
+        async def delete_turn(self, **scope):
+            steps.append("index")
+            return 1
+
+    class _Files:
+        def _who_and_id(self, user_id, fingerprint):
+            return "registered", user_id
+
+        async def delete_turn(self, **scope):
+            steps.append("files")
+            if failing.pop():
+                failing.append(False)
+                raise StorageUnavailableError("turn", retryable=True, code="SlowDown")
+            return {"messages": 1, "attachments": 0, "executions": 0}
+
+    client = SimpleNamespace(idx=_Idx(), store=_Files())
+    turn = dict(tenant="t", project="p", user_id="u1", conversation_id="c1", turn_id="t1", user_type="registered")
+    with pytest.raises(StorageUnavailableError):
+        await ContextRAGClient.delete_turn(client, **turn, where="full")
+    assert steps == ["files"]
+    result = await ContextRAGClient.delete_turn(client, **turn, where="full")
+    assert steps == ["files", "files", "index"]
+    assert (result["deleted_messages"], result["deleted_storage_messages"]) == (1, 1)
+    await ContextRAGClient.delete_turn(client, **turn)
+    assert steps[3:] == ["index"]
 
 
 @pytest.mark.asyncio

@@ -6,6 +6,7 @@ from email.message import EmailMessage
 from typing import Optional, Sequence
 
 from kdcube_ai_app.apps.chat.sdk.config import get_secret, get_settings, read_plain, _plain_or_settings
+from kdcube_ai_app.infra.channel.mail_headers import require_one_line_headers
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +50,7 @@ def _send_email_sync(
     if cc:
         msg["Cc"] = ", ".join(cc)
     msg.set_content(body)
+    require_one_line_headers(msg)
 
     context = ssl.create_default_context()
     try:

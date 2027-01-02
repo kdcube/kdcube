@@ -65,6 +65,10 @@ class ApplicationSite:
     discovery_mcp_endpoint: str = ""
     # Short paths of the site: (name, alias of a public operation of the same application).
     paths: tuple[tuple[str, str], ...] = ()
+    # Further names under /sites/ that answer the short paths, and nothing else of the site.
+    path_aliases: tuple[str, ...] = ()
+    # ``enabled: paths``: the site answers its short paths, and nothing else of it.
+    paths_only: bool = False
     # Further hosts of the site that serve nothing: each request is sent to the first of ``hosts``.
     redirect_hosts: tuple[str, ...] = ()
 
@@ -89,6 +93,10 @@ class ApplicationSite:
             value["discovery"] = {"mcp_endpoint": self.discovery_mcp_endpoint}
         if self.paths:
             value["paths"] = dict(self.paths)
+        if self.path_aliases:
+            value["path_aliases"] = list(self.path_aliases)
+        if self.paths_only:
+            value["paths_only"] = True
         if self.redirect_hosts:
             value["redirect_hosts"] = list(self.redirect_hosts)
         return value
@@ -109,6 +117,8 @@ class ApplicationSite:
             auth_mode=_site_auth_mode(value.get("auth")),
             discovery_mcp_endpoint=_site_discovery_mcp_endpoint(value.get("discovery")),
             paths=_site_paths(value.get("paths")),
+            path_aliases=_site_path_aliases(value.get("path_aliases")),
+            paths_only=_enabled(value.get("paths_only")),
             redirect_hosts=_site_hosts(value.get("redirect_hosts")),
         )
 
@@ -125,9 +135,10 @@ class ApplicationSiteCatalog:
     schema_version: int = 1
 
     def resolve(self, *, alias: str = "", host: str = "") -> Optional[ApplicationSite]:
+        """The site whose pages answer here. One that is on for its short paths only has none, so it is never the answer."""
         requested_alias = str(alias or "").strip().lower()
         if requested_alias:
-            return next((site for site in self.sites if site.alias == requested_alias), None)
+            return next((site for site in self.sites if site.alias == requested_alias and not site.paths_only), None)
 
         normalized_host = _normalize_host(host)
         host_matches = [
@@ -140,6 +151,20 @@ class ApplicationSiteCatalog:
         if host_matches:
             return host_matches[0]
         return next((site for site in self.sites if site.default), None)
+
+    def resolve_path_alias(self, *, alias: str, path: str) -> Optional[ApplicationSite]:
+        """The site that answers ``path`` with a short path only: under a further name, and a site that is on for
+        its short paths only under its own name too. Otherwise None."""
+        requested = str(alias or "").strip().lower()
+        return next(
+            (
+                site
+                for site in self.sites
+                if (requested in site.path_aliases or (site.paths_only and requested == site.alias))
+                and site.operation_for(path)
+            ),
+            None,
+        )
 
     def redirect_target(self, host: str) -> str:
         """The host a request for ``host`` is sent to, or "" when it is no redirect host.
@@ -205,6 +230,11 @@ def _enabled(value: Any) -> bool:
     if isinstance(value, (int, float)):
         return bool(value)
     return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _short_paths_only(value: Any) -> bool:
+    """``enabled: paths``. A word, not a second switch: a version that doesn't know it reads it as off."""
+    return isinstance(value, str) and value.strip().lower() == "paths"
 
 
 def _site_auth_mode(value: Any) -> str:
@@ -284,6 +314,21 @@ def _site_paths(value: Any) -> tuple[tuple[str, str], ...]:
     return tuple(sorted(paths.items()))
 
 
+def _site_path_aliases(value: Any) -> tuple[str, ...]:
+    """The further names a site declares under ``path_aliases``, checked like ``alias``."""
+    if value is None:
+        return ()
+    if isinstance(value, (str, bytes, Mapping)) or not isinstance(value, Iterable):
+        raise SiteRegistryError("application site path_aliases must be a list of names")
+    names: list[str] = []
+    for item in value:
+        name = item.strip().lower() if isinstance(item, str) else ""
+        if not _ALIAS_RE.fullmatch(name) or name == "_root":
+            raise SiteRegistryError(f"application site path_aliases: not a valid site name: {item!r}")
+        names.append(name)
+    return tuple(sorted(set(names)))
+
+
 def _refuse_paths_at_the_control_plane(sites: Iterable[ApplicationSite], route_prefix: Any) -> None:
     mount = str(route_prefix or "").strip() or _DEFAULT_ROUTE_PREFIX
     segment = mount.strip("/").split("/", 1)[0]
@@ -347,7 +392,8 @@ def application_site_from_props(
 
     main_view = _mapping(_mapping(_mapping(props).get("ui")).get("main_view"))
     site = _mapping(main_view.get("site"))
-    if not _enabled(site.get("enabled")):
+    paths_only = _short_paths_only(site.get("enabled"))
+    if not paths_only and not _enabled(site.get("enabled")):
         return None
 
     alias = str(site.get("alias") or "").strip().lower()
@@ -368,6 +414,8 @@ def application_site_from_props(
         auth_mode=_site_auth_mode(site.get("auth")),
         discovery_mcp_endpoint=_site_discovery_mcp_endpoint(site.get("discovery")),
         paths=_site_paths(site.get("paths")),
+        path_aliases=_site_path_aliases(site.get("path_aliases")),
+        paths_only=paths_only,
         redirect_hosts=_site_hosts(site.get("redirect_hosts")),
     )
 
@@ -433,6 +481,11 @@ def compile_application_site_catalog(
             raise SiteRegistryError(
                 f"application site {site.alias!r} has unsupported auth mode: {site.auth_mode}"
             )
+        if site.paths_only and (not site.paths or site.hosts or site.default or site.discovery_mcp_endpoint):
+            raise SiteRegistryError(
+                f"application site {site.alias!r} is on for its short paths only: it needs paths, "
+                "and can have no hosts, default or discovery"
+            )
         if site.alias in aliases:
             raise SiteRegistryError(f"duplicate application site alias: {site.alias}")
         aliases[site.alias] = site
@@ -450,6 +503,17 @@ def compile_application_site_catalog(
                     )
             host_patterns[pattern] = site
     _refuse_ambiguous_redirect_hosts(catalog)
+
+    # After every site's own name is known, so the order of the applications decides nothing.
+    for site in catalog:
+        for name in site.path_aliases:
+            owner = aliases.get(name)
+            if owner is not None:
+                raise SiteRegistryError(
+                    f"application site {site.alias!r}: the name {name!r} in path_aliases is already "
+                    f"a name of the site {owner.alias!r}"
+                )
+            aliases[name] = site
 
     if len(defaults) > 1:
         raise SiteRegistryError("multiple default application sites are configured")

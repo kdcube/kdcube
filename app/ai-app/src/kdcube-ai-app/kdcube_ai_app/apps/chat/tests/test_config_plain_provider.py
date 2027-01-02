@@ -48,6 +48,17 @@ def test_shipped_assemblies_start_from_the_migration_source(
     assert settings.AUTH.SESSIONS.PLATFORM.BACKEND == "authority"
 
 
+@pytest.mark.parametrize("component", ["ingress", "proc"])
+def test_compose_assembly_uses_the_scanner_service(monkeypatch, component):
+    assembly = _REPOSITORY_ROOT / "app/ai-app/deployment/assembly.yaml"
+    monkeypatch.setenv("ASSEMBLY_YAML_DESCRIPTOR_PATH", str(assembly))
+    monkeypatch.setenv("GATEWAY_COMPONENT", component)
+    monkeypatch.setenv("CLAMAV_HOST", "localhost")
+
+    av = sdk_config.Settings().PLATFORM.HOSTED_SERVICES.AV
+    assert (av.CLAMAV_HOST, av.CLAMAV_PORT) == ("clamav", 3310)
+
+
 def test_missing_session_authority_selector_keeps_the_migration_source(
     monkeypatch,
     tmp_path,
@@ -794,3 +805,41 @@ def test_invalid_redis_pool_policy_is_rejected(field, value):
 
     with pytest.raises(ValueError):
         ServiceConfig(**{field: value})
+
+
+@pytest.mark.parametrize(
+    ("av", "expected", "error"),
+    [
+        ({}, (None, None), None),
+        (
+            {"app_av_timeout_s": 30, "chat_attachment_scan": {
+                "on_unchecked": "refuse", "by_bundle": {"bundle.demo": "accept_and_mark"},
+            }},
+            ("accept_and_mark", "refuse"),
+            None,
+        ),
+        ({"chat_attachment_scan": []}, None, "CHAT_ATTACHMENT_SCAN"),
+        ({"chat_attachment_scan": {"on_unchecked": "allow"}}, None, "on_unchecked"),
+        (
+            {"app_av_timeout_s": 0, "chat_attachment_scan": {"on_unchecked": "refuse"}},
+            None,
+            "finite, positive timeout",
+        ),
+    ],
+)
+def test_chat_attachment_scan_policy_is_read_from_ingress_descriptor(monkeypatch, tmp_path, av, expected, error):
+    assembly = tmp_path / "assembly.yaml"
+    assembly.write_text(yaml.safe_dump({"platform": {"services": {"ingress": {"av": av}}}}), encoding="utf-8")
+    monkeypatch.setenv("ASSEMBLY_YAML_DESCRIPTOR_PATH", str(assembly))
+    monkeypatch.setenv("GATEWAY_COMPONENT", "ingress")
+    monkeypatch.delenv("APP_AV_TIMEOUT_S", raising=False)
+
+    if error:
+        with pytest.raises(ValueError, match=error):
+            sdk_config.Settings()
+        return
+
+    config = sdk_config.Settings().PLATFORM.HOSTED_SERVICES.AV
+    policy = config.CHAT_ATTACHMENT_SCAN
+    assert (policy.policy_for("bundle.demo"), policy.policy_for("bundle.other")) == expected
+    assert config.APP_AV_TIMEOUT_S == av.get("app_av_timeout_s", 3.0)

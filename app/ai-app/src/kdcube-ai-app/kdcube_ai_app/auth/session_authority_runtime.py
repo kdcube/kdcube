@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import logging
+
 import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -55,6 +57,7 @@ class _SessionAuthorityBinding:
     platform_backend: str = "authority"
     bundle_store: BundleSessionStore | None = None
     platform_store: PlatformSessionStore | None = None
+    first_sign_in_list: Any | None = None
     ready: bool = False
 
 
@@ -143,6 +146,7 @@ def activate_session_authority_stores(
     bundle_store: BundleSessionStore,
     platform_store: PlatformSessionStore | None,
     platform_backend: str = "authority",
+    first_sign_in_list: Any | None = None,
 ) -> SessionAuthoritySnapshot:
     """Publish the selected prepared stores together for existing consumers."""
 
@@ -164,6 +168,7 @@ def activate_session_authority_stores(
     binding = _BINDINGS[scope]
     binding.bundle_store = bundle_store
     binding.platform_store = platform_store
+    binding.first_sign_in_list = first_sign_in_list
     binding.ready = True
     return SessionAuthoritySnapshot(
         tenant=scope[0],
@@ -205,6 +210,39 @@ def _resolved_binding(
     return binding
 
 
+class BoundFirstSignInList:
+    """The first-sign-in list as the sign-in sees it: looked up at each call, never held from before the binding.
+
+    While no list is bound for this deployment (not prepared, or not the PostgreSQL backend) every call is refused as
+    unavailable, so no new person gets in.
+    """
+
+    def __init__(self, *, tenant: str | None, project: str | None) -> None:
+        self._tenant = tenant
+        self._project = project
+
+    def _list(self) -> Any:
+        from kdcube_ai_app.auth.bundle.first_sign_in_store import REASON_UNAVAILABLE, FirstSignInStoreError
+
+        try:
+            binding = _resolved_binding(self._tenant, self._project)
+        except SessionAuthorityUnavailable:
+            raise FirstSignInStoreError(REASON_UNAVAILABLE) from None
+        store = binding.first_sign_in_list if binding is not None else None
+        if store is None:
+            raise FirstSignInStoreError(REASON_UNAVAILABLE)
+        return store
+
+    async def admit(self, **kwargs: Any) -> Any:
+        return await self._list().admit(**kwargs)
+
+    async def taken_off(self, **kwargs: Any) -> bool:
+        return await self._list().taken_off(**kwargs)
+
+    async def ask_to_come_in(self, **kwargs: Any) -> bool:
+        return await self._list().ask_to_come_in(**kwargs)
+
+
 def bundle_session_store_for(
     *,
     tenant: str | None,
@@ -244,6 +282,25 @@ def platform_session_backend_from_settings(settings: Any) -> str:
     if backend not in ("authority", "redis"):
         raise ValueError("auth.sessions.platform.backend must be authority or redis")
     return backend
+
+
+def _first_sign_in_values(settings: Any) -> Any | None:
+    """The configured first-sign-in values where this deployment keeps people out who are not listed, else None."""
+
+    from kdcube_ai_app.auth.bundle.login_lane import bundle_login_config
+
+    config = bundle_login_config(settings)
+    if config is None:
+        try:
+            settings.connection_hub_platform_auth_config()
+        except Exception:  # noqa: BLE001 - one line at the start, no detail
+            logging.getLogger(__name__).error(
+                "The first sign-in list isn't bound: the sign-in settings cannot be read; "
+                "new sign-ins are refused until the next start.")
+        return None
+    if not config.first_sign_in.known_only:
+        return None
+    return config.first_sign_in
 
 
 async def prepare_configured_session_authority(
@@ -330,6 +387,16 @@ async def prepare_configured_session_authority(
             else KDCUBE_BUNDLE_SESSION_AUTHORITY_FAMILIES
         ),
     )
+    # The list is set up and seeded only after the exact cutover receipt: a rejected start saves nothing.
+    sign_in_list = None
+    start_values = _first_sign_in_values(settings)
+    if start_values is not None:
+        # Only where known_only is true does the list's table get made at start, and its configured values once.
+        from kdcube_ai_app.auth.bundle.first_sign_in_store import FirstSignInStore
+
+        sign_in_list = FirstSignInStore(pool=pg_pool, tenant=scope[0], project=scope[1])
+        await sign_in_list.ensure_schema()
+        await sign_in_list.seed(start_values)
     bundle_store = ProjectedBundleSessionStore(
         authority=bundle_authority,
         projection=RedisBundleSessionProjection(
@@ -357,6 +424,7 @@ async def prepare_configured_session_authority(
         bundle_store=bundle_store,
         platform_store=platform_store,
         platform_backend=platform_backend,
+        first_sign_in_list=sign_in_list,
     )
 
 
@@ -378,6 +446,7 @@ async def open_configured_session_authority(
     import asyncpg
 
     from kdcube_ai_app.apps.chat.sdk.config import resolve_asyncpg_ssl
+    from kdcube_ai_app.infra.connection_context import connect_asyncpg
     from kdcube_ai_app.infra.relational.psql.sdk_pools import pool_application_name
 
     async def _init_connection(connection: Any) -> None:
@@ -402,6 +471,7 @@ async def open_configured_session_authority(
         database=settings.PGDATABASE,
         ssl=resolve_asyncpg_ssl(settings),
         init=_init_connection,
+        connect=connect_asyncpg,
         min_size=0,
         max_size=2,
         server_settings={"application_name": pool_application_name("session-authority")},

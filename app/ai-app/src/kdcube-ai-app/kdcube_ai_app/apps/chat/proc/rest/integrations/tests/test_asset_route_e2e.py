@@ -38,9 +38,9 @@ pytestmark = pytest.mark.skipif(
     not os.getenv("KDCUBE_TEST_REDIS_URL"), reason="requires a disposable Redis (KDCUBE_TEST_REDIS_URL)"
 )
 
-SITE = "/api/integrations/sites/project-board/assets/"
+SITE = "/api/integrations/sites/example-site/assets/"
 ROOT = "/api/integrations/site-root/assets/"
-WIDGET = "/api/integrations/bundles/tenant-a/project-a/problem-board@1-0/widgets/problem_board/assets/"
+WIDGET = "/api/integrations/bundles/tenant-a/project-a/example-app@1-0/widgets/example_widget/assets/"
 JS = b"export const board = 1;\n" * 100
 
 
@@ -99,9 +99,9 @@ class _Harness:
             project_id="project-a",
             asset_routes=parse_asset_routes({
                 "targets": [
-                    {"kind": "site", "site": "project-board"},
-                    {"kind": "site_root", "host": "app.example.com", "site": "project-board"},
-                    {"kind": "widget", "bundle": "problem-board@1-0", "widget": "problem_board"},
+                    {"kind": "site", "site": "example-site"},
+                    {"kind": "site_root", "host": "app.example.com", "site": "example-site"},
+                    {"kind": "widget", "bundle": "example-app@1-0", "widget": "example_widget"},
                 ],
                 "limits": {**roles, "aggregate": {"burst": 1000, "hourly": 10000}},
                 "max_in_flight_per_process": 8,
@@ -150,8 +150,8 @@ class _Harness:
             monkeypatch.setitem(web_app.app.state._state, name, value)
 
         site = ApplicationSite(
-            alias="project-board", application_id="problem-board@1-0", auth_mode=site_auth_mode,
-            target=ApplicationSiteTarget(path="/bundles/problem-board", module="entrypoint", singleton=False),
+            alias="example-site", application_id="example-app@1-0", auth_mode=site_auth_mode,
+            target=ApplicationSiteTarget(path="/bundles/example-app", module="entrypoint", singleton=False),
             hosts=("app.example.com",), default=False,
         )
 
@@ -160,8 +160,11 @@ class _Harness:
 
             def resolve(self, *, alias="", host=""):
                 if alias:
-                    return site if alias == "project-board" else None
+                    return site if alias == "example-site" else None
                 return site if host.split(":")[0].lower() == "app.example.com" else None
+
+            def resolve_path_alias(self, *, alias, path):
+                return None
 
         async def _catalog(request):
             return _Catalog()
@@ -171,7 +174,7 @@ class _Harness:
         def _ready(**kwargs):
             if self.not_ready:
                 raise ApplicationNotReadyError(SimpleNamespace(
-                    application_id="problem-board@1-0",
+                    application_id="example-app@1-0",
                     state=SimpleNamespace(value="loading"),
                     public_unavailable_payload=lambda: {"status": "loading"},
                 ))
@@ -179,7 +182,7 @@ class _Harness:
 
         async def _widget(**kwargs):
             if "viewer" not in (kwargs["session"].roles or []):
-                raise HTTPException(status_code=403, detail="Bundle widget problem_board is not visible to this user")
+                raise HTTPException(status_code=403, detail="Bundle widget example_widget is not visible to this user")
             assert kwargs["asset_root_only"] is True
             return rest.WidgetBuildRoot(self.widget_build)
 
@@ -385,7 +388,7 @@ def test_a_public_file_carries_nothing_about_its_caller(tmp_path, monkeypatch):
                 )
             ]
             private = await client.get(
-                SITE.replace("project-board", "connections") + "x.js", headers={"x-request-id": "chosen-0002"},
+                SITE.replace("example-site", "connections") + "x.js", headers={"x-request-id": "chosen-0002"},
             )
             conditional = await client.get(
                 SITE + "index-a1.js", headers={"x-test-user": "alice", "if-none-match": responses[0].headers["etag"]},
@@ -482,7 +485,7 @@ def test_an_ordinary_route_public_file_carries_nothing_about_its_caller(tmp_path
             )
 
         monkeypatch.setattr(rest, "_serve_static_widget_app", _public_widget)
-        path = "/api/integrations/bundles/tenant-a/project-a/problem-board@1-0/public/widgets/telegram_miniapp/assets/index-m1.js"
+        path = "/api/integrations/bundles/tenant-a/project-a/example-app@1-0/public/widgets/telegram_miniapp/assets/index-m1.js"
         async with h.client() as client:
             responses = [
                 await client.get(path, headers=headers)

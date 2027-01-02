@@ -15,6 +15,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+from kdcube_ai_app.apps.utils.outgoing_addresses import cut_addresses
 from kdcube_ai_app.apps.chat.sdk.integrations.telegram.topics import (
     normalize_message_thread_id,
 )
@@ -58,6 +59,8 @@ class TelegramMessage:
     # keyboard (reply_markup, for example a copy_text button).
     reply_to_message_id: int | None = None
     reply_markup: Mapping[str, Any] | None = None
+    # Deliver without a sound (Bot API disable_notification): a text, a photo or a document.
+    silent: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         value = {"kind": self.kind, "text": self.text, "files": list(self.files), "parse_mode": self.parse_mode}
@@ -65,6 +68,8 @@ class TelegramMessage:
             value["reply_to_message_id"] = int(self.reply_to_message_id)
         if self.reply_markup:
             value["reply_markup"] = dict(self.reply_markup)
+        if self.silent:
+            value["silent"] = True
         return value
 
 
@@ -426,7 +431,7 @@ async def send_telegram_messages(
                     "[telegram.send] using public file url method=%s filename=%s url=%s",
                     "sendPhoto" if message.kind == "photo" else "sendDocument",
                     file_item.get("filename"),
-                    file_url,
+                    cut_addresses(file_url),
                 )
                 method = "sendPhoto" if message.kind == "photo" else "sendDocument"
                 data = {
@@ -458,6 +463,8 @@ async def send_telegram_messages(
                         fields["caption"] = message.text[:1024]
                     if parse_mode:
                         fields["parse_mode"] = parse_mode
+                    if getattr(message, "silent", False):
+                        fields["disable_notification"] = "true"
                     try:
                         response = await asyncio.to_thread(
                             _post_telegram_multipart,
@@ -509,6 +516,8 @@ async def send_telegram_messages(
                 )
             if getattr(message, "reply_markup", None):
                 data["reply_markup"] = json.dumps(dict(message.reply_markup))
+        if getattr(message, "silent", False):
+            data["disable_notification"] = "true"
         try:
             response = await asyncio.to_thread(
                 _post_telegram_form,
@@ -993,11 +1002,11 @@ async def _file_item_bytes(file_item: Mapping[str, Any]) -> bytes | None:
             log.info(
                 "[telegram.file] resolved storage candidate filename=%s candidate=%s bytes=%s",
                 file_item.get("filename"),
-                candidate,
+                _place(candidate),
                 len(data),
             )
             return data
-        log.debug("[telegram.file] candidate unresolved filename=%s candidate=%s", file_item.get("filename"), candidate)
+        log.debug("[telegram.file] candidate unresolved filename=%s candidate=%s", file_item.get("filename"), _place(candidate))
     return None
 
 
@@ -1021,6 +1030,11 @@ def _read_local_file_candidate(candidate: str) -> bytes | None:
         return path.read_bytes()
     except Exception:
         return None
+
+
+def _place(candidate: str) -> str:
+    """For the log: a path as it is, and an address without what follows its host, which can open the file."""
+    return cut_addresses(candidate) if "://" in candidate else candidate
 
 
 async def _read_storage_blob_candidate(candidate: str) -> bytes | None:

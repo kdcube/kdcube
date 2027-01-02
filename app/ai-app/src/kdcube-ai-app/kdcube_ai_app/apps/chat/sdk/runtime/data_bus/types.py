@@ -11,6 +11,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Mapping, Optional
+from kdcube_ai_app.apps.utils.private_errors import ERRORS_LOGGED
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.timing import Phase, Outcome, observe
 
 
@@ -138,6 +139,8 @@ class DataBusHandlerSpec:
     delivery: str = DATA_BUS_DELIVERY_DURABLE
     # "worker" (before the handler runs) or "handler" (the handler calls ctx.admit(); see handler_admission).
     admission: str = DATA_BUS_ADMISSION_WORKER
+    # What the platform does with the text of this method's errors (kdcube_ai_app.apps.utils.private_errors).
+    errors: str = ERRORS_LOGGED
 
 
 DATA_BUS_MAX_CONCURRENCY_LIMIT = 64

@@ -144,6 +144,7 @@ bundles:
                 mcp_endpoint: <mcp alias>
               paths:
                 welcome: <public operation alias>
+              path_aliases: [hi]
 ```
 
 Every enabled site is reachable at `/sites/{alias}`. A site that declares
@@ -153,10 +154,13 @@ so a client given only the site's address can find the app. `<mcp alias>` must
 name a public MCP endpoint the app declares; the route does not check that it
 exists, and a client checks the endpoint's own sign-in challenge before using it
 ([application sites](../sdk/solutions/sites/application-sites-README.md#discovery-sitesaliaswell-knownapplication)). `paths` gives public `GET` operations of the app a
-short address on the site, here `/welcome` and `/sites/{alias}/welcome`
+short address on the site, here `/welcome` and `/sites/{alias}/welcome`;
+`path_aliases` adds further names for these short paths only, here `/sites/hi/welcome`
 ([short paths](../sdk/solutions/sites/application-sites-README.md#short-paths-for-the-apps-public-pages)).
+`enabled: paths` serves these short paths only, and no page of the site
+([paths only](../sdk/solutions/sites/application-sites-README.md#a-site-that-answers-its-short-paths-only)).
 Many apps may register
-sites, but aliases must be unique. Root `/` resolves the single matching
+sites, but aliases must be unique, those in `path_aliases` included. Root `/` resolves the single matching
 `hosts` declaration first and otherwise the single site with `default: true`.
 Multiple defaults or ambiguous host matches are configuration errors.
 `auth.mode` names the browser authentication owner. `public` is the default
@@ -212,6 +216,29 @@ defaults change.
 this bundle exposes. It is separate from `enabled`: `enabled` decides whether a
 surface exists; `surfaces.as_provider` decides who can see/call it and which
 authority/grants are required.
+
+`config.metrics` declares the load counters an application publishes itself, for
+example how many of its own places are taken:
+
+```yaml
+bundles:
+  items:
+    - id: orders@1-0
+      config:
+        metrics:
+          counters:              # 1 to 16
+            places_taken: sum    # how the processes are added up: sum or max
+            places: sum
+            oldest_wait_ms: max
+          export_prefix: orders.load
+```
+
+`export_prefix` is optional. Without it the names begin with `app.` and the
+application id, here `app.orders_1_0`. A prefix has two to four parts and can't
+begin with one the platform exports itself (`app`, `data_bus`, `ingress`, `proc`,
+`throttling`). A declaration that can't be used is ignored with a warning, and
+the application runs on. How an application publishes and what is exported:
+[metrics](../service/scale/metrics-README.md#31-an-applications-own-counters).
 
 `connection-hub@1-0.config.authority_registry` is also platform-owned. It is
 the canonical registry for authority realms and their entries, including

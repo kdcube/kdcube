@@ -7,9 +7,10 @@ import logging
 import os
 from typing import Any
 
-from redis.asyncio import BlockingConnectionPool
+from redis.asyncio import BlockingConnectionPool, ConnectionPool
 from redis.exceptions import ConnectionError
 
+from kdcube_ai_app.infra.connection_context import in_empty_context
 from kdcube_ai_app.infra.redis.errors import RedisPoolAcquisitionTimeout
 from kdcube_ai_app.infra.redis.observed_client import ObservedRedis
 
@@ -17,7 +18,25 @@ DEFAULT_REDIS_POOL_WAIT_TIMEOUT_SEC = 5.0
 logger = logging.getLogger(__name__)
 
 
-class ObservedBlockingConnectionPool(BlockingConnectionPool):
+class _OpensInEmptyContext:
+    """The pool's connections keep nothing of the call that opens or reopens them."""
+
+    def make_connection(self):
+        connection = super().make_connection()
+        open_transport = connection._connect
+
+        async def _connect() -> None:
+            await in_empty_context(open_transport)
+
+        connection._connect = _connect
+        return connection
+
+
+class EmptyContextConnectionPool(_OpensInEmptyContext, ConnectionPool):
+    """redis-py's ordinary pool, for clients without a cap."""
+
+
+class ObservedBlockingConnectionPool(_OpensInEmptyContext, BlockingConnectionPool):
     """Report bounded acquisition pressure for every Redis transport path."""
 
     async def get_connection(self, *args, **kwargs):
@@ -45,11 +64,11 @@ def open_async_redis_client(url: str, **options: Any) -> ObservedRedis:
 
     Waiting uses redis-py's asynchronous condition. A cancelled waiter borrows
     no slot, and a wait deadline fails through the normal ConnectionError path.
-    Requests without a cap retain redis-py's ordinary pool construction.
+    Requests without a cap retain redis-py's ordinary pool behavior.
     """
     wait_timeout = options.pop("pool_wait_timeout_sec", DEFAULT_REDIS_POOL_WAIT_TIMEOUT_SEC)
     if options.get("max_connections") is None:
-        return ObservedRedis.from_url(url, **options)
+        return ObservedRedis.from_pool(EmptyContextConnectionPool.from_url(url, **options))
     pool = ObservedBlockingConnectionPool.from_url(
         url, timeout=wait_timeout, **options,
     )

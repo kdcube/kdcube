@@ -153,7 +153,7 @@ bundles:
                     - email
                 linkedin:post:
                   label: Post and comment on LinkedIn
-                  description: Publish posts and comments on LinkedIn as the approving member.
+                  description: Publish, change and delete posts and comments on LinkedIn as the approving member.
                   provider_scopes:
                     - w_member_social
 ```
@@ -217,7 +217,7 @@ the tools:
 config:
   integrations:
     linkedin:
-      api_version: "202601"
+      api_version: "202611"
 ```
 
 Raise it when LinkedIn retires the configured version. Never hardcode it in

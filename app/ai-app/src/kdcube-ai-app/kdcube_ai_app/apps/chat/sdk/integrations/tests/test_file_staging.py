@@ -129,3 +129,52 @@ def test_expired_slot_cannot_be_consumed(tmp_path, monkeypatch):
     monkeypatch.setattr(staging.time, "time", lambda: now + staging.STAGED_TTL_SECONDS + 1)
     with pytest.raises(FileNotFoundError):
         call(staging.load_staged, tmp_path, ref)
+
+
+def test_a_file_somebody_is_asked_about_is_kept_for_a_day(tmp_path, monkeypatch):
+    now, clock = time.time(), [0.0]
+    monkeypatch.setattr(staging.time, "time", lambda: now + clock[0])
+    ref, other = staging.new_staged_ref("image.png"), SimpleNamespace(**{**vars(OWNER), "user_id": "user-b"})
+    target = staging.save_staged(tmp_path, ref, b"bytes", owner=OWNER)
+    empty = staging.new_staged_ref("empty.png")
+    staging.create_slot(tmp_path, empty, OWNER)
+    for wrong, owner in ((ref, other), (ref, None), (empty, OWNER), (staging.new_staged_ref("image.png"), OWNER)):
+        with pytest.raises(FileNotFoundError):
+            staging.keep_staged(tmp_path, wrong, owner=owner)
+
+    clock[0] = staging.STAGED_TTL_SECONDS - 60
+    staging.keep_staged(tmp_path, ref, owner=OWNER)
+    os.utime(target.parent, (now - staging.STAGED_TTL_SECONDS, now - staging.STAGED_TTL_SECONDS))
+    clock[0] += staging.STAGED_TTL_MAX_SECONDS - 1
+    staging.sweep_expired(tmp_path)
+    assert staging.load_staged(tmp_path, ref, owner=OWNER) == ("image.png", b"bytes")
+    clock[0] += 2
+    with pytest.raises(FileNotFoundError):
+        staging.load_staged(tmp_path, ref, owner=OWNER)
+    with pytest.raises(FileNotFoundError):   # what is over can't be brought back
+        staging.keep_staged(tmp_path, ref, owner=OWNER)
+
+
+@pytest.mark.parametrize("old_renewal", [False, True])
+def test_renewals_stop_one_day_after_the_original_slot_time(tmp_path, monkeypatch, old_renewal):
+    now, elapsed = time.time(), [0]
+    monkeypatch.setattr(staging.time, "time", lambda: now + elapsed[0])
+    ref = staging.new_staged_ref("image.png")
+    target = staging.save_staged(tmp_path, ref, b"bytes", owner=OWNER)
+    if old_renewal:
+        owner_file = target.parent / ".owner.json"
+        record = json.loads(owner_file.read_bytes())
+        owner_file.write_text(json.dumps({**record, "ttl": staging.STAGED_TTL_MAX_SECONDS}))
+
+    day = staging.STAGED_TTL_MAX_SECONDS
+    for offset in (staging.STAGED_TTL_SECONDS // 2, day - 1):
+        elapsed[0] = offset
+        staging.keep_staged(tmp_path, ref, owner=OWNER)
+    elapsed[0] = day
+    with pytest.raises(FileNotFoundError):
+        staging.keep_staged(tmp_path, ref, owner=OWNER)
+    elapsed[0] = 2 * day - 2
+    assert staging.load_staged(tmp_path, ref, owner=OWNER) == ("image.png", b"bytes")
+    elapsed[0] = 2 * day
+    with pytest.raises(FileNotFoundError):
+        staging.load_staged(tmp_path, ref, owner=OWNER)

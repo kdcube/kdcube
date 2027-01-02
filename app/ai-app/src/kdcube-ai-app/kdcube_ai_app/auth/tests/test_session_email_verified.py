@@ -31,6 +31,7 @@ from kdcube_ai_app.auth.sessions import (
     session_user_data,
 )
 from kdcube_ai_app.auth.tests.test_bundle_sessions import FakeRedis
+from kdcube_ai_app.infra.redis.client import create_async_redis_client
 
 
 def test_the_claim_reads_provider_shapes_and_keeps_absence_distinct():
@@ -132,6 +133,9 @@ async def test_the_redis_session_merge_keeps_a_verified_email_across_logins_with
     )
     context = RequestContext(client_ip="192.0.2.10", user_agent="browser-agent")
     user_id = f"user-{uuid.uuid4().hex[:8]}"
+    # This test owns its pool and closes it on the event loop that opened it.
+    manager.redis = create_async_redis_client(manager.redis_url)
+    first = None
     try:
         first = await manager.get_or_create_session(
             context, UserType.REGISTERED,
@@ -163,11 +167,14 @@ async def test_the_redis_session_merge_keeps_a_verified_email_across_logins_with
         assert moved.email_verified is None
         assert (await manager.get_session_by_id(first.session_id)).email_verified is None
     finally:
-        await manager.init_redis()
-        await manager.redis.delete(
-            f"{manager.SESSION_PREFIX}:registered:{user_id}",
-            f"{manager.SESSION_INDEX_PREFIX}:{first.session_id}",
-        )
+        try:
+            if first is not None:
+                await manager.redis.delete(
+                    f"{manager.SESSION_PREFIX}:registered:{user_id}",
+                    f"{manager.SESSION_INDEX_PREFIX}:{first.session_id}",
+                )
+        finally:
+            await manager.redis.aclose()
 
 
 def test_a_new_sign_in_rebuilds_the_postgres_session_facts_instead_of_merging():

@@ -162,6 +162,32 @@ async def discover_mail_providers() -> list[MailProviderSpec]:
     except Exception as exc:  # noqa: BLE001 - no catalog means no realm, not a crash
         LOGGER.warning("[mail.realm] catalog unavailable: %s", exc)
         return []
+    return _members(catalog)
+
+
+async def deployment_mail_providers() -> list[MailProviderSpec]:
+    """The same members, read without a person from the hub's configuration:
+    for what a tool says about itself, which is the same for everybody. A
+    configuration that can't be read raises, so that a member isn't taken for
+    gone."""
+    from kdcube_ai_app.apps.chat.sdk.runtime.comm_ctx import get_current_user_identity
+    from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.connection_edges import (
+        DEFAULT_CONNECTION_HUB_BUNDLE_ID,
+    )
+    from kdcube_ai_app.infra.plugin.bundle_store import get_bundle_props
+    from connection_hub.delegated_to_kdcube.config import delegated_to_kdcube_config
+
+    identity = get_current_user_identity() or {}
+    tenant, project = _clean(identity.get("tenant_id")), _clean(identity.get("project_id"))
+    if _SERVICE is None or not tenant or not project:
+        return []
+    props = await get_bundle_props(
+        _SERVICE.redis, tenant=tenant, project=project, bundle_id=DEFAULT_CONNECTION_HUB_BUNDLE_ID
+    )
+    return _members(delegated_to_kdcube_config(props or {}).to_dict())
+
+
+def _members(catalog: Any) -> list[MailProviderSpec]:
     providers = catalog.get("providers") if isinstance(catalog, Mapping) else None
     out: list[MailProviderSpec] = []
     for provider_id, entry in dict(providers or {}).items():
@@ -474,6 +500,7 @@ __all__ = [
     "bind_service",
     "choose_mail_account",
     "connect_required_envelope",
+    "deployment_mail_providers",
     "discover_mail_providers",
     "list_mail_accounts",
     "mail_requirement",

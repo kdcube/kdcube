@@ -3,7 +3,7 @@
 
 # chat/sdk/tools/text_proc_utils.py
 
-import re, yaml, jsonschema, json
+import pickle, re, subprocess, sys, yaml, jsonschema, json, referencing
 from typing import Tuple, Any, Set, Optional
 
 from kdcube_ai_app.apps.chat.sdk.tools.citations import MD_CITE_RE
@@ -11,6 +11,33 @@ import kdcube_ai_app.utils.text as text_utils
 
 _ZWSP = "\u200b"
 _BOM  = "\ufeff"
+# The schemas a schema may refer to: itself and the JSON Schema drafts the library brings along. Without a registry of
+# our own the library would open any address a "$ref" names.
+_KNOWN_SCHEMAS = referencing.Registry()
+# A schema of only these keywords costs no more than its size and the value's. Any other one can keep the check busy without
+# end, and nothing in this process can stop it.
+_PLAIN_KEYWORDS = frozenset({
+    "type", "properties", "required", "items", "additionalProperties", "enum", "const", "minimum", "maximum", "exclusiveMinimum",
+    "exclusiveMaximum", "multipleOf", "minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties",
+    "title", "description", "default", "examples", "format", "$schema", "$comment"})
+_SCHEMA_CPU_SECONDS = 2      # of the check's own work, so a busy machine refuses no ordinary schema
+_SCHEMA_WALL_SECONDS = 10
+_SCHEMA_CHECK = """
+import pickle, resource, sys
+resource.setrlimit(resource.RLIMIT_CPU, (int(sys.argv[1]) + 1, int(sys.argv[1]) + 1))
+import jsonschema, referencing
+obj, schema = pickle.load(sys.stdin.buffer)
+try:
+    jsonschema.validate(obj, schema, registry=referencing.Registry())
+    said = "schema_ok"
+except referencing.exceptions.Unresolvable:
+    said = "schema_ref_unknown: a $ref may only point inside the schema itself"
+except jsonschema.exceptions.ValidationError as e:
+    said = "schema_validation_error: " + e.message
+except Exception as e:
+    said = "schema_check_failed: " + type(e).__name__
+sys.stdout.buffer.write(said.encode("utf-8", "backslashreplace"))
+"""
 CODE_FENCE_RE = re.compile(r"^```[a-zA-Z0-9_-]*\s*|\s*```$", re.M)
 
 def _rm_invis(s: str) -> str:
@@ -181,6 +208,35 @@ def _parse_yaml(text: str) -> Tuple[Optional[Any], Optional[str]]:
     except Exception as e:
         return None, f"yaml_parse_error: {e}"
 
+def _is_plain(schema: Any) -> bool:
+    waiting = [schema]
+    while waiting:
+        part = waiting.pop()
+        if isinstance(part, bool):
+            continue
+        if not isinstance(part, dict) or part.keys() - _PLAIN_KEYWORDS or not isinstance(part.get("properties", {}), dict):
+            return False
+        kinds = part.get("type", "")   # in the oldest draft a type may be a schema
+        if not all(isinstance(kind, str) for kind in (kinds if isinstance(kinds, list) else [kinds])):
+            return False
+        waiting.extend(part.get("properties", {}).values())   # their names are names, not keywords
+        waiting.extend(part[key] for key in ("items", "additionalProperties") if key in part)
+    return True
+
+def _validate_apart(obj: Any, schema: Any) -> Tuple[bool, str]:
+    """The same check in a process of its own, which is ended when its time is over."""
+    try:
+        done = subprocess.run([sys.executable, "-I", "-W", "ignore", "-c", _SCHEMA_CHECK, str(_SCHEMA_CPU_SECONDS)],
+                              input=pickle.dumps((obj, schema)), capture_output=True, timeout=_SCHEMA_WALL_SECONDS)
+    except subprocess.TimeoutExpired:
+        return False, "schema_check_too_long: the schema takes too long to check"
+    except Exception as e:
+        return False, f"schema_check_failed: {type(e).__name__}"
+    if done.returncode < 0:   # ended by its limit
+        return False, "schema_check_too_long: the schema takes too long to check"
+    said = done.stdout.decode("utf-8", "replace") or "schema_check_failed"
+    return said == "schema_ok", said
+
 def _validate_json_schema(obj: Any, schema_json: str) -> Tuple[bool, str]:
     if not schema_json:
         return True, "no_schema"
@@ -190,11 +246,17 @@ def _validate_json_schema(obj: Any, schema_json: str) -> Tuple[bool, str]:
         schema = json.loads(schema_json)
     except Exception as e:
         return False, f"schema_json_invalid: {e}"
+    if not _is_plain(schema):
+        return _validate_apart(obj, schema)
     try:
-        jsonschema.validate(obj, schema)
+        jsonschema.validate(obj, schema, registry=_KNOWN_SCHEMAS)
         return True, "schema_ok"
+    except referencing.exceptions.Unresolvable:
+        return False, "schema_ref_unknown: a $ref may only point inside the schema itself"
     except jsonschema.exceptions.ValidationError as e:
         return False, f"schema_validation_error: {e.message}"
+    except Exception as e:   # no valid schema, or one nested deeper than the library can follow
+        return False, f"schema_check_failed: {type(e).__name__}"
 
 def _basic_html_ok(s: str) -> bool:
     if not s:

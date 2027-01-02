@@ -21,6 +21,7 @@ from typing import Any, AsyncIterator, Sequence
 
 import asyncpg
 
+from kdcube_ai_app.infra.connection_context import connect_asyncpg
 from kdcube_ai_app.infra.relational.psql.sdk_pools import pool_application_name
 from kdcube_ai_app.apps.chat.emitters import ChatCommunicator
 from kdcube_ai_app.apps.chat.sdk.runtime.harness.timeline.turn_log import TurnLog
@@ -372,6 +373,7 @@ class DirectAgentHarness:
                 dsn=self.config.postgres_url,
                 min_size=1,
                 max_size=4,
+                connect=connect_asyncpg,
                 server_settings={"application_name": pool_application_name("direct-harness")},
             )
             self._store = ConversationStore(self.config.storage_uri)

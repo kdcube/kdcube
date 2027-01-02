@@ -17,6 +17,7 @@ import json
 import logging
 from typing import Any, AsyncIterator, Mapping
 
+from kdcube_ai_app.apps.chat.sdk.integrations.connected_accounts import accounts_of_caller
 from kdcube_ai_app.apps.chat.sdk.integrations.google.gmail_tools import (
     GMAIL_COMPOSE_CLAIM,
     GMAIL_PROVIDER_ID,
@@ -299,6 +300,7 @@ MAIL_SCHEMA = {
     "search": {"filters": MAIL_SEARCH_FILTERS},
     "actions": {
         ACTION_DOWNLOAD_ATTACHMENTS: {
+            "kind": "reads",
             "description": (
                 "Download message attachments. In chat they land as KDCube files; "
                 "on transports without a chat turn (MCP) the action returns one "
@@ -308,6 +310,7 @@ MAIL_SCHEMA = {
             "payload": ["attachment_ids", "include_inline", "max_attachments", "visibility"],
         },
         ACTION_DISCARD_UPLOAD: {
+            "kind": "changes",
             "description": (
                 "Remove one staged upload before it is used (idempotent). Unused staged "
                 "files also expire on their own within about an hour."
@@ -315,6 +318,7 @@ MAIL_SCHEMA = {
             "payload": ["staged_ref"],
         },
         ACTION_REQUEST_UPLOAD: {
+            "kind": "changes",
             "description": (
                 "Reserve an upload slot for one outbound attachment. Returns "
                 "{upload_url, staged_ref, expires_at}: PUT/POST the raw file bytes to "
@@ -326,6 +330,7 @@ MAIL_SCHEMA = {
             "payload": ["filename", "mime"],
         },
         ACTION_SEND: {
+            "kind": "sends",
             "description": (
                 "Send a new email from a connected mail account. Files already in the "
                 "chat workspace ride attachment_paths=[<KDCube file path>] — pass the "
@@ -338,6 +343,7 @@ MAIL_SCHEMA = {
             "payload": ["to", "subject", "body_markdown", "cc", "bcc", "body_html", "attachments", "attachment_paths", "account_id"],
         },
         ACTION_DRAFT: {
+            "kind": "changes",
             "description": (
                 "Save a DRAFT in a connected mailbox without sending it; the person "
                 "reviews and sends it themselves. Gmail drafts land in Gmail Drafts, "
@@ -349,6 +355,7 @@ MAIL_SCHEMA = {
             "payload": ["to", "subject", "body_markdown", "cc", "bcc", "body_html", "attachments", "attachments_base64", "account_id"],
         },
         ACTION_FORWARD: {
+            "kind": "sends",
             "description": (
                 "Forward an existing message. include_original_attachments=true carries "
                 "the original files on any transport. Extra workspace files ride "
@@ -978,7 +985,8 @@ class MailNamedServiceProvider(NamedServiceProvider):
         )
 
     async def _gmail_accounts(self, ctx: NamedServiceContext, *, claim: str = "") -> list[ConnectedAccount]:
-        return await self._provider_accounts(ctx, provider_id=GMAIL_PROVIDER_ID, claim=claim)
+        accounts = await self._provider_accounts(ctx, provider_id=GMAIL_PROVIDER_ID, claim=claim)
+        return accounts_of_caller(GMAIL_PROVIDER_ID, accounts, claim=claim)
 
     async def _realm_specs(self, ctx: NamedServiceContext) -> list[MailProviderSpec]:
         """The mail realm's members for this deployment, discovered from the

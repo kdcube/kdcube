@@ -17,12 +17,22 @@ from email.message import EmailMessage, Message
 from email.parser import BytesParser
 from typing import Any, Dict, Iterable, Mapping, Optional
 
+from kdcube_ai_app.apps.chat.sdk.integrations.email.delivery import HTML_MOST, email_html_to_text
+from kdcube_ai_app.apps.chat.sdk.integrations.email.head import HEAD_FIELDS, message_head
+from kdcube_ai_app.apps.chat.sdk.integrations.email.imap_body_structure import fetch_header_and_structure
+
+_LOG = logging.getLogger(__name__)
+
 
 ICLOUD_IMAP_HOST = "imap.mail.me.com"
 ICLOUD_IMAP_PORT = 993
 ICLOUD_SMTP_HOST = "smtp.mail.me.com"
 ICLOUD_SENT_MAILBOX = "Sent Messages"
 ICLOUD_SMTP_PORT = 587
+# One silent server must not hold a worker thread for good.
+IMAP_TIMEOUT_SECONDS = 45
+_ATTACHMENT_CANDIDATE_LIMIT = 50
+_ATTACHMENT_QUERY = re.compile(r'"(?:[^"\\]|\\.)*"|(?<!\S)has:attachment(?!\S)', re.IGNORECASE)
 
 log = logging.getLogger("kdcube.integrations.email.icloud")
 
@@ -54,9 +64,26 @@ def _decode_header_value(value: Any) -> str:
         return raw
 
 
+class MailRequestInvalid(ValueError):
+    """A value the caller sent can't be part of a mail command. The text names no value, so it may be shown and logged."""
+
+
+def _one_line(value: Any, what: str) -> str:
+    """IMAP ends a command at the end of its line, and quoting doesn't change that: a line break inside a value would
+    begin a command of the caller's own. No control character belongs into any of these values."""
+    text = str(value or "")
+    if any(ord(char) < 32 or ord(char) == 127 for char in text):
+        raise MailRequestInvalid(f"The {what} must be one line without control characters.")
+    return text
+
+
 def _quote(value: str) -> str:
-    cleaned = str(value or "").replace("\\", "\\\\").replace('"', '\\"')
+    cleaned = _one_line(value, "search").replace("\\", "\\\\").replace('"', '\\"')
     return f'"{cleaned}"'
+
+
+def _unquote(value: str) -> str:
+    return re.sub(r"\\(.)", r"\1", value[1:-1])
 
 
 def _imap_date(raw: str) -> str:
@@ -73,7 +100,8 @@ def _imap_date(raw: str) -> str:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
         return parsed.strftime("%d-%b-%Y")
     except Exception:
-        return value[:20]
+        # Never sent as it came: a date is the one part of a search that stands there without quotes.
+        raise MailRequestInvalid("A date in a mail search must look like 2026-12-31.") from None
 
 
 def _extract_filter(pattern: str, query: str) -> tuple[str, str]:
@@ -129,13 +157,24 @@ def _message_id(*, mailbox: str, uid: str) -> str:
     return f"imap:{encoded_mailbox}:{str(uid or '').strip()}"
 
 
+def _mailbox_utf7(name: str) -> str:
+    """A mailbox name with letters outside English as IMAP writes it (RFC 3501, 5.1.3): ``Entw&APw-rfe``."""
+    def wide(match: "re.Match[str]") -> str:
+        encoded = base64.b64encode(match.group(0).encode("utf-16-be")).decode("ascii")
+        return "&" + encoded.rstrip("=").replace("/", ",") + "-"
+
+    return re.sub(r"[^\x20-\x7e]+", wide, name.replace("&", "&-"))
+
+
 def imap_mailbox_arg(mailbox: str) -> str:
     """IMAP wants mailbox names with spaces or specials quoted (``"Sent
     Messages"``); imaplib passes the argument through verbatim, so an
     unquoted name makes the server answer ``BAD Parse Error``."""
-    name = str(mailbox or "INBOX")
-    if name.startswith('"') and name.endswith('"'):
-        return name
+    name = _one_line(mailbox, "mailbox name") or "INBOX"
+    if len(name) > 2 and name.startswith('"') and name.endswith('"'):
+        name = _unquote(name)  # quoted again below, so that nothing can stand behind a second quote
+    if not name.isascii():
+        name = _mailbox_utf7(name)
     if re.search(r'[\s"(){}%*\\]', name):
         return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
     return name
@@ -144,11 +183,18 @@ def imap_mailbox_arg(mailbox: str) -> str:
 def _parse_message_id(raw: str, *, default_mailbox: str) -> tuple[str, str]:
     value = str(raw or "").strip()
     if value.startswith("imap:"):
-        _, encoded_mailbox, uid = value.split(":", 2)
-        padded = encoded_mailbox + ("=" * (-len(encoded_mailbox) % 4))
-        mailbox = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
-        return mailbox or default_mailbox or "INBOX", uid
-    return default_mailbox or "INBOX", value
+        try:
+            _, encoded_mailbox, uid = value.split(":", 2)
+            padded = encoded_mailbox + ("=" * (-len(encoded_mailbox) % 4))
+            mailbox = base64.b64decode(padded, altchars=b"-_", validate=True).decode("utf-8")
+        except ValueError:
+            raise MailRequestInvalid("This message id isn't one of this mailbox's search.") from None
+    else:
+        mailbox, uid = "", value
+    # A number, nothing else: it stands in the command without quotes.
+    if not re.fullmatch(r"[0-9]{1,10}", uid):
+        raise MailRequestInvalid("This message id isn't one of this mailbox's search.")
+    return mailbox or default_mailbox or "INBOX", uid
 
 
 def _imap_credentials(store: Any, account: Mapping[str, Any], tokens: Mapping[str, Any]) -> Dict[str, Any]:
@@ -183,11 +229,25 @@ async def ensure_icloud_credentials(*, store: Any, account: Mapping[str, Any]) -
     return _imap_credentials(store, account, tokens)
 
 
+class _OneLineCommands:
+    """The last look, whatever built the command: imaplib sends its arguments as they are."""
+
+    def _command(self, name: str, *args: Any) -> bytes:
+        for arg in args:
+            _one_line(arg.decode("latin-1") if isinstance(arg, (bytes, bytearray)) else arg, "mail command")
+        return super()._command(name, *args)  # type: ignore[misc]
+
+
+class _ImapConnection(_OneLineCommands, imaplib.IMAP4_SSL):
+    pass
+
+
 def _connect_imap(creds: Mapping[str, Any]) -> imaplib.IMAP4_SSL:
-    conn = imaplib.IMAP4_SSL(
+    conn = _ImapConnection(
         str(creds.get("imap_host") or ICLOUD_IMAP_HOST),
         int(creds.get("imap_port") or ICLOUD_IMAP_PORT),
         ssl_context=ssl.create_default_context(),
+        timeout=IMAP_TIMEOUT_SECONDS,
     )
     conn.login(str(creds.get("username") or ""), str(creds.get("password") or ""))
     return conn
@@ -234,29 +294,32 @@ def _parse_internal_date_ms(raw: bytes) -> str:
         return ""
 
 
+def _said_by(part: Message) -> str:
+    data = part.get_payload(decode=True) or b""
+    try:
+        return data.decode(part.get_content_charset() or "utf-8", errors="replace")
+    except LookupError:   # a letter may name an alphabet nobody knows
+        return data.decode("utf-8", errors="replace")
+
+
+def _html_as_text(page: str) -> str:
+    try:
+        return email_html_to_text(page)
+    except Exception as exc:   # a letter is written by anybody: it stays readable, with its tags
+        _LOG.warning("[icloud] a letter is given with its tags: %s", type(exc).__name__)
+        return re.sub(r"\s+", " ", page[:HTML_MOST]).strip()
+
+
 def _plain_text_from_message(msg: Message) -> str:
-    if msg.is_multipart():
-        for part in msg.walk():
-            if part.is_multipart():
-                continue
-            if part.get_content_disposition() == "attachment":
-                continue
-            if str(part.get_content_type()).lower() == "text/plain":
-                payload = part.get_payload(decode=True) or b""
-                charset = part.get_content_charset() or "utf-8"
-                return payload.decode(charset, errors="replace")
-        for part in msg.walk():
-            if part.is_multipart() or part.get_content_disposition() == "attachment":
-                continue
-            if str(part.get_content_type()).lower() == "text/html":
-                payload = part.get_payload(decode=True) or b""
-                charset = part.get_content_charset() or "utf-8"
-                html = payload.decode(charset, errors="replace")
-                return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html)).strip()
-        return ""
-    payload = msg.get_payload(decode=True) or b""
-    charset = msg.get_content_charset() or "utf-8"
-    return payload.decode(charset, errors="replace")
+    """Its text, else the text of its HTML, line by line; also of a letter that is nothing but HTML."""
+    parts = [part for part in msg.walk() if not part.is_multipart() and part.get_content_disposition() != "attachment"]
+    for part in parts:
+        if str(part.get_content_type()).lower() == "text/plain":
+            return _said_by(part)
+    for part in parts:
+        if str(part.get_content_type()).lower() == "text/html":
+            return _html_as_text(_said_by(part))
+    return "" if msg.is_multipart() else _said_by(msg)
 
 
 def _attachment_metadata(msg: Message) -> list[Dict[str, Any]]:
@@ -288,6 +351,7 @@ def _summary_from_headers(
     header_bytes: bytes,
     fetch_meta: bytes,
     size_bytes: int = 0,
+    has_attachments: bool | None = None,
 ) -> Dict[str, Any]:
     msg = BytesParser(policy=email_policy.default).parsebytes(header_bytes)
     row = {
@@ -306,7 +370,7 @@ def _summary_from_headers(
         "label_ids": [mailbox],
         "size_estimate": int(size_bytes or 0),
         "attachments": [],
-        "has_attachments": False,
+        "has_attachments": has_attachments,
     }
     if not row["internal_date"]:
         try:
@@ -345,7 +409,40 @@ def _message_summary(*, mailbox: str, uid: str, raw: bytes, body_limit: int) -> 
     }
 
 
+def _uid_search(conn: Any, criteria: list[str]) -> tuple[str, list[Any]]:
+    """SEARCH, also with letters outside English: IMAP takes those only as a counted literal with the charset named, and
+    imaplib sends one literal, at the end."""
+    wide = [index for index, value in enumerate(criteria) if not value.isascii()]
+    if not wide:
+        return conn.uid("SEARCH", None, *criteria)
+    if len(wide) > 1:
+        raise MailRequestInvalid("Letters outside English can stand in one part of a mail search only.")
+    at = wide[0]
+    conn.literal = _unquote(criteria[at]).encode("utf-8")
+    try:
+        typ, data = conn.uid("SEARCH", "CHARSET", "UTF-8", *criteria[: at - 1], *criteria[at + 1 :], criteria[at - 1])
+    except imaplib.IMAP4.abort:
+        raise
+    except imaplib.IMAP4.error:
+        typ, data = "NO", []
+    if typ != "OK":
+        raise MailRequestInvalid("This mail server can be searched with English letters only.")
+    return typ, data
+
+
 def _provider_error(exc: Exception, *, operation: str, account: Mapping[str, Any]) -> Dict[str, Any]:
+    if isinstance(exc, MailRequestInvalid):
+        return {
+            "ok": False,
+            "error": {
+                "code": "mail_request_invalid",
+                "message": str(exc),
+                "category": "invalid_request",
+                "user_action_required": False,
+                "operation": operation,
+            },
+            "account": account,
+        }
     return {
         "ok": False,
         "error": {
@@ -375,46 +472,84 @@ def _search_sync(
     before: str,
     text: str,
 ) -> Dict[str, Any]:
+    # Read before the server is asked: a request that can't be sent opens no mailbox.
+    mailbox_norm = str(mailbox or "INBOX").strip() or "INBOX"
+    mailbox_arg = imap_mailbox_arg(mailbox_norm)
+    require_attachment = False
+
+    def extract_attachment_filter(match: re.Match[str]) -> str:
+        nonlocal require_attachment
+        if match[0].startswith('"'):
+            return match[0]
+        require_attachment = True
+        return " "
+
+    criteria = _imap_search_criteria(
+        query=_ATTACHMENT_QUERY.sub(extract_attachment_filter, query),
+        unread_only=unread_only,
+        from_email=from_email,
+        to_email=to_email,
+        subject=subject,
+        since=since,
+        before=before,
+        text=text,
+    )
     conn = _connect_imap(creds)
     try:
-        mailbox_norm = str(mailbox or "INBOX").strip() or "INBOX"
-        typ, _ = conn.select(imap_mailbox_arg(mailbox_norm), readonly=True)
+        typ, _ = conn.select(mailbox_arg, readonly=True)
         if typ != "OK":
             raise RuntimeError(f"Could not select iCloud mailbox {mailbox_norm!r}.")
-        criteria = _imap_search_criteria(
-            query=query,
-            unread_only=unread_only,
-            from_email=from_email,
-            to_email=to_email,
-            subject=subject,
-            since=since,
-            before=before,
-            text=text,
-        )
-        typ, data = conn.uid("SEARCH", None, *criteria)
+        typ, data = _uid_search(conn, criteria)
         if typ != "OK":
             raise RuntimeError("iCloud IMAP search failed.")
         uids = [item.decode("ascii") for item in (data[0].split() if data and data[0] else [])]
-        selected_uids = list(reversed(uids))[: max(1, min(int(limit or 20), 50))]
+        result_limit = max(1, min(int(limit or 20), 50))
+        examination_limit = _ATTACHMENT_CANDIDATE_LIMIT if require_attachment else result_limit
+        selected_uids = list(reversed(uids))[:examination_limit]
+        examined = unknown = 0
         rows: list[Dict[str, Any]] = []
         for uid in selected_uids:
+            examined += 1
             typ, fetched = conn.uid(
                 "FETCH",
                 uid,
-                "(INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (MESSAGE-ID FROM TO CC SUBJECT DATE)])",
+                "(INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (MESSAGE-ID FROM TO CC SUBJECT DATE)])",
             )
             if typ != "OK":
+                unknown += 1
                 continue
-            header_bytes = _fetch_payload_bytes(fetched)
-            meta = b" ".join(item[0] for item in fetched if isinstance(item, tuple) and isinstance(item[0], bytes))
+            header_bytes, meta, has_attachments = fetch_header_and_structure(fetched)
+            if has_attachments is None:
+                unknown += 1
+            if require_attachment and has_attachments is not True:
+                continue
             size_match = re.search(rb"RFC822\.SIZE\s+(\d+)", meta)
             size_bytes = int(size_match.group(1)) if size_match else 0
-            rows.append(_summary_from_headers(mailbox=mailbox_norm, uid=uid, header_bytes=header_bytes, fetch_meta=meta, size_bytes=size_bytes))
-        return {
+            rows.append(_summary_from_headers(
+                mailbox=mailbox_norm, uid=uid, header_bytes=header_bytes, fetch_meta=meta,
+                size_bytes=size_bytes, has_attachments=has_attachments,
+            ))
+            if len(rows) == result_limit:
+                break
+        result: Dict[str, Any] = {
             "ok": True,
-            "messages": rows,
+            "messages": rows[:result_limit],
             "result_size_estimate": len(uids),
         }
+        if require_attachment:
+            candidates = len(uids)
+            reached_limit = len(rows) == result_limit
+            complete = unknown == 0 and (reached_limit or examined == candidates)
+            scan = {"examined": examined, "candidates": candidates, "unknown": unknown,
+                    "complete": complete, "result_limit_reached": reached_limit}
+            if not complete:
+                scan["notice"] = f"Checked the newest {examined} of {candidates} matching messages for attachments."
+                if unknown:
+                    scan["notice"] += f" Attachment availability was unknown for {unknown} of those messages."
+            result["attachment_scan"] = scan
+        elif any(row["has_attachments"] is None for row in rows):
+            result["attachment_note"] = "has_attachments is null when the mailbox could not say whether a message has files."
+        return result
     finally:
         try:
             conn.close()
@@ -463,7 +598,8 @@ async def fetch_icloud_messages(
             text=text,
         )
     except Exception as exc:
-        log.warning("[email.icloud] search failed account=%s error=%s", account.get("email") or account.get("account_id"), exc)
+        # Neither the address nor the server's own words: they can hold both, and what was searched for.
+        log.warning("[email.icloud] search failed error=%s", type(exc).__name__)
         return _provider_error(exc, operation="imap_search", account=account)
 
 
@@ -491,6 +627,43 @@ def _fetch_message_sync(*, creds: Mapping[str, Any], mailbox: str, uid: str, bod
             pass
 
 
+def _fetch_head_sync(*, creds: Mapping[str, Any], mailbox: str, uid: str) -> Dict[str, Any]:
+    conn = _connect_imap(creds)
+    try:
+        typ, _ = conn.select(imap_mailbox_arg(mailbox), readonly=True)
+        if typ != "OK":
+            raise RuntimeError(f"Could not select mailbox {mailbox!r}.")
+        typ, data = conn.uid("FETCH", uid, f"(BODY.PEEK[HEADER.FIELDS ({' '.join(HEAD_FIELDS)})])")
+        raw = _fetch_payload_bytes(data) if typ == "OK" else b""
+        if not raw.strip():
+            raise RuntimeError("The mailbox returned no header for this message.")
+        return {"ok": True, "head": message_head(BytesParser(policy=email_policy.default).parsebytes(raw, headersonly=True))}
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        try:
+            conn.logout()
+        except Exception:
+            pass
+
+
+async def fetch_icloud_head(*, store: Any, account: Mapping[str, Any], message_id: str) -> Dict[str, Any]:
+    """Who wrote one message, its subject and its date. Its text is never fetched."""
+    wanted = str(message_id or "").strip()
+    if not wanted:
+        return {"ok": False, "error": {"code": "email_message_id_required", "message": "message_id is required."}}
+    creds = await ensure_icloud_credentials(store=store, account=account)
+    if not creds.get("ok"):
+        return creds
+    try:
+        mailbox, uid = _parse_message_id(wanted, default_mailbox="INBOX")
+        return await asyncio.to_thread(_fetch_head_sync, creds=creds, mailbox=mailbox, uid=uid)
+    except Exception as exc:
+        return _provider_error(exc, operation="imap_head_fetch", account=account)
+
+
 async def fetch_icloud_message(
     *,
     store: Any,
@@ -511,6 +684,10 @@ async def fetch_icloud_message(
         return await asyncio.to_thread(_fetch_message_sync, creds=creds, mailbox=mailbox_norm, uid=uid, body_limit=body_limit)
     except Exception as exc:
         return _provider_error(exc, operation="imap_message_fetch", account=account)
+
+
+# What a caller may ask for at most: the size of a whole mail at most services.
+MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
 
 
 def _fetch_attachment_sync(*, creds: Mapping[str, Any], mailbox: str, uid: str, attachment_id: str, max_bytes: int) -> Dict[str, Any]:
@@ -537,13 +714,13 @@ def _fetch_attachment_sync(*, creds: Mapping[str, Any], mailbox: str, uid: str, 
         if str(index) != wanted_index or part.is_multipart():
             continue
         payload = part.get_payload(decode=True) or b""
-        max_size = max(1, min(int(max_bytes or 0), 10 * 1024 * 1024))
+        max_size = max(1, min(int(max_bytes or 0), MAX_ATTACHMENT_BYTES))
         if len(payload) > max_size:
             return {
                 "ok": False,
                 "error": {
                     "code": "email_attachment_too_large",
-                    "message": f"Attachment is {len(payload)} bytes, above the {max_size} byte MCP read limit.",
+                    "message": f"This attachment has {len(payload)} bytes. At most {max_size} bytes can be read here.",
                     "size_bytes": len(payload),
                     "max_bytes": max_size,
                 },
@@ -601,8 +778,9 @@ async def fetch_icloud_attachment(
 def _smtp_send_sync(*, creds: Mapping[str, Any], msg: EmailMessage) -> Dict[str, Any]:
     recipients = [
         address
+        # only headers that are there: one empty value makes getaddresses answer nothing for all of them
         for _, address in email.utils.getaddresses(
-            [str(msg.get("To") or ""), str(msg.get("Cc") or ""), str(msg.get("Bcc") or "")]
+            [str(value) for name in ("To", "Cc", "Bcc") for value in (msg.get_all(name) or []) if str(value).strip()]
         )
         if address
     ]
@@ -639,17 +817,18 @@ def _send_draft_sync(*, creds: Mapping[str, Any], mailbox: str, uid: str, sent_m
             return {"ok": False, "error": {"code": "email_draft_not_found", "message": "The draft was not found in the mailbox."}}
         msg = BytesParser(policy=email_policy.default).parsebytes(raw)
         header_values = [
-            str(value or "")
+            str(value)
             for name in ("To", "Cc", "Bcc")
             for value in (msg.get_all(name) or [])
+            if str(value or "").strip()
         ]
         recipients = [address for _, address in email.utils.getaddresses(header_values) if address]
         if not recipients:
             log.warning(
-                "[icloud.send_draft] no recipient parsed: mailbox=%s uid=%s fetch_items=%s raw_len=%s raw_head=%r header_names=%s",
-                mailbox, uid,
+                "[icloud.send_draft] no recipient parsed: uid=%s fetch_items=%s raw_len=%s header_names=%s",
+                uid,
                 [type(item).__name__ + (f"[{len(item)}]" if isinstance(item, tuple) else "") for item in (data or [])],
-                len(raw), raw[:160], list(msg.keys())[:12],
+                len(raw), list(msg.keys())[:12],
             )
             return {"ok": False, "error": {"code": "recipient_required", "message": "The draft has no recipient."}}
         if msg.get("Bcc"):
@@ -669,11 +848,16 @@ def _send_draft_sync(*, creds: Mapping[str, Any], mailbox: str, uid: str, sent_m
                 sent_copy = sent_mailbox if typ == "OK" else ""
             except Exception as exc:  # noqa: BLE001 - the send already happened; report, do not fail
                 log.warning("[icloud.send_draft] sent copy not appended to %r: %s", sent_mailbox, type(exc).__name__)
-        typ, _ = conn.select(imap_mailbox_arg(mailbox), readonly=False)  # writable only for the removal
-        if typ != "OK":
-            raise RuntimeError(f"Could not reselect IMAP mailbox {mailbox!r} for removal.")
-        conn.uid("STORE", uid, "+FLAGS", r"(\Deleted)")
-        conn.expunge()
+        # The message has gone out. Whatever fails from here on is no failed send: told so, a caller would send it twice.
+        removed = False
+        try:
+            typ, _ = conn.select(imap_mailbox_arg(mailbox), readonly=False)  # writable only for the removal
+            if typ == "OK":
+                marked, _ = conn.uid("STORE", uid, "+FLAGS", r"(\Deleted)")
+                cleared, _ = conn.expunge()
+                removed = marked == cleared == "OK"
+        except Exception as exc:  # noqa: BLE001 - report, do not fail
+            log.warning("[icloud.send_draft] sent, but the draft is still there: %s", type(exc).__name__)
         return {
             "ok": True,
             "sent_copy_mailbox": sent_copy,
@@ -682,7 +866,7 @@ def _send_draft_sync(*, creds: Mapping[str, Any], mailbox: str, uid: str, sent_m
             "recipients": recipients,
             "refused": refused,
             "attachment_count": len(_attachment_metadata(msg)),
-            "draft_removed": True,
+            "draft_removed": removed,
         }
     finally:
         try:

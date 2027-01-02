@@ -39,6 +39,7 @@ from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentia
     DelegatedCatalogAssembly,
     assemble_delegated_catalog,
     catalog_connection_differences,
+    with_hub_only_settings,
 )
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.delegated_credentials.catalog.publisher import (
     CatalogPublicationResult,
@@ -236,7 +237,8 @@ async def connection_hub_props_with_authoritative_catalog(
     if context is None:
         return copy.deepcopy(dict(effective_props))
     result = copy.deepcopy(dict(effective_props))
-    result["connections"] = copy.deepcopy(context.assembly.connections)
+    result["connections"] = with_hub_only_settings(
+        copy.deepcopy(context.assembly.connections), settings=connections_from_props(effective_props))
     return result
 
 

@@ -2154,6 +2154,26 @@ async def test_telegram_delivery_without_token_is_explicit():
 
 
 @pytest.mark.asyncio
+async def test_telegram_delivery_logs_only_the_host_of_a_file(monkeypatch, caplog):
+    import kdcube_ai_app.apps.chat.sdk.integrations.telegram.bot as telegram
+
+    sent = []
+    monkeypatch.setattr(telegram, "_post_telegram_form", lambda **call: sent.append(call["data"]) or {"ok": True})
+    address = "https://files.example.test/report.pdf?signature=made-up-key"
+    with caplog.at_level("DEBUG"):
+        await telegram.send_telegram_messages(
+            bot_token="token",
+            chat_id=1001,
+            messages=[telegram.TelegramMessage(kind="document", text="Report", files=({"url": address, "filename": "report.pdf"},))],
+        )
+    assert sent[0]["document"] == address
+    assert "url=https://files.example.test/..." in caplog.text
+    assert "made-up-key" not in caplog.text
+    assert telegram._place("s3://bucket/a/report.pdf?signature=made-up-key") == "s3://bucket/..."
+    assert telegram._place("/data/turn/report.pdf") == "/data/turn/report.pdf"
+
+
+@pytest.mark.asyncio
 async def test_telegram_delivery_sends_hosted_document(monkeypatch):
     import kdcube_ai_app.apps.chat.sdk.integrations.telegram.bot as telegram
 
@@ -2250,6 +2270,50 @@ async def test_telegram_delivery_uploads_local_document(monkeypatch, tmp_path):
             "mime_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         }
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("silent", [True, False, None])
+async def test_telegram_delivery_without_a_sound(monkeypatch, silent):
+    """A silent message says so for a text, a photo and a document, by address and by upload; without the field the
+    request is the one of before."""
+    import kdcube_ai_app.apps.chat.sdk.integrations.telegram.bot as telegram
+
+    calls = []
+
+    def fake_form(*, bot_token, method, data):
+        calls.append((method, data))
+        return {"ok": True, "result": {"message_id": len(calls)}}
+
+    def fake_multipart(*, bot_token, method, data, **_file):
+        calls.append((method, data))
+        return {"ok": True, "result": {"message_id": len(calls)}}
+
+    monkeypatch.setattr(telegram, "_post_telegram_form", fake_form)
+    monkeypatch.setattr(telegram, "_post_telegram_multipart", fake_multipart)
+    how = {} if silent is None else {"silent": silent}
+    by_address = {"url": "https://example.test/a.png", "filename": "a.png"}
+    uploaded = {"base64": base64.b64encode(b"bytes").decode("ascii"), "filename": "a.png", "mime_type": "image/png"}
+    messages = [
+        telegram.TelegramMessage(kind="text", text="Good night", **how),
+        telegram.TelegramMessage(kind="photo", text="A photo", files=(by_address,), **how),
+        telegram.TelegramMessage(kind="photo", text="A photo", files=(uploaded,), **how),
+        telegram.TelegramMessage(kind="document", text="A document", files=(by_address,), **how),
+        telegram.TelegramMessage(kind="document", text="A document", files=(uploaded,), **how),
+    ]
+
+    result = await telegram.send_telegram_messages(bot_token="token", chat_id=1001, messages=messages)
+
+    assert result["ok"] is True
+    quiet = {"disable_notification": "true"} if silent else {}
+    assert calls == [
+        ("sendMessage", {"chat_id": "1001", "text": "Good night", "disable_web_page_preview": "true", **quiet}),
+        ("sendPhoto", {"chat_id": "1001", "caption": "A photo", "photo": "https://example.test/a.png", **quiet}),
+        ("sendPhoto", {"chat_id": "1001", "caption": "A photo", **quiet}),
+        ("sendDocument", {"chat_id": "1001", "caption": "A document", "document": "https://example.test/a.png", **quiet}),
+        ("sendDocument", {"chat_id": "1001", "caption": "A document", **quiet}),
+    ]
+    assert [message.as_dict().get("silent") for message in messages] == [True if silent else None] * 5
 
 
 @pytest.mark.asyncio

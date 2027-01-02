@@ -21,7 +21,9 @@ if record.registration_id ~= ARGV[1] or record.lease_index_key ~= KEYS[2]
 local score = redis.call('ZSCORE', KEYS[2], ARGV[2])
 local expiry = tonumber(record.lease_expires_at)
 local credential_expiry = tonumber(record.expires_at)
-if not score or not expiry or not credential_expiry or tonumber(score) ~= expiry
+if record.connection_rights_closed_at or record.connection_rights_refused
+    or not score or not expiry or not credential_expiry
+    or tonumber(score) ~= (record.lease_index_score or expiry)
     or expiry <= tonumber(ARGV[3]) or expiry > credential_expiry then
     return {'exact_transport_lease_expired'}
 end

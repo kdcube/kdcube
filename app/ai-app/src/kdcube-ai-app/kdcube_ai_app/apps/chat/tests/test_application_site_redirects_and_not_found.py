@@ -208,3 +208,19 @@ def test_redirect_hosts_survive_the_shared_catalog() -> None:
 def test_redirect_hosts_that_are_not_clear_are_refused(site, other) -> None:
     with pytest.raises(SiteRegistryError):
         _catalog(other=other, **site)
+
+
+def test_a_site_for_its_short_paths_only_has_no_redirect_hosts() -> None:
+    with pytest.raises(SiteRegistryError, match="redirect_hosts needs an exact name"):
+        _catalog(enabled="paths", paths={"welcome": "greeting_page"}, hosts=[], redirect_hosts=[_WWW])
+
+
+def test_a_further_name_of_a_site_answers_its_short_paths_beside_redirect_hosts(browse) -> None:
+    catalog = _catalog(path_aliases=["p"], paths={"welcome": "greeting_page"}, redirect_hosts=[_WWW])
+
+    assert catalog.resolve_path_alias(alias="p", path="welcome").alias == "pages"
+    assert ApplicationSiteCatalog.from_dict(catalog.to_dict()) == catalog
+    # A name under /sites/ doesn't depend on the host, so the redirect host serves it too.
+    assert browse(catalog, "sites/pages/about.html", host=_WWW).status_code == 200
+    assert browse(catalog, "site-root/welcome", host=_WWW).headers["location"] == f"//{_HOST}/welcome"
+    assert browse(catalog, "sites/p/about.html").status_code == 404

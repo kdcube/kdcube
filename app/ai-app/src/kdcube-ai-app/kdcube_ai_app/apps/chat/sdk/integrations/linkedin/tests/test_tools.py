@@ -174,7 +174,7 @@ async def test_text_post_sends_the_versioned_posts_request(granted, sent):
 
     method, url, kwargs = next(item for item in sent if "/rest/posts" in item[1])
     assert method == "POST"
-    assert kwargs["headers"]["LinkedIn-Version"] == rest_api.DEFAULT_LINKEDIN_API_VERSION
+    assert kwargs["headers"]["LinkedIn-Version"] == "202611"
     assert kwargs["headers"]["X-Restli-Protocol-Version"] == "2.0.0"
     assert kwargs["json"]["author"] == "urn:li:person:dE5aOhH-ap"
     assert "content" not in kwargs["json"]
@@ -457,6 +457,10 @@ class _RejectingClient:
         self._sent.append(("POST", url, kwargs))
         return _Response(self._status, self._body, self._headers)
 
+    async def delete(self, url, **kwargs):
+        self._sent.append(("DELETE", url, kwargs))
+        return _Response(self._status, self._body, self._headers)
+
     async def get(self, url, **kwargs):
         self._sent.append(("GET", url, kwargs))
         return _Response(200, {"sub": "dE5aOhH-ap", "name": "Jane Smith"})
@@ -712,3 +716,61 @@ async def test_comment_urn_in_the_body_alone_is_a_complete_outcome(
     assert result["ok"] is True
     assert result["ret"]["comment_urn"] == "urn:li:comment:(urn:li:activity:7,99)"
     assert result["ret"]["comment_id"] == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scope", "expected"),
+    [
+        ({"linkedin": {"acc_1": ["linkedin:post"]}}, ["acc_1"]),
+        ({"linkedin": {"*": ["*"]}}, ["acc_1", "acc_2"]),
+        ({"slack": {"acc_1": ["*"]}}, []),
+        ({}, []),
+    ],
+)
+async def test_an_agent_is_shown_the_accounts_its_access_names(monkeypatch, scope, expected):
+    from connection_hub.agent_account_scope import bind_agent_account_scope
+
+    class _Client:
+        async def list_accounts(self, *, provider_id: str) -> list[ConnectedAccount]:
+            return [ACCOUNT, ConnectedAccount(account_id="acc_2", provider_id="linkedin")]
+
+    async def _client(**_kwargs: Any) -> _Client:
+        return _Client()
+
+    monkeypatch.setattr(linkedin_tools, "_accounts_client", _client)
+
+    own = await linkedin_tools.LinkedInTools().list_linkedin_accounts()
+    with bind_agent_account_scope(scope, client_id="agent-1"):
+        listed = await linkedin_tools.LinkedInTools().list_linkedin_accounts()
+        connected = await linkedin_tools.connected_linkedin_accounts()
+
+    assert [row["account_id"] for row in own["ret"]["accounts"]] == ["acc_1", "acc_2"]
+    assert [row["account_id"] for row in listed["ret"]["accounts"]] == expected
+    assert [account.account_id for account in connected] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutating", [True, False])
+async def test_a_change_without_an_answer_may_have_happened_and_nobody_is_told_to_try_again(mutating):
+    async def run():
+        raise linkedin_tools.httpx.ReadTimeout("late")
+
+    said = await linkedin_tools._run_provider_call(where="w", operation="posts.create", run=run, mutating=mutating)
+    assert said["ok"] is False and bool(said["ret"].get("outcome_unknown")) is mutating
+    assert said["ret"]["retryable"] is not mutating and ("Look on LinkedIn" in said["error"]["message"]) is mutating
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [
+    lambda tools: tools.post_linkedin_update(text="hello"), lambda tools: tools.comment_on_linkedin_post(post_urn="urn:li:share:1", text="hi"),
+    lambda tools: tools.publish_poll(text="When?", question="When?", options=["Sunday", "Monday"]),
+    lambda tools: tools.update_linkedin_post_text(post_urn="urn:li:share:1", text="new"),
+    lambda tools: tools.delete_linkedin_post(post_urn="urn:li:share:1"),
+    lambda tools: tools.delete_linkedin_comment(post_urn="urn:li:share:1", comment_id="42")])
+async def test_a_broken_answer_to_a_change_tells_nobody_to_try_again(granted, sent, monkeypatch, change):
+    """LinkedIn may have done it before its answer broke."""
+    monkeypatch.setattr(linkedin_tools.httpx, "AsyncClient", lambda **_: _RejectingClient(sent, status=502, body={"message": "Bad gateway"}))
+    said = await change(linkedin_tools.LinkedInTools())
+    assert said["ok"] is False and said["ret"]["outcome_unknown"] is True and said["ret"]["retryable"] is False
+    assert "Look on LinkedIn before you try again" in said["error"]["message"]

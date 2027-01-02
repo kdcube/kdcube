@@ -37,7 +37,7 @@ is not interpreted by the CLI.
 
 | Field | Contract |
 | --- | --- |
-| `enabled` | Registers the already-built main view as a site. |
+| `enabled` | `true` registers the already-built main view as a site. `paths` serves its short paths only, and no page of it ([below](#a-site-that-answers-its-short-paths-only)). Anything else is off. |
 | `alias` | Required unique route key. `_root` is reserved. |
 | `auth.mode` | Browser authentication owner: `public` (default) or `platform_session`. A signed-out document request for a `platform_session` site enters the configured sign-in lane before the shell loads. |
 | `default` | Optional root fallback. At most one enabled site may be default. |
@@ -45,6 +45,7 @@ is not interpreted by the CLI.
 | `redirect_hosts` | Optional. Further hosts that serve nothing and send every request to the first of `hosts` ([below](#one-address-for-the-site-redirect_hosts)). Without it nothing changes. |
 | `discovery.mcp_endpoint` | Optional. The alias of the app's public MCP endpoint that a client given only the site's address should connect to. Declaring it opts the site into the discovery route (below); without it the site is not discoverable. One path segment (letters, digits, `.`, `_`, `-`). |
 | `paths` | Optional. Short paths for the app's own public pages, `<name>: <public operation alias>` ([below](#short-paths-for-the-apps-public-pages)). Without it nothing changes. |
+| `path_aliases` | Optional. Further names under `/sites/` that answer the short paths only ([below](#short-paths-for-the-apps-public-pages)). Without it nothing changes. |
 
 ## App And Deployment Cardinality
 
@@ -208,6 +209,13 @@ then answer what `.../public/greeting_page?x=1` answers.
 - **Before the site's sign-in check,** also on a `platform_session` site, so
   the short path can be the deployment's sign-in page
   (`issuer.sign_in.page_url: /welcome`).
+- **Under a further name, if the site declares one.** `path_aliases: [hi]`
+  beside `paths` makes `/sites/hi/welcome` answer the same. A further name
+  answers the short paths and nothing else: no page of the site, no sign-in, no
+  discovery. `alias` stays the site's own name and the one the platform writes
+  into links. A further name follows the rules of `alias`, and no other site may
+  have it, as its own name or as a further one: such a setting is refused,
+  whatever the order of the apps.
 - **`GET` only, and the exact name only.** `/welcome/more` and `/Welcome` are
   ordinary site paths. Where the site has a page of that name, the short path
   answers instead of it.
@@ -218,14 +226,39 @@ then answer what `.../public/greeting_page?x=1` answers.
   `health`, `profile`, `sites`, `sse`), names that begin with `monitoring`, and
   the first segment of `proxy.route_prefix` are refused. Like every invalid site
   setting, a refused one keeps the last valid catalog in use.
-- **Going forward: `paths` only after every proc process runs a version that
+- **Going forward: `paths` and `path_aliases` only after every proc process runs a version that
   knows it, and `issuer.sign_in.page_url` last.** An earlier version can't read
-  a catalog with `paths` and publishes its own without them, so while both run,
+  a catalog with them and publishes its own without them, so while both run,
   a short path answers only some of the time. The site itself keeps working.
 - **Going back to an earlier version: take the short path out of
-  `issuer.sign_in.page_url` first,** then `paths`. An earlier version serves the
+  `issuer.sign_in.page_url` first,** then `path_aliases` and `paths`. An earlier version serves the
   short path as an ordinary site page. On a `platform_session` site that page
   asks for a sign-in, and the browser goes in a circle: nobody can sign in.
+
+### A site that answers its short paths only
+
+An app can need one public address without publishing its pages, such as the
+address an outside provider returns the browser to:
+
+```yaml
+ui:
+  main_view:
+    site:
+      enabled: paths
+      alias: hello
+      path_aliases: [hi]
+      paths:
+        welcome: greeting_page
+```
+
+- **Answered:** `/sites/hello/welcome` and `/sites/hi/welcome`, on every host of
+  the deployment, exactly as above.
+- **Not answered, `404`:** the site's root, its pages and files, and its
+  discovery. It never answers for a host's root.
+- **Refused as a setting:** no `paths`, or `hosts`, `redirect_hosts`, `default`
+  or `discovery.mcp_endpoint` beside it.
+- **An earlier version reads `paths` as off:** the short path answers `404`
+  there, and the pages stay closed.
 
 ## A Site Of Separate Pages: `404.html`
 

@@ -48,6 +48,8 @@ from kdcube_ai_app.storage.storage import StorageUnavailableError
 
 STAGED_REF_PREFIX = "staged:"
 STAGED_TTL_SECONDS = 3600
+# A slot may ask for more when a person has to look at its file first; never for more than this.
+STAGED_TTL_MAX_SECONDS = 24 * 3600
 MAX_STAGED_FILE_BYTES = 25 * 1024 * 1024
 _STAGING_DIRNAME = "kdcube-integration-staging"
 _STAGED_ID = re.compile(r"[0-9a-f]{32}")
@@ -209,13 +211,19 @@ def _checked_owner(raw: bytes, owner, *, skew: float = 0) -> dict:
     """The slot's owner record, when it is well formed, unexpired and (unless None) owned by ``owner``."""
     try:
         record = json.loads(raw)
-        if not isinstance(record, dict) or set(record) != {"user", "tenant", "project", "created"}:
+        if not isinstance(record, dict) or set(record) - {"ttl", "first_created"} != {"user", "tenant", "project", "created"}:
             raise ValueError
         if not all(isinstance(record[key], str) and record[key].strip() for key in ("user", "tenant", "project")):
             raise ValueError
         created = record["created"]
-        now = time.time()
-        if type(created) not in (int, float) or not math.isfinite(created) or created > now + skew or created + STAGED_TTL_SECONDS < now:
+        now, ttl = time.time(), record.get("ttl", STAGED_TTL_SECONDS)
+        if type(ttl) is not int or not 0 < ttl <= STAGED_TTL_MAX_SECONDS:
+            raise ValueError
+        if type(created) not in (int, float) or not math.isfinite(created) or created > now + skew or created + ttl < now:
+            raise ValueError
+        first_created = record.get("first_created", created)
+        if (type(first_created) not in (int, float) or not math.isfinite(first_created)
+                or not first_created <= created < first_created + STAGED_TTL_MAX_SECONDS):
             raise ValueError
         if owner is not None and any(record[key] != value for key, value in _owner_identity(owner).items()):
             raise ValueError
@@ -268,10 +276,12 @@ def _write_file(slot_fd: int, filename: str, data: bytes) -> None:
             pass
 
 
-def create_slot(root: pathlib.Path, staged_ref: str, owner) -> pathlib.Path:
+def create_slot(root: pathlib.Path, staged_ref: str, owner, *, ttl_seconds: int = STAGED_TTL_SECONDS) -> pathlib.Path:
     """Create a new slot bound to the authenticated request's user and scope."""
     staged_id, _ = parse_staged_ref(staged_ref)
     record = {**_owner_identity(owner), "created": time.time()}
+    if ttl_seconds != STAGED_TTL_SECONDS:
+        record["ttl"] = max(1, min(int(ttl_seconds), STAGED_TTL_MAX_SECONDS))
     if isinstance(root, SharedStagingArea):
         # Create-only: a slot that exists raises FileExistsError, as the local mkdir does.
         _run(root.backend.create_bytes_a(root.key(staged_id, _OWNER_FILENAME), json.dumps(record).encode()))
@@ -341,12 +351,47 @@ def load_staged(root: pathlib.Path, staged_ref: str, *, owner) -> tuple[str, byt
         raise FileNotFoundError(_NOT_FOUND) from exc
 
 
+def keep_staged(root: pathlib.Path, staged_ref: str, *, owner) -> None:
+    """Give a file that was laid down the longest time from now on, because a person is being asked about it.
+
+    The first day's cutoff is measured from the slot's initial timestamp. A legacy record starts from its
+    currently recorded creation time. A renewal before the cutoff keeps the file for a full day. A late
+    renewal raises ``FileNotFoundError`` so the caller can request a fresh upload before asking the owner.
+    """
+    staged_id, filename = parse_staged_ref(staged_ref)
+    if owner is None:
+        raise FileNotFoundError(_NOT_FOUND)
+
+    def renewed(record: dict) -> bytes:
+        now = time.time()
+        first_created = record.get("first_created", record["created"])
+        if now >= first_created + STAGED_TTL_MAX_SECONDS:
+            raise FileNotFoundError(_NOT_FOUND)
+        return json.dumps({**record, "first_created": first_created, "created": max(now, first_created),
+                           "ttl": STAGED_TTL_MAX_SECONDS}).encode()
+
+    if isinstance(root, SharedStagingArea):
+        record = _shared_owner(root, staged_id, owner)
+        if not root.backend.exists(root.key(staged_id, filename)):
+            raise FileNotFoundError(_NOT_FOUND)
+        root.backend.write_bytes(root.key(staged_id, _OWNER_FILENAME), renewed(record))
+        return
+    try:
+        with _open_slot(root, staged_id) as (_, slot_fd):
+            record = _slot_owner(slot_fd, owner)
+            if not stat.S_ISREG(os.stat(filename, dir_fd=slot_fd, follow_symlinks=False).st_mode):
+                raise FileNotFoundError(_NOT_FOUND)
+            _write_file(slot_fd, _OWNER_FILENAME, renewed(record))
+    except (OSError, ValueError) as exc:
+        raise FileNotFoundError(_NOT_FOUND) from exc
+
+
 def delete_staged(root: pathlib.Path, staged_ref: str, *, owner) -> None:
     try:
         staged_id, _filename = parse_staged_ref(staged_ref)
         if isinstance(root, SharedStagingArea):
             _shared_owner(root, staged_id, owner)
-            root.backend.delete_tree(root.key(staged_id))
+            root.backend.delete_tree(root.key(staged_id) + "/")
             return
         with _open_slot(root, staged_id) as (slot, slot_fd):
             _slot_owner(slot_fd, owner)
@@ -359,6 +404,15 @@ def delete_staged(root: pathlib.Path, staged_ref: str, *, owner) -> None:
                 os.close(root_fd)
     except (OSError, ValueError):
         return
+
+
+def _asked_for_longer(root: pathlib.Path, staged_id: str) -> bool:
+    """Whether this slot asked for more than the usual time and still has some of it."""
+    try:
+        with _open_slot(root, staged_id) as (_, slot_fd):
+            return "ttl" in _slot_owner(slot_fd, None)
+    except (OSError, ValueError):
+        return False
 
 
 def sweep_expired(root: pathlib.Path, *, ttl_seconds: int = STAGED_TTL_SECONDS) -> None:
@@ -374,7 +428,7 @@ def sweep_expired(root: pathlib.Path, *, ttl_seconds: int = STAGED_TTL_SECONDS) 
         for entry in pathlib.Path(root).iterdir():
             try:
                 slot = _staged_dir(root, entry.name)
-                if slot.is_dir() and slot.stat().st_mtime < cutoff:
+                if slot.is_dir() and slot.stat().st_mtime < cutoff and not _asked_for_longer(root, entry.name):
                     base_fd = os.open(slot.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                     try:
                         shutil.rmtree(slot.name, dir_fd=base_fd)
@@ -392,9 +446,9 @@ def sweep_expired(root: pathlib.Path, *, ttl_seconds: int = STAGED_TTL_SECONDS) 
 # code awaits these, so the event loop never waits on the store.
 
 
-async def create_slot_a(root: StagingRoot, staged_ref: str, owner):
+async def create_slot_a(root: StagingRoot, staged_ref: str, owner, *, ttl_seconds: int = STAGED_TTL_SECONDS):
     """``create_slot`` in a worker thread."""
-    return await asyncio.to_thread(create_slot, root, staged_ref, owner)
+    return await asyncio.to_thread(create_slot, root, staged_ref, owner, ttl_seconds=ttl_seconds)
 
 
 async def save_staged_a(root: StagingRoot, staged_ref: str, data: bytes, *, owner):
@@ -407,6 +461,11 @@ async def load_staged_a(root: StagingRoot, staged_ref: str, *, owner) -> tuple[s
     return await asyncio.to_thread(load_staged, root, staged_ref, owner=owner)
 
 
+async def keep_staged_a(root: StagingRoot, staged_ref: str, *, owner) -> None:
+    """``keep_staged`` in a worker thread."""
+    await asyncio.to_thread(keep_staged, root, staged_ref, owner=owner)
+
+
 async def delete_staged_a(root: StagingRoot, staged_ref: str, *, owner) -> None:
     """``delete_staged`` in a worker thread."""
     await asyncio.to_thread(delete_staged, root, staged_ref, owner=owner)
@@ -417,6 +476,8 @@ __all__ = [
     "save_staged_a",
     "load_staged_a",
     "delete_staged_a",
+    "keep_staged",
+    "keep_staged_a",
     "MAX_STAGED_FILE_BYTES",
     "STAGED_REF_PREFIX",
     "STAGED_TTL_SECONDS",

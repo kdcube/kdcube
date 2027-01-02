@@ -750,7 +750,7 @@ def test_large_tool_result_is_rendered_as_preview_with_shape():
             text=json.dumps({
                 "tool_id": "email.process_user_emails",
                 "tool_call_id": "tc_email",
-                "params": {"account": "lena@nestlogic.com", "limit": 50},
+                "params": {"account": "writer@company.example", "limit": 50},
             }),
         ),
         tl._block(

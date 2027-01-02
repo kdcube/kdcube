@@ -11,8 +11,8 @@ import json
 from collections import deque
 import time
 import uuid
-from dataclasses import dataclass
-from typing import Any, Callable, Mapping
+from dataclasses import dataclass, replace
+from typing import Any, Awaitable, Callable, Mapping
 
 from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.exact_route import (
     DataBusExactRoute, DataBusExactRouteError, require_current_credential_session, exact_delivery_enabled,
@@ -32,11 +32,13 @@ from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.live_session_lease import (
     prune_mismatched_member,
     prune_missing_member,
     register_lease,
+    register_rights_lease,
     release_lease,
     renew_credential_lease,
-    renew_lease,
+    renew_lease_deadline,
     routing_member,
 )
+from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.connection_rights_store import MAX_RIGHTS_LEASE_SECONDS
 
 LIVE_SESSION_SCHEMA = "kdcube.data_bus.live_session.v1"
 LIVE_SESSION_INDEX_TTL_SECONDS = 3600
@@ -88,6 +90,8 @@ class DataBusLiveSession:
     socket_id: str
     expires_at: int
     registration_id: str = ""
+    connection_rights: bool = False
+    connection_rights_deadline: float | None = None
 
 
 class DataBusLiveSessionRegistry:
@@ -136,10 +140,11 @@ class DataBusLiveSessionRegistry:
         socket_id: str,
         expires_at: int,
         authorization_scope: Mapping[str, Any] | None = None,
+        on_registering: Callable[[DataBusLiveSession], Awaitable[int | None]] | None = None,
     ) -> DataBusLiveSession:
-        now = int(time.time())
         expiry = int(expires_at)
         registration_id = str(uuid.uuid4())
+        session = DataBusLiveSession(str(principal), str(session_id), str(socket_id), expiry, registration_id)
         record = {
             "schema": LIVE_SESSION_SCHEMA,
             "tenant": str(tenant),
@@ -172,31 +177,44 @@ class DataBusLiveSessionRegistry:
             bundle_id=bundle_id,
             principal=principal,
         )
+        # Install local routing before the shared lease makes the route visible.
+        if on_registering is not None:
+            silence = await on_registering(session)
+            if silence is not None:
+                record.update(connection_rights=True, connection_rights_silence=silence)
+                deadline = await register_rights_lease(
+                    self.redis, socket_key=self._socket_key(socket_id), index_key=index_key,
+                    member=member, record=record, lease_seconds=self.lease_seconds,
+                    index_ttl=LIVE_SESSION_INDEX_TTL_SECONDS,
+                    seen_key=seen_key(tenant=tenant, project=project, bundle_id=bundle_id, principal=principal),
+                    seen_ttl=self.seen_ttl_seconds,
+                )
+                return replace(session, connection_rights=True, connection_rights_deadline=deadline)
         await register_lease(
             self.redis, socket_key=self._socket_key(socket_id), index_key=index_key,
-            member=member, record=record, now=now, lease_seconds=self.lease_seconds,
+            member=member, record=record, now=int(time.time()), lease_seconds=self.lease_seconds,
             index_ttl=LIVE_SESSION_INDEX_TTL_SECONDS,
             seen_key=seen_key(tenant=tenant, project=project, bundle_id=bundle_id, principal=principal),
             seen_ttl=self.seen_ttl_seconds,
         )
-        return DataBusLiveSession(
-            principal=str(principal),
-            session_id=str(session_id),
-            socket_id=str(socket_id),
-            expires_at=expiry,
-            registration_id=registration_id,
-        )
+        return session
 
     async def renew(
         self, *, tenant: str, project: str, bundle_id: str, session: DataBusLiveSession,
     ) -> bool:
-        return await renew_lease(
+        return bool(await self.renew_deadline(tenant=tenant, project=project, bundle_id=bundle_id, session=session))
+
+    async def renew_deadline(
+        self, *, tenant: str, project: str, bundle_id: str, session: DataBusLiveSession,
+    ) -> float | None:
+        seconds = min(self.lease_seconds, MAX_RIGHTS_LEASE_SECONDS) if session.connection_rights else self.lease_seconds
+        return await renew_lease_deadline(
             self.redis, socket_key=self._socket_key(session.socket_id),
             index_key=self._index_key(tenant=tenant, project=project,
                                       bundle_id=bundle_id, principal=session.principal),
             member=routing_member(session_id=session.session_id, socket_id=session.socket_id),
             registration_id=session.registration_id, now=int(time.time()),
-            lease_seconds=self.lease_seconds, index_ttl=LIVE_SESSION_INDEX_TTL_SECONDS,
+            lease_seconds=seconds, index_ttl=LIVE_SESSION_INDEX_TTL_SECONDS,
             seen_key=seen_key(tenant=tenant, project=project, bundle_id=bundle_id,
                               principal=session.principal),
             seen_ttl=self.seen_ttl_seconds,
@@ -254,7 +272,7 @@ class DataBusLiveSessionRegistry:
             principal=str(record.get("principal") or ""),
         )
         await release_lease(self.redis, socket_key=socket_key, index_key=index_key,
-                            member=member, raw_record=raw)
+                            member=member, raw_record=raw, ended_registration=str(record.get("registration_id") or ""))
 
     async def sessions(
         self,
@@ -312,6 +330,7 @@ class DataBusLiveSessionRegistry:
                 credential_expiry = record.get("expires_at")
                 if (record.get("schema") != LIVE_SESSION_SCHEMA
                         or not record.get("registration_id")
+                        or record.get("connection_rights_closed_at") is not None
                         or type(lease_expiry) is not int
                         or type(credential_expiry) is not int
                         or lease_expiry <= current
@@ -319,8 +338,11 @@ class DataBusLiveSessionRegistry:
                     # A pre-lease record cannot prove recent transport liveness.
                     # Exact-value removal preserves a concurrently renewed SID;
                     # successful reconnect installs a bounded registration.
-                    await release_lease(self.redis, socket_key=socket_key, index_key=index_key,
-                                        member=raw, raw_record=raw_record)
+                    if not record.get("connection_rights"):
+                        await release_lease(self.redis, socket_key=socket_key, index_key=index_key,
+                                            member=raw, raw_record=raw_record)
+                    continue
+                if record.get("connection_rights_refused"):
                     continue
                 live = await self._live_authority(socket_id=socket_id, raw_record=raw_record)
                 if live is False:
@@ -447,12 +469,16 @@ class DataBusLiveSessionRegistry:
             credential_expiry = record.get("expires_at")
             if (record.get("schema") != LIVE_SESSION_SCHEMA
                     or not record.get("registration_id")
+                    or record.get("connection_rights_closed_at") is not None
                     or type(lease_expiry) is not int
                     or type(credential_expiry) is not int
                     or lease_expiry <= current
                     or lease_expiry > credential_expiry):
-                await release_lease(self.redis, socket_key=socket_key, index_key=index_key,
-                                    member=raw, raw_record=raw_record)
+                if not record.get("connection_rights"):
+                    await release_lease(self.redis, socket_key=socket_key, index_key=index_key,
+                                        member=raw, raw_record=raw_record)
+                continue
+            if record.get("connection_rights_refused"):
                 continue
             qualifying.append((principal, index_key, raw, str(member["session_id"]),
                                socket_id, raw_record))

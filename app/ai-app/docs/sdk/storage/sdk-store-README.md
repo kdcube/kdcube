@@ -86,6 +86,24 @@ Catch `FileNotFoundError` only for "not there"; let `StorageUnavailableError`
 reach whoever can report the store as unreachable. The local backend already
 lets the real `OSError` through.
 
+## Listings and deletions that fail
+
+`exists`, `list_dir`, `list_files`, `list_with_prefix`, `delete` and `delete_tree` (each also with `_a`) follow the
+same rule. What they answer is what the store said; when it said nothing, or refused, they raise.
+
+| Answer | Means |
+| --- | --- |
+| `exists` is `False`, a listing is empty | Nothing is there. |
+| `delete` returns, `delete_tree` returns a number | Everything under the path is gone. What was not there is no failure. |
+| `StorageUnavailableError` on S3, the disk's own `OSError` locally | Nothing is known, or something is still there. Run it again. |
+
+- S3 can answer a deletion of many files with success and still name some it kept. That raises too, with the first
+  one's `code`.
+- A deletion that raises may have removed part of a folder. Running it again takes the rest.
+- **You keep a record of what you delete?** Delete the files first and drop the record after. When the deletion
+  raises, keep the record, so that somebody can still find what is left.
+- `BundleArtifactStorage.list` and `.delete` raise in the same way.
+
 ## 1) Conversation artifacts (per turn)
 
 ```

@@ -3,6 +3,7 @@ import json
 import os
 import time
 from contextlib import asynccontextmanager
+from contextvars import copy_context
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -27,13 +28,12 @@ from kdcube_ai_app.apps.chat.sdk.runtime.comm_ctx import (
     get_current_comm,
     get_current_request_context,
     restore_ctxvars as restore_comm_ctxvars,
-    set_current_bundle_call_context,
-    set_current_request_context,
     snapshot_ctxvars as snapshot_comm_ctxvars,
     touch_current_task_activity,
     update_current_bundle_call_context,
 )
 from kdcube_ai_app.apps.chat.sdk.protocol import ExternalEventPayload
+from kdcube_ai_app.infra.metrics import app_counters
 from kdcube_ai_app.infra.jobs.stream import BackgroundJob, BackgroundJobClaim
 from kdcube_ai_app.infra.plugin.app_readiness import (
     ApplicationReadinessMode,
@@ -406,13 +406,10 @@ def test_comm_ctx_snapshots_bundle_call_context():
     with bind_current_request_context(payload):
         snapshot = snapshot_comm_ctxvars()
 
-    try:
-        restore_comm_ctxvars(snapshot)
-        assert get_current_bundle_call_context() == {"automation_id": "task-a", "execution_id": "exec-a"}
-        assert get_current_request_context().bundle_call_context["execution_id"] == "exec-a"
-    finally:
-        set_current_request_context(None)
-        set_current_bundle_call_context({})
+    restored = copy_context()
+    restored.run(restore_comm_ctxvars, snapshot)
+    assert restored.run(get_current_bundle_call_context) == {"automation_id": "task-a", "execution_id": "exec-a"}
+    assert restored.run(get_current_request_context).bundle_call_context["execution_id"] == "exec-a"
 
 
 def test_comm_ctx_update_syncs_request_context_and_snapshots():
@@ -426,13 +423,10 @@ def test_comm_ctx_update_syncs_request_context_and_snapshots():
         }
         snapshot = snapshot_comm_ctxvars()
 
-    try:
-        restore_comm_ctxvars(snapshot)
-        assert get_current_bundle_call_context() == {"automation_id": "task-a", "execution_id": "exec-b"}
-        assert get_current_request_context().bundle_call_context["execution_id"] == "exec-b"
-    finally:
-        set_current_request_context(None)
-        set_current_bundle_call_context({})
+    restored = copy_context()
+    restored.run(restore_comm_ctxvars, snapshot)
+    assert restored.run(get_current_bundle_call_context) == {"automation_id": "task-a", "execution_id": "exec-b"}
+    assert restored.run(get_current_request_context).bundle_call_context["execution_id"] == "exec-b"
 
 
 def test_comm_ctx_patch_binding_restores_request_context():
@@ -788,9 +782,20 @@ async def test_config_listener_does_not_repeat_same_process_bundle_mutation(
     processor._application_lifecycle = _Lifecycle()
     processor._scheduler = _Scheduler()
     processor._data_bus_manager = _DataBus()
+    declaring = {"metrics": {"counters": {"places": "sum"}}}
+    monkeypatch.setattr(app_counters, "_DECLARED", {
+        "gone-while-disconnected@1-0": app_counters.declared_counters("gone-while-disconnected@1-0", declaring)})
+
+    async def _props(_redis, *, tenant, project, bundle_id):
+        return declaring if bundle_id == "stable@1-0" else {}
+
+    monkeypatch.setattr(bundle_store_mod, "get_bundle_props", _props)
 
     await processor._config_listener_loop()
 
+    # The heartbeat names what registered applications declare, started or not, also when a removal's message was lost.
+    assert processor.get_runtime_metadata()["app_counters"] == [
+        {"application": "stable@1-0", "prefix": "app.stable_1_0", "counters": {"places": "sum"}}]
     # A changed app goes on answering with its present version: nothing of it is removed or stopped here.
     goes_on = event_op == "replace" and not same_origin
     # The first is the look at the registry after subscribing.

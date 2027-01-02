@@ -24,6 +24,7 @@ from kdcube_ai_app.apps.chat.sdk.integrations.file_delivery import (
 )
 from kdcube_ai_app.apps.chat.sdk.integrations.google.docs_proxy import (
     execute_google_docs_operation,
+    fetch_google_drive_file,
 )
 from kdcube_ai_app.apps.chat.sdk.integrations.google.docs_proxy_flex import (
     execute_google_docs_flex_operation,
@@ -190,17 +191,20 @@ class GoogleDocsService:
         where: str,
         credential: ConnectedAccountCredential | None,
     ) -> dict[str, Any]:
-        proxy = (
-            execute_google_docs_flex_operation
-            if operation in _FLEX_OPERATIONS
-            else execute_google_docs_operation
-        )
         try:
-            result = await proxy(
-                operation=operation,
-                access_token=access_token,
-                payload=dict(payload or {}),
-            )
+            if operation == "drive_download":
+                result = await fetch_google_drive_file(access_token=access_token, payload=payload)
+            else:
+                proxy = (
+                    execute_google_docs_flex_operation
+                    if operation in _FLEX_OPERATIONS
+                    else execute_google_docs_operation
+                )
+                result = await proxy(
+                    operation=operation,
+                    access_token=access_token,
+                    payload=dict(payload or {}),
+                )
         except Exception:  # noqa: BLE001
             LOGGER.exception(
                 "Google Docs operation crashed operation=%s", operation

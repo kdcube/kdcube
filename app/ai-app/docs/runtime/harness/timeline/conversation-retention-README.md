@@ -142,6 +142,8 @@ its sha256 when known, its state and when it was last marked.
   the first is deleted.
 - **Marked one by one.** Each ends `deleted`, or `absent` when it was already
   gone.
+- **`absent` is the store's own answer.** When the store does not answer, the
+  object stays planned.
 - **Completed only when nothing is planned.** A deletion with a planned object
   left stays `failed`, and the conversation stays hidden and frozen.
 - **A rerun finishes the rest.** It first deletes the objects an earlier
@@ -177,9 +179,11 @@ those folders is ever planned.
   conversation of those apps. The result says which (`whole_conversation`).
 - **`ConversationStore.delete_conversation`** sweeps the conversation's
   `conversation/`, `attachments/` and `executions/` folders without a ledger.
-  `ContextRAGClient.delete_conversation` runs it only after a whole deletion,
-  so it finds no attachment the ledger did not take (executions are not
-  ledger objects). After a deletion that leaves other apps' messages, it does
+  `ContextRAGClient.delete_conversation` hands it to `delete_messages` as
+  `sweep`, which runs it last, only for a whole deletion, so it finds no
+  attachment the ledger did not take (executions are not ledger objects). It
+  is part of the deletion: when a file could not be deleted, the deletion ends
+  `failed`, stays open and is finished like any other. After a deletion that leaves other apps' messages, it does
   not run: those apps' bodies and attachments stay.
 
 **Staged uploads are not in the ledger.** A file staged between upload and use

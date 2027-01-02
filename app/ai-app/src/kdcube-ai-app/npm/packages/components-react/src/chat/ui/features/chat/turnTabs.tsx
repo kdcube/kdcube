@@ -33,6 +33,7 @@ import { CanvasRender, canvasFilename, canvasMime } from '../../components/Canva
 import { CanvasExpandButton, CanvasModal } from '../../components/CanvasModal.tsx'
 import { AttachmentChip } from '../../components/AttachmentChip.tsx'
 import { FaviconImg } from '../../components/Favicon.tsx'
+import { WebLink } from '../../components/WebLink.tsx'
 import { FileExtIcon, fileExtension, fileKind } from '../../components/FileExtIcon.tsx'
 import type {
   AdditionalUserMessage,
@@ -134,15 +135,16 @@ export function collectTurnLinks(artifacts: Artifact[]): TurnLink[] {
   const seen = new Set<string>()
 
   const addLink = (link: TurnLink) => {
-    if (!link.url || seen.has(link.url)) return
-    seen.add(link.url)
+    const key = link.url || link.title
+    if (!key || seen.has(key)) return
+    seen.add(key)
     links.push(link)
   }
 
   artifacts.forEach((artifact) => {
     if (artifact.kind === 'citation') {
       addLink({
-        id: `citation:${artifact.url}`,
+        id: `citation:${artifact.url || artifact.title}`,
         kind: 'citation',
         title: artifact.title || artifact.url,
         url: artifact.url,
@@ -202,11 +204,9 @@ function LinksPanelImpl({ links }: { links: TurnLink[] }) {
   return (
     <div className="k-result-list mt-1">
       {links.map((link) => (
-        <a
+        <WebLink
           key={link.id}
           href={link.url}
-          target="_blank"
-          rel="noreferrer"
           className="k-result-row"
         >
           <FaviconImg url={link.url} favicon={link.favicon} />
@@ -216,7 +216,7 @@ function LinksPanelImpl({ links }: { links: TurnLink[] }) {
             {link.body ? <span className="k-result-body">{link.body}</span> : null}
           </div>
           <span className={linkChip(link.kind)}>{link.kind.replace('_', ' ')}</span>
-        </a>
+        </WebLink>
       ))}
     </div>
   )
@@ -663,11 +663,9 @@ function ArtifactFeedImpl({
 
         if (artifact.kind === 'citation') {
           return (
-            <a
-              key={`${artifact.kind}-${artifact.url}`}
+            <WebLink
+              key={`${artifact.kind}-${artifact.url || artifact.title}`}
               href={artifact.url}
-              target="_blank"
-              rel="noreferrer"
               className="k-workitem"
               style={{ display: 'block', textDecoration: 'none', color: 'inherit' }}
             >
@@ -688,7 +686,7 @@ function ArtifactFeedImpl({
                   <div className="line-clamp-2 text-[12px] text-[var(--text-2)]">{artifact.body}</div>
                 </div>
               ) : null}
-            </a>
+            </WebLink>
           )
         }
 
@@ -757,11 +755,9 @@ function ArtifactFeedImpl({
                 {artifact.items.length > 0 ? (
                   <div className="k-result-list">
                     {artifact.items.slice(0, 6).map((item, idx) => (
-                      <a
+                      <WebLink
                         key={item.url}
                         href={item.url}
-                        target="_blank"
-                        rel="noreferrer"
                         className="k-result-row"
                       >
                         <FaviconImg url={item.url} favicon={item.favicon} />
@@ -771,7 +767,7 @@ function ArtifactFeedImpl({
                           {item.body ? <span className="k-result-body">{item.body}</span> : null}
                         </div>
                         <span className="k-result-tag">[{idx + 1}]</span>
-                      </a>
+                      </WebLink>
                     ))}
                   </div>
                 ) : null}
@@ -889,11 +885,9 @@ function ArtifactFeedImpl({
               <div className="k-workitem-body">
                 <div className="k-result-list">
                   {artifact.items.slice(0, 6).map((item) => (
-                    <a
+                    <WebLink
                       key={item.url}
                       href={item.url}
-                      target="_blank"
-                      rel="noreferrer"
                       className="k-result-row"
                     >
                       <FaviconImg url={item.url} favicon={item.favicon} />
@@ -907,7 +901,7 @@ function ArtifactFeedImpl({
                           {typeof item.content_length === 'number' ? ` · ${formatBytes(item.content_length)}` : ''}
                         </span>
                       </div>
-                    </a>
+                    </WebLink>
                   ))}
                 </div>
               </div>

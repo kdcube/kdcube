@@ -496,7 +496,12 @@ async def _invoke_job(
     """Load the bundle entrypoint instance and invoke the scheduled method."""
     from kdcube_ai_app.apps.chat.sdk.infra.auth_context import AuthContext
     from kdcube_ai_app.apps.chat.sdk.runtime.bundle_job_context import bind_bundle_job_context
-    from kdcube_ai_app.infra.plugin.bundle_loader import get_workflow_instance_async, load_saved_bundle_props
+    from kdcube_ai_app.apps.utils.private_errors import ERRORS_LOGGED, app_errors
+    from kdcube_ai_app.infra.plugin.bundle_loader import (
+        CRON_JOB_ATTR,
+        get_workflow_instance_async,
+        load_saved_bundle_props,
+    )
 
     # Resolve pg_pool lazily — same singleton used by the rest of the proc process.
     pg_pool = None
@@ -554,10 +559,11 @@ async def _invoke_job(
                     bundle_id, method_name,
                 )
                 return
-            if asyncio.iscoroutinefunction(fn):
-                await fn()
-            else:
-                await asyncio.to_thread(fn)
+            with app_errors(getattr(getattr(fn, CRON_JOB_ATTR, None), "errors", ERRORS_LOGGED)):
+                if asyncio.iscoroutinefunction(fn):
+                    await fn()
+                else:
+                    await asyncio.to_thread(fn)
         # One INFO line per run, with its elapsed time, so an operator can read tick durations at the default level.
         _log.info("[scheduler] Job completed: bundle=%s alias=%s method=%s elapsed_ms=%d",
                   bundle_id, job_alias, method_name, int((time.monotonic() - started) * 1000))

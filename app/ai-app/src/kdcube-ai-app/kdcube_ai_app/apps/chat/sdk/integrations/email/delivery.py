@@ -7,6 +7,8 @@ from email.message import EmailMessage
 from email.utils import formataddr
 from typing import Any, Mapping
 
+from kdcube_ai_app.infra.channel.mail_headers import require_one_line_headers
+
 
 def safe_email_filename(raw: str, fallback: str = "attachment.bin") -> str:
     name = pathlib.PurePosixPath(str(raw or "").strip()).name
@@ -210,10 +212,57 @@ def markdown_to_email_html(markdown_text: str) -> str:
     )
 
 
+_TAG_NAME = re.compile(r"[A-Za-z][A-Za-z0-9]*")
+_NEVER_SHOWN = {name: re.compile(rf"</{name}\s*>", re.I) for name in ("style", "script", "head", "title")}
+_ENDS_A_LINE = frozenset({"p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "tr", "table", "blockquote"})
+
+
+_ZEROS = re.compile(r"&#0+(?=[0-9])")
+_NO_SIGN = re.compile(r"&#[0-9]{8,};?")   # no sign has so long a number, and Python refuses to read one of thousands of digits
+HTML_MOST = 2_000_000   # characters of one letter that are read; what comes after them is left out
+
+
+def _without_tags(page: str) -> list[str]:
+    """The text between the tags, in one way from front to back: a letter is written by anybody, and none may take long. An end that
+    isn't found once isn't looked for again."""
+    found: list[str] = []
+    missing: set[str] = set()
+    at = 0
+    while (begins := page.find("<", at)) >= 0:
+        found.append(page[at:begins])
+        after = page[begins + 1:begins + 2]
+        if page.startswith("<!--", begins) and "-->" not in missing:
+            ends = page.find("-->", begins + 4)
+            if ends >= 0:
+                found.append(" ")
+                at = ends + 3
+                continue
+            missing.add("-->")
+        if not (after.isalpha() or after in ("/", "!", "?")) or not after:   # a sign in the text, no tag
+            found.append("<")
+            at = begins + 1
+            continue
+        ends = page.find(">", begins)
+        if ends < 0:   # no tag ends any more: the rest is text
+            at = begins
+            break
+        closes = after == "/"
+        named = _TAG_NAME.match(page, begins + (2 if closes else 1))
+        name = named.group().lower() if named else ""
+        at = ends + 1
+        found.append("\n" if name == "br" or (closes and name in _ENDS_A_LINE) else " ")
+        if not closes and name in _NEVER_SHOWN and name not in missing:   # it goes with all that is in it
+            if last := _NEVER_SHOWN[name].search(page, at):
+                at = last.end()
+            else:
+                missing.add(name)
+    found.append(page[at:])
+    return found
+
+
 def email_html_to_text(html_body: str) -> str:
-    text = re.sub(r"(?i)<\s*br\s*/?\s*>", "\n", str(html_body or ""))
-    text = re.sub(r"(?i)</\s*(p|div|h[1-6]|li|tr|table|blockquote)\s*>", "\n", text)
-    text = re.sub(r"<[^>]+>", " ", text)
+    text = "".join(_without_tags(str(html_body or "")[:HTML_MOST]))
+    text = _NO_SIGN.sub("\ufffd", _ZEROS.sub("&#", text))
     return html.unescape(re.sub(r"[ \t]+", " ", re.sub(r"\n\s*\n\s*", "\n\n", text))).strip()
 
 
@@ -256,7 +305,7 @@ def build_email_message(
             subtype=subtype,
             filename=safe_email_filename(str(item.get("filename") or "attachment.bin")),
         )
-    return msg
+    return require_one_line_headers(msg)
 
 
 # Backward-compatible aliases for bundle code that still uses the original

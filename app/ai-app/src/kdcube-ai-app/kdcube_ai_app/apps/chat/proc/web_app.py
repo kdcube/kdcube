@@ -12,7 +12,6 @@ import os
 import signal
 import sys
 import time
-import traceback
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -44,8 +43,10 @@ if not _IN_CONTAINER:
 # Ensure per-replica instance id is set (do not override explicit env)
 os.environ.setdefault("INSTANCE_ID", f"proc-{uuid.uuid4().hex[:8]}")
 
+from kdcube_ai_app.apps.utils.private_errors import told_to_caller
 from kdcube_ai_app.apps.utils.cors import configure_cors
 from kdcube_ai_app.apps.middleware.count_after_proof import count_if_not_counted
+from kdcube_ai_app.apps.middleware.gateway_policy import STATE_PRESSED_ROUTE
 from kdcube_ai_app.apps.middleware.request_trace import RequestTraceMiddleware, shared_cacheable
 from kdcube_ai_app.apps.utils.request_trace import update_trace
 from kdcube_ai_app.apps.middleware.gateway import (
@@ -577,9 +578,9 @@ async def lifespan(app: FastAPI):
             hook_status = "error"
             hook_error = e
             hook_reason = type(e).__name__
-            logger.error(traceback.format_exc())
+            logger.exception("The app's work failed: bundle=%s command=%s", bundle_id, command)
             if not isinstance(e, EconomicsLimitException):
-                result = {"error_message": str(e), "final_answer": "An error occurred."}
+                result = {"error_message": told_to_caller(e, "This work"), "final_answer": "An error occurred."}
                 return result
         finally:
             await _call_turn_completed_hook(
@@ -895,6 +896,15 @@ async def gateway_middleware(request: Request, call_next):
             )
         if isinstance(asset_route, AssetRoute):
             return await _serve_asset_route(request, asset_route, gateway_config)
+
+        # What a person presses (gateway pressed_routes): the policy reads this, and the gateway then has a
+        # small reserve for the call when background reads have used up the ordinary budget. The path is the
+        # router's own: request.url.path ends at an encoded "?", which the router keeps in the path.
+        pressed_routes = getattr(gateway_config, "pressed_routes", None)
+        if pressed_routes is not None and pressed_routes.names(
+            request.method, request.scope["path"], tenant=gateway_config.tenant_id, project=gateway_config.project_id,
+        ):
+            setattr(request.state, STATE_PRESSED_ROUTE, True)
 
         mcp_route = _is_bundle_mcp_route(request.url.path)
 

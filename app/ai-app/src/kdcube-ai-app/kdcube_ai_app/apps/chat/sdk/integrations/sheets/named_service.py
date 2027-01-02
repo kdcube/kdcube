@@ -266,26 +266,31 @@ SHEETS_SCHEMA = {
     },
     "actions": {
         ACTION_UPDATE_VALUES: {
+            "kind": "changes",
             "description": "Replace values in explicit ranges.",
             "object_ref": "spreadsheet ref",
             "payload": ["updates", "value_input_option"],
         },
         ACTION_APPEND_ROWS: {
+            "kind": "changes",
             "description": "Append rows after a logical table range.",
             "object_ref": "spreadsheet ref",
             "payload": ["range", "rows", "value_input_option", "idempotency_key"],
         },
         ACTION_CLEAR_VALUES: {
+            "kind": "deletes",
             "description": "Clear values from explicit A1 ranges.",
             "object_ref": "spreadsheet ref",
             "payload": ["ranges"],
         },
         ACTION_ADD_TAB: {
+            "kind": "changes",
             "description": "Add a bounded tab to a spreadsheet.",
             "object_ref": "spreadsheet ref",
             "payload": ["title", "rows", "columns", "index"],
         },
         ACTION_UPDATE_TAB: {
+            "kind": "changes",
             "description": "Rename, resize, or freeze a tab.",
             "object_ref": "tab ref",
             "payload": [
@@ -297,11 +302,13 @@ SHEETS_SCHEMA = {
             ],
         },
         ACTION_DELETE_TAB: {
+            "kind": "deletes",
             "description": "Delete one tab. Spreadsheet deletion is not exposed.",
             "object_ref": "tab ref",
             "payload": [],
         },
         ACTION_FORMAT_RANGE: {
+            "kind": "changes",
             "description": "Apply bounded common formatting to a tab range.",
             "object_ref": "tab ref",
             "payload": [

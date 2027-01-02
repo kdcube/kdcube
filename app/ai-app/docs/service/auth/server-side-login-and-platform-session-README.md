@@ -587,6 +587,33 @@ Cognito lane, or hosts a site with its own OIDC client, registers per origin:
 [What the identity provider must know](browser-sign-in-situations-README.md#what-the-identity-provider-must-know),
 and as a procedure, [Register KDCube On Your Identity Provider](../../recipes/connections/platform-authority/identity-provider-urls-README.md).
 
+### Who may sign in for the first time
+
+An identity provider proves who somebody is, not that this deployment wants them. The selected provider's entry may say:
+
+```yaml
+first_sign_in:
+  known_only: true
+  addresses: ["ana@example.com"]
+```
+
+- **A person this deployment has a record of** (an identity edge in Connection Hub's storage, or a row in the user registry) needs no address on the list and no place. They still don't come in once they are taken off the list, or while the list can't be read, unless their verified address is one of `never_kept_out`.
+- **A new person** comes in with a listed address that the identity provider calls verified. The whole address counts, in any case.
+- **The list is in the deployment's PostgreSQL** (`first_sign_in_addresses`, `_people`, `_settings`; `auth/bundle/first_sign_in_store.py`). `addresses` and `places` of the entry are its first values: they are read once, when the list is made, and a later change in the file does nothing. From then on the administrator changes the list, at once and without a restart (`auth/bundle/first_sign_in_admin.py`). While the list can't be read, nobody signs in, known people included, but for `never_kept_out`.
+- **Somebody taken off the list** is refused with `taken_off`, whatever account or linked address they sign in with. **`never_kept_out`** in the entry names verified addresses that always come in, also when the list can't be read; the sign-in page reads it at each sign-in.
+- **Everybody else** is refused with `FirstSignInRefused` (reason `not_invited`, or `email_not_confirmed` without a verified address), an `AuthenticationError`, before an edge, a user, a role or a session is made. Their account at the identity provider is not touched.
+- **Both doors of the selected provider ask the rule:** the sign-in page, and a token of an accepted pool shown directly. A directly shown token doesn't say whether the address is verified, so a new person signs in on the page first.
+- **Each entry has a rule of its own.** The Google and Telegram sign-ins an app hosts read it from their own provider entry, not from the selected one: whoever has such entries sets it there too. There the entry's own `addresses` count at each sign-in, and the list in PostgreSQL is not asked. Telegram has no address, so only known people come in; its own row about the person is written before the refusal.
+- **Left out,** everybody who proves who they are may sign in. An entry that can't be read is an error, never an open door.
+- **`places: <number>`** (only with `known_only: true`): a new verified person who is not listed takes one of that many places, counted and taken under a lock of the settings row, so no more get in than there are places. Listed and known people take none, and two accounts with the same verified address take one. When all are taken, the refusal is `no_place_left`. Server cost: per agent per minute nothing; per user one or two short reads of the list at each sign-in; per new person one transaction more; per change by the administrator one.
+- **Requests to come in.** Whoever is refused with `not_invited` or `no_place_left` and has a verified address is kept as a request, one row for each address in `first_sign_in_requests`: the address, the first and the last try, how many tries (counted at most once a minute), and open or refused. The page then gets the reason `asked` instead. A request lets nobody in: it is written after the decision, in its own transaction, within two seconds, and a failure there leaves the refusal as it was. The administrator allows one with `first_sign_in_add_address` or refuses it with `first_sign_in_refuse` (`auth/bundle/first_sign_in_admin.py`); `first_sign_in_state` returns the newest 200 as `requests`, the number of open ones as `requests_total`, and `requests_full` at 1000 open ones, when no new one is kept. A row goes 30 days after the last try, or after the refusal: with the next request, or the next look at the state. With `known_only: true` and no `places`, nobody new comes in without the administrator. Server cost: per agent per minute nothing; per user nothing; per refused sign-in one small transaction; per decision one.
+- **All accounts.** `first_sign_in_accounts` (`query`, `page`) answers everybody who has an account here, also from before the list began, and every address on the list nobody has signed in with yet: ten on a page, in the order of the addresses, found by a part of the address. One row for each address, with the accounts it is proven for: their record says the identity provider called it verified, or the list kept it as verified. An account without an address, with an unverified one, or of which nothing is said (`address_confirmed: false`) has a row of its own. Each row says `signed_in`: `true` when a session ever began, `false` when there is no account or only one that the reservation of a session made, and `null` when it isn't known, as for an account from before sessions were kept in PostgreSQL. Then `first_sign_in_at`, when the list first let them in (null from before the list), `account_since`, `administrator` (of the platform, as the last sign-in recorded it), `server_account`, `listed` and `kept_out`. It writes nothing and logs no address. Without `known_only: true` at the start of the service there is no list, and the answer is `unavailable`.
+- **`server_accounts`,** beside `first_sign_in` in the same entry, names the accounts a program signs in with, by whole address or account id: `server_accounts: ["nightly@example.com"]`. It is only the mark in that answer, lets nobody in and protects nobody (`never_kept_out` does). Left out, no account is called one.
+- **An app that checks the person itself** uses the list through `first_sign_in_for_app(request, action, allowed=..., given={...})`, for example when the administrators of one of its projects may change it. The functions above ask for the administrator of the platform; here the app answers for that, and only `allowed=True` passes. The rest holds as before: the request is the person's own, with their cookie and no bearer, the actor is who that session says, and nobody takes off themselves or an address of `never_kept_out`. Actions and the fields of `given`: `accounts` (`query`, `page`), `state`, `add_address` (`address` or `person`), `refuse` (`address`), `set_places` (`places`), `take_off` (`address` or `person`); any other field is refused. An app that passes `allowed=True` without a check of its own opens the list to everybody who is signed in.
+- **A call from another server,** which no browser made, has a door of its own: `first_sign_in_for_signed_call(action, proven=..., administrator=..., noted_as=..., given={...})`, with the same actions and fields but `set_places`: the number of places is changed only in a person's own browser. The app proves the call first: its signature against a public key from the app's settings, that it is meant for this server, fresh, and here for the first time. Only `proven=True` passes, and no request is taken, so a bearer can't stand in for the proof. `administrator` is an address from the app's settings, never from the call; it must be one of `never_kept_out` with a verified, open account that administers the platform now, read at each call, else `not_administrator` with `why`. The log names `noted_as`, which can't be an address.
+- Server cost of all three: per agent per minute nothing; per user nothing; per change as before; per look at a page one read of the accounts table, which grows with the accounts (about 2 ms at 50, up to 75 ms at 10,000), so a page asks when it is opened, searched or turned, never by a timer.
+- The check of directly shown tokens is built when the service starts, so switching `known_only` on or off needs a restart.
+
 ### Routes
 
 | Route | What it does |
@@ -679,6 +706,14 @@ the session). The platform then carries no look for it.
   straight to that provider. Without the key nothing changes. A value that isn't
   a same-origin path (a scheme, a host, `//`, a backslash, a control character)
   is refused when the lane's descriptor is read.
+- **When a sign-in is refused**, the callback returns to the configured page
+  with the original `next` and a `refused` code. Show the matching notice for
+  `no_place_left`, `taken_off`, `not_invited`, `asked`, `has_account`,
+  `email_not_confirmed`, `now_linked`, `unavailable`, or `failed` and offer a fresh
+  attempt. For `now_linked`, ask the person to sign in again. For
+  `unavailable`, the person can retry with the same provider session. `failed`
+  covers a provider rejection or cancellation without a single recognized code
+  and returns directly to the configured page.
 - **Starting the attempt from the app's page:** `GET
   /api/platform/session/sign-in?next=` with `Accept: application/json` (and not
   `text/html`) starts the same attempt as the platform's page and sets the same

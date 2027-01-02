@@ -191,6 +191,9 @@ class RequestGateway:
         (``RateLimiter.check_and_record_asset``) instead of the subject's main budget. That budget is
         never skipped: no throttling bypass and no admin exemption applies to it.
 
+        ``rate_budget="pressed"`` counts the request on the main budget, and on the subject's small reserve
+        when that is used up (gateway pressed_routes).
+
         ``rate_budget="after_proof"`` counts nothing here: the caller presents a credential that only the
         called address can prove, and is counted there by ``count_request``.
         """
@@ -254,7 +257,8 @@ class RequestGateway:
                 and not bypass_throttling
                 and not (is_admin_endpoint and session.user_type == UserType.PRIVILEGED)
             ):
-                await self.count_request(session, context, endpoint, asset_budget=asset_budget)
+                await self.count_request(session, context, endpoint, asset_budget=asset_budget,
+                                         pressed=rate_budget == "pressed")
 
             # Step 5: Backpressure (skip for privileged on admin endpoints)
             if (asset_budget or not (is_admin_endpoint and session.user_type == UserType.PRIVILEGED)) \
@@ -285,13 +289,15 @@ class RequestGateway:
             raise
 
     async def count_request(self, session: UserSession, context: RequestContext, endpoint: str,
-                            *, asset_budget: bool = False) -> None:
+                            *, asset_budget: bool = False, pressed: bool = False) -> None:
         """Count one request on the budget of ``session``, or refuse it."""
         circuit = self.circuit_manager.get_circuit_breaker("rate_limiter")
         try:
             await circuit.check_request_allowed(session)
             if asset_budget:
                 await self.rate_limiter.check_and_record_asset(session, context, endpoint)
+            elif pressed:
+                await self.rate_limiter.check_and_record(session, context, endpoint, pressed=True)
             else:
                 await self.rate_limiter.check_and_record(session, context, endpoint)
             await circuit.record_success()

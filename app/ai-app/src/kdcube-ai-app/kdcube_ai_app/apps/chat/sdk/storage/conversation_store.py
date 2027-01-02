@@ -245,11 +245,7 @@ class ConversationStore:
 
         out_all: List[dict] = []
         for base in [base_conv] + legacy_bases:
-            try:
-                items = self.backend.list_dir(base)
-            except Exception:
-                continue
-            for item in items:
+            for item in self.backend.list_dir(base):
                 child = _as_child(base, item)
                 if child.endswith(".json"):
                     try:
@@ -264,27 +260,24 @@ class ConversationStore:
         out_all.sort(key=lambda x: x.get("timestamp", ""))
         return out_all
 
-    async def _delete_tree(self, rel_base: str) -> int:
+    async def _delete_trees(self, **groups: Sequence[str]) -> Dict[str, int]:
+        """Delete every folder of each group and count what was deleted for each.
+
+        Each folder is tried; when one could not be deleted, its failure is raised after the last one. A returned
+        count never stands for files that are still there.
         """
-        Best-effort recursive delete of all files under a conversation-relative base.
-
-        Delegates to storage backend's delete_tree_a / delete_tree, counting deleted blobs.
-        """
-        if not rel_base:
-            return 0
-
-        backend = self.backend
-        try:
-            # Prefer native async implementation if present
-            if hasattr(backend, "delete_tree_a"):
-                return int(await backend.delete_tree_a(rel_base))
-
-        except Exception:
-            # Best-effort; don't break delete_conversation if storage cleanup fails
-            return 0
-
-        return 0
-
+        counts, failures = {}, []
+        for name, folders in groups.items():
+            counts[name] = 0
+            for folder in folders:
+                try:
+                    counts[name] += int(await self.backend.delete_tree_a(folder.rstrip("/") + "/") or 0)
+                except Exception as exc:
+                    logger.error("stored %s not deleted (%s)", name, type(exc).__name__)
+                    failures.append(exc)
+        if failures:
+            raise failures[0]
+        return counts
 
     async def delete_conversation(
             self,
@@ -297,6 +290,7 @@ class ConversationStore:
     ) -> Dict[str, int]:
         """
         Delete all blobs for a given conversation: messages, attachments, executions.
+        Raises when some of them could not be deleted; it can be run again.
 
         Layout:
           cb/tenants/{tenant}/projects/{project}/conversation/{user_or_fp}/{conversation_id}
@@ -331,15 +325,7 @@ class ConversationStore:
             ],
         ]
 
-        messages_deleted = sum([await self._delete_tree(b) for b in conv_bases])
-        attachments_deleted = sum([await self._delete_tree(b) for b in att_bases])
-        executions_deleted = sum([await self._delete_tree(b) for b in exec_bases])
-
-        return {
-            "messages": messages_deleted,
-            "attachments": attachments_deleted,
-            "executions": executions_deleted,
-        }
+        return await self._delete_trees(messages=conv_bases, attachments=att_bases, executions=exec_bases)
 
     async def delete_turn(
             self,
@@ -356,6 +342,7 @@ class ConversationStore:
           - messages for that turn
           - attachments for that turn
           - executions for that turn
+        Raises when some of them could not be deleted; it can be run again.
 
         Layout:
           cb/tenants/{tenant}/projects/{project}/conversation/{user_or_fp}/{conversation_id}/{turn_id}
@@ -390,15 +377,7 @@ class ConversationStore:
             ],
         ]
 
-        messages_deleted = sum([await self._delete_tree(b) for b in conv_bases])
-        attachments_deleted = sum([await self._delete_tree(b) for b in att_bases])
-        executions_deleted = sum([await self._delete_tree(b) for b in exec_bases])
-
-        return {
-            "messages": messages_deleted,
-            "attachments": attachments_deleted,
-            "executions": executions_deleted,
-        }
+        return await self._delete_trees(messages=conv_bases, attachments=att_bases, executions=exec_bases)
 
     # ---------- attachments (role-aware, turn in path) ----------
 
@@ -408,7 +387,7 @@ class ConversationStore:
         For undoing what one request stored: never a turn's or a conversation's
         folder, which other requests may share (a follow-up's files are hosted
         under the turn that is still running). A key outside ``attachments/``
-        is refused. Best effort, like the other deletions here.
+        is refused. Best effort: one that could not be deleted is logged and not counted.
         """
         deleted = 0
         for key in keys:

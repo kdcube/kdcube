@@ -19,7 +19,7 @@ ENV PATH="/opt/venv/bin:$PATH"
 
 COPY src/kdcube-ai-app/requirements-chat-ingress.txt requirements.txt
 COPY src/kdcube-ai-app/requirements-aws.txt requirements-aws.txt
-RUN --mount=type=cache,target=/root/.cache/pip pip install --upgrade pip
+RUN --mount=type=cache,target=/root/.cache/pip pip install "pip==26.3.1"
 COPY deployment/docker/scripts/kdcube_local_python_packages_plan.py /usr/local/bin/kdcube-local-packages-plan
 # The manifest of maintainer-selected distributions only, never their sources
 # (the [n] / [t] globs make the two files optional): the requirements layer is

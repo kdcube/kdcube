@@ -7,7 +7,8 @@ Connection Hub owns the durable identity edge. Redis is its shared serving
 projection, so distributed workers do not read bundle storage on the normal
 path. A new verified identity creates its own provider-prefixed principal;
 another verified identity reaches that principal only through an explicit
-edge.
+edge. Whether a new identity may come in at all is the deployment's own rule
+(``first_sign_in``), asked before anything is written.
 """
 
 from __future__ import annotations
@@ -32,6 +33,15 @@ from connection_hub.hub.edges import (
 from connection_hub.server_side_login.model import VerifiedIdentity
 
 from kdcube_ai_app.auth.AuthManager import AuthenticationError, User
+from kdcube_ai_app.auth.bundle.first_sign_in import FirstSignInFull, FirstSignInRefused
+from kdcube_ai_app.auth.bundle.first_sign_in_store import (
+    REASON_ASKED,
+    REASON_NO_PLACE_LEFT,
+    REASON_NOT_INVITED,
+    REASON_TAKEN_OFF,
+    FirstSignInStore,
+    FirstSignInStoreError,
+)
 from kdcube_ai_app.auth.bundle.session_store import BundleUserRemoval
 from kdcube_ai_app.auth.bundle.sessions import (
     BundleSessionAuthority,
@@ -40,6 +50,8 @@ from kdcube_ai_app.auth.bundle.sessions import (
 )
 
 logger = logging.getLogger(__name__)
+
+REQUEST_TIMEOUT_SECONDS = 2.0
 
 
 #: Providers that give every new sign-up a new subject. A removed subject of
@@ -88,7 +100,13 @@ class PlatformPrincipalResolver:
         tenant: str,
         project: str,
         configured_authority_id: str = "",
+        sign_in_list: FirstSignInStore | None = None,
+        open_sign_in: bool = False,
+        never_kept_out: frozenset[str] = frozenset(),
     ) -> None:
+        self._sign_in_list = sign_in_list
+        self._never_kept_out = frozenset(_str(one).strip().lower() for one in never_kept_out)
+        self._open_sign_in = open_sign_in
         self._authority = authority
         self._edge_store = edge_store
         self._tenant = _str(tenant) or "default"
@@ -274,6 +292,14 @@ class PlatformPrincipalResolver:
                     raise ConnectionEdgeStoreError("an identity edge could not be removed")
         return removal
 
+    async def _has_record(self, user_id: str) -> bool:
+        """Whether the user registry knows them, for a person whose edge was taken away or lost."""
+
+        try:
+            return await self._authority.get_user(user_id) is not None
+        except BundleSessionError as exc:
+            raise AuthenticationError("Platform user registry is unavailable") from exc
+
     async def _publish(self, cache: ConnectionEdgeRuntimeCache, edge: Mapping[str, Any]) -> PlatformPrincipalResolution:
         try:
             payload = await cache.publish_edge(edge)
@@ -285,17 +311,58 @@ class PlatformPrincipalResolver:
             edge_id=_str(payload.get("edge_id")),
         )
 
+    def _protected(self, identity: VerifiedIdentity) -> bool:
+        """A verified address the settings file never keeps out. Read at each sign-in; no list is asked for it, and
+        it holds also when the list cannot answer. An unverified address never counts."""
+        mail = _str(identity.email).strip().lower()
+        return identity.email_verified is True and bool(mail) and mail in self._never_kept_out
+
     async def resolve(
         self,
         identity: VerifiedIdentity,
         *,
         started_at: int | None = None,
     ) -> PlatformPrincipalResolution:
-        """The person behind a verified identity.
+        """Every way out of the resolution goes through here, so no return can forget the list.
 
-        ``started_at`` is when this sign-in began. It decides only for somebody
-        whose sign-in was removed: whether this is a new sign-up or an old one.
+        The account the sign-in leads to is asked of the list too: a second address linked to a taken-off account is
+        not let in as that account, whether the answer came from the cache, the edge or the older record.
+
+        ``started_at`` is when this sign-in began. It decides only for somebody whose sign-in was removed: whether this
+        is a new sign-up or an old one.
         """
+        try:
+            resolution = await self._resolve_account(identity, started_at=started_at)
+        except FirstSignInRefused as refused:
+            # The decision is made and its lock is free. Whatever happens now, this sign-in stays refused.
+            if await self._asked(identity, refused.reason):
+                refused.reason = REASON_ASKED
+            raise
+        own = canonical_platform_user_id(provider=_str(identity.provider).lower(), subject=_str(identity.subject))
+        if (self._sign_in_list is not None and resolution.user_id and resolution.user_id != own
+                and not self._protected(identity)):
+            await self._refuse_if_account_taken_off(identity, resolution.user_id)
+        return resolution
+
+    async def _asked(self, identity: VerifiedIdentity, reason: str) -> bool:
+        """Whether the refused person's request now stands on the list, for the administrator to allow or refuse.
+
+        Only for want of an invitation or a place, and only with a verified address. A list that is slow or cannot
+        write leaves the refusal exactly as it was.
+        """
+        if (reason not in (REASON_NOT_INVITED, REASON_NO_PLACE_LEFT) or identity.email_verified is not True
+                or self._sign_in_list is None):
+            return False
+        try:
+            return await asyncio.wait_for(
+                self._sign_in_list.ask_to_come_in(email=_str(identity.email)), REQUEST_TIMEOUT_SECONDS) is True
+        except Exception as exc:  # noqa: BLE001 - kinds only in the log, never an address
+            logger.warning("first sign-in: the request was not kept (%s)", type(exc).__name__)
+            return False
+
+    async def _resolve_account(
+        self, identity: VerifiedIdentity, *, started_at: int | None = None
+    ) -> PlatformPrincipalResolution:
         provider = _str(identity.provider).lower()
         subject = _str(identity.subject)
         authority_id = identity_authority(
@@ -303,6 +370,8 @@ class PlatformPrincipalResolver:
             configured=self._configured_authority_id,
         )
         canonical = canonical_platform_user_id(provider=provider, subject=subject)
+        if self._sign_in_list is not None and not self._protected(identity):
+            await self._refuse_if_taken_off(identity, canonical)
         cache = await self._cache()
 
         cached = await self._read_cache(
@@ -375,6 +444,11 @@ class PlatformPrincipalResolver:
                     if own_user_id == canonical
                     else ""
                 )
+                admission: dict[str, Any] = {}
+                if not legacy_user_id:
+                    # Somebody whose sign-in was removed comes back as a new person, and the list decides about that one.
+                    # Was the old one taken off the list, the first look above has refused them already.
+                    admission = await self._admit_new_person(identity, own_user_id)
                 target_user_id = legacy_user_id or own_user_id
                 edge = await asyncio.to_thread(
                     self._edge_store.upsert_edge,
@@ -390,7 +464,7 @@ class PlatformPrincipalResolver:
                             else "verified_first_sign_in"
                         )
                     },
-                    metadata={"automatic": True},
+                    metadata={"automatic": True, **admission},
                 )
             except (ConnectionEdgeStoreError, OSError, ValueError) as exc:
                 logger.error(
@@ -413,6 +487,74 @@ class PlatformPrincipalResolver:
                 edge_id=resolution.edge_id,
             )
 
+    async def _refuse_if_account_taken_off(self, identity: VerifiedIdentity, account: str) -> None:
+        """Ask the list for the account this sign-in leads to, under the same address as the sign-in."""
+        provider = _str(identity.provider).lower()
+        candidates = [_str(account)]
+        if ":" not in candidates[0] and provider:
+            candidates.append(f"{provider}:{candidates[0]}")
+        email = _str(identity.email).strip()
+        for subject in candidates:
+            try:
+                taken = await self._sign_in_list.taken_off(
+                    subject=subject,
+                    email=email,
+                    email_verified=identity.email_verified is True,
+                )
+            except FirstSignInStoreError:
+                raise AuthenticationError("Platform identity mapping is unavailable") from None
+            if taken:
+                refused = FirstSignInRefused(email)
+                refused.reason = REASON_TAKEN_OFF
+                raise refused
+
+    async def _refuse_if_taken_off(self, identity: VerifiedIdentity, canonical: str) -> None:
+        email = _str(identity.email).strip()
+        try:
+            taken = await self._sign_in_list.taken_off(
+                subject=canonical,
+                email=email,
+                email_verified=identity.email_verified is True,
+            )
+        except FirstSignInStoreError:
+            raise AuthenticationError("Platform identity mapping is unavailable") from None
+        if taken:
+            refused = FirstSignInRefused(email)
+            refused.reason = REASON_TAKEN_OFF
+            raise refused
+
+    async def _admit_new_person(self, identity: VerifiedIdentity, user_id: str) -> dict[str, Any]:
+        """A person with no edge here: the first-sign-in list decides, under the resolution lock.
+
+        Returns the marks for the new edge. A deployment without a list refuses every new person, and a list that
+        cannot answer refuses with the unavailable error; nothing is written before the answer. A protected verified
+        address is let in as listed, without asking the list.
+        """
+        if self._protected(identity):
+            return {"admitted_by": "list"}
+        if self._sign_in_list is None:
+            if self._open_sign_in:
+                # known_only is false here: nobody is kept out, and no list is asked, as before the list existed.
+                return {}
+            raise AuthenticationError("Platform identity mapping is unavailable")
+        email = _str(identity.email).strip()
+        try:
+            decision = await self._sign_in_list.admit(
+                subject=user_id,
+                email=email,
+                email_verified=identity.email_verified is True,
+                known_here=await self._has_record(user_id),
+            )
+        except FirstSignInStoreError:
+            raise AuthenticationError("Platform identity mapping is unavailable") from None
+        if not decision.admitted:
+            if decision.reason == REASON_NO_PLACE_LEFT:
+                raise FirstSignInFull(email)
+            refused = FirstSignInRefused(email)
+            refused.reason = decision.reason
+            raise refused
+        return {"admitted_by": decision.admitted_by}
+
     async def map_token_user(
         self,
         user: User,
@@ -428,6 +570,7 @@ class PlatformPrincipalResolver:
             provider=_str(provider).lower(),
             subject=provider_subject,
             email=_str(getattr(user, "email", None)),
+            email_verified=getattr(user, "email_verified", None) is True,
             name=_str(getattr(user, "name", None)),
             claims={"iss": source_authority},
         )

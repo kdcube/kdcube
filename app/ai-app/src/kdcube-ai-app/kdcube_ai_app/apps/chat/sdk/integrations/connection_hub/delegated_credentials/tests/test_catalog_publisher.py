@@ -270,3 +270,28 @@ async def test_an_unhashable_reread_is_a_publication_error(tmp_path, cache):
         await _ensure(CONNECTIONS, store, cache, reread=_reread)
     assert exc.value.reason == "connections_not_wire_safe"
     assert await store.read_active() is None
+
+
+@pytest.mark.asyncio
+async def test_a_setting_that_is_no_part_of_the_catalogue_is_never_published(tmp_path, cache):
+    """Connection Hub publishes from the settings it runs with, the platform from the assembled ones: one version."""
+    store = BundleStorageDelegatedCatalogStore(tmp_path)
+    with_entry = copy.deepcopy(CONNECTIONS)
+    with_entry["delegated_credentials"]["oauth"]["device_approvals"] = [{"application": "example@1-0"}]
+
+    async def reread():
+        return with_entry
+
+    first = await _ensure(CONNECTIONS, store, cache)
+    for again in (None, reread):
+        assert (await _ensure(with_entry, store, cache, reread=again)).version == first.version
+    changed = copy.deepcopy(with_entry)
+    changed["delegated_credentials"]["oauth"]["resources"].append({"resource": "https://ex/other"})
+
+    async def reread_changed():
+        return changed
+
+    await _ensure(with_entry | {"later": 1}, store, cache, reread=reread_changed)
+    active = await store.read_active()
+    assert active.version != first.version and "device_approvals" not in active.connections["delegated_credentials"]["oauth"]
+    assert with_entry["delegated_credentials"]["oauth"]["device_approvals"]

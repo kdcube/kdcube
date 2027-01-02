@@ -3177,8 +3177,10 @@ class ContextRAGClient:
              lock stays held for `lock_wait_s` (ConversationDeleteBusy).
           2) Only when step 1 took the whole conversation (no app filter, or
              one that leaves no message of the conversation outside it):
-             best-effort delete of what is left in ConversationStore under
-             conversation/attachments/executions for this conversation. A
+             delete what is left in ConversationStore under
+             conversation/attachments/executions for this conversation. It is
+             part of the recorded deletion: when it fails, the deletion stays
+             open (`ConversationDeleteIncomplete`) and is finished by itself. A
              deletion that leaves other apps' messages stops after step 1:
              the conversation's storage also holds their bodies and
              attachments, and step 1 already deleted, with a ledger row each,
@@ -3216,28 +3218,20 @@ class ContextRAGClient:
             reason=reason,
             lock_wait_s=lock_wait_s,
             storage_owner=user_or_fp,
+            # 2) What is left of the whole conversation's storage; retention
+            # runs it only when nothing of the conversation stays (an app
+            # filter covering every app with messages there is the whole).
+            sweep=lambda: self.store.delete_conversation(
+                tenant=tenant,
+                project=project,
+                user_type=user_type,
+                user_or_fp=user_or_fp,
+                conversation_id=conversation_id,
+            ),
         )
         deleted_rows = int(deleted.get("hot_rows") or 0) + int(deleted.get("cold_rows") or 0)
 
-        # 2) Delete what is left of the whole conversation's storage, unless the scope is filtered
-        storage_counts = {"messages": 0, "attachments": 0, "executions": 0}
-        # Retention says whether the filter left anything of the conversation
-        # (an app filter covering every app with messages there is the whole).
-        filtered = bool(bundle_id) or bundle_ids is not None
-        if deleted.get("whole_conversation", not filtered):
-            try:
-                storage_counts = await self.store.delete_conversation(
-                    tenant=tenant,
-                    project=project,
-                    user_type=user_type,
-                    user_or_fp=user_or_fp,
-                    conversation_id=conversation_id,
-                )
-            except Exception as e:
-                logger.error(
-                    f"Failed to delete blobs for conversation={conversation_id}: {e}",
-                    exc_info=True
-                )
+        storage_counts = deleted.get("swept") or {}
 
         return {
             "deletion_id": str(deleted.get("deletion_id") or ""),
@@ -3267,6 +3261,8 @@ class ContextRAGClient:
           - "index_only" (default): remove from ConvIndex only (conv_messages + edges),
             keep ConversationStore blobs.
           - "full": also delete blobs for this turn from ConversationStore.
+            Raises when some of them could not be deleted; the index is then
+            left as it is, and the deletion can be run again.
 
         Returns:
           {
@@ -3289,7 +3285,27 @@ class ContextRAGClient:
                 "deleted_storage_executions": 0,
             }
 
-        # 1) Always delete from index (this is what you want for rollback)
+        storage_counts = {"messages": 0, "attachments": 0, "executions": 0}
+
+        # 1) The stored files first, when asked for: a failure raises while the index still names the turn
+        if where == "full":
+            # user_or_fp is the stable id used in RNs; same logic as put_message/attachments
+            try:
+                who, user_or_fp = self.store._who_and_id(user_id, fingerprint)  # type: ignore[attr-defined]
+            except Exception:
+                # Fallback: use raw user_id
+                user_or_fp = user_id
+
+            storage_counts = await self.store.delete_turn(
+                tenant=tenant,
+                project=project,
+                user_type=user_type,
+                user_or_fp=user_or_fp,
+                conversation_id=conversation_id,
+                turn_id=turn_id,
+            )
+
+        # 2) Always delete from index (this is what you want for rollback)
         try:
             deleted_rows = await self.idx.delete_turn(
                 user_id=user_id,
@@ -3303,32 +3319,6 @@ class ContextRAGClient:
                 user_id, conversation_id, turn_id, bundle_id, e, exc_info=True
             )
             deleted_rows = 0
-
-        storage_counts = {"messages": 0, "attachments": 0, "executions": 0}
-
-        # 2) Optionally delete from storage as well
-        if where == "full":
-            try:
-                # user_or_fp is the stable id used in RNs; same logic as put_message/attachments
-                try:
-                    who, user_or_fp = self.store._who_and_id(user_id, fingerprint)  # type: ignore[attr-defined]
-                except Exception:
-                    # Fallback: use raw user_id
-                    user_or_fp = user_id
-
-                storage_counts = await self.store.delete_turn(
-                    tenant=tenant,
-                    project=project,
-                    user_type=user_type,
-                    user_or_fp=user_or_fp,
-                    conversation_id=conversation_id,
-                    turn_id=turn_id,
-                )
-            except Exception as e:
-                logger.error(
-                    "ConversationStore.delete_turn failed for user=%s conv=%s turn=%s: %s",
-                    user_id, conversation_id, turn_id, e, exc_info=True
-                )
 
         logger.info(
             "delete_turn(where=%s) user=%s conv=%s turn=%s bundle=%s "

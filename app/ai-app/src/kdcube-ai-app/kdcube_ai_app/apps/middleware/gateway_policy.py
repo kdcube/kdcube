@@ -19,11 +19,16 @@ class EndpointClass(str, Enum):
     CHAT_INGRESS = "chat_ingress"  # creates work (enqueue)
     ASSET = "asset"             # a registered build file (apps/middleware/asset_route.py), its own budget
 
-# The budget a request is counted on: the subject's main budget, the registered build files' own, or the one of whoever
-# the called address proves the caller to be (apps/middleware/count_after_proof.py).
+# The budget a request is counted on: the subject's main budget, the registered build files' own, the one of whoever
+# the called address proves the caller to be (apps/middleware/count_after_proof.py), or the main budget with a small
+# reserve behind it for what a person presses (infra/gateway/pressed_routes.py).
 RATE_BUDGET_DEFAULT = "default"
 RATE_BUDGET_ASSET = "asset"
 RATE_BUDGET_AFTER_PROOF = "after_proof"
+RATE_BUDGET_PRESSED = "pressed"
+
+# Set on request.state by proc's gateway middleware, which has the settings; read here.
+STATE_PRESSED_ROUTE = "kdcube_pressed_route"
 
 _APP = r"^/api/integrations/bundles/[^/]+/[^/]+/[^/]+"
 _MCP_ADDRESS = re.compile(_APP + r"/(?:public/)?mcp/[^/]+(?:/.*)?$")
@@ -151,6 +156,14 @@ class GatewayPolicyResolver:
             return str(request.headers.get("authorization") or "").strip().lower().startswith("bearer ")
         return bool(_TOKEN_ADDRESS.match(path))
 
+    def _rate_budget(self, request: Request) -> str:
+        if self._component == "proc":
+            if self._proves_its_caller(request):
+                return RATE_BUDGET_AFTER_PROOF
+            if getattr(getattr(request, "state", None), STATE_PRESSED_ROUTE, False) is True:
+                return RATE_BUDGET_PRESSED
+        return RATE_BUDGET_DEFAULT
+
     def resolve(self, request: Request) -> GatewayPolicy:
         # The asset decision is made once, before this, by match_asset_route and stored on the request. It is
         # read here, never re-derived from the path, so the classification and the asset handler always agree.
@@ -197,11 +210,7 @@ class GatewayPolicyResolver:
                 bypass_gate=False,
                 bypass_backpressure=False,
                 requirements=[],
-                rate_budget=(
-                    RATE_BUDGET_AFTER_PROOF
-                    if self._component == "proc" and self._proves_its_caller(request)
-                    else RATE_BUDGET_DEFAULT
-                ),
+                rate_budget=self._rate_budget(request),
             )
 
         # Connection maintenance is not work admission. Socket.IO/SSE handlers

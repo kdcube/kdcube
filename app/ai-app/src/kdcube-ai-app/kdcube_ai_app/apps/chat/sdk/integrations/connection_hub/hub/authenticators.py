@@ -5,6 +5,7 @@ from typing import Any, Awaitable, Callable, Mapping, Optional
 
 from kdcube_ai_app.apps.chat.sdk.identity_authority import resolve_platform_authority
 from kdcube_ai_app.apps.chat.sdk.integrations.telegram import validate_telegram_init_data
+from kdcube_ai_app.infra.log_values import FixedFormValues
 from connection_hub.authenticators.models import (
     AuthenticatedRequest,
     RequestEnvelope,
@@ -22,6 +23,7 @@ from connection_hub.hub.edges import (
 )
 
 LOGGER = logging.getLogger("kdcube.connection_hub.authenticators")
+LOGGER.addFilter(FixedFormValues())
 
 
 def _str(value: Any) -> str:

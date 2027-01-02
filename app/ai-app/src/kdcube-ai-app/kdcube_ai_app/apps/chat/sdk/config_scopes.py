@@ -3,6 +3,7 @@ import os
 import time
 from datetime import datetime
 from functools import lru_cache
+from math import isfinite
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import unquote, urlparse
@@ -453,6 +454,13 @@ class DataBusPresenceConfig(BaseModel):
         return cls.model_validate({} if value is None else value)
 
 
+class SocketIOConnectionRightsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    enabled: bool = Field(default=False, strict=True)
+    confirm_within_seconds: int = Field(default=5, gt=0, le=30, strict=True)
+    max_client_silence_seconds: int = Field(default=45, ge=2, le=45, strict=True)
+
+
 class SocketIOConfig(BaseModel):
     """Engine.IO heartbeat of the ingress Socket.IO server (``...service.socketio``).
 
@@ -463,6 +471,7 @@ class SocketIOConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     ping_interval_seconds: int = Field(default=25, gt=0, strict=True)
     ping_timeout_seconds: int = Field(default=20, gt=0, strict=True)
+    connection_rights: SocketIOConnectionRightsConfig = Field(default_factory=SocketIOConnectionRightsConfig)
 
     @classmethod
     def from_descriptor(cls, path: str):
@@ -519,11 +528,34 @@ class ServiceConfig(BaseModel):
 # ─── PLATFORM.HOSTED_SERVICES ─────────────────────────────────────────────────
 # Component-hosted sidecar services (ingress: AV scanner, …)
 
+UncheckedChatAttachmentPolicy = Literal["refuse", "accept_and_mark"]
+
+
+class ChatAttachmentScanConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    on_unchecked: UncheckedChatAttachmentPolicy | None = None
+    by_bundle: dict[str, UncheckedChatAttachmentPolicy] = Field(default_factory=dict)
+
+    def policy_for(self, bundle_id: str) -> UncheckedChatAttachmentPolicy | None:
+        return self.by_bundle.get(bundle_id, self.on_unchecked)
+
+
 class AVConfig(BaseModel):
     APP_AV_SCAN: bool = True
     APP_AV_TIMEOUT_S: float = 3.0
     CLAMAV_HOST: str = "localhost"
     CLAMAV_PORT: int = 3310
+    CHAT_ATTACHMENT_SCAN: ChatAttachmentScanConfig = Field(default_factory=ChatAttachmentScanConfig)
+
+    @model_validator(mode="after")
+    def _chat_attachment_timeout(self) -> "AVConfig":
+        policy = self.CHAT_ATTACHMENT_SCAN
+        if (policy.on_unchecked is not None or policy.by_bundle) and (
+            self.APP_AV_TIMEOUT_S <= 0 or not isfinite(self.APP_AV_TIMEOUT_S)
+        ):
+            raise ValueError("Chat attachment scanning requires a finite, positive timeout.")
+        return self
 
 
 class HostedServicesConfig(BaseModel):

@@ -320,6 +320,27 @@ kdcube config import --aws-sm-prefix kdcube/<tenant>/<project> --aws-region <reg
   rule, else the stored one): `match`, `one-side`, or `differs`. A pair that
   differs refuses the import before any write and is named, never its value;
   the dry run reports it and exits with an error.
+- **Declared pairs.** An application that shares a secret with another one
+  declares it under `config.matched_secrets` of its own entry in
+  `bundles.yaml`: a name and two keys, never a value. The import reads the
+  `bundles.yaml` in the folder. A declared pair is compared the same way, and
+  it also refuses the import when only one side would hold a value. A
+  declaration that cannot be read refuses the import too, and so does
+  `matched_secrets` in any other place of the file. Without a
+  declaration the command cannot know that a pair is missing, so the check of
+  an environment that needs a pair has to demand it.
+
+  ```yaml
+  bundles:
+    items:
+    - id: orders@1-0
+      config:
+        matched_secrets:
+        - name: request signature
+          keys:
+          - bundles.orders@1-0.secrets.billing.signing_secret
+          - bundles.billing@1-0.secrets.callers.orders.signing_secret
+  ```
 - **`--dry-run`** reads and compares in memory and writes nothing. Each key is
   printed with its document and `new`, `equal`, and `would-overwrite`
   (overwrite) or `skipped` (write-new); never a value, length or hash.

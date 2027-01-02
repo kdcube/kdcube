@@ -38,7 +38,8 @@ from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.live_sessions import (
     DataBusLiveSessionRegistry,
 )
 from kdcube_ai_app.apps.chat.ingress.socketio.origin import socket_origin_allowed
-from kdcube_ai_app.apps.chat.ingress.socketio.live_lease import DataBusSocketLeases
+from kdcube_ai_app.apps.chat.ingress.socketio.live_lease import DataBusSocketLeases, close_rights_transport
+from kdcube_ai_app.apps.chat.sdk.runtime.data_bus.connection_rights import CAPABILITY, CONFIRM_EVENT
 
 from kdcube_ai_app.apps.chat.sdk.protocol import (
     ServiceCtx, ConversationCtx,
@@ -251,6 +252,12 @@ class SocketIOChatHandler:
         async def _on_data_bus_credential_renew(sid, data):
             return await self._credential_renewal().renew(sid, data)
 
+        @self.sio.on(CONFIRM_EVENT)
+        async def _on_connection_rights_confirmed(sid, data):
+            sockets = getattr(self, "_right_sockets", None)
+            if sockets is not None:
+                sockets.confirm(sid, data)
+
     def _credential_renewal(self):
         renewal = getattr(self, "_card_credential_renewal", None)
         if renewal is None:
@@ -300,6 +307,30 @@ class SocketIOChatHandler:
 
             sockets = self._access_changed = AccessChangedSockets(self.sio, self._authority_changes())
         return sockets
+
+    def _right_registration(self, sid: str, scope: Mapping[str, Any]):
+        if scope.get("credential_kind") != "delegated_card":
+            return {}
+        config = get_settings().PLATFORM.SERVICE.SOCKETIO.connection_rights
+        if not config.enabled:
+            return {}
+        sockets = getattr(self, "_right_sockets", None)
+        if sockets is None:
+            from kdcube_ai_app.apps.chat.ingress.socketio.connection_rights import ConnectionRightSockets
+
+            sockets = self._right_sockets = ConnectionRightSockets(
+                self.sio, lambda: getattr(self.app.state, "redis_async", None),
+                confirm_within=config.confirm_within_seconds,
+            )
+
+        async def register(session):
+            ready = await sockets.connected(
+                sid, registration=session.registration_id, scope=(scope["tenant"], scope["project"]),
+                bundle=scope["bundle_id"], card=scope["access_id"],
+            )
+            return config.max_client_silence_seconds if ready else None
+
+        return {"on_registering": register}
 
     # ---------- Relay (pub/sub -> socket) ----------
 
@@ -402,6 +433,8 @@ class SocketIOChatHandler:
                 self._links.stop()
             if getattr(self, "_access_changed", None) is not None:
                 self._access_changed.stop()
+            if getattr(self, "_right_sockets", None) is not None:
+                await self._right_sockets.stop()
             if getattr(self, "_card_passes", None) is not None:
                 self._card_passes.stop()
             if getattr(self, "_changes", None) is not None:
@@ -644,8 +677,9 @@ class SocketIOChatHandler:
             if traffic is not None and session.user_type.value != "anonymous":
                 # A delegated Card's socket counts for the person who granted the Card.
                 granted = data_bus_scope.get("grantor_user_id") if isinstance(data_bus_scope, Mapping) else None
+                delegated = isinstance(data_bus_scope, Mapping) and data_bus_scope.get("credential_kind") == "delegated_card"
                 traffic.connected(sid, self.sio.manager.eio_sid_from_sid(sid, "/"), tenant or get_settings().TENANT,
-                                  project or get_settings().PROJECT, granted or session.user_id)
+                                  project or get_settings().PROJECT, granted or session.user_id, delegated=delegated)
             await self._comm.acquire_session_channel(
                 session.session_id,
                 callback=self._on_pubsub_message,
@@ -681,6 +715,7 @@ class SocketIOChatHandler:
                     socket_id=sid,
                     expires_at=expires_at,
                     authorization_scope=data_bus_scope,
+                    **self._right_registration(sid, data_bus_scope),
                 )
                 await leases.start(
                     registry=registry, session=live_session, tenant=str(tenant or ""),
@@ -694,6 +729,17 @@ class SocketIOChatHandler:
                     except Exception:  # noqa: BLE001 - without a pass its commands are checked on the Card
                         logger.warning("WS Card pass not issued sid=%s", sid, exc_info=True)
 
+            capabilities = []
+            rights_greeting = {}
+            if isinstance(data_bus_scope, Mapping) and data_bus_scope.get("credential_kind") == "delegated_card":
+                capabilities.append("data_bus.credential_renew.v1")
+                if live_session.connection_rights:
+                    if not self._right_sockets.capable(sid):
+                        raise RuntimeError("Connection-right reader became unavailable during admission")
+                    capabilities.append(CAPABILITY)
+                    silence = get_settings().PLATFORM.SERVICE.SOCKETIO.connection_rights.max_client_silence_seconds
+                    rights_greeting = {"connection_rights": {"client_silence_seconds": min(40, max(1, silence - 5)),
+                                                            "max_client_silence_seconds": silence}}
             await self.sio.emit("session_info", {
                 "session_id": session.session_id,
                 "user_type": session.user_type.value,
@@ -702,13 +748,8 @@ class SocketIOChatHandler:
                 "project": project,
                 "tenant": tenant,
                 "client_role": client_role,
-                # What this ingress supports on the socket; a delegated-Card socket may renew in place.
-                "capabilities": (
-                    ["data_bus.credential_renew.v1"]
-                    if isinstance(data_bus_scope, Mapping)
-                    and data_bus_scope.get("credential_kind") == "delegated_card"
-                    else []
-                ),
+                "capabilities": capabilities,
+                **rights_greeting,
                 "connected_at": datetime.utcnow().isoformat() + "Z"
             }, to=sid)
 
@@ -720,6 +761,12 @@ class SocketIOChatHandler:
 
         except Exception as e:
             logger.error("WS connect finalization failed: %s", e)
+            if live_session is not None and live_session.connection_rights:
+                # This handler still owns the acquired session channel.
+                self._sid_to_session_id.pop(sid, None)
+                await close_rights_transport(self.sio, sid)
+            if getattr(self, "_right_sockets", None) is not None:
+                self._right_sockets.disconnected(sid)
             if getattr(self, "_card_passes", None) is not None:
                 self._card_passes.disconnected(sid)
             if getattr(self, "_live_leases", None) is not None:
@@ -758,6 +805,12 @@ class SocketIOChatHandler:
 
     async def _handle_disconnect(self, sid):
         logger.info("Chat client disconnected: %s", sid)
+        leases = getattr(self, "_live_leases", None)
+        session = leases.session(sid) if leases is not None else None
+        if session is not None and session.connection_rights:
+            await close_rights_transport(self.sio, sid)
+        if getattr(self, "_right_sockets", None) is not None:
+            self._right_sockets.disconnected(sid)
         traffic = getattr(getattr(self.app, "state", None), "person_traffic", None)
         if traffic is not None:
             traffic.disconnected(sid)
@@ -863,11 +916,17 @@ class SocketIOChatHandler:
             else:
                 context = build_ws_chat_request_context()
 
-            # optional anonymous gate for message-level parity
-            if os.environ.get("CHAT_WS_REJECT_ANONYMOUS", "0") == "1":
+            # An anonymous message is refused here by default, as over SSE.
+            # Separate from the connect gate: a visitor may still open the socket.
+            if os.environ.get("CHAT_WS_REJECT_ANONYMOUS_MESSAGE", "1") == "1":
                 ok = await _reject_anonymous(endpoint="/socket.io/chat", session=session, sid=sid, chat_comm=self._comm)
                 if ok is False:
-                    return
+                    return {
+                        "ok": False,
+                        "status": 401,
+                        "error_type": "anonymous_not_allowed",
+                        "error": "Anonymous sessions are not allowed for /socket.io/chat",
+                    }
             gw_res = await run_gateway_checks(
                 gateway_adapter=self.gateway_adapter,
                 session=session,
