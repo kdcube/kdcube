@@ -51,6 +51,7 @@ from kdcube_ai_app.apps.middleware.request_trace import (
 )
 from kdcube_ai_app.auth.AuthManager import RequireRoles, RequireUser
 from kdcube_ai_app.auth.role_hierarchy import roles_satisfy_any
+from kdcube_ai_app.auth.http_refusals import SignInRequired, refusal_for_caller
 from kdcube_ai_app.auth.sessions import RequestContext, UserSession, UserType
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
 from kdcube_ai_app.infra.service_hub.inventory import (
@@ -4724,7 +4725,7 @@ async def _bundle_operation_csrf_token_phases(
     )
     _ensure_operations_session_authorized(session)
     if not _endpoint_visible(endpoint_spec.user_types, endpoint_spec.roles, session, endpoint_auth):
-        raise HTTPException(status_code=403, detail=f"Bundle operation {operation} is not visible to this user")
+        raise refusal_for_caller(session, 403, f"Bundle operation {operation} is not visible to this user")
     if not is_bundle_enabled(props) or not is_api_enabled(props, endpoint_spec):
         raise HTTPException(status_code=404, detail=f"Bundle operation {operation} is not available")
 
@@ -5035,11 +5036,11 @@ async def _fetch_bundle_widget_payload(
     if not is_bundle_enabled(workflow_props):
         raise HTTPException(status_code=404, detail=f"Bundle {spec_resolved.id} is disabled")
     if not _bundle_allowed_for_session(manifest, session, props=workflow_props):
-        raise HTTPException(status_code=403, detail=f"Bundle {spec_resolved.id} is not visible to this user")
+        raise refusal_for_caller(session, 403, f"Bundle {spec_resolved.id} is not visible to this user")
     widget_spec = apply_widget_overrides(widget_spec, workflow_props)
     widget_auth = provider_surface_auth(workflow_props, "widget", alias=widget_spec.alias)
     if not _endpoint_visible(widget_spec.user_types, widget_spec.roles, session, widget_auth):
-        raise HTTPException(status_code=403, detail=f"Bundle widget {widget_alias} is not visible to this user")
+        raise refusal_for_caller(session, 403, f"Bundle widget {widget_alias} is not visible to this user")
     if not is_widget_enabled(workflow_props, widget_spec):
         raise HTTPException(status_code=404, detail=f"Bundle widget {widget_alias} is not available")
 
@@ -5420,9 +5421,9 @@ async def _try_serve_deployed_static_widget_app(
     if not manifest.bundle_enabled:
         raise HTTPException(status_code=404, detail=f"Bundle {bundle_id} is disabled")
     if not _raw_roles_visible(manifest.bundle_allowed_roles, session):
-        raise HTTPException(status_code=403, detail=f"Bundle {bundle_id} is not visible to this user")
+        raise refusal_for_caller(session, 403, f"Bundle {bundle_id} is not visible to this user")
     if not _endpoint_visible(widget.user_types, widget.roles, session, widget.auth):
-        raise HTTPException(status_code=403, detail=f"Bundle widget {widget_alias} is not visible to this user")
+        raise refusal_for_caller(session, 403, f"Bundle widget {widget_alias} is not visible to this user")
     if not widget.enabled:
         raise HTTPException(status_code=404, detail=f"Bundle widget {widget_alias} is not available")
     if not widget.static:
@@ -5563,11 +5564,11 @@ async def _serve_legacy_static_widget_app(
     if not is_bundle_enabled(workflow_props):
         raise HTTPException(status_code=404, detail=f"Bundle {spec_resolved.id} is disabled")
     if not _bundle_allowed_for_session(manifest, session, props=workflow_props):
-        raise HTTPException(status_code=403, detail=f"Bundle {spec_resolved.id} is not visible to this user")
+        raise refusal_for_caller(session, 403, f"Bundle {spec_resolved.id} is not visible to this user")
     widget_spec = apply_widget_overrides(widget_spec, workflow_props)
     widget_auth = provider_surface_auth(workflow_props, "widget", alias=widget_spec.alias)
     if not _endpoint_visible(widget_spec.user_types, widget_spec.roles, session, widget_auth):
-        raise HTTPException(status_code=403, detail=f"Bundle widget {widget_alias} is not visible to this user")
+        raise refusal_for_caller(session, 403, f"Bundle widget {widget_alias} is not visible to this user")
     if not is_widget_enabled(workflow_props, widget_spec):
         raise HTTPException(status_code=404, detail=f"Bundle widget {widget_alias} is not available")
     widget_static_cfg = None
@@ -5917,7 +5918,7 @@ def _ensure_operations_session_authorized(session: UserSession) -> None:
     user_type = getattr(session, "user_type", None)
     user_type_value = getattr(user_type, "value", user_type)
     if str(user_type_value or "").lower() == UserType.ANONYMOUS.value:
-        raise HTTPException(status_code=401, detail="User is required.")
+        raise SignInRequired()
     if not getattr(session, "roles", None):
         raise HTTPException(status_code=403, detail="User has no roles assigned.")
 
@@ -7135,7 +7136,7 @@ async def _call_bundle_op_phases(
             operation=application_operation,
         )
     if not _endpoint_visible(endpoint_spec.user_types, endpoint_spec.roles, handler_session, endpoint_auth):
-        raise HTTPException(status_code=403, detail=f"Bundle operation {operation} is not visible to this user")
+        raise refusal_for_caller(handler_session, 403, f"Bundle operation {operation} is not visible to this user")
     await _apply_rest_bundle_props_to_workflow(workflow=workflow, props=_props)
     if not is_bundle_enabled(effective_props):
         raise HTTPException(status_code=404, detail=f"Bundle {spec_resolved.id} is disabled")

@@ -15,6 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from dotenv import load_dotenv, find_dotenv
 
+from kdcube_ai_app.auth.http_refusals import SignInRequired, sign_in_required_handler
 from kdcube_ai_app.apps.middleware.request_trace import RequestTraceMiddleware
 from kdcube_ai_app.apps.utils.request_trace import request_id_or_new
 from kdcube_ai_app.apps.utils.cors import configure_cors
@@ -112,6 +113,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="KB API", description="KB API", lifespan=lifespan)
+app.add_exception_handler(SignInRequired, sign_in_required_handler)
 
 configure_cors(app)
 

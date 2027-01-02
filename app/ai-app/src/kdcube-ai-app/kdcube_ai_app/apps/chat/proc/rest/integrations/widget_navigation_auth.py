@@ -7,6 +7,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import Response
 
 from kdcube_ai_app.auth.AuthManager import HTTP_401_UNAUTHORIZED, RequireUser
+from kdcube_ai_app.auth.http_refusals import refusal_for_caller
 from kdcube_ai_app.auth.sessions import UserSession
 from kdcube_ai_app.apps.chat.proc.rest.integrations.browser_navigation_auth import (
     enforce_platform_session_user,
@@ -25,7 +26,7 @@ def enforce_protected_widget_user(
         sign_in = enforce_platform_session_user(request, session)
     except HTTPException as exc:
         # Preserve the protected widget route's existing JSON denial status.
-        raise HTTPException(status_code=403, detail=exc.detail) from exc
+        raise refusal_for_caller(session, 403, exc.detail) from exc
     if sign_in is not None:
         return sign_in
 
@@ -41,4 +42,4 @@ def enforce_protected_widget_user(
 
     # Preserve the protected widget route's existing JSON denial status. The
     # gateway currently presents requirement failures as authorization errors.
-    raise HTTPException(status_code=403, detail=validation_error.message)
+    raise refusal_for_caller(session, 403, validation_error.message)

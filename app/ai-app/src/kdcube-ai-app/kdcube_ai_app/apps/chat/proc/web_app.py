@@ -47,6 +47,7 @@ from kdcube_ai_app.apps.utils.private_errors import told_to_caller
 from kdcube_ai_app.apps.utils.cors import configure_cors
 from kdcube_ai_app.apps.middleware.count_after_proof import count_if_not_counted
 from kdcube_ai_app.apps.middleware.gateway_policy import STATE_PRESSED_ROUTE
+from kdcube_ai_app.auth.http_refusals import SignInRequired, sign_in_required_handler
 from kdcube_ai_app.apps.middleware.request_trace import RequestTraceMiddleware, shared_cacheable
 from kdcube_ai_app.apps.utils.request_trace import update_trace
 from kdcube_ai_app.apps.middleware.gateway import (
@@ -823,6 +824,9 @@ app = FastAPI(
 )
 
 
+app.add_exception_handler(SignInRequired, sign_in_required_handler)
+
+
 @app.exception_handler(ApplicationNotReadyError)
 async def application_not_ready_handler(
     request: Request,
@@ -978,9 +982,10 @@ async def gateway_middleware(request: Request, call_next):
         raise
     except HTTPException as e:
         headers = {**_proc_debug_headers(), **(getattr(e, "headers", {}) or {})}
+        content = e.detail if isinstance(e.detail, dict) else {"detail": e.detail}
         return JSONResponse(
             status_code=e.status_code,
-            content=e.detail if isinstance(e.detail, dict) else {"detail": e.detail},
+            content=e.body() if isinstance(e, SignInRequired) else content,
             headers=headers,
         )
 

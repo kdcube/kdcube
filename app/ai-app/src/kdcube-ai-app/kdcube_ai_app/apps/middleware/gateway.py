@@ -18,6 +18,7 @@ from kdcube_ai_app.infra.gateway.gateway import (
 from kdcube_ai_app.infra.gateway.backpressure import BackpressureError
 from kdcube_ai_app.infra.gateway.rate_limiter import RateLimitError
 from kdcube_ai_app.infra.gateway.definitions import GatewayError
+from kdcube_ai_app.auth.http_refusals import SignInRequired
 from kdcube_ai_app.auth.sessions import UserType, UserSession, RequestContext
 from kdcube_ai_app.auth.AuthManager import RequirementBase, AuthenticationError, AuthorizationError, RequireUser, \
     RequireRoles
@@ -37,7 +38,9 @@ import os
 from contextlib import contextmanager
 
 
-def _refusal(status_code: int, detail, headers: Optional[Dict[str, str]] = None) -> HTTPException:
+def _refusal(
+    status_code: int, detail, headers: Optional[Dict[str, str]] = None, *, sign_in_required: bool = False,
+) -> HTTPException:
     """An HTTP refusal from the gateway: ``Cache-Control: no-store``, and nothing about the caller.
 
     A refusal is a decision about one request. A cache that honours ``no-store`` never keeps
@@ -46,7 +49,8 @@ def _refusal(status_code: int, detail, headers: Optional[Dict[str, str]] = None)
     path. So the caller's session id and user type are never on a refusal, in its headers or
     its body; ``_log_refusal`` records them in the service log instead.
     """
-    return HTTPException(
+    error = SignInRequired if sign_in_required else HTTPException
+    return error(
         status_code=status_code,
         detail=detail,
         headers={**(headers or {}), "Cache-Control": "no-store"},
@@ -82,7 +86,7 @@ def _refusals(request: Request):
     except AuthenticationError as e:
         raise _refusal(401, e.message)
     except AuthorizationError as e:
-        raise _refusal(403, e.message)
+        raise _refusal(403, e.message, sign_in_required=e.sign_in_required)
     except RateLimitError as e:
         _log_refusal(429, e, request)
         raise _refusal(
@@ -254,7 +258,7 @@ class FastAPIGatewayAdapter:
         if not user_session_id:
             return
         if not session.user_id:
-            raise _refusal(401, "No user in session")
+            raise _refusal(401, "No user in session", sign_in_required=session.user_type == UserType.ANONYMOUS)
         requested = await self.gateway.session_manager.get_session_by_id(user_session_id)
         if not requested:
             raise _refusal(401, "Unknown session")

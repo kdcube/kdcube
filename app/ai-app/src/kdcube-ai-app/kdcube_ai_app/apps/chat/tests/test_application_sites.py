@@ -441,6 +441,7 @@ async def test_platform_session_site_rejects_signed_out_non_document_request(
 
     assert exc_info.value.status_code == 401
     assert exc_info.value.detail == "User is required."
+    assert exc_info.value.body() == {"detail": "User is required.", "code": "sign_in_required"}
 
 
 @pytest.mark.asyncio

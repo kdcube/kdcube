@@ -110,9 +110,10 @@ class AuthenticationError(Exception):
 
 class AuthorizationError(Exception):
     """Raised when authorization fails"""
-    def __init__(self, message: str, code: int = HTTP_403_FORBIDDEN):
+    def __init__(self, message: str, code: int = HTTP_403_FORBIDDEN, *, sign_in_required: bool = False):
         self.message = message
         self.code = code
+        self.sign_in_required = sign_in_required
         super().__init__(message)
 
 
@@ -265,6 +266,7 @@ class AuthManager(metaclass=ABCMeta):
         Raises:
             AuthorizationError: If authorization fails
         """
+        sign_in_required = user is None or str(getattr(user, "user_type", None) or "").lower() == "anonymous"
         if require_all:
             # All requirements must be satisfied
             for requirement in requirements:
@@ -272,7 +274,8 @@ class AuthManager(metaclass=ABCMeta):
                 if validation_error:
                     raise AuthorizationError(
                         validation_error.message if self.send_validation_error_details else "Authorization failed",
-                        validation_error.code
+                        validation_error.code,
+                        sign_in_required=sign_in_required,
                     )
         else:
             # At least one requirement must be satisfied
@@ -289,7 +292,8 @@ class AuthManager(metaclass=ABCMeta):
             if last_validation_error:
                 raise AuthorizationError(
                     last_validation_error.message if self.send_validation_error_details else "Authorization failed",
-                    last_validation_error.code
+                    last_validation_error.code,
+                    sign_in_required=sign_in_required,
                 )
 
     async def authenticate_and_authorize(self, token: str, *requirements: RequirementBase, require_all: bool = True) -> User:

@@ -6,9 +6,10 @@ from __future__ import annotations
 import html
 from urllib.parse import quote, urlencode
 
-from fastapi import HTTPException, Request
+from fastapi import Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
+from kdcube_ai_app.auth.http_refusals import SignInRequired
 from kdcube_ai_app.auth.sessions import UserSession, UserType
 
 
@@ -141,7 +142,7 @@ def enforce_platform_session_user(
         return None
     if is_browser_html_navigation(request):
         return platform_sign_in_redirect(request, return_path=return_path)
-    raise HTTPException(status_code=401, detail="User is required.")
+    raise SignInRequired()
 
 
 __all__ = [

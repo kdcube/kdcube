@@ -115,6 +115,7 @@ def test_non_navigation_requests_keep_the_existing_json_denial(
 
     assert exc_info.value.status_code == 403
     assert exc_info.value.detail == "User is required."
+    assert exc_info.value.body() == {"detail": "User is required.", "code": "sign_in_required"}
 
 
 def test_authenticated_user_continues_to_widget_policy_checks() -> None:
@@ -135,6 +136,7 @@ def test_authenticated_session_without_roles_is_not_redirected() -> None:
 
     assert exc_info.value.status_code == 403
     assert exc_info.value.detail == "User has no roles assigned."
+    assert type(exc_info.value) is HTTPException
 
 
 @pytest.mark.asyncio
@@ -250,3 +252,4 @@ def test_the_platform_session_check_treats_a_framed_page_as_a_browser_navigation
         enforce_platform_session_user(_request(fetch_destination="empty", fetch_mode="cors",
                                                accept="application/json"), _session(UserType.ANONYMOUS))
     assert exc_info.value.status_code == 401 and exc_info.value.detail == "User is required."
+    assert exc_info.value.body() == {"detail": "User is required.", "code": "sign_in_required"}

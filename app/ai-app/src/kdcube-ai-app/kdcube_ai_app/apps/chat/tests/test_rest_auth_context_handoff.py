@@ -26,7 +26,9 @@ from kdcube_ai_app.apps.chat.sdk.infra.auth_context import (
     AuthContext, bind_auth_context, get_current_auth_context,
 )
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.request_auth import RequestAuthResolver
+from kdcube_ai_app.apps.middleware.gateway import STATE_SESSION
 from kdcube_ai_app.auth.AuthManager import AuthManager, AuthenticationError, User
+from kdcube_ai_app.auth.http_refusals import SignInRequired, sign_in_required_handler
 from kdcube_ai_app.auth.sessions import UserSession, UserType
 from kdcube_ai_app.infra.plugin.bundle_loader import api
 
@@ -128,6 +130,10 @@ class ContextProbe:
     async def public_probe(self, **_untrusted_data):
         return snapshot()
 
+    @api(alias="context_restricted", route="public", roles=["admin"])
+    async def restricted_probe(self, **_untrusted_data):
+        return snapshot()
+
 
 @pytest.fixture
 def mounted(monkeypatch, tmp_path):
@@ -161,9 +167,10 @@ def mounted(monkeypatch, tmp_path):
     monkeypatch.setattr(adapter, "request_auth_resolver",
                         RequestAuthResolver(auth_manager=TokenTableIdP(), session_factory=fresh_session))
     app = FastAPI()
+    app.add_exception_handler(SignInRequired, sign_in_required_handler)
     app.include_router(integrations.router, prefix="/api/integrations")
     app.state.redis_async, app.state.pg_pool = AtomicCsrfMemory(), object()
-    return SimpleNamespace(app=app, probe=probe)
+    return SimpleNamespace(app=app, probe=probe, gateway_adapter=adapter)
 
 
 def path(*, tenant=TENANT, project=PROJECT, bundle=BUNDLE, operation="context_probe", route="operations"):
@@ -223,9 +230,31 @@ async def test_missing_or_forged_cookie_cannot_create_context(mounted, headers):
             "user_id": "alice", "auth_context": {"principal_kind": "user", "user_id": "alice"},
         }})
     assert response.status_code == 403, response.text
-    assert response.json() == {"detail": "User is required."}
+    assert response.json() == {"detail": "User is required.", "code": "sign_in_required"}
     assert mounted.probe.calls == []
     assert get_current_auth_context() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signed_in", [False, True])
+async def test_hidden_operation_marks_only_the_anonymous_refusal(mounted, signed_in):
+    @mounted.app.middleware("http")
+    async def set_gateway_session(request, call_next):
+        session = await mounted.gateway_adapter.process_request(request, bypass_gate=True, bypass_throttling=True)
+        setattr(request.state, STATE_SESSION, session)
+        return await call_next(request)
+
+    async with client_for(mounted) as client:
+        response = await client.post(
+            path(operation="context_restricted", route="public"),
+            headers=cookie() if signed_in else {},
+            json={"data": {}},
+        )
+    expected = {"detail": "Bundle operation context_restricted is not visible to this user"}
+    if not signed_in:
+        expected["code"] = "sign_in_required"
+    assert response.status_code == 403
+    assert response.json() == expected
 
 
 @pytest.mark.asyncio
@@ -234,6 +263,7 @@ async def test_wrong_realm_or_unserved_bundle_is_refused(mounted, changed):
     async with client_for(mounted) as client:
         response = await invoke(client, url=path(**changed))
     assert response.status_code == (404 if "bundle" in changed else 403), response.text
+    assert response.json().get("code") != "sign_in_required"
     assert mounted.probe.calls == []
     assert get_current_auth_context() is None
 
