@@ -20,13 +20,19 @@ def _run_loop(monkeypatch, collect, *, rounds, on_start=True):
     async def scenario():
         app = _app()
 
-        async def send(metrics):
-            sent.append(metrics)
+        async def send():
+            sent.append(latest[-1])
             if len(sent) >= rounds:
                 app.state.metrics_stop.set()
 
+        latest = []
+
+        def destinations(metrics):
+            latest.append(metrics)
+            return {"here": send}
+
         monkeypatch.setattr(web_app, "_collect_metrics", collect)
-        monkeypatch.setattr(web_app, "_send_metrics", send)
+        monkeypatch.setattr(web_app, "_destinations", destinations)
         monkeypatch.setattr(web_app, "EXPORT_INTERVAL_SEC", 0.001)
         monkeypatch.setattr(web_app, "EXPORT_ON_START", on_start)
         await asyncio.wait_for(web_app._scheduler_loop(app), timeout=5)
@@ -45,7 +51,7 @@ def test_the_next_round_goes_out_after_an_error(monkeypatch, on_start):
             raise ConnectionError("made up")
         return {"round": float(len(calls))}
 
-    assert _run_loop(monkeypatch, collect, rounds=2, on_start=on_start) == [{"round": 2.0}, {"round": 3.0}]
+    assert _run_loop(monkeypatch, collect, rounds=2, on_start=on_start)[:2] == [{"round": 2.0}, {"round": 3.0}]
 
 
 def test_the_next_round_goes_out_after_a_reading_that_hangs(monkeypatch):
@@ -58,7 +64,7 @@ def test_the_next_round_goes_out_after_a_reading_that_hangs(monkeypatch):
             await asyncio.Event().wait()
         return {"round": float(len(calls))}
 
-    assert _run_loop(monkeypatch, collect, rounds=1) == [{"round": 2.0}]
+    assert _run_loop(monkeypatch, collect, rounds=1)[0] == {"round": 2.0}
 
 
 def test_stopping_the_service_still_ends_the_loop(monkeypatch):
@@ -77,6 +83,56 @@ def test_stopping_the_service_still_ends_the_loop(monkeypatch):
     asyncio.run(scenario())
 
 
+def _rounds(monkeypatch, destinations, count):
+    """Runs `count` rounds with these destinations and gives the tasks time to finish what can finish."""
+    async def scenario():
+        async def collect(_app):
+            return {"x": 1.0}
+
+        monkeypatch.setattr(web_app, "_collect_metrics", collect)
+        monkeypatch.setattr(web_app, "_destinations", lambda _metrics: destinations)
+        rounds = web_app._ExportRounds()
+        for _ in range(count):
+            await asyncio.wait_for(rounds.start_one(_app()), timeout=1)
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+        rounds.stop()
+
+    asyncio.run(scenario())
+
+
+def test_a_destination_that_hangs_holds_up_no_round_of_the_others(monkeypatch):
+    started, sent = [], []
+
+    async def hangs():
+        started.append(1)
+        await asyncio.Event().wait()
+
+    async def answers():
+        sent.append(1)
+
+    _rounds(monkeypatch, {"hangs": hangs, "answers": answers}, 5)
+    assert len(sent) == 5
+    assert len(started) == 1   # no second attempt is piled on top of the one that hangs
+
+
+def test_a_lasting_error_writes_its_traceback_once_and_says_when_it_is_over(monkeypatch, caplog):
+    calls = []
+
+    async def send():
+        calls.append(1)
+        if len(calls) <= 3:
+            raise ConnectionError("made up")
+
+    with caplog.at_level("INFO", logger=web_app.logger.name):
+        monkeypatch.setattr(web_app.logger, "propagate", True)
+        _rounds(monkeypatch, {"there": send}, 5)
+    lines = [record for record in caplog.records if record.getMessage().startswith("there ")]
+    assert [bool(record.exc_info) for record in lines] == [True, False, False, False]
+    assert all("made up" in record.getMessage() for record in lines[:3])
+    assert lines[3].getMessage() == "there works again"
+
+
 # ── Destinations ────────────────────────────────────────────────────────────
 
 
@@ -92,8 +148,13 @@ def _cloudwatch(monkeypatch, *, main="eu-west-1", also=(), broken=()):
                 raise RuntimeError(f"{self.region} is away")
             sent.setdefault(self.region, []).append({item["MetricName"]: item["Value"] for item in MetricData})
 
+    def client(_name, region_name=None, config=None):
+        # A region that never answers ends within half a minute: two attempts of 15 seconds.
+        assert (config.connect_timeout + config.read_timeout) * config.retries["total_max_attempts"] <= 30
+        return Client(region_name)
+
     monkeypatch.setitem(sys.modules, "boto3",
-                        SimpleNamespace(client=lambda _name, region_name=None: Client(region_name)))
+                        SimpleNamespace(client=client))
     monkeypatch.setattr(web_app, "CLOUDWATCH_ENABLED", True)
     monkeypatch.setattr(web_app, "CLOUDWATCH_REGION", main)
     monkeypatch.setattr(web_app, "CLOUDWATCH_ALSO_REGIONS", list(also))
@@ -161,4 +222,7 @@ def test_the_exporter_sends_service_up_only_when_a_minimum_is_set(monkeypatch):
     assert (web_app.UP_MIN_INGRESS, web_app.UP_MIN_PROC, web_app.CLOUDWATCH_ALSO_REGIONS) == (0, 0, [])
     assert "service.up" not in web_app._metrics_from(system, system)
     monkeypatch.setattr(web_app, "UP_MIN_PROC", 1)
-    assert web_app._metrics_from(system, system)["service.up"] == 1.0
+    system["enhanced_queue_stats"] = {"total_queue": 3}
+    metrics = web_app._metrics_from(system, system)
+    assert metrics["service.up"] == 1.0 and "proc.queue.total" in metrics
+    assert next(iter(metrics)) == "service.up"   # a refused package of 20 ends the ones after it

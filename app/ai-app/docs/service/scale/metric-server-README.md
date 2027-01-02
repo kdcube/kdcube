@@ -301,8 +301,10 @@ Operational note:
 reader elsewhere still has them when the first region is away. CloudWatch bills custom metrics in each region.
 
 ### When an export fails
-An error or a reading that hangs for a minute ends that round only; the next one goes out at its time. Every
-destination (each region, the Pushgateway) is tried even when another one fails, and each failure is logged.
+An error or a reading that hangs for a minute ends that round only; the next one goes out at its time. Each
+destination (a region, the Pushgateway) sends on its own: one that fails or never answers holds up no other, and is
+left out of the following rounds until it is done. The log has the traceback once, then one line a round, and one
+when it works again.
 `GET /metrics/export` still answers with an error when one of them failed.
 
 ### Is the service well?
