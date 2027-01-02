@@ -593,7 +593,7 @@ async def bootstrap_claude_code_session_store(
     normalized_repo_url = await normalize_git_remote_url(raw_repo_url)
     if normalized_repo_url != raw_repo_url:
         logging.getLogger(__name__).info("[claude_code] using HTTPS for %s", raw_repo_url)
-    git_env = await build_git_env()
+    git_env = await build_git_env(git_url=normalized_repo_url)
     return await asyncio.to_thread(
         _bootstrap_claude_code_session_store_sync,
         config=config,
@@ -689,7 +689,7 @@ async def publish_claude_code_session_store(
     normalized_repo_url = await normalize_git_remote_url(raw_repo_url)
     if normalized_repo_url != raw_repo_url:
         logging.getLogger(__name__).info("[claude_code] using HTTPS for %s", raw_repo_url)
-    git_env = await build_git_env()
+    git_env = await build_git_env(git_url=normalized_repo_url)
     return await asyncio.to_thread(
         _publish_claude_code_session_store_sync,
         config=config,

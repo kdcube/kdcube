@@ -1580,6 +1580,7 @@ class Settings(PLATFORM_CONFIG):
                     GIT_SSH_KEY_PATH=self._resolve_str("GIT_SSH_KEY_PATH", f"{git_p}.git_ssh_key_path"),
                     GIT_SSH_KNOWN_HOSTS=self._resolve_str("GIT_SSH_KNOWN_HOSTS", f"{git_p}.git_ssh_known_hosts"),
                     GIT_SSH_STRICT_HOST_KEY_CHECKING=self._resolve_str("GIT_SSH_STRICT_HOST_KEY_CHECKING", f"{git_p}.git_ssh_strict_host_key_checking", "yes"),
+                    GIT_HOSTS=_git_hosts(_load_assembly_plain(f"{git_p}.git_hosts")),
                 ),
             ),
         )
@@ -1998,6 +1999,13 @@ class Settings(PLATFORM_CONFIG):
                 loader=lambda: _resolve_dotted_value(_load_plain_yaml(path), dotted_path),
             )
         return default if value is None else value
+
+def _git_hosts(value: Any) -> list[str] | None:
+    """``git_hosts`` as a list; None when the setting is not there. A single host may be written without a list."""
+    if value is None:
+        return None
+    return [str(host) for host in (value if isinstance(value, (list, tuple)) else str(value).split(","))]
+
 
 @lru_cache()
 def get_settings() -> Settings:

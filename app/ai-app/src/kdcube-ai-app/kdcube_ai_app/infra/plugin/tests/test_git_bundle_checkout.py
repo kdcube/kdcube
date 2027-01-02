@@ -173,7 +173,7 @@ class MaterializerTests(GitRepositoryFixture):
         async def local_lock(**kwargs):
             yield
 
-        async def git_env():
+        async def git_env(*, git_url):
             return {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
 
         async def normalize(url):

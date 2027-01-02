@@ -285,7 +285,7 @@ async def _resolve_workspace_git(
     normalized_repo_url = await normalize_git_remote_url(repo_url)
     if normalized_repo_url != repo_url:
         log.log(f"[react.workspace.git] using HTTPS for {repo_url}", level="INFO")
-    env = await build_git_env(logger=log)
+    env = await build_git_env(logger=log, git_url=normalized_repo_url)
     return normalized_repo_url, env
 
 

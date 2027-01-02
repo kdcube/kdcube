@@ -859,7 +859,7 @@ async def ensure_git_bundle(
                 )
                 repo_root = paths.repo_root
                 repo_root.parent.mkdir(parents=True, exist_ok=True)
-                env = await _build_git_env()
+                env = await _build_git_env(git_url=git_url)
 
                 fetched_requested_ref = False
                 git_dir = repo_root / ".git"

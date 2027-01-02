@@ -666,6 +666,8 @@ class GitBundlesConfig(BaseModel):
     GIT_SSH_KEY_PATH: str | None = None
     GIT_SSH_KNOWN_HOSTS: str | None = None
     GIT_SSH_STRICT_HOST_KEY_CHECKING: str = "yes"
+    # Hosts the server's git key may be sent to; None means the default, an empty list no host.
+    GIT_HOSTS: list[str] | None = None
 
 
 class ApplicationsConfig(BaseModel):

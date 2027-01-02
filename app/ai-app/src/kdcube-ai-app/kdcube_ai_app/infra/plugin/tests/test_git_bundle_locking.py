@@ -109,7 +109,7 @@ async def test_ensure_git_bundle_holds_local_lock_during_git_operations(monkeypa
         finally:
             state["bundle_lock_held"] = False
 
-    async def _fake_build_git_env():
+    async def _fake_build_git_env(*, git_url):
         return {}
 
     async def _fake_run_git(args, *, logger=None, env=None):
@@ -319,7 +319,7 @@ async def test_ensure_git_bundle_skips_pull_for_detached_ref(monkeypatch, tmp_pa
         del bundle_id, git_ref, bundles_root
         yield
 
-    async def _fake_build_git_env():
+    async def _fake_build_git_env(*, git_url):
         return {}
 
     async def _fake_run_git(args, *, logger=None, env=None):
@@ -382,7 +382,7 @@ async def test_ensure_git_bundle_pulls_for_attached_branch(monkeypatch, tmp_path
         del bundle_id, git_ref, bundles_root
         yield
 
-    async def _fake_build_git_env():
+    async def _fake_build_git_env(*, git_url):
         return {}
 
     async def _fake_run_git(args, *, logger=None, env=None):
@@ -442,7 +442,7 @@ async def test_ensure_git_bundle_raises_when_branch_reset_fails(monkeypatch, tmp
         del bundle_id, git_ref, bundles_root
         yield
 
-    async def _fake_build_git_env():
+    async def _fake_build_git_env(*, git_url):
         return {}
 
     async def _fake_run_git(args, *, logger=None, env=None):
@@ -502,7 +502,7 @@ async def test_ensure_git_bundle_raises_when_fetch_fails(monkeypatch, tmp_path):
         del bundle_id, git_ref, bundles_root
         yield
 
-    async def _fake_build_git_env():
+    async def _fake_build_git_env(*, git_url):
         return {}
 
     async def _fake_run_git(args, *, logger=None, env=None):
@@ -592,7 +592,7 @@ async def test_ensure_git_bundle_logs_the_allow_listed_fields_when_it_reuses_a_c
         del kwargs
         yield
 
-    async def _no_env():
+    async def _no_env(*, git_url):
         return {}
 
     async def _git_must_not_run(*args, **kwargs):

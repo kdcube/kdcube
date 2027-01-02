@@ -581,6 +581,7 @@ platform:
           git_ssh_key_path: ""                        # GIT_SSH_KEY_PATH; absolute path to SSH private key
           git_ssh_known_hosts: ""                     # GIT_SSH_KNOWN_HOSTS; absolute path to known_hosts file
           git_ssh_strict_host_key_checking: "yes"     # GIT_SSH_STRICT_HOST_KEY_CHECKING
+          git_hosts: ["github.com"]                   # The server's git key is sent only to these hosts, only over https
 
     metrics:
       log:
