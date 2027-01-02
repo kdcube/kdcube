@@ -76,7 +76,7 @@ def resolve_effective_cron(
     1. If expr_config is set — resolve dot-path against Redis bundle props first,
        then fall back to read_plain(expr_config) from bundles.yaml / assembly.yaml
        (configure via BUNDLES_YAML_DESCRIPTOR_PATH for local debug runs).
-       - missing / blank / "disable" (case-insensitive) -> None (do not schedule)
+       - missing / blank / "disable", "disabled", "off", "false", "0" (any case) -> None (do not schedule)
        - do NOT fall back to cron_expression
     2. Else if cron_expression is set — use it directly.
     3. Else -> None (inert, do not schedule)
@@ -98,7 +98,7 @@ def resolve_effective_cron(
         if not isinstance(resolved, str):
             return None
         resolved = resolved.strip()
-        if not resolved or resolved.lower() == "disable":
+        if not resolved or resolved.lower() in _SCHEDULER_DISABLED_VALUES:
             return None
         return resolved
 

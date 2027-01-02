@@ -22,6 +22,7 @@ from kdcube_ai_app.apps.chat.sdk.integrations.google import oidc as google_oidc
 from kdcube_ai_app.apps.chat.sdk.integrations.telegram import widget_auth as telegram_widget_auth
 from kdcube_ai_app.apps.chat.sdk.integrations.connection_hub.authority_registry_client import AuthorityRegistryClient
 from kdcube_ai_app.auth.AuthManager import email_verified_claim
+from kdcube_ai_app.auth.addresses import address_key
 from kdcube_ai_app.auth.bundle import BundleSessionUserRemoved, get_bundle_session_authority
 from kdcube_ai_app.auth.bundle.first_sign_in import FirstSignInRefused, first_sign_in
 
@@ -248,7 +249,8 @@ def _bootstrap_rule_matches(
 
     for key, expected in claims_match.items():
         actual = _claim_value(verified_claims, key)
-        if not _values_equal(actual, expected):
+        same = address_key(actual) == address_key(expected) if key == "email" else _values_equal(actual, expected)
+        if not same:
             return False
     return True
 
@@ -607,7 +609,7 @@ async def issue_google_session(
 
     provider = "google"
     provider_subject = _str(claims.get("sub"))
-    email = _str(claims.get("email")).lower()
+    email = address_key(claims.get("email"))
     if not provider_subject:
         raise HTTPException(status_code=401, detail="Google subject is required")
 

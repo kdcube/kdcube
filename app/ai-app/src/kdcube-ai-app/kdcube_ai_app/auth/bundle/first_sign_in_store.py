@@ -14,6 +14,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
+from kdcube_ai_app.auth.addresses import address_key, address_key_sql
 from kdcube_ai_app.auth.bundle.session_schema import (
     TABLE_ISSUANCES,
     TABLE_SESSIONS,
@@ -116,7 +117,7 @@ CREATE TABLE IF NOT EXISTS {schema}.first_sign_in_requests (
 
 
 def norm(value: Any) -> str:
-    return str(value or "").strip().lower()
+    return address_key(value)
 
 
 @dataclass(frozen=True)
@@ -273,11 +274,11 @@ class FirstSignInStore:
                        COALESCE(u.roles ? $4, FALSE) AS administrator,
                        COALESCE(p.kept_out, FALSE) OR COALESCE(u.disabled, FALSE) AS kept_out
                 FROM (SELECT subject, state, disabled, created_at, record->'roles' AS roles,
-                             NULLIF(lower(btrim(record->>'email')), '') AS claimed,
+                             NULLIF({address_key_sql("btrim(record->>'email')")}, '') AS claimed,
                              record->'metadata'->'email_verified' = 'true'::jsonb
                                  OR record->'metadata'->'email_verified' IS NULL
                                     AND record->'metadata'->'google_email_verified' = 'true'::jsonb
-                                    AND lower(btrim(record->'metadata'->>'google_email')) = lower(btrim(record->>'email'))
+                                    AND {address_key_sql("btrim(record->'metadata'->>'google_email')")} = {address_key_sql("btrim(record->>'email')")}
                                  AS says_verified
                       FROM {schema}.{TABLE_USERS} WHERE tenant = $1 AND project = $2) AS u
                 FULL JOIN (SELECT subject, NULLIF(email_norm, '') AS email_norm, first_sign_in_at, kept_out
@@ -369,7 +370,7 @@ class FirstSignInStore:
             async with self._pool.acquire() as connection:
                 rows = await connection.fetch(
                     f"""SELECT subject FROM {bundle_schema}.{TABLE_USERS}
-                        WHERE tenant = $1 AND project = $2 AND lower(record->>'email') = $3
+                        WHERE tenant = $1 AND project = $2 AND {address_key_sql("record->>'email'")} = $3
                         UNION
                         SELECT subject FROM {self.schema}.first_sign_in_people WHERE email_norm = $3""",
                     self.tenant, self.project, address)
@@ -404,7 +405,7 @@ class FirstSignInStore:
         bundle_schema = bundle_session_schema(tenant=self.tenant, project=self.project)
         rows = await connection.fetch(
             f"""SELECT subject FROM {bundle_schema}.{TABLE_USERS}
-                WHERE tenant = $1 AND project = $2 AND lower(record->>'email') = $3
+                WHERE tenant = $1 AND project = $2 AND {address_key_sql("record->>'email'")} = $3
                   AND coalesce(record->'metadata'->>'email_verified', '') IS DISTINCT FROM 'false'
                 UNION
                 SELECT subject FROM {self.schema}.first_sign_in_people WHERE email_norm = $3""",
@@ -476,7 +477,7 @@ class FirstSignInStore:
         try:
             async with self._pool.acquire() as connection:
                 rows = await connection.fetch(
-                    f"""SELECT lower(record->>'email') AS mail FROM {bundle_schema}.{TABLE_USERS}
+                    f"""SELECT {address_key_sql("record->>'email'")} AS mail FROM {bundle_schema}.{TABLE_USERS}
                         WHERE tenant = $1 AND project = $2 AND subject = ANY($3::text[])
                           AND coalesce(record->>'email', '') <> ''
                           AND coalesce(record->'metadata'->>'email_verified', '') IS DISTINCT FROM 'false'
