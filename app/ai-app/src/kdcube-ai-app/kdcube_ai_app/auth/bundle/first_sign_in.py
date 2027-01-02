@@ -112,7 +112,20 @@ def first_sign_in(provider: Mapping[str, Any] | None) -> FirstSignIn:
     )
 
 
+def server_accounts(provider: Mapping[str, Any] | None) -> frozenset[str]:
+    """The accounts that belong to the server itself and to no person, from ``server_accounts`` of the provider's entry:
+    whole addresses, or account ids as they are. It only marks them where accounts are shown; it lets nobody in. It
+    stands beside ``first_sign_in``, not in it, so that a version without it still reads that rule."""
+    said = (provider or {}).get("server_accounts")
+    if said is None:
+        return frozenset()
+    if not isinstance(said, (list, tuple)) or not all(isinstance(one, str) and one.strip() for one in said):
+        raise ValueError("server_accounts must be a list of e-mail addresses or account ids")
+    named = {one.strip() for one in said}
+    return frozenset(named | {one.lower() for one in named if "@" in one})
+
+
 __all__ = [
     "FirstSignIn", "FirstSignInFull", "FirstSignInRefused", "MESSAGE", "MESSAGE_FULL", "REASON", "REASON_FULL",
-    "first_sign_in",
+    "first_sign_in", "server_accounts",
 ]

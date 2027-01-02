@@ -628,6 +628,17 @@ Validation rules:
   each ingress process. Keepalives alone write nothing: they wait until something real is sent, 64 KB are reached or a
   connection of the person ends; a process that dies loses at most that much for each person, and its last minute. A delegated Card's socket counts for the person who granted the Card. The bytes are counted before the
   web server packs them.
+- **Page and machine bytes** have their own hourly hashes, with the same user fields and 48-hour retention:
+  `kdcube:sent-page-bytes:{tenant}:{project}:{hour}` and `kdcube:sent-machine-bytes:{tenant}:{project}:{hour}`.
+  A verified delegated Card sign-in counts as machine traffic, for its grantor. Other sign-ins count as page traffic,
+  including page sockets and derived sessions. The connection's transport and requested role do not select the sum.
+  The existing `sent-bytes` hash keeps the combined total so applications can migrate independently. All three are
+  observations from the versions that wrote them: a missing split field is unknown, including older hours, and an hour
+  shared with an older process may have a partial split. Consumers must retain that uncertainty when migrating.
+  The three hashes are
+  written in the same transaction, once a minute per ingress process. Quiet keepalives wait independently for each kind;
+  connection end releases only its own kind's pending bytes. A stopped process flushes both. A lost transaction answer
+  can cause a retry to count bytes twice, as with the combined counter before the split; these are operational counters.
 - **The pages a person may keep open** are what an application writes into the hash `kdcube:person-pages:{tenant}:{project}`,
   user id to JSON: `{"pages": 20, "code": "...", "message": "..."}`. A further event stream is then answered with 429 and that
   code and message; a page that comes back under its `stream_id` keeps its place. Sockets are never refused. A browser's

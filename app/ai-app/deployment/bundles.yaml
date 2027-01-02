@@ -454,7 +454,7 @@ bundles:
               delegable_permissions: ["linkedin:profile"]
             - grant: "linkedin:post"
               label: "Post and comment on LinkedIn"
-              description: "Publish posts and comments through connected LinkedIn accounts."
+              description: "Publish, change and delete posts and comments on LinkedIn as the approving member."
               delegable_roles: ["kdcube:role:registered", "kdcube:role:paid", "kdcube:role:privileged", "kdcube:role:super-admin"]
               delegable_permissions: ["linkedin:post"]
             - grant: "linkedin:org:post"
@@ -2757,7 +2757,7 @@ bundles:
                 # separate comment scope outside Community Management API.
                 linkedin:post:
                   label: "Post and comment on LinkedIn"
-                  description: "Publish posts and comments on LinkedIn as the approving member."
+                  description: "Publish, change and delete posts and comments on LinkedIn as the approving member."
                   provider_scopes:
                   - "w_member_social"
                 # Organization-lane claims: org scopes only — the adapter must

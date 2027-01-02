@@ -990,6 +990,8 @@ async def _delegated_handler():
 
 @pytest.mark.asyncio
 async def test_socketio_connect_accepts_scoped_federated_data_bus_token(monkeypatch):
+    from kdcube_ai_app.apps.chat.ingress.person_traffic import PersonTraffic
+
     authority = {
         "delegated_card_binding": {
             "access_id": "worker-card-a",
@@ -999,6 +1001,8 @@ async def test_socketio_connect_accepts_scoped_federated_data_bus_token(monkeypa
     handler, grant = await _federated_handler(
         monkeypatch, identity_authority=authority
     )
+    handler.app.state.person_traffic = PersonTraffic(None)
+    handler.sio.manager = SimpleNamespace(eio_sid_from_sid=lambda sid, namespace: "engine-1")
 
     ok = await handler._handle_connect(
         "socket-1",
@@ -1016,6 +1020,9 @@ async def test_socketio_connect_accepts_scoped_federated_data_bus_token(monkeypa
     )
 
     assert ok is True
+    assert handler.app.state.person_traffic._sockets["engine-1"] == (
+        "tenant-a", "project-a", "telegram:42", False,
+    )
     assert handler._sid_to_session_id["socket-1"] == grant.session.session_id
     assert handler.sio.rooms == [("socket-1", grant.session.session_id)]
     assert handler.sio.saved_sessions["socket-1"]["user_session"]["user_id"] == "telegram:42"
@@ -1032,7 +1039,11 @@ async def test_socketio_connect_accepts_scoped_federated_data_bus_token(monkeypa
 
 @pytest.mark.asyncio
 async def test_socketio_connect_uses_card_bearer_directly_for_data_bus(monkeypatch):
+    from kdcube_ai_app.apps.chat.ingress.person_traffic import PersonTraffic
+
     handler, calls = await _delegated_handler()
+    handler.app.state.person_traffic = PersonTraffic(None)
+    handler.sio.manager = SimpleNamespace(eio_sid_from_sid=lambda sid, namespace: "engine-card-1")
     noted = []
     monkeypatch.setattr(handler, "_access_changed", SimpleNamespace(
         connected=lambda sid, **scope: noted.append((sid, scope["tenant"], scope["project"],
@@ -1060,6 +1071,9 @@ async def test_socketio_connect_uses_card_bearer_directly_for_data_bus(monkeypat
     )
 
     assert ok is True
+    assert handler.app.state.person_traffic._sockets["engine-card-1"] == (
+        "tenant-a", "project-a", "user-a", True,
+    )
     assert len(calls) == 1
     assert calls[0]["bearer_token"] == "card-bearer-secret"
     assert calls[0]["resource"] == resource
