@@ -104,9 +104,21 @@ async def test_an_ending_process_does_not_count_beside_one_that_takes_work(endin
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ending", [HOST_DRAINING, STOPPING])
-async def test_while_the_only_process_is_ending_the_queue_stays_open_for_its_successor(ending):
+async def test_ending_processes_alone_give_no_capacity(ending):
     redis = _Store()
-    await _heartbeat(redis, 1, 9, ending)
+    for pid in (1, 2):
+        await _heartbeat(redis, pid, 0, ending)
+    assert await _capacity(redis) == (0, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("places", [0, -10, None, "many"])
+async def test_a_process_without_a_usable_number_of_places_changes_nothing(places):
+    redis = _Store()
+    await _heartbeat(redis, 1, 9)
+    await _heartbeat(redis, 2, 0)
+    key = next(key for key in redis.values if key.endswith(":2"))
+    redis.values[key] = json.dumps({**json.loads(redis.values[key]), "max_capacity": places})
     assert await _capacity(redis) == (1, ONE)
 
 
@@ -120,7 +132,7 @@ async def test_a_stale_process_and_another_service_count_for_nothing():
 
 @pytest.mark.parametrize("metadata", [None, {}, {"processor": None}, {"processor": {}}, {"sse": {}}])
 def test_a_heartbeat_that_does_not_say_counts(metadata):
-    assert takes_work({"health_status": "ServiceHealth.DEGRADED", "metadata": metadata})
+    assert takes_work({"health_status": "ServiceHealth.DEGRADED", "metadata": metadata}, 10)
 
 
 @pytest.mark.asyncio
@@ -135,8 +147,8 @@ async def test_the_capacity_view_counts_alike_and_still_shows_how_full_a_process
 
 
 def test_the_monitoring_view_counts_alike():
-    processes = [{"status": "degraded", "metadata": ACCEPTING}, {"status": "healthy", "metadata": HOST_DRAINING},
-                 {"status": "stale", "metadata": ACCEPTING}]
+    processes = [{"capacity": 10, "status": status, "metadata": metadata} for status, metadata in
+                 (("degraded", ACCEPTING), ("healthy", HOST_DRAINING), ("stale", ACCEPTING))]
     (info,), = _build_actual_processes_data({"instance-1": {"chat_proc": processes}}).values()
     assert (info.process_count, info.healthy_processes) == (3, 1)
 
@@ -189,5 +201,6 @@ async def test_the_queue_limits_still_refuse_when_they_are_reached(user_type, li
 
 @with_redis
 @pytest.mark.asyncio
-async def test_without_any_living_process_everybody_is_still_refused():
-    assert await _ask(0, 0, UserType.PRIVILEGED, age=31) == (False, "no_healthy_processes")
+@pytest.mark.parametrize("heartbeat", [{"age": 31}, {"metadata": HOST_DRAINING}, {"metadata": STOPPING}])
+async def test_everybody_is_refused_when_no_process_takes_work(heartbeat):
+    assert await _ask(0, 0, UserType.PRIVILEGED, **heartbeat) == (False, "no_healthy_processes")

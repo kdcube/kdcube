@@ -283,7 +283,7 @@ class DynamicCapacityCalculator:
                         continue
 
                     # Counted as the gateway counts it; the status beside it tells how full the process is.
-                    is_healthy = takes_work(heartbeat)
+                    is_healthy = takes_work(heartbeat, heartbeat.get('max_capacity'))
 
                     # Group by instance and service
                     service_key = f"{service_type}_{service_name}"

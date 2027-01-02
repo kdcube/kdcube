@@ -174,7 +174,7 @@ def _build_actual_processes_data(
             else:
                 service_type, service_name = "chat", service_key
             # As the gateway counts: a busy process works, one that is gone or ending doesn't.
-            healthy_count = sum(1 for p in procs if p.get("status") != "stale" and takes_work(p))
+            healthy_count = sum(1 for p in procs if p.get("status") != "stale" and takes_work(p, p.get("capacity")))
             total_load = sum(int(p.get("load") or 0) for p in procs)
             total_capacity = sum(int(p.get("capacity") or 0) for p in procs)
             result[instance_id].append(

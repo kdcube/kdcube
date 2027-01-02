@@ -6,7 +6,7 @@
 import json
 import time
 import os
-from typing import Set, Dict, Any, List, Tuple
+from typing import Set, Dict, Any, Tuple
 
 from kdcube_ai_app.auth.sessions import UserSession, UserType, RequestContext
 from kdcube_ai_app.infra.availability.health_and_heartbeat import takes_work
@@ -68,8 +68,8 @@ async def _get_capacity_from_process_index(
     await redis.zremrangebyscore(index_key, "-inf", stale_before)
     keys = await redis.zrange(index_key, 0, -1)
 
-    working: List[int] = []   # the capacity of each process that takes work
-    ending: List[int] = []    # and of each one that only finishes what it has
+    working_count = 0
+    actual_capacity = 0
     for key in keys or []:
         try:
             data = await redis.get(key)
@@ -90,16 +90,15 @@ async def _get_capacity_from_process_index(
                 continue
 
             max_cap = int(heartbeat.get("max_capacity") or 0)
-            effective = int(max_cap * (1 - capacity_buffer))
-            queue_cap = int(max_cap * queue_depth_multiplier)
-            (working if takes_work(heartbeat) else ending).append(effective + queue_cap)
+            if takes_work(heartbeat, max_cap):
+                working_count += 1
+                effective = int(max_cap * (1 - capacity_buffer))
+                queue_cap = int(max_cap * queue_depth_multiplier)
+                actual_capacity += effective + queue_cap
         except Exception as e:
             logger.debug("Error parsing indexed process heartbeat %s: %s", key, e)
 
-    # While the only processes are ending, their successor is on its way and the queue holds the work for it. Counting
-    # none would refuse everybody until it is ready.
-    counted = working or ending
-    return len(counted), sum(counted)
+    return working_count, actual_capacity
 
 
 async def _get_alive_instances_from_process_index(
