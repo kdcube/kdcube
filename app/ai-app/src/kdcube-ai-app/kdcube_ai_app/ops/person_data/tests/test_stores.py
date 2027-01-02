@@ -140,3 +140,57 @@ async def test_with_the_secrets_in_files_no_folder_keeps_the_persons_id(tmp_path
     assert await manager.get_user_secret(user_id="google:777", bundle_id="two@1-0", key="token") == "made-up"
     assert await manager.get_secret("bundles.one@1-0.secrets.shared") == "made-up"
     assert await store.remove(ANN) == 0
+
+
+async def test_with_the_secrets_at_amazon_their_documents_go_and_nobody_elses(monkeypatch):
+    from contextlib import asynccontextmanager
+    from kdcube_ai_app.infra.secrets.manager import AwsSecretsManagerSecretsManager, SecretsManagerConfig, SecretsManagerError
+
+    class Missing(Exception):
+        response = {"Error": {"Code": "ResourceNotFoundException"}}
+
+    class Amazon:
+        def __init__(self):
+            self.documents = {}
+
+        async def get_secret_value(self, *, SecretId):
+            if SecretId not in self.documents:
+                raise Missing
+            return {"SecretString": self.documents[SecretId]}
+
+        async def put_secret_value(self, *, SecretId, SecretString):
+            if SecretId not in self.documents:
+                raise Missing
+            self.documents[SecretId] = SecretString
+
+        async def create_secret(self, *, Name, SecretString):
+            self.documents[Name] = SecretString
+
+        async def delete_secret(self, *, SecretId, ForceDeleteWithoutRecovery):
+            assert ForceDeleteWithoutRecovery, "a deleted secret must not wait somewhere for days"
+            del self.documents[SecretId]
+
+    amazon = Amazon()
+
+    @asynccontextmanager
+    async def client():
+        yield amazon
+
+    manager = AwsSecretsManagerSecretsManager(SecretsManagerConfig(
+        provider="aws-sm", component="test", aws_sm_prefix="made-up", tenant="t", project="p"))
+    monkeypatch.setattr(manager, "_client_cm", client)
+    store = SecretStore(manager)
+    with pytest.raises(SecretsManagerError):   # no list of the secrets: nobody knows, so nothing is called empty
+        await store.count(ANN)
+    for user in ("google:77", "google:777", "agent:x"):
+        await manager.set_user_secret(user_id=user, key="token", value="made-up")
+        await manager.set_user_secret(user_id=user, bundle_id="one@1-0", key="token", value="made-up")
+    await manager.set_secret("bundles.one@1-0.secrets.shared", "made-up")
+
+    assert (await store.count(ANN), await store.remove(ANN), await store.count(ANN)) == (4, 4, 0)
+
+    assert len(amazon.documents) == 4, "the other person's two, the app's own and the list"
+    assert "google:77." not in "".join(amazon.documents.values()) and "agent:x" not in "".join(amazon.documents.values())
+    assert await manager.get_user_secret(user_id="google:777", bundle_id="one@1-0", key="token") == "made-up"
+    assert await manager.get_secret("bundles.one@1-0.secrets.shared") == "made-up"
+    assert await store.remove(ANN) == 0

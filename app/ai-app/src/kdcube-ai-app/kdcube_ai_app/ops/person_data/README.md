@@ -37,6 +37,8 @@ in no output: no output names a person.
 4. **Look again.** Is nothing left, the apps' holds are lifted.
 
 It can't be undone. Backups and logs outside the deployment are not touched.
+With the secrets in AWS Secrets Manager, the person's own secrets are deleted at once, without a waiting time. The list of
+all secret names still has its last version from before, with the person's id in it, until the next secret is written.
 
 **Their user at the identity provider stays.** `signs_in_with` names it, for example `cognito`. This command comes first,
 because it finds the person's addresses and agents by their account; removing the sign-in for good
