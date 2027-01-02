@@ -121,11 +121,33 @@ App stylesheets therefore win the cascade at equal specificity. The
 Keep large CSS bodies in an app-owned public asset and reference it by URL;
 `bundles.yaml` carries intent (tokens, URLs), not stylesheets.
 
+## One script of the site
+
+A site can load one script of its own in the head of its list pages, for
+example the one that asks a visitor for consent and then counts visits:
+
+```yaml
+public_content:
+  blog:
+    list_script: /assets/visits.js
+```
+
+- It stands once for the alias and holds for all its catalog pages, search
+  results included. Without it the pages are as before. Item pages don't get it.
+- Only a path on the page's own address is accepted, ending in `.js` or `.mjs`,
+  with an optional query such as `?v=2`. Anything else (`https://…`, `//…`) is a
+  configuration error, like an unsafe theme token.
+- It is loaded with `defer`: after the page is read, and it doesn't hold the
+  page up.
+- KDCube checks where the script comes from, not what it does. What it loads or
+  sends, and that it waits for the visitor's consent, is the site's own part.
+
 ## What stays fixed
 
 Presentation never changes routes, canonical URLs, sitemap output, search
 semantics, pagination behavior, or the crawlable metadata — those are the
 SDK's side of the boundary. The public header stays auth-neutral: the chrome
 renders only the links the config declares and carries no identity scripts.
+The only script an app can add is the alias's `list_script` above.
 A future renderer protocol may allow full layout replacement; until then the
 token + stylesheet surface is the supported customization path.

@@ -183,6 +183,11 @@ _THEME_TOKEN_KEY_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
 _THEME_TOKEN_VALUE_RE = re.compile(r"^[^<>{};]*$")
 
 
+# A script of the site itself: one path on the page's own address. "//" and "/\\" would name another server; blanks and
+# control characters are left out by a browser and could turn a path into one of those.
+_OWN_SCRIPT_RE = re.compile(r"/(?![/\\])[A-Za-z0-9._~%@+=,/-]*\.m?js(?:\?[A-Za-z0-9._~%=&-]*)?")
+
+
 def _clean_theme_map(raw: Dict[str, Any]) -> Dict[str, str]:
     clean: Dict[str, str] = {}
     for key, value in (raw or {}).items():
@@ -358,6 +363,14 @@ class PublicContentAliasConfig(BaseModel):
             "stylesheets loaded after the SDK defaults."
         ),
     )
+    list_script: str = Field(
+        default="",
+        description=(
+            "One script of the site, loaded in the head of every catalog/list "
+            "page: a path on the site's own address, such as "
+            "/assets/visits.js. An address of another server is refused."
+        ),
+    )
     catalogs: List[PublicContentCatalogConfig] = Field(default_factory=list)
     chrome: Optional[PublicContentChromeConfig] = None
 
@@ -383,6 +396,17 @@ class PublicContentAliasConfig(BaseModel):
         if not alias or not _SLUG_RE.match(alias):
             raise ValueError(f"invalid public content alias: {value!r}")
         return alias
+
+    @field_validator("list_script", mode="before")
+    @classmethod
+    def _validate_list_script(cls, value: Any) -> str:
+        if value is None or value == "":
+            return ""
+        if not isinstance(value, str) or not _OWN_SCRIPT_RE.fullmatch(value):
+            raise ValueError(
+                "list_script must be one script path on the site's own address, such as /assets/visits.js"
+            )
+        return value
 
     @field_validator("root_redirect")
     @classmethod

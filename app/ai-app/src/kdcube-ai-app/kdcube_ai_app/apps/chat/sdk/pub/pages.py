@@ -717,6 +717,8 @@ def render_catalog_page(
             f'<meta property="og:description" content="{_esc(description)}" />',
         ]
     )
+    if config.list_script:
+        head_parts.append(f'<script src="{_esc(config.list_script)}" defer></script>')
     # Search-result windows are session-shaped URLs; keep crawlers on the
     # canonical browse pages.
     return _document(

@@ -11,6 +11,8 @@ import copy
 import json
 import pathlib
 
+import pytest
+
 from kdcube_ai_app.apps.chat.sdk.pub.model import INDEX_SCHEMA, PublicContentItem
 from kdcube_ai_app.apps.chat.sdk.pub.registry import PublicContentRegistry
 from kdcube_ai_app.apps.chat.sdk.pub.service import (
@@ -494,6 +496,43 @@ def test_presentation_rejects_unsafe_theme_tokens():
         "theme": {"ink": "#111}</style><script>x()</script>"},
     }
     assert "news" not in resolve_alias_configs(props)
+
+
+def _with_list_script(value):
+    props = copy.deepcopy(_PROPS)
+    props["public_content"]["news"]["list_script"] = value
+    return props
+
+
+def test_list_script_stands_once_in_the_head_of_list_pages_only(tmp_path):
+    _seed(tmp_path)
+    props = _with_list_script("/assets/visits.js?v=2")
+    tag = '<script src="/assets/visits.js?v=2" defer></script>'
+    for query in ({}, {"q": "alpha"}):
+        page = _serve(tmp_path, "news/kdcube/blogs", props=props, query_params=query).content.decode("utf-8")
+        assert page.count(tag) == 1 and page.index(tag) < page.index("</head>")
+        # Nothing else of the page changes.
+        before = _serve(tmp_path, "news/kdcube/blogs", query_params=query).content.decode("utf-8")
+        assert page.replace(tag, "") == before
+    item = "news/kdcube/blogs/2026-07-02-beta"
+    assert _serve(tmp_path, item, props=props).content == _serve(tmp_path, item).content
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_an_empty_list_script_is_no_script(tmp_path, value):
+    _seed(tmp_path)
+    page = _serve(tmp_path, "news/kdcube/blogs", props=_with_list_script(value)).content
+    assert page == _serve(tmp_path, "news/kdcube/blogs").content
+
+
+@pytest.mark.parametrize("value", [
+    "https://elsewhere.example/a.js", "HTTPS://elsewhere.example/a.js", "//elsewhere.example/a.js",
+    "/\\elsewhere.example/a.js", "\\\\elsewhere.example/a.js", "/\t/elsewhere.example/a.js", "/\n/elsewhere.example/a.js",
+    " //elsewhere.example/a.js", "/a.js\n", "data:text/javascript,x", "javascript:x//a.js", "assets/a.js", "/", "/a.css",
+    '/a.js"></script><script>x()//.js', "/a.js#x", ["/a.js"], {"src": "/a.js"}, True,
+])
+def test_list_script_takes_only_a_path_on_the_own_address(value):
+    assert "news" not in resolve_alias_configs(_with_list_script(value))
 
 
 def test_empty_fold_renders_deliberate_empty_state(tmp_path):
