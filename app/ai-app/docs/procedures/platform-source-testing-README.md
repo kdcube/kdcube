@@ -275,6 +275,9 @@ grouped package-tree runs below:
 export BUNDLE_UNDER_TEST="$REFERENCE_BUNDLE"
 ```
 
+A whole run without it reports every test of `sdk/tests/bundle` as an error,
+about a hundred in all. They say nothing about the change under test.
+
 The ReAct v2 and v3 tool tests currently contain matching module basenames.
 The SDK's `examples/mcp` package also has the same top-level name as the
 installed `mcp` distribution when pytest collects it below namespace-package
