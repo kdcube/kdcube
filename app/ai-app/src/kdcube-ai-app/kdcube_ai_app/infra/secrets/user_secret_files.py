@@ -397,6 +397,35 @@ class UserSecretFileStore:
         except (OSError, UnicodeError, ValueError):
             raise UserSecretFileError("user_secret_storage_unavailable") from None
 
+    def drop_empty_folders(self, *, user_id: str) -> int:
+        """For a person who is deleted, after their secrets: their folder in each bundle, which carries their id, goes.
+
+        What a broken-off write left in it goes too. A folder that still holds a secret stays."""
+        try:
+            if not self._verify(self._root):
+                return 0
+            dropped = 0
+            for owner in list(os.scandir(self._root)):
+                if owner.is_file(follow_symlinks=False):
+                    continue
+                try:
+                    chain = self._chain(owner.name, user_id)
+                except UserSecretFileError:
+                    continue  # not a bundle folder (e.g. platform/)
+                if not self._existing(chain):
+                    continue
+                left = list(os.scandir(chain[-1]))
+                if any(not entry.name.startswith(".") or not entry.is_file(follow_symlinks=False) for entry in left):
+                    continue
+                for entry in left:
+                    os.unlink(entry.path)
+                os.rmdir(chain[-1])
+                self._fsync_folder(chain[-2])
+                dropped += 1
+            return dropped
+        except (OSError, UnicodeError, ValueError):
+            raise UserSecretFileError("user_secret_storage_unavailable") from None
+
     def list_keys(self, *, user_id: str | None = None, bundle_id: str | None = None) -> list[str]:
         """Provider keys from the folder listing: one user and bundle, or every user secret (``users.__keys``)."""
         try:
