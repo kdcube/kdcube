@@ -264,6 +264,8 @@ services:
   #      - kdcube-internal
 
   chat-ingress:
+    # As chat-proc: a small first process collects ended helpers.
+    init: true
     user: "${KDCUBE_RUN_UID:-1000}:${KDCUBE_RUN_GID:-1000}"  # the host uid on Linux hosts whose user is not 1000
     logging: *kdcube-logging
     image: kdcube-chat-ingress:${KDCUBE_IMAGE_TAG:-latest}
@@ -322,6 +324,9 @@ services:
       - "127.0.0.1:${CHAT_APP_PORT:-8010}:8010"
 
   chat-proc:
+    # A small first process collects what git and the page builds leave behind when they end, as in the ECS tasks.
+    # Without it they add up as ended processes for as long as the container runs. It passes SIGTERM on.
+    init: true
     logging: *kdcube-logging
     # The stop window proc's graceful shutdown is sized for (PROC_CONTAINER_STOP_TIMEOUT_SEC, default 120, as
     # the ECS stopTimeout): without it Docker kills proc 10 s after SIGTERM, before its shutdown (the Data Bus
