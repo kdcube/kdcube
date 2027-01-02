@@ -123,17 +123,18 @@ Keep large CSS bodies in an app-owned public asset and reference it by URL;
 
 ## One script of the site
 
-A site can load one script of its own in the head of its list pages, for
+A site can load one script of its own in the head of its public pages, for
 example the one that asks a visitor for consent and then counts visits:
 
 ```yaml
 public_content:
   blog:
-    list_script: /assets/visits.js
+    page_script: /assets/visits.js
 ```
 
 - It stands once for the alias and holds for all its catalog pages, search
-  results included. Without it the pages are as before. Item pages don't get it.
+  results included, and for all its item pages. Without it the pages are as
+  before.
 - Only a path on the page's own address is accepted, ending in `.js` or `.mjs`,
   with an optional query such as `?v=2`. Anything else (`https://…`, `//…`) is a
   configuration error, like an unsafe theme token: the alias's pages are not
@@ -150,6 +151,6 @@ Presentation never changes routes, canonical URLs, sitemap output, search
 semantics, pagination behavior, or the crawlable metadata — those are the
 SDK's side of the boundary. The public header stays auth-neutral: the chrome
 renders only the links the config declares and carries no identity scripts.
-The only script an app can add is the alias's `list_script` above.
+The only script an app can add is the alias's `page_script` above.
 A future renderer protocol may allow full layout replacement; until then the
 token + stylesheet surface is the supported customization path.

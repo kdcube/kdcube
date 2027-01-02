@@ -498,30 +498,29 @@ def test_presentation_rejects_unsafe_theme_tokens():
     assert "news" not in resolve_alias_configs(props)
 
 
-def _with_list_script(value):
+def _with_page_script(value):
     props = copy.deepcopy(_PROPS)
-    props["public_content"]["news"]["list_script"] = value
+    props["public_content"]["news"]["page_script"] = value
     return props
 
 
-def test_list_script_stands_once_in_the_head_of_list_pages_only(tmp_path):
+def test_page_script_stands_once_in_the_head_of_every_page(tmp_path):
     _seed(tmp_path)
-    props = _with_list_script("/assets/visits.js?v=2")
+    props = _with_page_script("/assets/visits.js?v=2")
     tag = '<script src="/assets/visits.js?v=2" defer></script>'
-    for query in ({}, {"q": "alpha"}):
-        page = _serve(tmp_path, "news/kdcube/blogs", props=props, query_params=query).content.decode("utf-8")
+    item = "news/kdcube/blogs/2026-07-02-beta"
+    for path, query in (("news/kdcube/blogs", {}), ("news/kdcube/blogs", {"q": "alpha"}), (item, {})):
+        page = _serve(tmp_path, path, props=props, query_params=query).content.decode("utf-8")
         assert page.count(tag) == 1 and page.index(tag) < page.index("</head>")
         # Nothing else of the page changes.
-        before = _serve(tmp_path, "news/kdcube/blogs", query_params=query).content.decode("utf-8")
-        assert page.replace(tag, "") == before
-    item = "news/kdcube/blogs/2026-07-02-beta"
-    assert _serve(tmp_path, item, props=props).content == _serve(tmp_path, item).content
+        before = _serve(tmp_path, path, query_params=query).content.decode("utf-8")
+        assert page.replace(tag + "\n" if path == item else tag, "") == before
 
 
 @pytest.mark.parametrize("value", [None, ""])
-def test_an_empty_list_script_is_no_script(tmp_path, value):
+def test_an_empty_page_script_is_no_script(tmp_path, value):
     _seed(tmp_path)
-    page = _serve(tmp_path, "news/kdcube/blogs", props=_with_list_script(value)).content
+    page = _serve(tmp_path, "news/kdcube/blogs", props=_with_page_script(value)).content
     assert page == _serve(tmp_path, "news/kdcube/blogs").content
 
 
@@ -531,13 +530,13 @@ def test_an_empty_list_script_is_no_script(tmp_path, value):
     " //elsewhere.example/a.js", "/a.js\n", "data:text/javascript,x", "javascript:x//a.js", "assets/a.js", "/", "/a.css",
     '/a.js"></script><script>x()//.js', "/a.js#x", ["/a.js"], {"src": "/a.js"}, True,
 ])
-def test_list_script_takes_only_a_path_on_the_own_address(value):
-    assert "news" not in resolve_alias_configs(_with_list_script(value))
+def test_page_script_takes_only_a_path_on_the_own_address(value):
+    assert "news" not in resolve_alias_configs(_with_page_script(value))
 
 
 def test_the_log_says_which_setting_is_wrong(caplog):
-    resolve_alias_configs(_with_list_script("https://elsewhere.example/a.js"))
-    assert "alias=news" in caplog.text and "list_script: " in caplog.text
+    resolve_alias_configs(_with_page_script("https://elsewhere.example/a.js"))
+    assert "alias=news" in caplog.text and "page_script: " in caplog.text
     assert "elsewhere.example" not in caplog.text
 
 

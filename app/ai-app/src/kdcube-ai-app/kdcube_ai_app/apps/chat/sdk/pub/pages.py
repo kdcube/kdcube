@@ -41,6 +41,7 @@ from kdcube_ai_app.apps.chat.sdk.pub.model import (
     PublicContentChromeConfig,
     PublicContentIndexEntry,
 )
+from kdcube_ai_app.apps.chat.sdk.pub.render import page_script_tag
 from kdcube_ai_app.apps.chat.sdk.pub.textfmt import sanitize_inline_html
 
 _RAIL_ITEM_CAP = 120
@@ -717,8 +718,8 @@ def render_catalog_page(
             f'<meta property="og:description" content="{_esc(description)}" />',
         ]
     )
-    if config.list_script:
-        head_parts.append(f'<script src="{_esc(config.list_script)}" defer></script>')
+    if config.page_script:
+        head_parts.append(page_script_tag(config))
     # Search-result windows are session-shaped URLs; keep crawlers on the
     # canonical browse pages.
     return _document(

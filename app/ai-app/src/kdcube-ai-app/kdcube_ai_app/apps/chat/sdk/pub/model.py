@@ -363,11 +363,11 @@ class PublicContentAliasConfig(BaseModel):
             "stylesheets loaded after the SDK defaults."
         ),
     )
-    list_script: str = Field(
+    page_script: str = Field(
         default="",
         description=(
             "One script of the site, loaded in the head of every catalog/list "
-            "page: a path on the site's own address, such as "
+            "page and every item page: a path on the site's own address, such as "
             "/assets/visits.js. An address of another server is refused."
         ),
     )
@@ -397,14 +397,14 @@ class PublicContentAliasConfig(BaseModel):
             raise ValueError(f"invalid public content alias: {value!r}")
         return alias
 
-    @field_validator("list_script", mode="before")
+    @field_validator("page_script", mode="before")
     @classmethod
-    def _validate_list_script(cls, value: Any) -> str:
+    def _validate_page_script(cls, value: Any) -> str:
         if value is None or value == "":
             return ""
         if not isinstance(value, str) or not _OWN_SCRIPT_RE.fullmatch(value):
             raise ValueError(
-                "list_script must be one script path on the site's own address, such as /assets/visits.js"
+                "page_script must be one script path on the site's own address, such as /assets/visits.js"
             )
         return value
 
