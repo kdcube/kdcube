@@ -7,7 +7,7 @@ Somebody taken off loses their sessions, and Connection Hub holds them: no Card 
 connections of their agents close. Letting them in lifts that hold, and only that one; Cards and logins are unchanged.
 
 The list notes in the same transaction as the change that this is owed (``FirstSignInStore.settle``). It is done right
-after the change. What fails is tried again by this process, and by every process when it starts.
+after the change, a take-off without waiting for anything owed for somebody else. What fails is tried again by this process, and by every process when it starts.
 
 Connection Hub asks the list itself who is taken off whenever it writes its set of held people anew (``known_to_hub``).
 So a take-off whose hold isn't in the Hub's files yet counts there too, also after Redis was lost.
@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Iterable
 from itertools import chain, repeat
 from typing import Any
 
@@ -39,14 +40,14 @@ def known_to_hub(store: FirstSignInStore) -> None:
     also_held_by(HOLD_SOURCE, store.held_now)
 
 
-async def follow(store: FirstSignInStore, *, sessions: Any, redis: Any) -> int:
-    """Do what is owed now. Returns how many changes are still owed, and tries those again by itself.
+async def follow(store: FirstSignInStore, *, sessions: Any, redis: Any, only: Iterable[str] | None = None) -> int:
+    """Do what is owed now, with ``only`` just for these accounts. Returns how many changes are still owed, and tries those again by itself.
 
     ``sessions`` is the deployment's session store, ``redis`` the one its Cards are checked in.
     """
     try:
         left = await store.settle(lambda owed: asyncio.wait_for(
-            _one(store, owed, sessions=sessions, redis=redis), ONE_CHANGE_SECONDS))
+            _one(store, owed, sessions=sessions, redis=redis), ONE_CHANGE_SECONDS), only=only)
     except FirstSignInStoreError:
         left = 1  # nobody knows how many
     if left:

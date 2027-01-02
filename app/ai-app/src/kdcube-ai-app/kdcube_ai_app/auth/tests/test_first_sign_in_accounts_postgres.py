@@ -283,7 +283,7 @@ async def test_a_signed_call_with_the_settings_and_the_accounts_as_they_really_a
     monkeypatch.setattr(session_authority_runtime, "bundle_session_store_for", lambda **_: store)
     followed = []
 
-    async def follow(of):
+    async def follow(of, *, only=None):
         followed.append(of)
         return 0
     monkeypatch.setattr(admin, "_follow", follow)

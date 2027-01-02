@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 
 import pytest
 import pytest_asyncio
@@ -41,8 +42,8 @@ class _World:
         await self.authority.register_user(sub=subject, username=own, email=mail, provider=provider or "provider",
                                            provider_subject=own, **more)
 
-    async def follow(self, people=None):
-        return await module.follow(people or self.people, sessions=self.sessions, redis=self.redis)
+    async def follow(self, people=None, *, only=None):
+        return await module.follow(people or self.people, sessions=self.sessions, redis=self.redis, only=only)
 
     async def take_off(self, **who):
         async def end(accounts):
@@ -254,6 +255,100 @@ async def test_of_two_accounts_with_one_address_the_protected_one_stays(world):
     assert await world.authority.validate_token(session.token)
     assert await world.take_off(person="provider:two", protected=protected) == {"error": "protected"}
     assert await world.take_off(address="owner@example.test", protected=protected) == {"error": "protected"}
+
+
+async def _until(said, seconds=5.0):
+    """How long it took until ``said`` was true."""
+    began = time.monotonic()
+    while not await said():
+        assert time.monotonic() - began < seconds
+        await asyncio.sleep(0.01)
+    return time.monotonic() - began
+
+
+async def test_a_take_off_waits_for_nothing_owed_for_somebody_else(world, monkeypatch):
+    """An older change hangs in the middle, with its lock held. The new one is held, answered and noted meanwhile."""
+    one, hangs, go_on = module._one, asyncio.Event(), asyncio.Event()
+
+    async def slow_for_the_old(store, owed, **more):
+        if owed.subject == "provider:old":
+            hangs.set()
+            await go_on.wait()
+        return await one(store, owed, **more)
+
+    await world.register("provider:old", "old@example.test")
+    monkeypatch.setattr(module, "_one", slow_for_the_old)
+    await world.people.take_off(address="old@example.test", subject=None, subjects=["provider:old"], actor=ACTOR)
+    backlog = asyncio.create_task(world.follow())
+    await asyncio.wait_for(hangs.wait(), 5)
+    began = time.monotonic()
+    said = await world.take_off(address=MAIL)
+    assert time.monotonic() - began < 2 and said["failed_step"] is None
+    assert await world.held(PERSON) is True and (await world.row(PERSON))["unfinished"] is False
+    assert not backlog.done() and await world.held("provider:old") is False
+    go_on.set()
+    assert await backlog == 0 and await world.held("provider:old") is True
+
+
+async def test_all_accounts_of_an_address_are_held_at_once_even_when_files_and_sessions_are_slow(world, monkeypatch):
+    from connection_hub.delegated_credentials.cards import holds
+
+    everybody = [PERSON, *(f"provider:more-{number}" for number in range(11))]
+    for subject in everybody[1:]:
+        await world.register(subject, MAIL)
+    write = holds.write_json_atomic
+
+    async def slow(*given):
+        await asyncio.sleep(0.5)
+        await write(*given)
+
+    async def slow_sessions(accounts):
+        await asyncio.sleep(1)
+        return 0
+
+    monkeypatch.setattr(holds, "write_json_atomic", slow)
+    press = asyncio.create_task(admin.take_off(
+        world.people, ACTOR, address=MAIL, end_sessions=slow_sessions, follow=world.follow))
+
+    async def all_held():
+        return all([await world.held(form) for subject in everybody for form in platform_subject_forms(subject)])
+
+    assert await _until(all_held) < 0.5 and not press.done()
+    said = await press
+    assert said["failed_step"] is None and said["person"]["count"] == 12
+    assert all(world.has_file(subject) for subject in everybody)
+
+
+async def test_a_let_in_after_a_slow_hold_has_the_last_word(world, monkeypatch):
+    one, began, go_on = module._one, asyncio.Event(), asyncio.Event()
+
+    async def slow_to_hold(store, owed, **more):
+        if owed.kept_out:
+            began.set()
+            await go_on.wait()
+        return await one(store, owed, **more)
+
+    monkeypatch.setattr(module, "_one", slow_to_hold)
+    press = asyncio.create_task(world.take_off(address=MAIL))
+    await asyncio.wait_for(began.wait(), 5)
+    let_in = asyncio.create_task(world.let_in(address=MAIL))
+    await asyncio.sleep(0.2)
+    assert not let_in.done()
+    go_on.set()
+    await asyncio.gather(press, let_in)
+    assert await world.held(PERSON) is False and await world.held("one") is False
+    assert not world.has_file(PERSON) and (await world.row(PERSON))["unfinished"] is False
+
+
+async def test_the_id_alone_is_not_held_where_it_is_somebody_elses_account(world):
+    await world.authority.register_user(sub="one", username="one", email="second@example.test", provider="other",
+                                        provider_subject="one")
+    await world.take_off(address=MAIL)
+    await rebuild_holds(world.cache, world.cards)
+    assert await world.held(PERSON) is True and await world.held("one") is False
+    await world.take_off(address="second@example.test")
+    await world.let_in(address=MAIL)
+    assert await world.held(PERSON) is False and await world.held("one") is True and await world.held("other:one") is True
 
 
 async def test_the_forms_of_an_id():

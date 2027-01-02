@@ -14,6 +14,7 @@ browser made and whose signature it has proven, ``first_sign_in_for_signed_call`
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Mapping
 from typing import Any
@@ -186,19 +187,31 @@ async def take_off(store: FirstSignInStore, actor: str, *, address: str | None =
         return {"error": ERROR_UNAVAILABLE}
     if answer.get("error") == "unknown_person":
         return {"error": ERROR_UNKNOWN_PERSON}
-    return await _followed(store, await _end_sessions_and_check(store, answer, end_sessions), follow)
+    marked = answer.pop("_marked", accounts)
+    # Together: agents lose their access at once, whatever ending the sessions takes, and the other way round.
+    left, answer = await asyncio.gather(
+        _left_to_follow(store, follow, only=marked), _end_sessions_and_check(store, answer, end_sessions))
+    return _with_what_is_left(answer, left)
 
 
 async def _followed(store: FirstSignInStore, answer: dict[str, Any], follow: Any) -> dict[str, Any]:
     """The connections of the person's agents follow the saved change. ``failed_step: "connections"`` when some don't yet."""
+    return _with_what_is_left(answer, await _left_to_follow(store, follow))
+
+
+def _with_what_is_left(answer: dict[str, Any], left: int) -> dict[str, Any]:
+    return {**answer, "failed_step": answer.get("failed_step") or "connections"} if left else answer
+
+
+async def _left_to_follow(store: FirstSignInStore, follow: Any, *, only: list[str] | None = None) -> int:
+    """``only``: just the changes of these accounts, which then wait for nobody else's."""
     if follow is None:
-        return answer
+        return 0
     try:
-        left = await follow(store)
+        return await follow(store, only=only)
     except Exception as exc:  # noqa: BLE001 - kinds only in the log
         logger.error("first sign-in list: agents' connections did not follow (%s)", type(exc).__name__)
-        left = 1
-    return {**answer, "failed_step": answer.get("failed_step") or "connections"} if left else answer
+        return 1
 
 
 async def _end_sessions_and_check(store: FirstSignInStore, answer: dict[str, Any], end_sessions: Any) -> dict[str, Any]:
@@ -251,7 +264,7 @@ async def _end_sessions(accounts: list[str]) -> int:
     return total
 
 
-async def _follow(store: FirstSignInStore) -> int:
+async def _follow(store: FirstSignInStore, *, only: list[str] | None = None) -> int:
     from kdcube_ai_app.auth.bundle.first_sign_in_follow import follow
     from kdcube_ai_app.auth.session_authority_runtime import bundle_session_store_for
     from kdcube_ai_app.infra.redis.client import get_async_redis_client

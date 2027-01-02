@@ -45,7 +45,7 @@ def store(monkeypatch):
         return len(accounts)
     made.ended, made.followed = ended, []
 
-    async def follow(of):
+    async def follow(of, *, only=None):
         made.followed.append(of)
         return 0
     monkeypatch.setattr(admin, "_follow", follow)

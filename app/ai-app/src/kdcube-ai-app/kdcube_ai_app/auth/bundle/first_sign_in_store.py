@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -137,6 +137,16 @@ def platform_subject_forms(subject: str, *, provider: str = "") -> frozenset[str
     return frozenset({subject, f"{norm(provider)}:{subject}"} if norm(provider) else {subject})
 
 
+# The id without its provider's name, as in ``platform_subject_forms``.
+_ENDING = "substr(person.subject, position(':' in person.subject) + 1)"
+
+
+def _held_forms(row: Any) -> frozenset[str]:
+    """The ids to hold for a person of ``_owed_rows``. The id alone is left out where it is somebody else's account."""
+    forms = platform_subject_forms(row["subject"], provider=row["provider"] or "")
+    return forms & {row["subject"]} if row["ending_is_anothers"] else forms
+
+
 @dataclass(frozen=True)
 class Owed:
     """A take-off (``kept_out``) or a let-in that has to be followed. ``forms`` are the ids to hold, or to free."""
@@ -169,6 +179,7 @@ class FirstSignInStore:
         self._one_request = asyncio.Lock()
         # The same for ``settle``: it holds a connection while sessions and Cards are written.
         self._one_settle = asyncio.Lock()
+        self._settle_now = asyncio.Semaphore(2)  # those of a press, beside it; never the whole pool
 
     async def ensure_schema(self) -> None:
         try:
@@ -637,7 +648,7 @@ class FirstSignInStore:
         """The mark step, one transaction: the address (if any) and every account in ``subjects`` are marked.
 
         ``was_in`` counts the accounts that were in: those with no row yet, and rows not kept out, each once.
-        ``place_freed`` is true when a place held by one of them is given up. ``{"error": "unknown_person"}`` writes
+        ``place_freed`` is true when a place held by one of them is given up. ``_marked`` names every account marked now. ``{"error": "unknown_person"}`` writes
         nothing. ``spared`` are accounts with the same address that stay as they are.
         """
 
@@ -668,6 +679,7 @@ class FirstSignInStore:
             was_in = [account for account in subjects
                       if account not in rows or not rows[account]["kept_out"]]
             await self._answer_request(connection, row_email)
+            marked = list(subjects)
             if address:
                 freed = int(freed_rows or 0) > 0
                 await connection.execute(
@@ -676,12 +688,12 @@ class FirstSignInStore:
                         ON CONFLICT (address_norm) DO UPDATE SET state = 'kept_out'""",
                     address_norm, actor,
                 )
-                await connection.execute(
+                marked += [row["subject"] for row in await connection.fetch(
                     f"""UPDATE {self.schema}.first_sign_in_people
                         SET kept_out = TRUE, kept_out_by = $2, kept_out_at = now(), pending = gen_random_uuid()::text
-                        WHERE email_norm = $1 AND NOT subject = ANY($3::text[])""",
+                        WHERE email_norm = $1 AND NOT subject = ANY($3::text[]) RETURNING subject""",
                     address_norm, actor, list(spared or ()),
-                )
+                )]
             else:
                 freed = any(rows[one]["admitted_by"] == "place" and not rows[one]["kept_out"]
                             for one in was_in if one in rows)
@@ -705,65 +717,96 @@ class FirstSignInStore:
             person = {"was_in": len(was_in) > 0, "count": len(was_in)}
             if address:
                 return {"address": {"address": address_norm, "invited": bool(invited), "kept_out_now": True},
-                        "person": person, "place_freed": freed, "state": state_now}
-            return {"person": person, "place_freed": freed, "state": state_now}
+                        "person": person, "place_freed": freed, "state": state_now, "_marked": marked}
+            return {"person": person, "place_freed": freed, "state": state_now, "_marked": marked}
 
         return await self._write(work)
 
     # ---- What has to follow a take-off or a let-in outside this database. ----
 
+    async def _owed_rows(self, connection: Any, where: str, *values: Any) -> list[Any]:
+        """Rows of the list with what their forms depend on: the provider on the account, and whether the id alone is an
+        account of another provider, so somebody else's. ``values`` are $3 and after."""
+        users = f"{bundle_session_schema(tenant=self.tenant, project=self.project)}.{TABLE_USERS}"
+        return await connection.fetch(
+            f"""SELECT person.*, account.record->>'provider' AS provider,
+                       person.subject LIKE '%:%' AND EXISTS (
+                           SELECT 1 FROM {users} AS other
+                           WHERE other.tenant = $1 AND other.project = $2 AND other.subject = {_ENDING}
+                             AND COALESCE(other.record->>'provider', '') <> ''
+                             AND lower(other.record->>'provider') <> lower(split_part(person.subject, ':', 1))
+                       ) AS ending_is_anothers
+                FROM {self.schema}.first_sign_in_people AS person
+                LEFT JOIN {users} AS account
+                  ON account.tenant = $1 AND account.project = $2 AND account.subject = person.subject
+                WHERE {where}""", self.tenant, self.project, *values)
+
     async def held_now(self) -> set[str]:
         """Every form of the id of everybody taken off, as it is saved now, followed already or not."""
-        users = f"{bundle_session_schema(tenant=self.tenant, project=self.project)}.{TABLE_USERS}"
         async with self._pool.acquire() as connection:
-            rows = await connection.fetch(
-                f"""SELECT person.subject, account.record->>'provider' AS provider
-                    FROM {self.schema}.first_sign_in_people AS person
-                    LEFT JOIN {users} AS account
-                      ON account.tenant = $1 AND account.project = $2 AND account.subject = person.subject
-                    WHERE person.kept_out""", self.tenant, self.project)
-        return {form for row in rows for form in platform_subject_forms(row["subject"], provider=row["provider"] or "")}
+            rows = await self._owed_rows(connection, "person.kept_out")
+        return {form for row in rows for form in _held_forms(row)}
 
-    async def settle(self, follow: Callable[[Owed], Awaitable[None]]) -> int:
+    async def settle(self, follow: Callable[[Owed], Awaitable[None]], *, only: Iterable[str] | None = None) -> int:
         """Brings after every change that is still owed, and returns how many could not be; those stay owed.
 
-        One at a time over all processes, so an older change never comes after a newer one. ``follow`` may be asked for
-        the same change again.
+        One at a time for each person over all processes, and each reads the row as it is then, so an older change never
+        comes after a newer one. ``follow`` may be asked for the same change again.
+
+        With ``only`` just these people's changes, all together: a new take-off waits for nobody else's. Without it every
+        owed change, one person after the other, take-offs first and the newest of them first.
         """
-        users = f"{bundle_session_schema(tenant=self.tenant, project=self.project)}.{TABLE_USERS}"
-        left = 0
         try:
-            async with self._one_settle, self._pool.acquire() as connection, connection.transaction():
-                await connection.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext($1))", f"first_sign_in_settle:{self.schema}")
-                rows = await connection.fetch(
-                    f"""SELECT person.subject, person.kept_out, person.pending, account.record->>'provider' AS provider
-                        FROM {self.schema}.first_sign_in_people AS person
-                        LEFT JOIN {users} AS account
-                          ON account.tenant = $1 AND account.project = $2 AND account.subject = person.subject
-                        WHERE person.pending <> '' OR person.kept_out ORDER BY person.subject""",
-                    self.tenant, self.project)
-                forms = {row["subject"]: platform_subject_forms(row["subject"], provider=row["provider"] or "")
-                         for row in rows}
-                # Two rows can be one person under both forms of the id: one let in never frees the other.
-                kept = {form for row in rows if row["kept_out"] for form in forms[row["subject"]]}
-                for row in rows:
-                    if not row["pending"]:
-                        continue
-                    names = forms[row["subject"]]
-                    try:
-                        await follow(Owed(row["subject"], names if row["kept_out"] else names - kept, row["kept_out"]))
-                    except Exception as exc:  # noqa: BLE001 - its kind only; the others still follow
-                        logger.error("first sign-in list: a change is not followed yet (%s)", type(exc).__name__)
-                        left += 1
-                        continue
-                    await connection.execute(
-                        f"""UPDATE {self.schema}.first_sign_in_people SET pending = ''
-                            WHERE subject = $1 AND pending = $2""", row["subject"], row["pending"])
+            if only is not None:
+                subjects = sorted(set(only))
+                if not subjects:
+                    return 0
+                async with self._settle_now:
+                    return await self._settle(subjects, follow)
+            left = 0
+            async with self._one_settle:
+                async with self._pool.acquire() as connection:
+                    owed = [row["subject"] for row in await connection.fetch(
+                        f"""SELECT subject FROM {self.schema}.first_sign_in_people WHERE pending <> ''
+                            ORDER BY kept_out DESC, kept_out_at DESC NULLS LAST, subject""")]
+                for subject in owed:
+                    left += await self._settle([subject], follow)
+            return left
         except Exception as exc:
             logger.error("first sign-in list: owed changes not read or noted (%s)", type(exc).__name__)
             raise FirstSignInStoreError(REASON_UNAVAILABLE) from None
-        return left
+
+    async def _settle(self, subjects: list[str], follow: Callable[[Owed], Awaitable[None]]) -> int:
+        # All rows that can be one person's share the ending of the id, so it names what is locked and what is read.
+        endings = sorted({subject.split(":", 1)[-1] for subject in subjects})
+        async with self._pool.acquire() as connection, connection.transaction():
+            await connection.fetch(
+                """SELECT pg_advisory_xact_lock(key) FROM (
+                       SELECT DISTINCT hashtext($1 || ending) AS key FROM unnest($2::text[]) AS ending ORDER BY key
+                   ) AS keys""", f"first_sign_in_settle:{self.schema}:", endings)
+            rows = await self._owed_rows(connection, f"{_ENDING} = ANY($3::text[])", endings)
+            # Two rows can be one person under both forms of the id: one let in never frees the other.
+            kept = {form for row in rows if row["kept_out"] for form in _held_forms(row)}
+            owed = [row for row in rows if row["pending"] and row["subject"] in subjects]
+            done = await asyncio.gather(*(follow(Owed(
+                row["subject"],
+                _held_forms(row) if row["kept_out"] else
+                platform_subject_forms(row["subject"], provider=row["provider"] or "") - kept,
+                row["kept_out"],
+            )) for row in owed), return_exceptions=True)
+            left = 0
+            for row, failure in zip(owed, done, strict=True):
+                if isinstance(failure, BaseException):
+                    if not isinstance(failure, Exception):
+                        raise failure
+                    # Its kind only; the others still follow.
+                    logger.error("first sign-in list: a change is not followed yet (%s)", type(failure).__name__)
+                    left += 1
+                    continue
+                await connection.execute(
+                    f"""UPDATE {self.schema}.first_sign_in_people SET pending = ''
+                        WHERE subject = $1 AND pending = $2""", row["subject"], row["pending"])
+            return left
 
     # ---- Requests to come in: who was refused for want of an invitation or a place. A request lets nobody in. ----
 
