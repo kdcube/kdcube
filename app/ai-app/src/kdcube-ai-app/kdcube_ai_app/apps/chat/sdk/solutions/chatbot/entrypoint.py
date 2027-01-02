@@ -2394,7 +2394,7 @@ class BaseEntrypoint:
         import traceback as _tb
         import uuid as _uuid
 
-        from kdcube_ai_app.infra.plugin.bundle_once import run_once_for_shared_bundle_storage
+        from kdcube_ai_app.infra.plugin.bundle_once import SharedStorageOnceBackoff, run_once_for_shared_bundle_storage
 
         # Config-driven `engine:` → build_command + shared_sources (chat widget);
         # no-op for other widgets. Mirrors compute_ui_widget_signature so the
@@ -2617,8 +2617,11 @@ class BaseEntrypoint:
                 lock_ttl_seconds=max(30, int(os.environ.get("BUNDLE_UI_BUILD_LOCK_TTL_SECONDS", "300") or "300")),
                 allow_existing_on_timeout=False,
                 allow_existing_while_locked=False,
+                failure_retry_delays=(60, 120, 240, 480, 600),
                 log_prefix="[bundle.ui]",
             )
+        except SharedStorageOnceBackoff:
+            raise
         except TimeoutError as exc:
             self.logger.log(f"[bundle.ui] {kind} build failed: {exc}", "ERROR")
             raise

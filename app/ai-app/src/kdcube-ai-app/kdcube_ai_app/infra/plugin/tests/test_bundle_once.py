@@ -7,7 +7,9 @@ import time
 
 import pytest
 
+from kdcube_ai_app.infra.plugin import bundle_once
 from kdcube_ai_app.infra.plugin.bundle_once import (
+    SharedStorageOnceBackoff,
     SharedStorageOnceTimeout,
     run_once_for_shared_bundle_storage,
 )
@@ -183,6 +185,82 @@ def test_run_once_for_shared_bundle_storage_coalesces_concurrent_callers(tmp_pat
     assert calls == ["run"]
     assert sorted(result.status for result in results) == ["became_current", "ran"]
     assert signature_path.read_text(encoding="utf-8").strip() == "sig-1"
+
+
+@pytest.mark.asyncio
+async def test_workers_share_bounded_failure_delays_but_changed_inputs_run_immediately(tmp_path, monkeypatch):
+    clock = 100.0
+    monkeypatch.setattr(bundle_once.time, "time", lambda: clock)
+    signature_path = tmp_path / "demo.signature"
+    output = tmp_path / "index.html"
+    attempts = 0
+
+    async def fail():
+        nonlocal attempts
+        attempts += 1
+        await asyncio.sleep(0.02)
+        raise RuntimeError("build failed")
+
+    async def run(signature, action=fail):
+        return await run_once_for_shared_bundle_storage(
+            storage_root=tmp_path, operation="demo", signature_path=signature_path,
+            signature=signature, ready=output.exists, action=action,
+            failure_retry_delays=(60, 120), poll_interval_seconds=0.01,
+        )
+
+    results = await asyncio.gather(run("a"), run("a"), return_exceptions=True)
+    assert attempts == 1
+    assert {type(result) for result in results} == {RuntimeError, SharedStorageOnceBackoff}
+    assert not signature_path.exists()
+
+    clock += 60
+    with pytest.raises(RuntimeError, match="build failed"):
+        await run("a")
+    clock += 60
+    with pytest.raises(SharedStorageOnceBackoff) as blocked:
+        await run("a")
+    assert blocked.value.retry_after == 60 and attempts == 2
+    clock += 60
+    with pytest.raises(RuntimeError, match="build failed"):
+        await run("a")
+    with pytest.raises(SharedStorageOnceBackoff) as capped:
+        await run("a")
+    assert capped.value.retry_after == 120 and attempts == 3
+
+    async def succeed():
+        output.write_text("new build", encoding="utf-8")
+
+    assert (await run("b", succeed)).status == "ran"
+    assert signature_path.read_text(encoding="utf-8").strip() == "b"
+    assert not (tmp_path / ".kdcube.once" / "demo.failure").exists()
+    with pytest.raises(RuntimeError, match="build failed"):
+        await run("a")
+    assert attempts == 4 and output.read_text(encoding="utf-8") == "new build"
+
+
+@pytest.mark.asyncio
+async def test_failure_written_before_a_clock_correction_allows_a_retry(tmp_path, monkeypatch):
+    clock = 3600.0
+    monkeypatch.setattr(bundle_once.time, "time", lambda: clock)
+
+    async def fail():
+        raise RuntimeError("build failed")
+
+    async def run():
+        return await run_once_for_shared_bundle_storage(
+            storage_root=tmp_path, operation="demo", signature_path=tmp_path / "demo.signature",
+            signature="unchanged", ready=lambda: False, action=fail, failure_retry_delays=(60, 120),
+        )
+
+    with pytest.raises(RuntimeError, match="build failed"):
+        await run()
+
+    clock -= 3600
+    with pytest.raises(RuntimeError, match="build failed"):
+        await run()
+    with pytest.raises(SharedStorageOnceBackoff) as blocked:
+        await run()
+    assert blocked.value.retry_after == 60
 
 
 def test_run_once_for_shared_bundle_storage_heartbeat_keeps_live_lock_fresh(tmp_path):
