@@ -117,9 +117,8 @@ the config does not create a widget. The widget route has no surface to resolve
 and should fail as an undefined widget.
 
 If both exist, static serving wins for that alias. The decorated method remains
-the authoritative manifest surface; the browser receives the built files from
-`<bundle_storage_root>/ui/widgets/x` when `ui.widgets.x.src_folder` and
-`build_command` are active.
+the authoritative manifest surface; the browser receives the built files of
+widget `x` when `ui.widgets.x.src_folder` and `build_command` are active.
 
 Inherited widgets follow the same rule. A child entrypoint that inherits
 `@ui_widget(alias="x")` from a parent has already declared widget `x`. It can:
@@ -197,12 +196,16 @@ For a widget alias `x`, the builder uses:
 | Source folder | `<bundle_root>/<src_folder>` or a resolved `bundle://` / `sdk://` path |
 | Temporary source | `${BUNDLE_UI_BUILD_WORK_ROOT:-<system-temp>/kdcube-ui-build}/<operation>.<pid>.<uuid>` |
 | Temporary output | `<bundle_storage_root>/.ui.build.tmp.<pid>.<uuid>` |
-| Final widget output | `<bundle_storage_root>/ui/widgets/x` |
-| Widget signature | `<bundle_storage_root>/.ui.widgets/x.signature` |
+| Final widget output | `<bundle_storage_root>/.ui.pages/widget.x/<fingerprint>` |
+| Widget signature | `<bundle_storage_root>/.ui.pages/widget.x/.<fingerprint>.signature` |
 | Widget lock | `<bundle_storage_root>/.kdcube.once/ui-widget-x.lock` |
-| Main-view output | `<bundle_storage_root>/ui` |
-| Main-view signature | `<bundle_storage_root>/.ui.signature` |
+| Main-view output | `<bundle_storage_root>/.ui.pages/main/<fingerprint>` |
+| Main-view signature | `<bundle_storage_root>/.ui.pages/main/.<fingerprint>.signature` |
 | Main-view lock | `<bundle_storage_root>/.kdcube.once/ui-main-view.lock` |
+
+`<fingerprint>` is the hash of the signature below. A build never writes into the folder of another one, so a server of
+another version goes on serving its own pages:
+[Two Versions Share One Storage](app-deployment-and-static-widget-delivery-README.md#two-versions-share-one-storage).
 
 The final output must contain `index.html`. For Vite apps, assets should be
 relative to the widget route, normally by setting `base: './'`.
@@ -224,11 +227,13 @@ For each configured main view or widget:
 4. Resolve and validate `shared_sources`.
 5. Compute a signature from:
    - component kind (`main-view` or `widget:<alias>`)
-   - source path
+   - `src_folder` as configured
    - build command
    - bundle delivery id
-   - source tree signature
-   - shared source tree signatures
+   - content of the source tree
+   - content of each shared source tree
+
+   File dates and the place the app is loaded from don't count: a fresh checkout of the same source is the same page.
 6. If signature is current and `index.html` exists, skip.
 7. Acquire a shared-storage lock.
 8. Copy source into a worker-local temporary build source folder.
@@ -236,7 +241,7 @@ For each configured main view or widget:
    temporary source folder.
 10. Run the configured build command in the temporary source folder.
 11. Require temporary output `index.html`.
-12. Atomically swap temporary output into the final output folder.
+12. Atomically move the temporary output to the folder named after the signature.
 13. Write the signature.
 14. Release the lock.
 15. Remove local source and any remaining temporary paths.
@@ -249,7 +254,7 @@ flowchart TD
   Copy["copy source + shared_sources<br/>to worker-local temp"]
   Build["run npm/vite subprocess<br/>OUTDIR=.ui.build.tmp"]
   Valid{"temp index.html exists?"}
-  Swap["atomic swap temp output<br/>to final ui path"]
+  Swap["atomic move of temp output<br/>to the folder of its fingerprint"]
   Sig["write signature"]
   Cleanup["release lock, then clean<br/>worker-local source"]
   Done["resource preparation complete"]
@@ -680,7 +685,7 @@ Correct behavior depends on these rules:
 - only one worker holds a given shared-storage build lock at a time
 - waiting workers re-check the signature while waiting
 - completed builds write a signature only after `index.html` exists
-- final output is swapped atomically from a temporary output folder
+- final output is moved atomically from a temporary output folder to one of its own
 - shared resource lock heartbeats expire after a hard owner crash
 - superseded and shutdown tasks terminate/reap their build subprocess groups
 - browser request cancellation does not participate in the build lifecycle
@@ -710,8 +715,8 @@ storage destinations.
 
 | Surface | Config | Discovery | Output |
 | --- | --- | --- | --- |
-| Main view | `ui.main_view` | bundle main-view route / main-view support | `<bundle_storage_root>/ui` |
-| Widget | `ui.widgets.<alias>` | `@ui_widget(alias="<alias>")` | `<bundle_storage_root>/ui/widgets/<alias>` |
+| Main view | `ui.main_view` | bundle main-view route / main-view support | `<bundle_storage_root>/.ui.pages/main/<fingerprint>` |
+| Widget | `ui.widgets.<alias>` | `@ui_widget(alias="<alias>")` | `<bundle_storage_root>/.ui.pages/widget.<alias>/<fingerprint>` |
 
 The main view can build successfully while a widget is still cold. A widget can
 build successfully while the main view is absent. Do not use one as proof of
@@ -817,7 +822,7 @@ Useful filters:
 | Widget route returns method-rendered payload instead of static app | `ui.widgets.<alias>` missing/disabled | Effective `ui.widgets` |
 | Static widget iframe is blank | Built `index.html` references root-relative assets | Vite `base: './'`, browser asset URLs |
 | Widget route answers `503`, reason `application_properties_mismatch` | The app's properties changed after its last preparation; the page asked for a new one | `Widget properties heal` in the proc log; the next preparation's `[bundle.deploy] done`. Lasting longer than a preparation means that preparation fails: read its logs |
-| Build repeats across workers | Signature was not published, source/runtime generations differ, or a stale owner lock expired | `[bundle.ui] done`, `.ui.widgets/<alias>.signature`, app generation, lock owner logs |
+| Build repeats across workers | Signature was not published, source/runtime generations differ, or a stale owner lock expired | `[bundle.ui] done`, `.ui.pages/widget.<alias>/.<fingerprint>.signature`, app generation, lock owner logs |
 | Opening Bundle Admin props starts or restarts npm | Runtime is older than the non-lifecycle props-read contract, or a custom admin path invokes `on_bundle_load()` | Confirm props reads use non-evicting, non-lifecycle defaults inspection |
 | `build done` is followed by prolonged lock waits | Runtime is cleaning a shared `node_modules` tree before signature/lock completion | Confirm build source is under `BUNDLE_UI_BUILD_WORK_ROOT` and `[bundle.ui] done: op=...` follows artifact publication promptly |
 | Local source edit is not published | Browser requests do not activate app generations or builds | Run the supported app reload/runtime refresh and inspect readiness diagnostics |

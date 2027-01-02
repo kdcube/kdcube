@@ -49,16 +49,12 @@ def _mount(monkeypatch, *, registry: BundlesRegistry, previously_loaded: dict | 
         calls["evictions"].append({"path": spec.path, "module": spec.module})
         return {"evicted_modules": 1, "evicted_singletons": 0, "evicted_manifests": 0, "sys_modules_deleted": 3}
 
-    async def fake_invalidate(**kwargs):
-        calls["deployed"] = kwargs
-
     import kdcube_ai_app.infra.plugin.bundle_loader as bundle_loader
     import kdcube_ai_app.infra.plugin.bundle_registry as bundle_registry
     import kdcube_ai_app.infra.plugin.bundle_store as bundle_store
 
     monkeypatch.setattr(integrations, "get_settings", lambda: SimpleNamespace(TENANT="t", PROJECT="p", INSTANCE_ID="proc-test"))
     monkeypatch.setattr(integrations, "_LOCALHOST", {"testclient", "127.0.0.1", "::1"})
-    monkeypatch.setattr(integrations, "_invalidate_deployed_widget_manifests", fake_invalidate)
     monkeypatch.setattr(bundle_store, "reload_registry_from_authority", fake_reload)
     monkeypatch.setattr(bundle_registry, "set_registry_async", fake_set_registry_async)
     monkeypatch.setattr(bundle_registry, "get_all", lambda: {BUNDLE_ID: previously_loaded} if previously_loaded else {})
@@ -213,7 +209,6 @@ def test_missing_mounted_path_is_refused_before_runtime_state_changes(monkeypatc
     for mutation in (
         "set_registry",
         "authority_discovery",
-        "deployed",
         "lifecycle",
         "publish",
     ):

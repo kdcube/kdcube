@@ -26,6 +26,7 @@ import logging
 import mimetypes
 import os
 import stat
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +36,7 @@ from fastapi.responses import JSONResponse
 
 from kdcube_ai_app.apps.middleware.asset_route import AssetRoute
 from kdcube_ai_app.auth.sessions import UserSession, UserType
+from kdcube_ai_app.infra.plugin import ui_pages
 
 logger = logging.getLogger(__name__)
 
@@ -142,8 +144,11 @@ class AssetFileResponse:
         max_in_flight: int,
         if_none_match: str = "",
         extra_headers: dict[str, str] | None = None,
+        find_elsewhere: Callable[[], Path | None] | None = None,
     ) -> None:
         self.assets_dir = assets_dir
+        # Where a file this build lacks may lie: the page can have come from a server of another version.
+        self.find_elsewhere = find_elsewhere
         self.file_name = file_name
         self.method = method
         self.cache_control = cache_control
@@ -163,6 +168,15 @@ class AssetFileResponse:
         merged = {**self.extra_headers, **self.headers, **base}
         return [(key.lower().encode("latin-1"), str(value).encode("latin-1")) for key, value in merged.items()]
 
+    def _open(self) -> tuple[int, int, os.stat_result]:
+        try:
+            return open_asset(self.assets_dir, self.file_name)
+        except AssetMiss:
+            found = self.find_elsewhere() if self.find_elsewhere is not None else None
+            if found is None:
+                raise
+            return open_asset(found.parent, found.name)
+
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         global _in_flight
         if _in_flight >= self.max_in_flight:
@@ -174,7 +188,7 @@ class AssetFileResponse:
         dir_fd = fd = None
         try:
             try:
-                dir_fd, fd, info = await anyio.to_thread.run_sync(open_asset, self.assets_dir, self.file_name)
+                dir_fd, fd, info = await anyio.to_thread.run_sync(self._open)
             except AssetMiss as miss:
                 logger.debug("asset miss: file=%s reason=%s", self.file_name, miss)
                 await _send_simple(send, 404, b'{"detail":"Not found"}', self._headers(
@@ -225,7 +239,7 @@ def _is_anonymous(session: UserSession | None) -> bool:
     return session is None or str(getattr(user_type, "value", user_type)).lower() == UserType.ANONYMOUS.value
 
 
-async def _site_assets_dir(request: Request, route: AssetRoute, session: UserSession) -> tuple[Path, bool]:
+async def _site_build(request: Request, route: AssetRoute, session: UserSession) -> tuple[Any, bool]:
     from kdcube_ai_app.apps.chat.proc.rest.integrations import integrations as rest
     from kdcube_ai_app.apps.chat.sdk.solutions.sites.registry import SiteRegistryError
     from kdcube_ai_app.infra.plugin.bundle_storage import storage_for_spec
@@ -253,7 +267,7 @@ async def _site_assets_dir(request: Request, route: AssetRoute, session: UserSes
         raise HTTPException(status_code=401, detail="User is required.")
     if site.target is None or not site.target.path:
         raise HTTPException(status_code=503, detail=f"Application site owner '{site.application_id}' is unavailable")
-    rest._require_application_ready(
+    readiness = rest._require_application_ready(
         tenant=catalog.tenant,
         project=catalog.project,
         application_id=site.application_id,
@@ -264,12 +278,14 @@ async def _site_assets_dir(request: Request, route: AssetRoute, session: UserSes
     )
     if not storage_root:
         raise HTTPException(status_code=404, detail="Not found")
-    return Path(storage_root) / "ui" / "assets", private
+    root = await rest.built_page_root(
+        storage_root, page=ui_pages.MAIN_PAGE, application_generation=rest.serving_generation(readiness))
+    return rest.WidgetBuildRoot(root, Path(storage_root), ui_pages.MAIN_PAGE), private
 
 
-async def _widget_assets_dir(
+async def _widget_build(
     request: Request, route: AssetRoute, session: UserSession, *, tenant: str, project: str
-) -> Path:
+) -> Any:
     from kdcube_ai_app.apps.chat.proc.rest.integrations import integrations as rest
 
     if _is_anonymous(session):
@@ -291,7 +307,7 @@ async def _widget_assets_dir(
     if not isinstance(result, rest.WidgetBuildRoot):
         # Not a static widget build (its payload is the app's own code), or no build: never a fallback.
         raise HTTPException(status_code=404, detail="Not found")
-    return result.path / "assets"
+    return result
 
 
 async def asset_response(
@@ -309,17 +325,21 @@ async def asset_response(
     touched; the caller turns them into plain responses. Never returns HTML.
     """
     if route.target.kind in ("site", "site_root"):
-        assets_dir, private = await _site_assets_dir(request, route, session)
+        build, private = await _site_build(request, route, session)
     else:
-        assets_dir = await _widget_assets_dir(request, route, session, tenant=tenant, project=project)
+        build = await _widget_build(request, route, session, tenant=tenant, project=project)
         private = True
     return AssetFileResponse(
-        assets_dir=assets_dir,
+        assets_dir=build.path / ui_pages.ASSETS_DIRNAME,
         file_name=route.file_name,
         method=route.method,
         cache_control=PRIVATE_CACHE_CONTROL if private else PUBLIC_CACHE_CONTROL,
         max_in_flight=max_in_flight,
         if_none_match=request.headers.get("if-none-match", "") if private else "",
+        find_elsewhere=(
+            lambda: ui_pages.asset_of_another_build(
+                build.storage_root, build.page, f"{ui_pages.ASSETS_DIRNAME}/{route.file_name}")
+        ) if build.storage_root is not None else None,
     )
 
 

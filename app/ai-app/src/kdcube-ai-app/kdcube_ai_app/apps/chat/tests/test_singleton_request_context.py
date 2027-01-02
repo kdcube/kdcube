@@ -449,19 +449,17 @@ async def test_base_entrypoint_ui_build_uses_clean_temp_source_and_outdir_env(mo
     ep.bundle_storage_root = lambda: storage_root
     ep._bundle_root = lambda: str(bundle_root)
 
-    build_dest = storage_root / "ui" / "widgets" / "probe"
-    await ep._ensure_static_ui_app_build(
+    relpath = await ep._ensure_static_ui_app_build(
         kind="widget:probe",
         cfg={
             "src_folder": "ui/widgets/probe",
             "build_command": "test ! -e node_modules/stale.txt && mkdir -p \"$OUTDIR\" && printf '<html></html>' > \"$OUTDIR/index.html\"",
         },
-        build_dest=build_dest,
-        signature_path=storage_root / ".ui.widgets" / "probe.signature",
         operation="ui-widget-probe",
+        page="widget.probe",
     )
 
-    assert (build_dest / "index.html").exists()
+    assert (storage_root / relpath / "index.html").exists()
     assert not any(storage_root.glob(".ui.src.tmp.*"))
     assert (src / "node_modules" / "stale.txt").exists()
 
@@ -501,19 +499,17 @@ async def test_base_entrypoint_standard_npm_build_runs_package_script_directly(m
     ep.bundle_storage_root = lambda: storage_root
     ep._bundle_root = lambda: str(bundle_root)
 
-    build_dest = storage_root / "ui" / "widgets" / "probe"
-    await ep._ensure_static_ui_app_build(
+    relpath = await ep._ensure_static_ui_app_build(
         kind="widget:probe",
         cfg={
             "src_folder": "ui/widgets/probe",
             "build_command": "npm install && npm run build --outDir <VI_BUILD_DEST_ABSOLUTE_PATH>",
         },
-        build_dest=build_dest,
-        signature_path=storage_root / ".ui.widgets" / "probe.signature",
         operation="ui-widget-probe",
+        page="widget.probe",
     )
 
-    assert (build_dest / "index.html").exists()
+    assert (storage_root / relpath / "index.html").exists()
 
 
 def test_base_entrypoint_ui_build_command_uses_placeholder_as_env_only(tmp_path):

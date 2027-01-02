@@ -5,7 +5,7 @@ signature-aware short-circuit.
 
 Covers:
  - `_compute_ui_build_signature` returns a stable fingerprint string
- - the fingerprint changes when a source file's mtime / size changes
+ - the fingerprint changes with a source file's content, never with its date
  - generated `.js` / `.jsx` siblings of `.ts` / `.tsx` files are ignored
    (regression for the shadow-file fix)
  - `compute_ui_main_view_signature` and `compute_ui_widget_signature` honour
@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import os
 import pathlib
+import shutil
 import signal
 from types import SimpleNamespace
 
@@ -27,6 +28,7 @@ from kdcube_ai_app.apps.chat.sdk.solutions.chatbot.entrypoint import (
     BaseEntrypoint,
     _communicate_ui_build_process,
 )
+from kdcube_ai_app.infra.plugin import ui_pages
 
 
 def _make_entrypoint(
@@ -110,7 +112,7 @@ async def test_cancelled_ui_build_reaps_its_process_group(monkeypatch):
     assert proc.returncode == -signal.SIGTERM
 
 
-def test_compute_ui_widget_signature_changes_when_source_mtime_changes(tmp_path):
+def test_compute_ui_widget_signature_changes_with_the_content_only(tmp_path):
     bundle_root = tmp_path / "bundle"
     storage_root = tmp_path / "storage"
     src = bundle_root / "ui" / "widgets" / "demo" / "src"
@@ -141,6 +143,14 @@ def test_compute_ui_widget_signature_changes_when_source_mtime_changes(tmp_path)
     sig_after = ep.compute_ui_widget_signature("demo")
     assert isinstance(sig_after, str) and sig_after
     assert sig_after != sig_before
+
+    # A fresh checkout of the same commit: other dates, another place, the same page.
+    copy = tmp_path / "another checkout"
+    shutil.copytree(bundle_root, copy)
+    for path in copy.rglob("*"):
+        os.utime(path, (1, 1))
+    ep._bundle_root = lambda: str(copy)
+    assert ep.compute_ui_widget_signature("demo") == sig_after
 
 
 def test_compute_ui_widget_signature_ignores_generated_shadow_files(tmp_path):
@@ -319,53 +329,82 @@ def test_compute_ui_widget_signature_returns_none_when_storage_unavailable(tmp_p
     assert ep.compute_ui_widget_signature("demo") is None
 
 
-def test_cleanup_stale_ui_widget_storage_removes_removed_widget(tmp_path):
-    bundle_root = tmp_path / "bundle"
-    storage_root = tmp_path / "storage"
-    ep = _make_entrypoint(
-        bundle_root=bundle_root,
-        storage_root=storage_root,
-        bundle_props={
-            "ui": {
-                "widgets": {
-                    "active": {
-                        "enabled": True,
-                        "src_folder": "ui/widgets/active/src",
-                        "build_command": "npm install --no-package-lock && npm run build",
-                    }
-                }
-            }
-        },
-    )
+def _app_with_a_main_page_and_a_widget(tmp_path):
+    bundle_root, storage_root = tmp_path / "bundle", tmp_path / "storage"
+    storage_root.mkdir()
+    _touch(bundle_root / "ui" / "main" / "page.txt", content="one")
+    _touch(bundle_root / "ui" / "widgets" / "list" / "page.txt", content="list")
+    build = ('echo built >> "{log}" && mkdir -p "$OUTDIR/assets" && cp page.txt "$OUTDIR/index.html"'
+             ' && cp page.txt "$OUTDIR/assets/$(cat page.txt).js"')
+    ep = _make_entrypoint(bundle_root=bundle_root, storage_root=storage_root, bundle_props={"ui": {
+        "main_view": {"src_folder": "ui/main", "build_command": build.format(log=tmp_path / "main.log")},
+        "widgets": {"list": {"src_folder": "ui/widgets/list", "build_command": build.format(log=tmp_path / "list.log")}}}})
+    return ep, bundle_root, storage_root, lambda name: len((tmp_path / f"{name}.log").read_text().split())
 
-    _touch(storage_root / "ui" / "widgets" / "active" / "index.html", content="active")
-    _touch(storage_root / "ui" / "widgets" / "removed" / "index.html", content="removed")
-    _touch(storage_root / ".ui.widgets" / "active.signature", content="active-sig")
-    _touch(storage_root / ".ui.widgets" / "removed.signature", content="removed-sig")
 
-    active_aliases = ep._active_ui_widget_aliases(ep.bundle_props["ui"]["widgets"])
-    ep._cleanup_stale_ui_widget_storage(storage_root=storage_root, active_aliases=active_aliases)
-
-    assert (storage_root / "ui" / "widgets" / "active" / "index.html").exists()
-    assert not (storage_root / "ui" / "widgets" / "removed").exists()
-    assert (storage_root / ".ui.widgets" / "active.signature").exists()
-    assert not (storage_root / ".ui.widgets" / "removed.signature").exists()
+def _files(root):
+    return {one.relative_to(root).as_posix(): (one.read_text(), one.stat().st_mtime_ns)
+            for one in root.rglob("*") if one.is_file()}
 
 
 @pytest.mark.asyncio
-async def test_ensure_ui_build_cleans_stale_widgets_when_ui_now_unconfigured(tmp_path):
-    bundle_root = tmp_path / "bundle"
-    storage_root = tmp_path / "storage"
-    ep = _make_entrypoint(
-        bundle_root=bundle_root,
-        storage_root=storage_root,
-        bundle_props={"ui": {}},
-    )
+async def test_a_new_main_page_leaves_every_built_page_as_it_is(tmp_path):
+    ep, bundle_root, storage, builds = _app_with_a_main_page_and_a_widget(tmp_path)
+    await ep._ensure_ui_build()
+    first = ui_pages.current_pages(storage)
+    before = {page: _files(storage / relpath) for page, relpath in first.items()}
+    assert (builds("main"), builds("list")) == (1, 1)
 
-    _touch(storage_root / "ui" / "widgets" / "removed" / "index.html", content="removed")
-    _touch(storage_root / ".ui.widgets" / "removed.signature", content="removed-sig")
+    _touch(bundle_root / "ui" / "main" / "page.txt", content="second")
+    await ep._ensure_ui_build()
+
+    second = ui_pages.current_pages(storage)
+    assert (builds("main"), builds("list")) == (2, 1)
+    assert second["widget.list"] == first["widget.list"] and second["main"] != first["main"]
+    assert (storage / second["main"] / "index.html").read_text() == "second"
+    assert {page: _files(storage / relpath) for page, relpath in first.items()} == before   # the old main page too
+
+    _touch(bundle_root / "ui" / "main" / "page.txt", content="one")   # the way back builds nothing
+    await ep._ensure_ui_build()
+    assert ui_pages.current_pages(storage) == first and builds("main") == 2
+
+
+@pytest.mark.asyncio
+async def test_a_main_page_that_fails_to_build_leaves_everything_as_it_was(tmp_path):
+    ep, bundle_root, storage, _builds = _app_with_a_main_page_and_a_widget(tmp_path)
+    await ep._ensure_ui_build()
+    pages = ui_pages.current_pages(storage)
+    (bundle_root / "ui" / "main" / "page.txt").unlink()
+    _touch(bundle_root / "ui" / "main" / "other.txt", content="no page")
+    with pytest.raises(RuntimeError, match="UI build failed"):
+        await ep._ensure_ui_build()
+    assert ui_pages.current_pages(storage) == pages
+    assert all(ui_pages.has_page(storage, relpath) for relpath in pages.values())
+    assert not list(storage.glob(".ui.build.tmp.*"))
+
+
+@pytest.mark.asyncio
+async def test_what_a_server_from_before_built_stays_and_gains_the_new_files(tmp_path):
+    """That server still runs, or is started again. It finds its pages and their signatures as it left them."""
+    ep, _bundle_root, storage, _builds = _app_with_a_main_page_and_a_widget(tmp_path)
+    for name in ("ui/index.html", "ui/assets/old.js", "ui/widgets/list/index.html", "ui/widgets/list/assets/old.js",
+                 "ui/widgets/removed/index.html", ".ui.signature", ".ui.widgets/list.signature",
+                 ".ui.widgets/removed.signature", ".kdcube.app-deployment/static-widget-surfaces.v1.json"):
+        _touch(storage / name, content="before")
+    before = _files(storage)
 
     await ep._ensure_ui_build()
 
-    assert not (storage_root / "ui" / "widgets" / "removed").exists()
-    assert not (storage_root / ".ui.widgets" / "removed.signature").exists()
+    after = _files(storage)
+    assert {name: after.get(name) for name in before} == before
+    added = {name for name in set(after) - set(before) if not name.startswith((".ui.pages/", ".kdcube.once/"))}
+    assert added == {"ui/assets/one.js", "ui/widgets/list/assets/list.js"}
+
+
+@pytest.mark.asyncio
+async def test_a_removed_widget_is_named_no_more(tmp_path):
+    ep, _bundle_root, storage, _builds = _app_with_a_main_page_and_a_widget(tmp_path)
+    await ep._ensure_ui_build()
+    ep.bundle_props = {"ui": {}}
+    await ep._ensure_ui_build()
+    assert ui_pages.current_pages(storage) == {}

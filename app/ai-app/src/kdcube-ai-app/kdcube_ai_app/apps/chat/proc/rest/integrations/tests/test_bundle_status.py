@@ -53,7 +53,7 @@ def _wire(monkeypatch: pytest.MonkeyPatch, tmp_path, *, host: str = "127.0.0.1")
         del args
         return registry
 
-    async def _load_widget_manifest(_storage_root):
+    async def _load_widget_manifest(_storage_root, _generation=None):
         return AppStaticSurfaceManifest(
             tenant="tenant-a",
             project="project-a",

@@ -34,7 +34,7 @@ class Pages:
         self.settings: dict = dict(STATIC)
         self.asked: list[dict] = []
         self.loaded: list[str] = []
-        (folder / "ui/widgets/w").mkdir(parents=True)
+        folder.mkdir(parents=True)
 
         async def props(**_):
             return dict(self.settings)
@@ -69,7 +69,9 @@ class Pages:
 
     async def built(self, version: str) -> None:
         """What a preparation leaves in the app's folder: the page, and the record of the version it belongs to."""
-        (self.folder / "ui/widgets/w/index.html").write_text(f"<html><head></head><body>{version}</body></html>")
+        folder = self.folder / ".ui.pages/widget.w" / version
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "index.html").write_text(f"<html><head></head><body>{version}</body></html>")
         await write_deployment_manifest(self.folder, AppStaticSurfaceManifest(
             tenant=T, project=P, bundle_id=APP,
             source_generation=source_generation_for_spec(self.world.registry.bundles[APP]),
@@ -77,7 +79,7 @@ class Pages:
             props_fingerprint=props_fingerprint(self.settings), deployment_signature="d" * 64,
             generated_at="2026-12-23T00:00:00+00:00",
             widgets={"w": DeployedWidgetSurface(
-                alias="w", method_name="w", static=True, artifact_relpath="ui/widgets/w")}))
+                alias="w", method_name="w", static=True, artifact_relpath=f".ui.pages/widget.w/{version}")}))
 
     async def visit(self) -> tuple[int, str]:
         request = Request({
@@ -136,12 +138,12 @@ async def test_a_page_follows_the_settings_of_now(world, pages, new_version) -> 
 
 
 @pytest.mark.asyncio
-async def test_a_page_another_process_has_exchanged_is_served(world, pages) -> None:  # noqa: F811
-    """Two processes share the folder. One is ready first and writes the page while this one still serves v1."""
+async def test_another_process_that_is_ready_first_changes_nothing_here(world, pages) -> None:  # noqa: F811
+    """Two processes share the folder. One builds the new page while this one still serves v1, and its own page."""
     await _announce_v2(world, "being prepared")
     await pages.built("v2")
-    assert await pages.visit() == (200, "v2")
-    assert (pages.loaded, pages.asked) == (["v1"], [])
+    assert await pages.visit() == (200, "v1")
+    assert (pages.loaded, pages.asked) == ([], [])
 
 
 @pytest.mark.asyncio

@@ -177,10 +177,9 @@ async def test_deployed_widget_refuses_manifest_from_older_application_generatio
     assert exc_info.value.detail == {
         "type": "application_not_ready",
         "application_id": "app@1-0",
-        "state": "widget_artifact_stale",
+        "state": "widget_artifact_missing",   # the record of another version is not this one's
         "retryable": True,
         "widget_alias": "stats",
-        "reason": "application_generation_mismatch",
     }
 
 

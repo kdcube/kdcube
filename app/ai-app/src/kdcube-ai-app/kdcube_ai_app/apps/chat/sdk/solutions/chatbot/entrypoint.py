@@ -21,6 +21,7 @@ import traceback
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional
 
@@ -47,6 +48,7 @@ from kdcube_ai_app.apps.chat.sdk.solutions.chat import (
     apply_chat_widget_engine,
     default_chat_widget_config,
 )
+from kdcube_ai_app.infra.plugin import ui_pages
 from kdcube_ai_app.infra.plugin.bundle_loader import (
     api,
     bundle_default_chat,
@@ -134,6 +136,13 @@ async def _communicate_ui_build_process(
     except BaseException:
         await _terminate_ui_build_process(proc)
         raise
+
+
+@lru_cache(maxsize=32768)
+def _ui_file_digest(path: str, size: int, mtime_ns: int) -> str:
+    """One source file's content. Apps share sources, so a process reads each only once until it changes."""
+    del size, mtime_ns
+    return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
 
 
 class BaseEntrypoint:
@@ -1922,6 +1931,7 @@ class BaseEntrypoint:
 
     @staticmethod
     def _ui_source_signature(root: pathlib.Path) -> str:
+        """The content of a source tree. File dates don't count: every checkout of a commit gives its files new ones."""
         ignored_dirs = {
             "node_modules",
             ".git",
@@ -1946,13 +1956,12 @@ class BaseEntrypoint:
                 continue
             try:
                 stat = path.stat()
+                content = _ui_file_digest(str(path), stat.st_size, stat.st_mtime_ns)
             except OSError:
                 continue
             sha.update(rel.as_posix().encode("utf-8"))
             sha.update(b"\0")
-            sha.update(str(stat.st_size).encode("ascii"))
-            sha.update(b"\0")
-            sha.update(str(stat.st_mtime_ns).encode("ascii"))
+            sha.update(content.encode("ascii"))
             sha.update(b"\n")
         return sha.hexdigest()
 
@@ -2298,8 +2307,10 @@ class BaseEntrypoint:
         cfg: Dict[str, Any],
     ) -> Optional[str]:
         """
-        Compute the deterministic source-tree fingerprint used to decide
-        whether a UI app needs rebuilding.
+        Compute the fingerprint of what a UI app is built from: the content of
+        its source and of its shared sources, and the command. It names the
+        folder of the build, so the same page has the same one in every
+        version and at every path the app is loaded from.
 
         Returns the same string `_ensure_static_ui_app_build` would compute
         for the same `(kind, cfg)`, or `None` when the build is disabled or
@@ -2332,13 +2343,13 @@ class BaseEntrypoint:
 
         shared_specs = self._ui_shared_source_specs(cfg=cfg, bundle_root=bundle_root)
         bundle_delivery_id = str(getattr(getattr(self.config, "ai_bundle_spec", None), "id", "") or "")
-        source_signature_parts = [f"src:{src_path}:{self._ui_source_signature(src_path)}"]
+        source_signature_parts = [f"src:{src_folder}:{self._ui_source_signature(src_path)}"]
         for spec in shared_specs:
             source_signature_parts.append(
-                f"shared:{spec['name']}:{spec['src_path']}:{spec['target_path']}:{self._ui_source_signature(spec['src_path'])}"
+                f"shared:{spec['name']}:{spec['target_path']}:{self._ui_source_signature(spec['src_path'])}"
             )
         source_signature = "|".join(source_signature_parts)
-        return f"{kind}|{src_path}|{build_command}|{bundle_delivery_id}|{source_signature}"
+        return f"{kind}|{build_command}|{bundle_delivery_id}|{source_signature}"
 
     def _effective_ui_widget_cfgs(self) -> Dict[str, Any]:
         """Configured ``ui.widgets`` plus the reserved default-chat widget.
@@ -2386,10 +2397,14 @@ class BaseEntrypoint:
         *,
         kind: str,
         cfg: Dict[str, Any],
-        build_dest: pathlib.Path,
-        signature_path: pathlib.Path,
         operation: str,
-    ) -> None:
+        page: str,
+    ) -> str | None:
+        """Build one page unless it is there. Returns its folder, relative to the app's storage.
+
+        The folder is named after what the page is built from, so a build never
+        touches the page another server is serving now.
+        """
         import shutil
         import traceback as _tb
         import uuid as _uuid
@@ -2423,17 +2438,18 @@ class BaseEntrypoint:
             return
 
         shared_specs = self._ui_shared_source_specs(cfg=cfg, bundle_root=bundle_root)
-        build_dest.parent.mkdir(parents=True, exist_ok=True)
-        signature_path.parent.mkdir(parents=True, exist_ok=True)
-
         bundle_delivery_id = str(getattr(getattr(self.config, "ai_bundle_spec", None), "id", "") or "")
-        signature = self._compute_ui_build_signature(kind=kind, cfg=cfg)
+        signature = await asyncio.to_thread(self._compute_ui_build_signature, kind=kind, cfg=cfg)
         if signature is None:
             # Should not happen given the early returns above, but stay defensive
             # in case prerequisites change between the early-return checks and
             # signature computation.
             self.logger.log(f"[bundle.ui] {kind} build skipped: signature unavailable", "WARNING")
-            return
+            return None
+        relpath = ui_pages.page_relpath(page, signature)
+        build_dest = storage_root / relpath
+        build_dest.parent.mkdir(parents=True, exist_ok=True)
+        ui_pages.mark_used(storage_root, relpath)  # before the look whether it is there: a clean-up leaves it alone
 
         cleanup_paths: list[pathlib.Path] = []
 
@@ -2602,8 +2618,8 @@ class BaseEntrypoint:
             await run_once_for_shared_bundle_storage(
                 storage_root=storage_root,
                 operation=operation,
-                signature_path=signature_path,
-                signature=signature,
+                signature_path=ui_pages.signature_path(storage_root, relpath),
+                signature=hashlib.sha256(signature.encode("utf-8")).hexdigest(),
                 ready=lambda: (build_dest / "index.html").exists(),
                 action=_build_ui,
                 logger=self.logger,
@@ -2628,75 +2644,24 @@ class BaseEntrypoint:
         finally:
             for cleanup_path in cleanup_paths:
                 await asyncio.to_thread(shutil.rmtree, cleanup_path, ignore_errors=True)
-
-    def _active_ui_widget_aliases(self, widget_cfgs: Any) -> set[str]:
-        aliases: set[str] = set()
-        if not isinstance(widget_cfgs, dict):
-            return aliases
-        for alias, raw_cfg in widget_cfgs.items():
-            if not isinstance(raw_cfg, dict) or not self._ui_config_enabled(raw_cfg):
-                continue
-            safe_alias = str(alias or "").strip().replace("/", "_")
-            if safe_alias:
-                aliases.add(safe_alias)
-        return aliases
-
-    def _cleanup_stale_ui_widget_storage(self, *, storage_root: pathlib.Path, active_aliases: set[str]) -> None:
-        import shutil
-
-        widgets_root = storage_root / "ui" / "widgets"
-        signatures_root = storage_root / ".ui.widgets"
-
-        if widgets_root.exists():
-            try:
-                for child in widgets_root.iterdir():
-                    if child.name in active_aliases:
-                        continue
-                    if child.is_dir():
-                        shutil.rmtree(child, ignore_errors=True)
-                        self.logger.log(
-                            f"[bundle.ui] stale widget output removed: alias={child.name} path={child}",
-                            "INFO",
-                        )
-                    elif child.is_file():
-                        child.unlink(missing_ok=True)
-                        self.logger.log(
-                            f"[bundle.ui] stale widget file removed: alias={child.name} path={child}",
-                            "INFO",
-                        )
-            except Exception:
-                self.logger.log(f"[bundle.ui] stale widget output cleanup failed:\n{traceback.format_exc()}", "WARNING")
-
-        if signatures_root.exists():
-            try:
-                for sig in signatures_root.iterdir():
-                    if not sig.is_file() or not sig.name.endswith(".signature"):
-                        continue
-                    alias = sig.name[: -len(".signature")]
-                    if alias in active_aliases:
-                        continue
-                    sig.unlink(missing_ok=True)
-                    self.logger.log(
-                        f"[bundle.ui] stale widget signature removed: alias={alias} path={sig}",
-                        "INFO",
-                    )
-            except Exception:
-                self.logger.log(f"[bundle.ui] stale widget signature cleanup failed:\n{traceback.format_exc()}", "WARNING")
+        return relpath
 
     async def _ensure_ui_build(self) -> None:
         """
         Build configured custom UI apps from source folders.
 
         Supported config:
-        - `ui.main_view.src_folder/build_command` -> <bundle_storage_root>/ui
+        - `ui.main_view.src_folder/build_command`
+          -> <bundle_storage_root>/.ui.pages/main/<fingerprint>
         - `ui.widgets.<alias>.src_folder/build_command`
-          -> <bundle_storage_root>/ui/widgets/<alias>
+          -> <bundle_storage_root>/.ui.pages/widget.<alias>/<fingerprint>
         - optional `shared_sources` on any UI app copies extra source folders
           into the temporary build workspace, for example:
           `shared_sources.memory_widget.src_folder=sdk://context/memory/ui/widget/memories`
           and `shared_sources.memory_widget.target=_shared/memory-widget`.
 
-        Uses a signature that includes source tree metadata to skip rebuilding when nothing changed.
+        The fingerprint covers the sources' content: a page that didn't change isn't built again, and
+        a server of another version goes on serving its own (`infra/plugin/ui_pages.py`).
         Bundles can override this method to customise the build behaviour.
         """
         ui_cfg = (self.bundle_props or {}).get("ui") or {}
@@ -2708,41 +2673,38 @@ class BaseEntrypoint:
             self.logger.log("[bundle.ui] build skipped: storage_root unavailable", "WARNING")
             return
 
-        active_widget_aliases = self._active_ui_widget_aliases(widget_cfgs)
-        # Synchronous iterdir/rmtree over (EFS) storage; offload so it never blocks
-        # the event loop (same hazard as the build materialization).
-        await asyncio.to_thread(
-            self._cleanup_stale_ui_widget_storage,
-            storage_root=storage_root,
-            active_aliases=active_widget_aliases,
-        )
-
-        if not main_view and not widget_cfgs:
-            return
-
+        pages: Dict[str, str] = {}
         if isinstance(main_view, dict) and self._ui_config_enabled(main_view):
-            await self._ensure_static_ui_app_build(
+            relpath = await self._ensure_static_ui_app_build(
                 kind="main-view",
                 cfg=main_view,
-                build_dest=storage_root / "ui",
-                signature_path=storage_root / ".ui.signature",
                 operation="ui-main-view",
+                page=ui_pages.MAIN_PAGE,
             )
+            if relpath:
+                pages[ui_pages.MAIN_PAGE] = relpath
 
-        if isinstance(widget_cfgs, dict):
-            for alias, raw_cfg in sorted(widget_cfgs.items()):
-                if not isinstance(raw_cfg, dict) or not self._ui_config_enabled(raw_cfg):
-                    continue
-                safe_alias = str(alias or "").strip().replace("/", "_")
-                if not safe_alias:
-                    continue
-                await self._ensure_static_ui_app_build(
-                    kind=f"widget:{safe_alias}",
-                    cfg=raw_cfg,
-                    build_dest=storage_root / "ui" / "widgets" / safe_alias,
-                    signature_path=storage_root / ".ui.widgets" / f"{safe_alias}.signature",
-                    operation=f"ui-widget-{safe_alias}",
-                )
+        for alias, raw_cfg in sorted(widget_cfgs.items()):
+            if not isinstance(raw_cfg, dict) or not self._ui_config_enabled(raw_cfg):
+                continue
+            safe_alias = str(alias or "").strip().replace("/", "_")
+            if not safe_alias:
+                continue
+            page = ui_pages.widget_page(safe_alias)
+            relpath = await self._ensure_static_ui_app_build(
+                kind=f"widget:{safe_alias}",
+                cfg=raw_cfg,
+                operation=f"ui-widget-{safe_alias}",
+                page=page,
+            )
+            if relpath:
+                pages[page] = relpath
+
+        if pages or ui_pages.current_pages(storage_root):
+            await asyncio.to_thread(ui_pages.publish_current, storage_root, pages)
+        if not self._ui_build_owned_by_app_deployment():
+            # Otherwise the deployment does it, which knows the pages of every version.
+            await asyncio.to_thread(ui_pages.prune, storage_root, ())
 
     def bundle_storage_root(self) -> Optional[pathlib.Path]:
         """

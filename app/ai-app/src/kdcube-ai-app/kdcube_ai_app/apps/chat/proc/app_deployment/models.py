@@ -34,4 +34,6 @@ class AppStaticSurfaceManifest(BaseModel):
     source: dict[str, Any] = Field(default_factory=dict)
     bundle_enabled: bool = True
     bundle_allowed_roles: list[str] = Field(default_factory=list)
+    # The folder of the app's main view, relative to its storage; None when it builds none.
+    main_view_relpath: str | None = None
     widgets: dict[str, DeployedWidgetSurface] = Field(default_factory=dict)

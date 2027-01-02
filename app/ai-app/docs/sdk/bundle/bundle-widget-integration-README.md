@@ -508,7 +508,7 @@ storage.
 The bundle loader builds that source folder into shared bundle storage under:
 
 ```text
-<bundle_storage_root>/ui/widgets/<widget_alias>
+<bundle_storage_root>/.ui.pages/widget.<widget_alias>/<fingerprint>
 ```
 
 ### Build Signature & Cache
@@ -522,19 +522,19 @@ signature before deciding to rebuild. A matching signature produces:
 ```
 
 in the chat-proc logs and means the existing built artifacts under
-`<bundle_storage_root>/ui/widgets/<alias>` are reused as-is. A mismatch
-triggers a full rebuild via `build_command`.
+the folder named after that signature are reused as-is. Another signature
+means another folder and a full build via `build_command`.
 
 **What goes into the signature**:
 
 - `kind` — `main-view` or `widget:<safe_alias>`
-- `src_path` — absolute path of the resolved source folder
+- `src_folder` — as the config names it, not the place the app is loaded from
 - `build_command` — the exact command string from the widget config (after
   `<VI_BUILD_DEST_ABSOLUTE_PATH>` placeholder substitution)
 - `bundle_delivery_id` — the bundle id from the active spec
-- a sha256 over the source tree: each file's `relative_path + "\0" + size +
-  "\0" + mtime_ns`, plus the same for every `shared_sources` source folder
-  declared on the widget config
+- a sha256 over the source tree: each file's relative path and content, plus
+  the same for every `shared_sources` source folder declared on the widget
+  config. File dates don't count: a fresh checkout is the same page
 
 **What is ignored** when hashing the source tree:
 
@@ -547,15 +547,16 @@ triggers a full rebuild via `build_command`.
 
 **Where signatures live**:
 
-- main view: `<bundle_storage_root>/.ui.signature`
-- per widget: `<bundle_storage_root>/.ui.widgets/<safe_alias>.signature`
+- main view: `<bundle_storage_root>/.ui.pages/main/.<fingerprint>.signature`
+- per widget: `<bundle_storage_root>/.ui.pages/widget.<safe_alias>/.<fingerprint>.signature`
   (where `safe_alias` is the widget alias with `/` → `_`)
 
 **How to force a rebuild**:
 
-- `touch` any non-ignored file under the widget's `src_folder` (changes
-  `mtime_ns` -> changes the signature), then run the supported app reload
-- change anything in `build_command` (e.g. add a no-op flag)
+- change the content of any non-ignored file under the widget's `src_folder`,
+  then run the supported app reload; `touch` alone doesn't rebuild
+- change anything in `build_command` (e.g. add a no-op flag), for example to
+  take up a newer npm dependency that the sources don't pin
 - save a new immutable app ref or run `kdcube bundle reload <bundle_id>` after
   a local source change
 

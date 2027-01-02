@@ -108,12 +108,33 @@ Each app receives generated state under its normal storage root:
 
 ```text
 <bundle-storage>/<tenant>/<project>/<app-id>/
-  ui/widgets/<alias>/...
+  .ui.pages/
+    main/<fingerprint>/...               one folder for each build of the main view
+    widget.<alias>/<fingerprint>/...     and of each widget
+    current.json                         the folders of the last build
   .kdcube.app-deployment/
     app-resources.v1.signature
-    static-widget-surfaces.v1.json
-    static-widget-surfaces.v1.signature
+    versions/<application generation>.json        one record for each version
+    versions/<application generation>.signature
 ```
+
+### Two Versions Share One Storage
+
+During a rolling update an old and a new server run side by side on the same bundle storage:
+
+- **Each version has its own record,** and a server reads only that of the version it serves. A new version never
+  changes the record or the pages of another one.
+- **A page's folder is named after the content it is built from.** A page that didn't change keeps its folder and isn't
+  built again, and the way back to an earlier version builds nothing.
+- **A page can come from one server and the request for its files reach the other.** A file under `assets/` that the
+  own build lacks is looked for in the other builds of the same page, after the same access checks. Give these files a
+  content hash in their name, as Vite does.
+- **Old versions go when a new one is recorded.** The last three versions stay, and whatever was used within the last
+  24 hours. A page folder stays as long as a kept record names it.
+
+`ui/` and `static-widget-surfaces.v1.json` come from platform releases before this layout. They are neither changed nor
+removed, so that such a server can still run, or be started again. Once, the first build lays its `assets/` files beside
+the ones in `ui/`, without replacing any. An app that fills `ui/` with a build step of its own is still served from there.
 
 Local deployments use configured local bundle storage. Shared proc deployments
 use the shared filesystem mounted as bundle storage, such as EFS. Static app
@@ -124,7 +145,7 @@ The policy manifest contains:
 - app source generation and descriptor-props fingerprint;
 - resolved widget `user_types`, roles, enabled state, and authority/grant
   policy;
-- relative prepared artifact directory;
+- relative prepared artifact directories of the main view and of each widget;
 - build and deployment signatures.
 
 It contains no app secrets, user credentials, or provider tokens.
@@ -139,7 +160,7 @@ The UI build contract remains independent of request lifetime:
 4. Run npm/Vite in a dedicated process group; transient `node_modules` remain
    worker-local.
 5. Write output into a shared temporary directory.
-6. Require `index.html` and atomically replace the final artifact.
+6. Require `index.html` and atomically move the output to the folder named after the signature.
 7. Write the completion signature.
 8. Release the shared lock.
 9. Clean worker-local source after publication and lock release.
@@ -158,7 +179,7 @@ this order:
 
 1. Resolve tenant, project, and app from the active registry.
 2. Require the desired app generation to be ready in this proc.
-3. Read the small generated policy manifest.
+3. Read the small generated policy manifest of the version this proc serves.
 4. Match its source generation and descriptor-props fingerprint to current
    authority state. The source generation comes from the app's declared
    coordinates, so every proc process computes the same value: the declared
