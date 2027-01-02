@@ -237,7 +237,12 @@ class RequestGateway:
                     validation_error = requirement.validate_requirement(user)
                     if validation_error:
                         from kdcube_ai_app.auth.AuthManager import AuthorizationError
-                        raise AuthorizationError(validation_error.message, validation_error.code)
+                        raise AuthorizationError(
+                            validation_error.message,
+                            validation_error.code,
+                            sign_in_required=(session.user_type == UserType.ANONYMOUS
+                                              and not context.sign_in_check_unavailable),
+                        )
 
             if bypass_gate:
                 return session
@@ -376,6 +381,7 @@ class RequestGateway:
                 )
             return UserType.ANONYMOUS, None
         except Exception as ex:
+            context.sign_in_check_unavailable = True
             logger.warning(
                 "Gateway auth unexpected failure; degrading to anonymous: %s: %s",
                 type(ex).__name__,

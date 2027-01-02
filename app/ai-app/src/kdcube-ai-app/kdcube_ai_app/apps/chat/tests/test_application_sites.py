@@ -20,7 +20,9 @@ from kdcube_ai_app.apps.chat.sdk.solutions.sites import (
     compile_application_site_catalog,
     request_site_host,
 )
-from kdcube_ai_app.auth.sessions import UserSession, UserType
+from kdcube_ai_app.apps.middleware.gateway import STATE_SESSION
+from kdcube_ai_app.auth.http_refusals import SignInRequired
+from kdcube_ai_app.auth.sessions import RequestContext, UserSession, UserType
 from kdcube_ai_app.infra.plugin.app_readiness import (
     ApplicationLifecycleState,
     ApplicationNotReadyError,
@@ -397,8 +399,9 @@ async def test_platform_session_framed_site_prompt_links_to_the_public_path(monk
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("verification_unavailable", [False, True])
 async def test_platform_session_site_rejects_signed_out_non_document_request(
-    monkeypatch,
+    monkeypatch, verification_unavailable,
 ) -> None:
     catalog = compile_application_site_catalog(
         tenant="tenant-a",
@@ -425,22 +428,22 @@ async def test_platform_session_site_rejects_signed_out_non_document_request(
         lambda **_kwargs: pytest.fail("signed-out site asset was served"),
     )
 
+    request = _request(
+        path="/sites/problem-board/assets/app.js",
+        headers=(
+            (b"accept", b"*/*"),
+            (b"sec-fetch-dest", b"script"),
+            (b"sec-fetch-mode", b"no-cors"),
+        ),
+    )
+    context = RequestContext("192.0.2.10", "test agent", sign_in_check_unavailable=verification_unavailable)
+    setattr(request.state, STATE_SESSION, UserSession("anonymous", UserType.ANONYMOUS, request_context=context))
     with pytest.raises(HTTPException) as exc_info:
-        await integrations.application_site_path(
-            site_alias="problem-board",
-            path="assets/app.js",
-            request=_request(
-                path="/sites/problem-board/assets/app.js",
-                headers=(
-                    (b"accept", b"*/*"),
-                    (b"sec-fetch-dest", b"script"),
-                    (b"sec-fetch-mode", b"no-cors"),
-                ),
-            ),
-        )
+        await integrations.application_site_path(site_alias="problem-board", path="assets/app.js", request=request)
 
     assert exc_info.value.status_code == 401
     assert exc_info.value.detail == "User is required."
+    assert isinstance(exc_info.value, SignInRequired) is not verification_unavailable
 
 
 @pytest.mark.asyncio

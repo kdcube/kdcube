@@ -366,6 +366,8 @@ class RequestContext:
 
     user_timezone: Optional[str] = None
     user_utc_offset_min: Optional[int] = None
+    # A verdict about this request only. The session storage record leaves it out.
+    sign_in_check_unavailable: bool = False
 
     def get_fingerprint(self) -> str:
         """Generate user fingerprint"""
@@ -455,6 +457,14 @@ class UserSession:
 
     def serialize_to_dict(self):
         return user_session_storage_record(self)
+
+
+def can_report_sign_in_required(caller: UserSession | None) -> bool:
+    context = getattr(caller, "request_context", None)
+    if getattr(context, "sign_in_check_unavailable", False):
+        return False
+    user_type = getattr(caller, "user_type", None)
+    return caller is None or str(getattr(user_type, "value", user_type)).lower() == UserType.ANONYMOUS.value
 
 
 def session_user_data(

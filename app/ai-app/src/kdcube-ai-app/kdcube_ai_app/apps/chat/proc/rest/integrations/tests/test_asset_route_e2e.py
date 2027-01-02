@@ -265,6 +265,9 @@ def test_a_widget_file_is_authorized_before_the_file_is_touched(tmp_path, monkey
         assert allowed.headers["cache-control"] == "private, no-cache"
         assert hidden.status_code == 403
         assert anonymous.status_code == 401 and site_anonymous.status_code == 401
+        assert hidden.json() == {"detail": "User has no roles assigned."}
+        for refusal in (anonymous, site_anonymous):
+            assert refusal.json() == {"detail": "User is required.", "code": "sign_in_required"}
         assert h.opened == ["w-b2.js"]
         assert h.payload_calls == []
         await h.close()

@@ -831,6 +831,11 @@ widgets and application pages, with React bindings in
 navigations to protected widget and management routes bounce to
 `/api/platform/session/login` on this lane, and to the application site's
 `/signin/` page otherwise (`sign_in_bounce_path`).
+Protected JSON endpoints can return `code: "sign_in_required"` beside their usual
+401 or 403 `detail` when sign-in is missing or rejected. A temporary failure
+while checking the platform's session cookie and a permission denial for a
+signed-in caller both leave out the sign-in code. If an external provider reports
+an outage as a rejected token, the refusal can still include the code.
 
 ### A website on another origin of the same site
 

@@ -17,6 +17,7 @@ from starlette.status import HTTP_400_BAD_REQUEST
 from kdcube_ai_app.auth.client_address import request_client_address
 from kdcube_ai_app.auth.AuthManager import AuthManager, RequirementBase, AuthenticationError, AuthorizationError, \
     HTTP_401_UNAUTHORIZED, PRIVILEGED_ROLES
+from kdcube_ai_app.auth.http_refusals import SignInRequired
 from kdcube_ai_app.auth.sessions import RequestContext, UserType, session_user_data
 from kdcube_ai_app.apps.chat.sdk.config import get_settings
 from kdcube_ai_app.apps.middleware.token_extract import (
@@ -104,7 +105,7 @@ class FastAPIAuthAdapter:
         ):
             cookie_token, cookie_id_token = extract_auth_tokens_from_cookies(request.cookies) if request else (None, None)
             if not credentials and not cookie_token:
-                raise HTTPException(status_code=HTTP_401_UNAUTHORIZED, detail="No authentication credentials provided")
+                raise SignInRequired(HTTP_401_UNAUTHORIZED, "No authentication credentials provided")
 
             _id_hdr = get_settings().AUTH.ID_TOKEN_HEADER_NAME
             id_token = (
@@ -132,6 +133,8 @@ class FastAPIAuthAdapter:
             except AuthenticationError as e:
                 raise HTTPException(status_code=e.code, detail=e.message)
             except AuthorizationError as e:
+                if e.sign_in_required:
+                    raise SignInRequired(e.code, e.message) from e
                 raise HTTPException(status_code=e.code, detail=e.message)
         return dependency
 
@@ -143,7 +146,7 @@ class FastAPIAuthAdapter:
         ):
             cookie_token, cookie_id_token = extract_auth_tokens_from_cookies(request.cookies) if request else (None, None)
             if not credentials and not cookie_token:
-                raise HTTPException(status_code=HTTP_401_UNAUTHORIZED, detail="No authentication credentials provided")
+                raise SignInRequired(HTTP_401_UNAUTHORIZED, "No authentication credentials provided")
 
             _id_hdr = get_settings().AUTH.ID_TOKEN_HEADER_NAME
             id_token = (
@@ -184,5 +187,7 @@ class FastAPIAuthAdapter:
             except AuthenticationError as e:
                 raise HTTPException(status_code=e.code, detail=e.message)
             except AuthorizationError as e:
+                if e.sign_in_required:
+                    raise SignInRequired(e.code, e.message) from e
                 raise HTTPException(status_code=e.code, detail=e.message)
         return dependency

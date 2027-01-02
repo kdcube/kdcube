@@ -35,6 +35,7 @@ from kdcube_ai_app.apps.chat.ingress.resolvers import (
     get_pg_pool,
 )
 from kdcube_ai_app.auth.AuthManager import RequireUser
+from kdcube_ai_app.auth.http_refusals import refusal_for_caller
 from kdcube_ai_app.auth.sessions import UserSession
 from kdcube_ai_app.apps.chat.sdk.solutions.conversation.ctx_rag import normalize_rank_weights
 from kdcube_ai_app.apps.chat.sdk.solutions.conversation.api import (
@@ -342,7 +343,7 @@ async def search_conversations(
     """Search the authenticated user's conversations (hybrid topic search or
     temporal browse when the query is blank and a time range is set)."""
     if not session.user_id:
-        raise HTTPException(status_code=401, detail="No user in session")
+        raise refusal_for_caller(session, 401, "No user in session")
 
     params = validated_search_params(req)
 

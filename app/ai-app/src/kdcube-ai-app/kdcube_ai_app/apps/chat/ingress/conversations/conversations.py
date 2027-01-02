@@ -20,6 +20,7 @@ from kdcube_ai_app.apps.chat.ingress.resolvers import (
     get_pg_pool,
 )
 from kdcube_ai_app.auth.AuthManager import RequireUser
+from kdcube_ai_app.auth.http_refusals import refusal_for_caller
 from kdcube_ai_app.auth.sessions import UserSession
 from kdcube_ai_app.apps.chat.sdk.tools.citations import strip_base64_from_citables_artifact
 from kdcube_ai_app.apps.chat.sdk.context.vector.conv_retention import (
@@ -259,7 +260,7 @@ async def list_conversations(
         session: UserSession = Depends(require_auth(RequireUser())),
 ):
     if not session.user_id:
-        raise HTTPException(status_code=401, detail="No user in session")
+        raise refusal_for_caller(session, 401, "No user in session")
 
     # parse started_after if provided
     sa: Optional[datetime.datetime] = None
@@ -285,7 +286,7 @@ async def list_conversations(
 @router.get("/{tenant}/{project}/{conversation_id}/status", response_model=ConversationStatus)
 async def conversation_status(tenant: str, project: str, conversation_id: str, session: UserSession = Depends(require_auth(RequireUser()))):
     if not session.user_id:
-        raise HTTPException(status_code=401, detail="No user in session")
+        raise refusal_for_caller(session, 401, "No user in session")
     allowed_bundle_ids = await _ensure_conversation_in_scope_or_404(
         tenant,
         project,
@@ -316,7 +317,7 @@ async def conversation_details(
         session: UserSession = Depends(require_auth(RequireUser())),
 ):
     if not session.user_id:
-        raise HTTPException(status_code=401, detail="No user in session")
+        raise refusal_for_caller(session, 401, "No user in session")
     allowed_bundle_ids = await _ensure_conversation_in_scope_or_404(
         tenant,
         project,
@@ -370,7 +371,7 @@ async def fetch_conversation(
       - materialize payloads from store
     """
     if not session.user_id:
-        raise HTTPException(status_code=401, detail="No user in session")
+        raise refusal_for_caller(session, 401, "No user in session")
     allowed_bundle_ids = await _ensure_conversation_in_scope_or_404(
         tenant,
         project,
@@ -438,7 +439,7 @@ async def delete_conversation(
     NOTE: This operation is irreversible.
     """
     if not session.user_id:
-        raise HTTPException(status_code=401, detail="No user in session")
+        raise refusal_for_caller(session, 401, "No user in session")
     # Deleting again finishes a deletion that did not complete, even when its
     # messages are already gone.
     finishing = await _conversation_being_deleted(user_id=session.user_id, conversation_id=conversation_id)
@@ -631,7 +632,7 @@ async def submit_turn_feedback(
         }
     """
     if not session.user_id:
-        raise HTTPException(status_code=401, detail="No user in session")
+        raise refusal_for_caller(session, 401, "No user in session")
 
     try:
         await _ensure_conversation_in_scope_or_404(
@@ -778,7 +779,7 @@ async def fetch_turns_with_feedbacks(
       - limit to specific turn_ids.
     """
     if not session.user_id:
-        raise HTTPException(status_code=401, detail="No user in session")
+        raise refusal_for_caller(session, 401, "No user in session")
 
     try:
         await _ensure_conversation_in_scope_or_404(
@@ -846,7 +847,7 @@ async def conversations_with_feedbacks_in_period(
       - Turn details (when include_turns=true) are materialized similarly to /turns-with-feedbacks
     """
     if not session.user_id:
-        raise HTTPException(status_code=401, detail="No user in session")
+        raise refusal_for_caller(session, 401, "No user in session")
 
     # Validate & parse timestamps
     try:

@@ -79,6 +79,7 @@ from kdcube_ai_app.apps.middleware.gateway import (
     bind_stream_id_to_request_state,
 )
 from kdcube_ai_app.apps.middleware.platform_auth import platform_authenticator_provider
+from kdcube_ai_app.auth.http_refusals import SignInRequired, sign_in_required_handler
 from kdcube_ai_app.auth.platform_auth_reload import PlatformAuthSettingsHandler
 from kdcube_ai_app.apps.middleware.token_extract import extract_auth_tokens_from_query_params
 from starlette.datastructures import MutableHeaders
@@ -595,6 +596,8 @@ app = FastAPI(
     lifespan=lifespan
 )
 
+app.add_exception_handler(SignInRequired, sign_in_required_handler)
+
 # CORS middleware for React frontend
 allowed_origins = configure_cors(app)
 
@@ -668,6 +671,8 @@ async def gateway_middleware(request: Request, call_next):
         response.headers["X-User-Type"] = session.user_type.value
         response.headers["X-Session-ID"] = session.session_id
         return response
+    except SignInRequired as e:
+        return await sign_in_required_handler(request, e)
     except HTTPException as e:
         headers = getattr(e, "headers", {})
         return JSONResponse(

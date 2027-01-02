@@ -155,6 +155,32 @@ def _stack_adapter(error: Exception) -> FastAPIGatewayAdapter:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("component", ["ingress", "proc"])
+@pytest.mark.parametrize("anonymous", [True, False])
+async def test_gateway_refusal_keeps_detail_and_marks_only_the_unsigned_caller(monkeypatch, component, anonymous):
+    import httpx
+
+    module = {"ingress": ingress, "proc": proc}[component]
+    detail = "User is required." if anonymous else "User has no roles assigned."
+    error = AuthorizationError(detail, sign_in_required=anonymous)
+    monkeypatch.setattr(module.app.state, "gateway_adapter", _stack_adapter(error), raising=False)
+    monkeypatch.setattr(module.app.state, "draining", False, raising=False)
+    path = "/api/platform/control" if component == "ingress" else _request().url.path
+
+    transport = httpx.ASGITransport(app=module.app)
+    async with httpx.AsyncClient(transport=transport, base_url="https://app.example.com") as client:
+        response = await client.get(path)
+
+    assert response.status_code == 403
+    assert response.headers["cache-control"] == "no-store"
+    if anonymous:
+        assert response.json() == {"detail": detail, "code": "sign_in_required"}
+    else:
+        detail_key = " detail" if component == "ingress" else "detail"
+        assert response.json() == {detail_key: detail}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("component", ["ingress", "proc"])
 @pytest.mark.parametrize("kind", ["rate-limit", "backpressure"])
 async def test_the_serialized_refusal_names_nobody_through_the_whole_stack(monkeypatch, component, kind):
     """Through every middleware of the service, as bytes on the wire: a CDN may replay these."""
