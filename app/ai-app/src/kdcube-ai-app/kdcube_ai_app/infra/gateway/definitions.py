@@ -10,6 +10,7 @@ import json
 from typing import Optional, List, Dict, Any
 
 from kdcube_ai_app.auth.sessions import UserSession
+from kdcube_ai_app.infra.availability.health_and_heartbeat import takes_work
 from kdcube_ai_app.infra.namespaces import ns_key, REDIS
 
 logger = logging.getLogger(__name__)
@@ -281,10 +282,8 @@ class DynamicCapacityCalculator:
                     if age_seconds > 60:  # Consider stale after 60 seconds
                         continue
 
-                    # Determine health
-                    raw_health = heartbeat.get('health_status', 'unknown')
-                    is_healthy = ('HEALTHY' in str(raw_health).upper() or
-                                  str(raw_health).lower() == 'healthy')
+                    # Counted as the gateway counts it; the status beside it tells how full the process is.
+                    is_healthy = takes_work(heartbeat)
 
                     # Group by instance and service
                     service_key = f"{service_type}_{service_name}"
@@ -304,6 +303,7 @@ class DynamicCapacityCalculator:
                         'load': heartbeat.get('current_load', 0),
                         'capacity': heartbeat.get('max_capacity', 0),
                         'healthy': is_healthy,
+                        'status': str(heartbeat.get('health_status') or 'unknown').rsplit('.', 1)[-1].lower(),
                         'last_heartbeat': heartbeat.get('last_heartbeat', current_time)
                     }
 

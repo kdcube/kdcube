@@ -186,7 +186,7 @@ Relevant keys:
 ```
 
 The `process-index` key is a bounded sorted set maintained by process
-heartbeats. Gateway admission reads it to compute healthy process count and
+heartbeats. Gateway admission reads it to count the processes that take work and their
 capacity before running the Lua admission script. Do not delete it during normal
 rate-limit cleanup. Delete it only when process heartbeat keys are known stale
 and the service has been restarted or will immediately repopulate the index.

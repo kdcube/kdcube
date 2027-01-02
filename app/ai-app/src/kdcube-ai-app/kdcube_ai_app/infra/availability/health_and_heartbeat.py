@@ -33,6 +33,21 @@ class ServiceHealth(Enum):
     DEGRADED = "degraded"
     UNHEALTHY = "unhealthy"
 
+def takes_work(heartbeat: Dict[str, Any]) -> bool:
+    """Whether the process behind a fresh heartbeat still takes work.
+
+    ``health_status`` says only how full it is: degraded from 80 % load, unhealthy when full. A busy process works, and
+    the queue limits answer for the load, so the status decides nothing here. Only a process that is ending takes no
+    more work. A heartbeat that doesn't say (another service, an older version) counts.
+    """
+    metadata = heartbeat.get("metadata")
+    processor = metadata.get("processor") if isinstance(metadata, dict) else None
+    if not isinstance(processor, dict):
+        return True
+    return not (processor.get("draining") or processor.get("host_draining")
+                or processor.get("accepting_new_tasks") is False)
+
+
 @dataclass
 class ProcessHeartbeat:
     instance_id: str

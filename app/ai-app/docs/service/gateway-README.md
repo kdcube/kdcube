@@ -310,6 +310,10 @@ Backpressure capacity source:
 - `backpressure.capacity_source_component` selects which **process heartbeats** drive capacity.
 - Default is `"proc"` → uses `chat:proc` heartbeats.
 - You can set `"ingress"`/`"rest"` or `"chat:rest"` to use ingress capacity instead.
+- A process counts while its heartbeat is fresh and it takes work. How full it is (`health_status`: `degraded` from 80 %
+  load, `unhealthy` when full) doesn't matter here: the queue limits answer for the load.
+- A process that is ending doesn't count beside one that takes work. While only ending ones are left they count, so the
+  queue stays open for their successor instead of refusing everybody.
 
 Component-aware config:
 - `service_capacity`, `backpressure`, `rate_limits`, `pools`, `limits`

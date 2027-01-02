@@ -6,9 +6,10 @@
 import json
 import time
 import os
-from typing import Set, Dict, Any, Tuple
+from typing import Set, Dict, Any, List, Tuple
 
 from kdcube_ai_app.auth.sessions import UserSession, UserType, RequestContext
+from kdcube_ai_app.infra.availability.health_and_heartbeat import takes_work
 from kdcube_ai_app.infra.gateway.config import GatewayConfiguration
 from kdcube_ai_app.infra.gateway.definitions import GatewayError, DynamicCapacityCalculator, QueueStats
 import logging
@@ -67,8 +68,8 @@ async def _get_capacity_from_process_index(
     await redis.zremrangebyscore(index_key, "-inf", stale_before)
     keys = await redis.zrange(index_key, 0, -1)
 
-    healthy_count = 0
-    actual_capacity = 0
+    working: List[int] = []   # the capacity of each process that takes work
+    ending: List[int] = []    # and of each one that only finishes what it has
     for key in keys or []:
         try:
             data = await redis.get(key)
@@ -88,18 +89,17 @@ async def _get_capacity_from_process_index(
                 await redis.zrem(index_key, key)
                 continue
 
-            health_status = str(heartbeat.get("health_status") or "").upper()
-            is_healthy = "HEALTHY" in health_status
-            if is_healthy:
-                healthy_count += 1
-                max_cap = int(heartbeat.get("max_capacity") or 0)
-                effective = int(max_cap * (1 - capacity_buffer))
-                queue_cap = int(max_cap * queue_depth_multiplier)
-                actual_capacity += effective + queue_cap
+            max_cap = int(heartbeat.get("max_capacity") or 0)
+            effective = int(max_cap * (1 - capacity_buffer))
+            queue_cap = int(max_cap * queue_depth_multiplier)
+            (working if takes_work(heartbeat) else ending).append(effective + queue_cap)
         except Exception as e:
             logger.debug("Error parsing indexed process heartbeat %s: %s", key, e)
 
-    return healthy_count, actual_capacity
+    # While the only processes are ending, their successor is on its way and the queue holds the work for it. Counting
+    # none would refuse everybody until it is ready.
+    counted = working or ending
+    return len(counted), sum(counted)
 
 
 async def _get_alive_instances_from_process_index(
