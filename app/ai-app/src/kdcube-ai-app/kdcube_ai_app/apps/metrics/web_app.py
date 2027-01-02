@@ -22,7 +22,7 @@ import contextlib
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, Optional, Iterable, Tuple
+from typing import Any, Awaitable, Callable, Dict, Optional, Iterable, Tuple
 
 from dotenv import load_dotenv, find_dotenv
 
@@ -80,7 +80,7 @@ from kdcube_ai_app.infra.gateway.config import (
     subscribe_gateway_config_updates,
     gateway_config_cache_key,
 )
-from kdcube_ai_app.apps.metrics.export_metrics import extract_metrics, parse_json_dict
+from kdcube_ai_app.apps.metrics.export_metrics import extract_metrics, parse_json_dict, service_up
 from kdcube_ai_app.infra.metrics.system_monitoring import compute_system_monitoring
 
 import httpx
@@ -101,6 +101,8 @@ METRICS_ENABLE_PG_POOL = bool(_METRICS.SERVICE.METRICS_ENABLE_PG_POOL)
 SCHEDULER_ENABLED = bool(_METRICS.EXPORT.METRICS_SCHEDULER_ENABLED)
 EXPORT_INTERVAL_SEC = float(_METRICS.EXPORT.METRICS_EXPORT_INTERVAL_SEC)
 EXPORT_ON_START = bool(_METRICS.EXPORT.METRICS_EXPORT_ON_START)
+# A reading that hangs would silence the exporter as surely as an error.
+COLLECT_TIMEOUT_SEC = 60.0
 
 # CloudWatch export
 CLOUDWATCH_ENABLED = bool(_METRICS.EXPORT.CLOUDWATCH.METRICS_EXPORT_CLOUDWATCH)
@@ -112,6 +114,11 @@ CLOUDWATCH_REGION = (
     or None
 )
 CLOUDWATCH_DIMENSIONS_JSON = str(_METRICS.EXPORT.CLOUDWATCH.METRICS_CLOUDWATCH_DIMENSIONS_JSON or "").strip()
+CLOUDWATCH_ALSO_REGIONS = list(_METRICS.EXPORT.CLOUDWATCH.ALSO_REGIONS)
+
+# "The service is well": how many processes must report. 0 and 0: the value is not sent.
+UP_MIN_INGRESS = _METRICS.EXPORT.SERVICE_UP.MIN_INGRESS_PROCESSES
+UP_MIN_PROC = _METRICS.EXPORT.SERVICE_UP.MIN_PROC_PROCESSES
 
 # Prometheus pushgateway export
 PROM_PUSH_ENABLED = bool(_METRICS.EXPORT.PROMETHEUS.METRICS_EXPORT_PROMETHEUS_PUSH)
@@ -214,11 +221,12 @@ async def _fetch_system(client: httpx.AsyncClient, base_url: str) -> Dict[str, A
     return await _fetch_json(client, url)
 
 
-async def _export_cloudwatch(metrics: Dict[str, float]) -> None:
+async def _export_cloudwatch(metrics: Dict[str, float], region: Optional[str]) -> None:
     if not CLOUDWATCH_ENABLED or not metrics:
         return
     try:
         import boto3
+        from botocore.config import Config
     except Exception:
         logger.exception("boto3 is not installed; CloudWatch export disabled")
         return
@@ -226,11 +234,12 @@ async def _export_cloudwatch(metrics: Dict[str, float]) -> None:
     dims = parse_json_dict(CLOUDWATCH_DIMENSIONS_JSON)
     dimensions = [{"Name": k, "Value": v} for k, v in dims.items()]
     namespace = CLOUDWATCH_NAMESPACE
-    region = CLOUDWATCH_REGION
     mapping = _load_metric_mapping()
 
     def _send() -> None:
-        client = boto3.client("cloudwatch", region_name=region) if region else boto3.client("cloudwatch")
+        # Without limits of its own a region that never answers holds a thread for five minutes.
+        limits = Config(connect_timeout=5, read_timeout=10, retries={"total_max_attempts": 2})
+        client = boto3.client("cloudwatch", region_name=region or None, config=limits)
         for chunk in _chunk(metrics.items(), size=20):
             data = []
             for name, value in chunk:
@@ -277,29 +286,111 @@ async def _export_prometheus(metrics: Dict[str, float]) -> None:
 
 
 async def _scheduler_loop(app: FastAPI) -> None:
-    if EXPORT_ON_START:
-        await _export_once(app)
-    while not app.state.metrics_stop.is_set():
+    rounds = _ExportRounds()
+    try:
+        if EXPORT_ON_START:
+            await rounds.start_one(app)
+        while not app.state.metrics_stop.is_set():
+            try:
+                await asyncio.sleep(EXPORT_INTERVAL_SEC)
+            except asyncio.CancelledError:
+                break
+            await rounds.start_one(app)
+    finally:
+        rounds.stop()
+
+
+class _ExportRounds:
+    """The scheduled exports. An error ends its own round only, and no destination waits for another.
+
+    Each destination sends in a task of its own. One that is still busy with an earlier round is left out of this
+    one: a region that takes the connection and never answers must not silence the region meant to replace it.
+    """
+
+    def __init__(self) -> None:
+        self._sending: Dict[str, asyncio.Task] = {}
+        self._failing: set[str] = set()
+
+    async def start_one(self, app: FastAPI) -> None:
         try:
-            await asyncio.sleep(EXPORT_INTERVAL_SEC)
-        except asyncio.CancelledError:
-            break
-        await _export_once(app)
+            metrics = await _collect_in_time(app)
+        except Exception as error:
+            self._failed("Reading the metrics", error)
+            return
+        self._worked("Reading the metrics")
+        if not metrics:
+            return
+        for name, send in _destinations(metrics).items():
+            earlier = self._sending.get(name)
+            if earlier is not None and not earlier.done():
+                logger.warning("%s: still busy with an earlier round; left out of this one", name)
+                continue
+            self._sending[name] = asyncio.create_task(self._send(name, send))
+
+    async def _send(self, name: str, send: Callable[[], Awaitable[None]]) -> None:
+        try:
+            await send()
+        except Exception as error:
+            self._failed(name, error)
+        else:
+            self._worked(name)
+
+    def _failed(self, name: str, error: Exception) -> None:
+        # The traceback once; a lasting error then takes one line a round.
+        first = name not in self._failing
+        self._failing.add(name)
+        logger.warning("%s failed; the next round tries again: %s: %s", name, type(error).__name__, error,
+                       exc_info=error if first else None)
+
+    def _worked(self, name: str) -> None:
+        if name in self._failing:
+            self._failing.discard(name)
+            logger.info("%s works again", name)
+
+    def stop(self) -> None:
+        for task in self._sending.values():
+            task.cancel()
+
+
+async def _collect_in_time(app: FastAPI) -> Dict[str, float]:
+    return await asyncio.wait_for(_collect_metrics(app), timeout=COLLECT_TIMEOUT_SEC)
 
 
 async def _export_once(app: FastAPI) -> None:
-    metrics = await _collect_metrics(app)
-    if not metrics:
-        return
+    metrics = await _collect_in_time(app)
+    if metrics:
+        await _send_metrics(metrics)
 
-    await _export_cloudwatch(metrics)
-    await _export_prometheus(metrics)
+
+def _destinations(metrics: Dict[str, float]) -> Dict[str, Callable[[], Awaitable[None]]]:
+    destinations: Dict[str, Callable[[], Awaitable[None]]] = {
+        f"Export to CloudWatch {region or '(default region)'}":
+            lambda region=region: _export_cloudwatch(metrics, region)
+        for region in dict.fromkeys([CLOUDWATCH_REGION, *CLOUDWATCH_ALSO_REGIONS])
+    }
+    destinations["Export to the Prometheus Pushgateway"] = lambda: _export_prometheus(metrics)
+    return destinations
+
+
+async def _send_metrics(metrics: Dict[str, float]) -> None:
+    """One export on request: sends to every destination, also when one fails, then raises the first failure."""
+    results = await asyncio.gather(*(send() for send in _destinations(metrics).values()), return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+
+
+def _metrics_from(ingress: Optional[Dict[str, Any]], proc: Optional[Dict[str, Any]]) -> Dict[str, float]:
+    metrics = extract_metrics(ingress, proc)
+    up = service_up(ingress, proc, min_ingress=UP_MIN_INGRESS, min_proc=UP_MIN_PROC)
+    # First: CloudWatch takes packages of 20, and a refused package ends the ones after it.
+    return metrics if up is None else {"service.up": up, **metrics}
 
 
 async def _collect_metrics(app: FastAPI) -> Dict[str, float]:
     if METRICS_MODE == "redis":
         system_data = await _collect_system_redis(app)
-        return extract_metrics(system_data, system_data)
+        return _metrics_from(system_data, system_data)
     ingress_data = None
     proc_data = None
     if INGRESS_BASE_URL:
@@ -312,7 +403,7 @@ async def _collect_metrics(app: FastAPI) -> Dict[str, float]:
             proc_data = await _fetch_system(app.state.http, PROC_BASE_URL)
         except Exception as e:
             logger.warning("Processor metrics fetch failed: %s", e)
-    return extract_metrics(ingress_data, proc_data)
+    return _metrics_from(ingress_data, proc_data)
 
 
 async def _collect_system_redis(app: FastAPI) -> Dict[str, Any]:
@@ -373,12 +464,11 @@ async def _run_once() -> int:
             )
             tmp.pg_pool = await get_pg_pool() if METRICS_ENABLE_PG_POOL else None
             system_data = await _collect_system_redis(tmp)
-            metrics = extract_metrics(system_data, system_data)
+            metrics = _metrics_from(system_data, system_data)
             if not metrics:
                 logger.warning("No metrics collected (redis mode)")
                 return 2
-            await _export_cloudwatch(metrics)
-            await _export_prometheus(metrics)
+            await _send_metrics(metrics)
         return 0
     headers = _build_headers()
     async with httpx.AsyncClient(headers=headers) as client:
@@ -394,12 +484,11 @@ async def _run_once() -> int:
                 proc_data = await _fetch_system(client, PROC_BASE_URL)
             except Exception as e:
                 logger.warning("Processor metrics fetch failed: %s", e)
-        metrics = extract_metrics(ingress_data, proc_data)
+        metrics = _metrics_from(ingress_data, proc_data)
         if not metrics:
             logger.warning("No metrics collected (check base URLs / auth)")
             return 2
-        await _export_cloudwatch(metrics)
-        await _export_prometheus(metrics)
+        await _send_metrics(metrics)
     return 0
 
 

@@ -20,7 +20,7 @@ from kdcube_ai_app.apps.chat.sdk.config_scopes import (
     LOGConfig, ServiceConfig, DataBusTimingConfig, DataBusTransientConfig, DataBusPresenceConfig,
     SocketIOConfig, AVConfig, HostedServicesConfig, MonitoringConfig,
     MetricsConfig, MetricsRuntimeConfig, MetricsProxyConfig, MetricsExportConfig,
-    MetricsCloudWatchConfig, MetricsPrometheusConfig,
+    MetricsCloudWatchConfig, MetricsPrometheusConfig, MetricsServiceUpConfig,
     PyExecConfig, ExecConfig, ReactDebugConfig, AccountingConfig, GitBundlesConfig, ApplicationsConfig,
     PlatformConfig, IDPLocalConfig, IDPConfig, AuthConfig, CognitoTrustedProviderConfig,
     PlatformSessionsConfig, SessionAuthorityConfig, SessionsConfig, ServicesConfig,
@@ -1510,6 +1510,7 @@ class Settings(PLATFORM_CONFIG):
                         METRICS_CLOUDWATCH_NAMESPACE=self._resolve_str("METRICS_CLOUDWATCH_NAMESPACE", f"{metrics_cloudwatch_p}.namespace", "KDCube/Metrics"),
                         METRICS_CLOUDWATCH_REGION=self._resolve_str("METRICS_CLOUDWATCH_REGION", f"{metrics_cloudwatch_p}.region"),
                         METRICS_CLOUDWATCH_DIMENSIONS_JSON=self._resolve_str("METRICS_CLOUDWATCH_DIMENSIONS_JSON", f"{metrics_cloudwatch_p}.dimensions_json"),
+                        ALSO_REGIONS=self._assembly_str_list(f"{metrics_cloudwatch_p}.also_regions"),
                     ),
                     PROMETHEUS=MetricsPrometheusConfig(
                         METRICS_EXPORT_PROMETHEUS_PUSH=self._resolve_bool("METRICS_EXPORT_PROMETHEUS_PUSH", f"{metrics_prometheus_p}.push_enabled", False),
@@ -1517,6 +1518,10 @@ class Settings(PLATFORM_CONFIG):
                         METRICS_PROM_JOB_NAME=self._resolve_str("METRICS_PROM_JOB_NAME", f"{metrics_prometheus_p}.job_name", "kdcube_metrics"),
                         METRICS_PROM_GROUPING_LABELS_JSON=self._resolve_str("METRICS_PROM_GROUPING_LABELS_JSON", f"{metrics_prometheus_p}.grouping_labels_json"),
                         METRICS_PROM_SCRAPE_TTL_SEC=self._resolve_float("METRICS_PROM_SCRAPE_TTL_SEC", f"{metrics_prometheus_p}.scrape_ttl_sec", 10.0),
+                    ),
+                    SERVICE_UP=MetricsServiceUpConfig(
+                        MIN_INGRESS_PROCESSES=max(0, self._assembly_int(f"{metrics_export_p}.service_up.min_ingress_processes") or 0),
+                        MIN_PROC_PROCESSES=max(0, self._assembly_int(f"{metrics_export_p}.service_up.min_proc_processes") or 0),
                     ),
                 ),
             ),
