@@ -74,3 +74,34 @@ async def test_what_the_code_itself_is_called_is_repeated_only_when_it_is_a_plai
     await app._ensure_named_services_schema_indexes()
     [(_, text)] = lines
     assert text.endswith("provider=first (non-fatal): ? at ?:1 in module")
+
+
+@pytest.mark.asyncio
+async def test_an_app_whose_source_cannot_be_read_does_not_stop_the_next_one():
+    """Python asks a module's loader for its source lines when a traceback is described; that may fail too."""
+    class Loader:
+        def get_source(self, name):
+            raise RuntimeError(PRIVATE)
+
+    async def fails(*, context):
+        exec(compile("raise TimeoutError()", "/apps/away/provider.py", "exec"),
+             {"__name__": "provider", "__loader__": Loader()})
+
+    async def works(*, context):
+        return [{"vector_backend": "sqlite"}]
+
+    app, lines = _app(lambda: SimpleNamespace(providers=lambda: [_provider("first", fails), _provider("second", works)]))
+    await app._ensure_named_services_schema_indexes()
+    assert lines[0][1].endswith("(non-fatal): TimeoutError at provider.py:1 in module")
+    assert "index ready provider=second" in lines[1][1]
+
+
+@pytest.mark.asyncio
+async def test_an_error_that_cannot_be_described_is_a_question_mark(monkeypatch):
+    from kdcube_ai_app.apps.utils import private_errors
+
+    def no(*_):
+        raise RuntimeError(PRIVATE)
+
+    monkeypatch.setattr(private_errors, "_related", no)
+    assert private_errors.error_origins(ValueError(PRIVATE)) == "?"

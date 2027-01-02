@@ -113,15 +113,24 @@ def _plain(name: str, suffix: str = "") -> str:
 def error_origins(error: BaseException) -> str:
     """For one line of a log: each kind with the file, line and function that raised it, the outermost first.
 
-    Never an error's own text, and no folder: an app's folder can be called anything.
+    Never an error's own text, and no folder: an app's folder can be called anything. It reads no source and never
+    raises, because it is used where an error must not stop the work.
     """
-    told = []
-    for item in _related(error):
-        frames = traceback.extract_tb(item.__traceback__)
-        place = (f" at {_plain(os.path.basename(frames[-1].filename), '.py')}:{frames[-1].lineno} in"
-                 f" {_plain(frames[-1].name.strip('<>'))}") if frames else ""
-        told.append(_plain(type(item).__name__) + place)
-    return " < ".join(told)[:_MAX_ORIGINS]
+    try:
+        return " < ".join(_origin(item) for item in _related(error))[:_MAX_ORIGINS]
+    except Exception:
+        return "?"
+
+
+def _origin(error: BaseException) -> str:
+    kind, raised = _plain(type(error).__name__), error.__traceback__
+    while raised is not None and raised.tb_next is not None:
+        raised = raised.tb_next
+    if raised is None:
+        return kind
+    code = raised.tb_frame.f_code
+    return (f"{kind} at {_plain(os.path.basename(code.co_filename), '.py')}:{raised.tb_lineno} in"
+            f" {_plain(code.co_name.strip('<>'))}")
 
 
 def told_to_caller(error: BaseException, what: str) -> str:
