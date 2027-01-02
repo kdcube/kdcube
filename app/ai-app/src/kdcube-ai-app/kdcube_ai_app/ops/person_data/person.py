@@ -21,7 +21,11 @@ from .declaration import CLEAR, DELETE, Declaration
 from .look import LookResult, PersonIdentities, look
 from .part import Hold
 from .remove import RemovalRefused, Removed, remove_rows
-from .stores import Store, count_all, remove_all
+from .stores import Store, StoreRefused, count_all, remove_all
+
+
+class BrokeOff(Exception):
+    """It stopped after the hold: the person stays out, and the same command goes on."""
 
 
 @dataclass(frozen=True)
@@ -120,6 +124,14 @@ async def delete_person(connection: Any, *, places: Places, found: Found, stores
     if not report.before.complete:
         raise RemovalRefused("a place isn't declared, so nothing was removed; the look names it")
     person = found.person
+    try:
+        return await _delete(connection, places, person, stores, holds, settle_seconds, tries, report)
+    except (RemovalRefused, StoreRefused) as no:   # from here on "nothing was changed" isn't true any more
+        raise BrokeOff(str(no)) from no
+
+
+async def _delete(connection: Any, places: Places, person: PersonIdentities, stores: Sequence[Store],
+                  holds: Sequence[Hold], settle_seconds: float, tries: int, report: Report) -> Report:
     for hold in holds:
         await hold.hold(person)
     removed = report.removed = Removed()
@@ -141,4 +153,4 @@ def _add(total: dict[str, int], more: dict[str, int]) -> None:
         total[name] = total.get(name, 0) + number
 
 
-__all__ = ["Found", "Places", "Report", "delete_person", "find_person", "look_at_person"]
+__all__ = ["BrokeOff", "Found", "Places", "Report", "delete_person", "find_person", "look_at_person"]

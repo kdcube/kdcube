@@ -178,7 +178,7 @@ async def open_reset_source(settings: Any) -> ResetSourceRuntime:
         raise
 
 
-async def _open_postgres_pool(settings: Any) -> Any:
+async def _open_postgres_pool(settings: Any, *, size: int = 2, name: str = "authority-cutover") -> Any:
     async def _init_connection(connection: Any) -> None:
         await connection.set_type_codec(
             "json",
@@ -202,8 +202,8 @@ async def _open_postgres_pool(settings: Any) -> Any:
         ssl=resolve_asyncpg_ssl(settings),
         init=_init_connection,
         min_size=0,
-        max_size=2,
-        server_settings={"application_name": pool_application_name("authority-cutover")},
+        max_size=size,
+        server_settings={"application_name": pool_application_name(name)},
     )
 
 
