@@ -1,7 +1,7 @@
 # Python dependencies for this runner. Redis and Postgres run independently.
 -e ../../app/ai-app/src/kdcube-ai-app
 -r ../../app/ai-app/src/kdcube-ai-app/kdcube_ai_app/apps/chat/sdk/tools/mcp/web_search/requirements.txt
-app-foundation[mcp]>=2026.09.03.1835,<2027
+app-foundation[mcp]>=2026.09.03.1835,<2028
 asyncpg==0.31.0
 semantic-kernel
 fastapi
