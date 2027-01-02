@@ -1817,11 +1817,13 @@ class BaseEntrypoint:
     async def _ensure_named_services_schema_indexes(self) -> None:
         """Prepare provider capability indexes in shared bundle storage."""
 
+        from kdcube_ai_app.apps.utils.private_errors import error_origins
+
         try:
             registry = self.named_services()
-        except Exception:
+        except Exception as exc:
             self.logger.log(
-                "[named-services.schema] registry construction failed (non-fatal)",
+                f"[named-services.schema] registry construction failed (non-fatal): {error_origins(exc)}",
                 "WARNING",
             )
             return
@@ -1860,10 +1862,10 @@ class BaseEntrypoint:
                         f"vector_backends={','.join(vector_backends) or 'none'}",
                         "INFO",
                     )
-            except Exception:
+            except Exception as exc:
                 self.logger.log(
                     "[named-services.schema] capability index preparation failed "
-                    f"provider={entry.spec.provider_id} (non-fatal)",
+                    f"provider={entry.spec.provider_id} (non-fatal): {error_origins(exc)}",
                     "WARNING",
                 )
 

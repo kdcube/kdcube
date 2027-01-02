@@ -205,7 +205,10 @@ async def test_file_manager_runtime_values_never_enter_descriptors(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_runtime_root_cannot_be_the_descriptor_directory(tmp_path):
+@pytest.mark.parametrize("folder", ["plain", "author@home", "with space"])
+async def test_runtime_root_cannot_be_the_descriptor_directory(tmp_path, folder):
+    tmp_path = tmp_path / folder
+    tmp_path.mkdir()
     manager = SecretsFileSecretsManager(SecretsManagerConfig(
         provider="secrets-file", component="proc",
         global_secrets_yaml=(tmp_path / "secrets.yaml").as_uri(),
@@ -216,4 +219,6 @@ async def test_runtime_root_cannot_be_the_descriptor_directory(tmp_path):
         await manager.create_ephemeral_secret(
             namespace=NAMESPACE, secret_ref=REF, value="synthetic", expires_at=int(time.time()) + 60,
         )
+    with pytest.raises(SecretsManagerWriteError, match="runtime_secret_storage_must_be_separate"):
+        manager._user_store()
     assert list(tmp_path.iterdir()) == []

@@ -1033,7 +1033,8 @@ async def test_static_widget_config_is_per_alias_and_keeps_method_rendered_widge
 
 
 @pytest.mark.asyncio
-async def test_static_widget_subpaths_fall_back_to_index_html(monkeypatch, tmp_path):
+@pytest.mark.parametrize("links_outside", [False, True])
+async def test_static_widget_subpaths_fall_back_to_index_html(monkeypatch, tmp_path, links_outside):
     class _Workflow(_DecoratedWorkflow):
         bundle_props = {
             "ui": {
@@ -1067,6 +1068,10 @@ async def test_static_widget_subpaths_fall_back_to_index_html(monkeypatch, tmp_p
         encoding="utf-8",
     )
 
+    if links_outside:
+        (ui_root / "index.html").rename(storage_root / "private.html")
+        (ui_root / "index.html").symlink_to(storage_root / "private.html")
+
     from kdcube_ai_app.infra.plugin import bundle_storage
 
     monkeypatch.setattr(integrations, "_load_bundle_workflow", _load_bundle_workflow)
@@ -1074,7 +1079,7 @@ async def test_static_widget_subpaths_fall_back_to_index_html(monkeypatch, tmp_p
     monkeypatch.setattr(integrations, "_resolve_bundle_spec_from_runtime", _resolve_bundle_async)
     monkeypatch.setattr(bundle_storage, "storage_for_spec", lambda **kwargs: storage_root)
 
-    response = await integrations.serve_bundle_widget_path(
+    answer = integrations.serve_bundle_widget_path(
         tenant="tenant-a",
         project="project-a",
         bundle_id="bundle.demo",
@@ -1083,6 +1088,12 @@ async def test_static_widget_subpaths_fall_back_to_index_html(monkeypatch, tmp_p
         request=_request(headers=[(b"accept", b"text/html")]),
         session=_session(),
     )
+    if links_outside:
+        with pytest.raises(HTTPException) as refused:
+            await answer
+        assert refused.value.status_code == 400
+        return
+    response = await answer
 
     html = response.body.decode("utf-8")
     assert response.status_code == 200

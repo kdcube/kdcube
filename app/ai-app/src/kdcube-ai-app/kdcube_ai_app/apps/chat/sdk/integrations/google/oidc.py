@@ -6,6 +6,8 @@ from typing import Any, Callable, Mapping
 import jwt
 from jwt import PyJWKClient
 
+from kdcube_ai_app.auth.addresses import address_key
+
 GOOGLE_JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs"
 GOOGLE_ACCOUNTS_ISSUERS = {"accounts.google.com", "https://accounts.google.com"}
 
@@ -68,7 +70,7 @@ def validate_google_claims(
         if issued_at > current + 300:
             raise GoogleTokenInvalid("google_id_token_iat_in_future")
 
-    email = _str(claims.get("email")).lower()
+    email = address_key(claims.get("email"))
     email_verified = claims.get("email_verified")
     if isinstance(email_verified, str):
         email_verified = email_verified.lower() == "true"
