@@ -5,9 +5,11 @@ Two things an application can't see, because the platform holds the connections:
 - **Bytes sent.** Every frame of a person's event streams and every packet of their sockets is added up in this process
   and written once a minute into one hash per hour, ``kdcube:sent-bytes:{tenant}:{project}:{hour}``: user id to bytes, kept
   48 hours. A delegated Card's socket counts for the person who granted the Card. Counted before the web server packs it.
-  One sum for each person, added to the hour in which it is written. **Keepalives alone write nothing:** they wait in the
+  Two further hashes, :data:`SENT_PAGES` and :data:`SENT_MACHINES`, split that total by verified sign-in: a delegated Card
+  belongs to machines; other sign-ins belong to pages, including their sockets. The total stays readable for existing
+  consumers. Each sum is added to the hour in which it is written. **Keepalives alone write nothing:** they wait in the
   sum until something real is sent, until it reaches :data:`QUIET_BYTES`, or until a connection of the person ends. A process
-  that dies loses at most that much for each person, and what the last minute held.
+  that dies loses at most that much for each person's kind, and what the last minute held.
 - **Open pages.** An application may write, for a person, how many event streams they may have open into
   ``kdcube:person-pages:{tenant}:{project}`` (:data:`ALLOWED`): user id to a JSON object with ``pages`` (a whole number from 1)
   and, in the application's own words, ``code`` and ``message``. A person without an entry is refused nothing. A browser's
@@ -36,6 +38,8 @@ from typing import Any, Callable
 logger = logging.getLogger("kdcube.ingress.person_traffic")
 
 SENT = "kdcube:sent-bytes:{tenant}:{project}:{hour}"
+SENT_PAGES = "kdcube:sent-page-bytes:{tenant}:{project}:{hour}"
+SENT_MACHINES = "kdcube:sent-machine-bytes:{tenant}:{project}:{hour}"
 ALLOWED = "kdcube:person-pages:{tenant}:{project}"
 PAGES = "kdcube:open-pages:{tenant}:{project}:{person}"
 PROCESSES = "kdcube:open-pages:processes"
@@ -44,7 +48,7 @@ PAGES_KEEP_SECONDS = 7 * 24 * 3600   # a list nobody touched for so long is forg
 FLUSH_SECONDS = 60
 GONE_AFTER = 3 * FLUSH_SECONDS + 10
 QUIET_BYTES = 64 * 1024              # keepalives add up to this much in about four hours
-PEOPLE_MAX = 100_000                 # people held in memory while Redis is away; beyond it nobody new is counted
+PEOPLE_MAX = 100_000                 # person/kind sums held while Redis is away; beyond it no new sum is counted
 
 # KEYS: the person's pages, the processes. ARGV: page, process, how many, now, silent since, keep. One step, so two pages
 # that open at once can't both take the last place.
@@ -84,9 +88,9 @@ class PersonTraffic:
     def __init__(self, redis: Any, *, process: str = "", clock: Callable[[], float] = time.time) -> None:
         self.redis, self.clock = redis, clock
         self.process = process or uuid.uuid4().hex   # new at each start: a restarted process holds no old page
-        self._sent: dict[tuple[str, str, str], int] = {}     # tenant, project, person: bytes not written yet
-        self._due: set[tuple[str, str, str]] = set()         # whose sum the next minute writes
-        self._sockets: dict[str, tuple[str, str, str]] = {}
+        self._sent: dict[tuple[str, str, str, bool], int] = {}  # tenant, project, person, delegated: pending bytes
+        self._due: set[tuple[str, str, str, bool]] = set()     # which sum the next minute writes
+        self._sockets: dict[str, tuple[str, str, str, bool]] = {}
         self._engine_sid: dict[str, str] = {}
         self._pages: dict[tuple[str, str], int] = {}  # the places this process holds, and by how many streams
         self._owed: set[tuple[str, str]] = set()      # places to give back that Redis hasn't confirmed; each flush asks again
@@ -94,20 +98,21 @@ class PersonTraffic:
 
     # ---- bytes ---------------------------------------------------------------------------------------------------
 
-    def sent(self, tenant: Any, project: Any, person: Any, size: int, *, keepalive: bool = False) -> None:
+    def sent(self, tenant: Any, project: Any, person: Any, size: int, *, keepalive: bool = False,
+             delegated: bool = False) -> None:
         """Add up in memory; never raises and never waits."""
         if not person or size <= 0:
             return
-        who = (str(tenant or ""), str(project or ""), str(person))
+        who = (str(tenant or ""), str(project or ""), str(person), delegated)
         if who not in self._sent and len(self._sent) >= PEOPLE_MAX:
             return
         self._sent[who] = self._sent.get(who, 0) + size
         if not keepalive or self._sent[who] >= QUIET_BYTES:
             self._due.add(who)
 
-    def ended(self, tenant: Any, project: Any, person: Any) -> None:
+    def ended(self, tenant: Any, project: Any, person: Any, *, delegated: bool = False) -> None:
         """A connection of this person ended: the next minute writes what is left."""
-        who = (str(tenant or ""), str(project or ""), str(person))
+        who = (str(tenant or ""), str(project or ""), str(person), delegated)
         if who in self._sent:
             self._due.add(who)
 
@@ -118,20 +123,21 @@ class PersonTraffic:
         async def counted(sid: str, packet: Any) -> Any:
             who = self._sockets.get(sid)
             if who is not None:
-                self.sent(*who, _size(getattr(packet, "data", None)))
+                self.sent(*who[:3], _size(getattr(packet, "data", None)), delegated=who[3])
             return await send(sid, packet)
 
         engine.send_packet = counted
 
-    def connected(self, sid: str, engine_sid: Any, tenant: Any, project: Any, person: Any) -> None:
+    def connected(self, sid: str, engine_sid: Any, tenant: Any, project: Any, person: Any, *,
+                  delegated: bool = False) -> None:
         if engine_sid and person:
             self._engine_sid[sid] = str(engine_sid)
-            self._sockets[str(engine_sid)] = (str(tenant or ""), str(project or ""), str(person))
+            self._sockets[str(engine_sid)] = (str(tenant or ""), str(project or ""), str(person), delegated)
 
     def disconnected(self, sid: str) -> None:
         who = self._sockets.pop(self._engine_sid.pop(sid, ""), None)
         if who is not None:
-            self.ended(*who)
+            self.ended(*who[:3], delegated=who[3])
 
     async def flush(self) -> None:
         """Write what was sent since the last time. What can't be written stays for the next minute."""
@@ -143,10 +149,15 @@ class PersonTraffic:
         hour = int(now) // 3600 * 3600
         try:
             async with self.redis.pipeline(transaction=True) as pipe:
-                for (tenant, project, person), size in sent.items():
+                for (tenant, project, person, delegated), size in sent.items():
                     pipe.hincrby(SENT.format(tenant=tenant, project=project, hour=hour), person, size)
+                    split = SENT_MACHINES if delegated else SENT_PAGES
+                    pipe.hincrby(split.format(tenant=tenant, project=project, hour=hour), person, size)
                 for tenant, project in {who[:2] for who in sent}:
                     pipe.expire(SENT.format(tenant=tenant, project=project, hour=hour), KEEP_SECONDS)
+                for tenant, project, delegated in {(who[0], who[1], who[3]) for who in sent}:
+                    split = SENT_MACHINES if delegated else SENT_PAGES
+                    pipe.expire(split.format(tenant=tenant, project=project, hour=hour), KEEP_SECONDS)
                 if self._pages:
                     pipe.zadd(PROCESSES, {self.process: now})
                     pipe.zremrangebyscore(PROCESSES, "-inf", now - KEEP_SECONDS)
@@ -154,7 +165,7 @@ class PersonTraffic:
         except Exception as exc:  # noqa: BLE001 - serving goes on
             logger.warning("[person-traffic] outcome=not_written error=%s", type(exc).__name__)
             for who, size in sent.items():
-                self.sent(*who, size)
+                self.sent(*who[:3], size, delegated=who[3])
 
     # ---- open pages ------------------------------------------------------------------------------------------------
 
@@ -253,4 +264,4 @@ def _size(data: Any) -> int:
     return 0 if data is None else len(json.dumps(data, separators=(",", ":")))
 
 
-__all__ = ["ALLOWED", "PageRefused", "PersonTraffic", "SENT"]
+__all__ = ["ALLOWED", "PageRefused", "PersonTraffic", "SENT", "SENT_PAGES", "SENT_MACHINES"]
