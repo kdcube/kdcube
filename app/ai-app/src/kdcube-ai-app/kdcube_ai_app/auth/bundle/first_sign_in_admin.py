@@ -326,6 +326,8 @@ _FOR_APPS: dict[str, tuple[Any, frozenset[str]]] = {
     "set_places": (set_places, frozenset({"places"})),
     "take_off": (take_off, frozenset({"address", "person"})),
 }
+#: What a signed call from another server may ask for. How many people get in is decided in a person's own browser only.
+_FOR_SIGNED_CALLS = frozenset({"state", "accounts", "add_address", "refuse", "take_off"})
 
 
 async def first_sign_in_for_app(request: Any, action: str, *, allowed: bool,
@@ -363,8 +365,9 @@ async def first_sign_in_for_signed_call(action: str, *, proven: bool, administra
     read here each time: it is one of ``never_kept_out``, and a verified, open account with it is administrator of the
     platform now. Else ``not_administrator``, with ``why`` in one word. ``noted_as`` is what the list's log names as
     who did it, for example "from our other server"; it can't be an address, because a signature proves no person.
+    The number of places can't be changed this way (``not_allowed``).
     """
-    if proven is not True or not _may_be_given(action, given):
+    if proven is not True or action not in _FOR_SIGNED_CALLS or not _may_be_given(action, given):
         return {"error": ERROR_NOT_ALLOWED}
     if not isinstance(noted_as, str) or not noted_as.strip() or "@" in noted_as or len(noted_as) > MAX_ADDRESS_LENGTH:
         return {"error": ERROR_NOT_ALLOWED}

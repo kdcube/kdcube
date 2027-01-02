@@ -247,6 +247,16 @@ async def test_roles_from_a_group_count_as_of_the_last_sign_in(store, signed):
 
 
 @pytest.mark.asyncio
+async def test_a_signed_call_never_changes_the_number_of_places(store, signed):
+    """An action that is new for apps isn't open to signed calls either, until it is named for them too."""
+    store.places = before = 3
+    for given in ({"places": before + 1}, {"places": 0}, None):
+        assert await admin.first_sign_in_for_signed_call("set_places", **SIGNED, given=given) == {"error": "not_allowed"}
+    assert set(admin._FOR_APPS) - admin._FOR_SIGNED_CALLS == {"set_places"}
+    assert store.places == before
+
+
+@pytest.mark.asyncio
 async def test_a_signed_call_never_takes_off_the_administrator_and_gives_no_protection(store, signed):
     async def call(**given):
         return await admin.first_sign_in_for_signed_call("take_off", **SIGNED, given=given)
