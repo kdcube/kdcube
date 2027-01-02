@@ -40,7 +40,7 @@ def told(report: Report, found: Found, parts: Parts) -> dict[str, Any]:
     answer: dict[str, Any] = {
         "account": found.known, "agents": report.agents, "shared_addresses": report.shared_addresses,
         "signs_in_with": found.provider,
-        "stays_with_their_name": (report.after or report.before).stays,
+        "stays_with_their_name": (report.after or report.before).stays | report.outside_stays,
         "total": total(report), "database": report.before.to_dict(), "outside": report.outside_before,
         "why_outside": {store.name: store.why for store in parts.stores}, "apps_that_say_nothing": list(parts.silent)}
     if report.removed is not None:

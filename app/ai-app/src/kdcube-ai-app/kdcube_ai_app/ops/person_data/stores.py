@@ -22,6 +22,9 @@ class StoreRefused(Exception):
 
 
 class Store(Protocol):
+    """A store that keeps files with the person's name on purpose also has ``mentioned(person)``, their number, and
+    ``mentioned_why``, the reason. Both are said in every answer."""
+
     name: str
     why: str
 
@@ -147,6 +150,15 @@ async def count_all(stores: Iterable[Store], person: PersonIdentities) -> dict[s
     return {store.name: await store.count(person) for store in stores}
 
 
+async def what_stays(stores: Iterable[Store], person: PersonIdentities) -> dict[str, dict[str, Any]]:
+    """What the stores keep on purpose although it names the person."""
+    found = {}
+    for store in stores:
+        if hasattr(store, "mentioned") and (number := await store.mentioned(person)):
+            found[store.name] = {"files": number, "why": store.mentioned_why}
+    return found
+
+
 async def remove_all(stores: Sequence[Store], person: PersonIdentities) -> dict[str, int]:
     """Every store is counted first, so that one that refuses stops all of them before the first removal."""
     await count_all(stores, person)
@@ -154,4 +166,4 @@ async def remove_all(stores: Sequence[Store], person: PersonIdentities) -> dict[
 
 
 __all__ = ["FolderStore", "RedisStore", "SecretStore", "Store", "StoreRefused", "conversation_bases", "count_all",
-           "platform_key_forms", "remove_all"]
+           "platform_key_forms", "remove_all", "what_stays"]

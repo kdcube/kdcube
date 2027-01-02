@@ -124,3 +124,16 @@ async def test_what_is_left_and_what_stops_after_the_hold_is_never_called_done(w
     with pytest.raises(BrokeOff, match="an id"):
         await _run(world, _parts(world), delete=True, expect=6)   # the same number: the agent is still known
     assert world.hold.held == {"google:ann"}
+
+
+@needs_database
+@pytest.mark.asyncio
+async def test_files_kept_on_purpose_are_said_with_their_reason_also_when_all_else_is_gone(world):  # noqa: F811
+    async def two(person):
+        return 2
+    world.store.mentioned, world.store.mentioned_why = two, "others lean on them"
+    kept = {world.store.name: {"files": 2, "why": "others lean on them"}}
+    _, said = await _run(world, _parts(world))
+    code, done = await _run(world, _parts(world), delete=True, expect=said["total"])
+    assert said["stays_with_their_name"] == done["stays_with_their_name"] == kept
+    assert code == cli.DONE and done["done"]

@@ -21,7 +21,7 @@ from .declaration import CLEAR, DELETE, Declaration
 from .look import LookResult, PersonIdentities, look
 from .part import Hold
 from .remove import RemovalRefused, Removed, remove_rows
-from .stores import Store, StoreRefused, count_all, remove_all
+from .stores import Store, StoreRefused, count_all, remove_all, what_stays
 
 
 class BrokeOff(Exception):
@@ -48,6 +48,7 @@ class Report:
     outside_removed: dict[str, int] = field(default_factory=dict)
     after: LookResult | None = None
     outside_after: dict[str, int] = field(default_factory=dict)
+    outside_stays: dict[str, dict[str, Any]] = field(default_factory=dict)   # store -> files kept on purpose, and why
 
     @property
     def done(self) -> bool:
@@ -118,7 +119,7 @@ async def look_at_person(connection: Any, *, places: Places, found: Found, store
     """The first step of the command. It writes nothing."""
     return Report(len(found.person.agents), found.shared_addresses,
                   await _look(connection, places, found.person),
-                  await count_all(stores, found.person))
+                  await count_all(stores, found.person), outside_stays=await what_stays(stores, found.person))
 
 
 async def delete_person(connection: Any, *, places: Places, found: Found, stores: Sequence[Store],
@@ -147,6 +148,7 @@ async def _delete(connection: Any, places: Places, person: PersonIdentities, sto
             await _remove(connection, places, person, removed)
         report.after = await _look(connection, places, person)
         report.outside_after = await count_all(stores, person)
+        report.outside_stays = await what_stays(stores, person)
         if report.done:
             for hold in reversed(holds):
                 await hold.lift(person)
