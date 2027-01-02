@@ -8,6 +8,7 @@ clears the attempt, the refusals, and the status document."""
 from __future__ import annotations
 
 from http.cookies import SimpleCookie
+from time import time
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
@@ -72,18 +73,19 @@ def _cookies(response) -> dict[str, SimpleCookie]:
 @pytest.fixture
 def harness():
     upstream = FakeUpstream()
+    state = {"now": time(), "sign_in_url": platform_session.SIGN_IN_PAGE_ROUTE}
     policy = SessionPolicy(
         idle_ttl_seconds=600, max_ttl_seconds=3600, touch_interval_seconds=60, attempt_ttl_seconds=120,
         return_origins=("https://www.kdcube.example",),
     )
     flow = BrowserSessionFlow(
         backend=MemorySessionBackend(secret="s"),
-        attempts=MemoryLoginAttemptStore(),
+        attempts=MemoryLoginAttemptStore(clock=lambda: state["now"]),
         upstream=upstream,
         cookies=StandardCookiePolicy(session_name="__Secure-LATC", secure=True),
         policy=policy,
     )
-    state = {"flow": flow}
+    state["flow"] = flow
 
     async def provide(_request):
         return state["flow"]
@@ -104,7 +106,10 @@ def harness():
             )
         return await call_next(request)
 
-    app.include_router(create_platform_session_router(flow_provider=provide))
+    app.include_router(create_platform_session_router(
+        flow_provider=provide,
+        sign_in_url=lambda _request: state["sign_in_url"],
+    ))
     client = TestClient(app, base_url="https://kdcube.example")
     return client, upstream, state
 
@@ -189,6 +194,7 @@ def test_callback_without_the_binding_cookie_is_refused_and_the_attempt_is_spent
     assert refused.status_code == 400
     assert "binding_mismatch" in refused.text
     assert "__Secure-LATC" not in _cookies(refused)
+    assert "__Host-kdcube-login" not in _cookies(refused)
 
     client.cookies.set("__Host-kdcube-login", binding)
     replay = client.get("/api/platform/session/callback", params={"state": state, "code": "abc"}, follow_redirects=False)
@@ -454,6 +460,64 @@ def _flow_with_an_unreachable_attempt_store(upstream, policy):
     )
 
 
+@pytest.mark.parametrize(("failure", "reason"), [
+    ("expired", "attempt_missing"),
+    ("used", "attempt_missing"),
+    ("other_browser", "binding_mismatch"),
+    ("store_unavailable", "login_attempt_store_unavailable"),
+])
+def test_unfinished_callback_returns_to_the_configured_sign_in_page(harness, failure, reason):
+    client, upstream, state = harness
+    state["sign_in_url"] = "/app/sign-in?lang=en&refused=stale&next=/stale"
+    start = client.get("/api/platform/session/login", params={"next": "/chat"}, follow_redirects=False)
+    attempt = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
+    callback = "/api/platform/session/callback"
+    params = {"state": attempt, "code": "test", "next": "/ignored"}
+
+    if failure == "expired":
+        state["now"] += state["flow"].policy.attempt_ttl_seconds + 1
+    elif failure == "used":
+        completed = client.get(callback, params=params, follow_redirects=False)
+        assert completed.headers["location"] == "/chat"
+    elif failure == "other_browser":
+        client = TestClient(client.app, base_url="https://kdcube.example")
+    else:
+        state["flow"] = _flow_with_an_unreachable_attempt_store(upstream, state["flow"].policy)
+
+    refused = client.get(callback, params=params, follow_redirects=False)
+    assert refused.status_code == 302
+    location = urlsplit(refused.headers["location"])
+    assert location.path == "/app/sign-in"
+    assert parse_qs(location.query) == {"lang": ["en"], "refused": [reason]}
+    assert refused.headers["cache-control"] == "no-store"
+    cookies = _cookies(refused)
+    assert "__Host-kdcube-login" not in cookies
+    assert "__Secure-LATC" not in cookies
+
+
+def test_late_callback_preserves_the_newer_sign_in(harness):
+    client, _, state = harness
+    state["sign_in_url"] = "/app/sign-in"
+
+    def start(next_path):
+        response = client.get("/api/platform/session/login", params={"next": next_path}, follow_redirects=False)
+        return parse_qs(urlsplit(response.headers["location"]).query)["state"][0]
+
+    def complete(attempt):
+        return client.get(
+            "/api/platform/session/callback", params={"state": attempt, "code": "test"}, follow_redirects=False,
+        )
+
+    older, newer = start("/old"), start("/new")
+    refused = complete(older)
+    assert refused.headers["location"] == "/app/sign-in?refused=binding_mismatch"
+    assert "__Host-kdcube-login" not in _cookies(refused)
+
+    completed = complete(newer)
+    assert completed.status_code == 302 and completed.headers["location"] == "/new"
+    assert "__Secure-LATC" in _cookies(completed)
+
+
 @pytest.mark.parametrize("route", ["login", "callback"])
 def test_an_unavailable_attempt_store_answers_a_coded_safe_page(harness, route):
     client, upstream, state = harness
@@ -475,6 +539,8 @@ def test_an_unavailable_attempt_store_answers_a_coded_safe_page(harness, route):
     assert "Start the sign-in again." in response.text
     assert "/api/platform/session/login" in response.text
     assert "Connection refused" not in response.text
+    if route == "callback":
+        assert "__Host-kdcube-login" not in _cookies(response)
     assert "Traceback" not in response.text
 
 
