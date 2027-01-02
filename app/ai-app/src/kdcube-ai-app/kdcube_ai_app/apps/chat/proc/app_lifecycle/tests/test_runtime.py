@@ -310,6 +310,108 @@ async def test_only_an_app_with_another_source_or_configuration_counts_as_change
     await lifecycle.shutdown()
 
 
+async def _two_apps_ready(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """Two prepared apps; which app's files are read from now on is noted in ``read``."""
+    for name in ("one", "two"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "entrypoint.py").write_text("VALUE = 1\n", encoding="utf-8")
+    apps = BundlesRegistry(
+        default_bundle_id="one@1-0",
+        bundles={
+            f"{name}@1-0": BundleEntry(id=f"{name}@1-0", path=str(tmp_path / name), module="entrypoint")
+            for name in ("one", "two")
+        },
+    )
+    prepared = _patch_preparation(monkeypatch)
+    settings: dict[str, int] = {}
+
+    async def _props(**kwargs):
+        return {"value": settings.get(kwargs["bundle_id"], 0)}
+
+    monkeypatch.setattr(runtime, "get_bundle_props_from_authority", _props)
+    read: list[str] = []
+    fingerprint = runtime.app_source_fingerprint
+
+    async def _noted(spec):
+        read.append(spec.id)
+        return await fingerprint(spec)
+
+    monkeypatch.setattr(runtime, "app_source_fingerprint", _noted)
+    lifecycle = _lifecycle(ApplicationReadinessRegistry())
+
+    async def _reconcile(registry: BundlesRegistry = apps, **kwargs) -> tuple[list[str], list[str]]:
+        """(the apps whose files were read, the apps prepared again)"""
+        read.clear()
+        prepared.clear()
+        await lifecycle.reconcile(registry, **kwargs)
+        await asyncio.wait_for(lifecycle.wait_for_current(), timeout=1)
+        return sorted(read), sorted(prepared)
+
+    assert await _reconcile() == (["one@1-0", "two@1-0"], ["one@1-0", "two@1-0"])
+    return apps, settings, lifecycle, _reconcile
+
+
+@pytest.mark.asyncio
+async def test_a_settings_change_reads_the_files_of_its_own_app_only(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _apps, settings, lifecycle, reconcile = await _two_apps_ready(monkeypatch, tmp_path)
+
+    settings["one@1-0"] = 1
+    assert await reconcile(force={"one@1-0"}, settings_of="one@1-0") == (["one@1-0"], ["one@1-0"])
+
+    # Another app's settings that changed without a message are still found, without a look at its files.
+    settings["two@1-0"] = 1
+    assert await reconcile(force={"one@1-0"}, settings_of="one@1-0") == (["one@1-0"], ["one@1-0", "two@1-0"])
+    await lifecycle.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_another_apps_edited_files_are_found_by_a_reload_and_by_its_own_settings_change(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    apps, settings, lifecycle, reconcile = await _two_apps_ready(monkeypatch, tmp_path)
+    two = tmp_path / "two" / "entrypoint.py"
+
+    two.write_text("VALUE = 'edited'\n", encoding="utf-8")
+    assert await reconcile(force={"one@1-0"}, settings_of="one@1-0") == (["one@1-0"], ["one@1-0"])
+    # Not taken for known: the question a reload asks still names the app.
+    assert await lifecycle.changed_application_ids(apps) == {"two@1-0"}
+    assert await reconcile() == (["one@1-0", "two@1-0"], ["two@1-0"])
+
+    two.write_text("VALUE = 'edited once more'\n", encoding="utf-8")
+    assert await reconcile(settings_of="two@1-0") == (["two@1-0"], ["two@1-0"])
+
+    # A process that starts knows nothing yet and reads every app.
+    fresh = _lifecycle(ApplicationReadinessRegistry())
+    assert await fresh.changed_application_ids(apps) == {"one@1-0", "two@1-0"}
+    await fresh.shutdown()
+    await lifecycle.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_an_app_with_another_source_is_read_whoevers_settings_changed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    apps, _settings, lifecycle, reconcile = await _two_apps_ready(monkeypatch, tmp_path)
+    moved = apps.model_copy(deep=True)
+    moved.bundles["two@1-0"].path = str(tmp_path / "elsewhere")
+    entries = list(moved.bundles.values())
+
+    # Its folder isn't there yet: it is looked for each time, and "unavailable" is never kept.
+    for _ in range(2):
+        assert (await lifecycle._source_fingerprints(entries, settings_of="one@1-0"))["two@1-0"] == "unavailable"
+
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "elsewhere" / "entrypoint.py").write_text("VALUE = 1\n", encoding="utf-8")
+    assert await reconcile(moved, settings_of="one@1-0") == (["one@1-0", "two@1-0"], ["two@1-0"])
+    assert await reconcile(moved, settings_of="one@1-0") == (["one@1-0"], [])
+    await lifecycle.shutdown()
+
+
 @pytest.mark.asyncio
 async def test_an_app_whose_configuration_cannot_be_read_counts_as_changed(
     monkeypatch: pytest.MonkeyPatch,
