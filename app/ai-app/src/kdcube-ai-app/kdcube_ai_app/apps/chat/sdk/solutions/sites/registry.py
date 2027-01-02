@@ -69,6 +69,8 @@ class ApplicationSite:
     path_aliases: tuple[str, ...] = ()
     # ``enabled: paths``: the site answers its short paths, and nothing else of it.
     paths_only: bool = False
+    # Further hosts of the site that serve nothing: each request is sent to the first of ``hosts``.
+    redirect_hosts: tuple[str, ...] = ()
 
     def operation_for(self, path: str) -> str:
         """The public operation a site path names, or "" when it is no short path. Exact match only."""
@@ -95,23 +97,18 @@ class ApplicationSite:
             value["path_aliases"] = list(self.path_aliases)
         if self.paths_only:
             value["paths_only"] = True
+        if self.redirect_hosts:
+            value["redirect_hosts"] = list(self.redirect_hosts)
         return value
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> "ApplicationSite":
-        raw_hosts = value.get("hosts") or []
-        if isinstance(raw_hosts, str):
-            raw_hosts = [raw_hosts]
         raw_target = value.get("target")
         return cls(
             application_id=str(value.get("application_id") or "").strip(),
             alias=str(value.get("alias") or "").strip().lower(),
             default=_enabled(value.get("default")),
-            hosts=tuple(
-                host
-                for host in (_normalize_host(item) for item in raw_hosts)
-                if host
-            ),
+            hosts=_site_hosts(value.get("hosts")),
             target=(
                 ApplicationSiteTarget.from_dict(raw_target)
                 if isinstance(raw_target, Mapping)
@@ -122,6 +119,7 @@ class ApplicationSite:
             paths=_site_paths(value.get("paths")),
             path_aliases=_site_path_aliases(value.get("path_aliases")),
             paths_only=_enabled(value.get("paths_only")),
+            redirect_hosts=_site_hosts(value.get("redirect_hosts")),
         )
 
 
@@ -166,6 +164,23 @@ class ApplicationSiteCatalog:
                 and site.operation_for(path)
             ),
             None,
+        )
+
+    def redirect_target(self, host: str) -> str:
+        """The host a request for ``host`` is sent to, or "" when it is no redirect host.
+
+        Always the site's own first host from its descriptor, never a value from the request.
+        """
+        normalized_host = _normalize_host(host)
+        if not normalized_host:
+            return ""
+        return next(
+            (
+                site.hosts[0]
+                for site in self.sites
+                if any(_host_matches(pattern, normalized_host) for pattern in site.redirect_hosts)
+            ),
+            "",
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -231,6 +246,33 @@ def _site_auth_mode(value: Any) -> str:
             f"application site auth.mode must be one of: {allowed}"
         )
     return mode
+
+
+def _site_hosts(value: Any) -> tuple[str, ...]:
+    """Hosts or host patterns as a descriptor or a stored catalog lists them, normalized, each once."""
+    raw_hosts = [value] if isinstance(value, str) else (value or [])
+    hosts = (_normalize_host(item) for item in raw_hosts if item is not None)
+    return tuple(dict.fromkeys(host for host in hosts if host))
+
+
+def _refuse_ambiguous_redirect_hosts(sites: Sequence[ApplicationSite]) -> None:
+    """A redirect host belongs to one site, serves nothing, and leads to one exact host."""
+    for site in sites:
+        if not site.redirect_hosts:
+            continue
+        if not site.hosts or "*" in site.hosts[0]:
+            raise SiteRegistryError(
+                f"application site {site.alias!r}: redirect_hosts needs an exact name as the first of hosts"
+            )
+        for other in sites:
+            taken = other.hosts if other is site else other.hosts + other.redirect_hosts
+            for pattern in site.redirect_hosts:
+                for existing_pattern in taken:
+                    if _host_patterns_overlap(existing_pattern, pattern):
+                        raise SiteRegistryError(
+                            f"application site {site.alias!r}: the redirect host {pattern} overlaps "
+                            f"{existing_pattern} of application site {other.alias!r}"
+                        )
 
 
 def _site_discovery_mcp_endpoint(value: Any) -> str:
@@ -359,21 +401,11 @@ def application_site_from_props(
         raise SiteRegistryError(
             f"enabled application site {normalized_application_id!r} requires a valid, non-reserved alias"
         )
-    raw_hosts = site.get("hosts") or []
-    if isinstance(raw_hosts, str):
-        raw_hosts = [raw_hosts]
-    hosts = tuple(
-        dict.fromkeys(
-            host
-            for host in (_normalize_host(value) for value in raw_hosts if value is not None)
-            if host
-        )
-    )
     return ApplicationSite(
         application_id=normalized_application_id,
         alias=alias,
         default=_enabled(site.get("default")),
-        hosts=hosts,
+        hosts=_site_hosts(site.get("hosts")),
         target=(
             ApplicationSiteTarget.from_dict(application_spec)
             if isinstance(application_spec, Mapping)
@@ -384,6 +416,7 @@ def application_site_from_props(
         paths=_site_paths(site.get("paths")),
         path_aliases=_site_path_aliases(site.get("path_aliases")),
         paths_only=paths_only,
+        redirect_hosts=_site_hosts(site.get("redirect_hosts")),
     )
 
 
@@ -469,6 +502,7 @@ def compile_application_site_catalog(
                         f"{existing_pattern}, {pattern}"
                     )
             host_patterns[pattern] = site
+    _refuse_ambiguous_redirect_hosts(catalog)
 
     # After every site's own name is known, so the order of the applications decides nothing.
     for site in catalog:
