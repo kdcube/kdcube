@@ -37,7 +37,7 @@ async def test_the_registry_that_could_not_be_built():
     await app._ensure_named_services_schema_indexes()
     [(level, text)] = lines
     assert level == "WARNING" and "registry construction failed (non-fatal): LookupError at " in text
-    assert "tests/test_named_services_schema_log.py:" in text and text.endswith(" in no_registry")
+    assert " at test_named_services_schema_log.py:" in text and text.endswith(" in no_registry")
     assert "made-up" not in text and "ann@" not in text
 
 
@@ -62,3 +62,15 @@ async def test_the_list_that_could_not_be_prepared_and_the_next_one_still_is():
     assert " in fails < TimeoutError at " in text and text.endswith(" in provider_call")
     assert "made-up" not in text and "ann@" not in text and "\n" not in text
     assert "index ready provider=second" in ready
+
+
+@pytest.mark.asyncio
+async def test_what_the_code_itself_is_called_is_repeated_only_when_it_is_a_plain_name():
+    async def fails(*, context):
+        exec(compile("raise kind('made-up')", "/apps/ann@example.test/token=made-up\n.py", "exec"),
+             {"kind": type("ann@example.test\nmade-up", (Exception,), {})})
+
+    app, lines = _app(lambda: SimpleNamespace(providers=lambda: [_provider("first", fails)]))
+    await app._ensure_named_services_schema_indexes()
+    [(_, text)] = lines
+    assert text.endswith("provider=first (non-fatal): ? at ?:1 in module")

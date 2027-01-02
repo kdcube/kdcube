@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import os
+import re
 import traceback
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -99,14 +101,27 @@ def error_kinds(error: BaseException) -> str:
     return " < ".join(type(item).__name__ for item in _related(error))
 
 
+_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,79}")
+_MAX_ORIGINS = 600
+
+
+def _plain(name: str, suffix: str = "") -> str:
+    """A name as code has it. Anything else, such as an address, isn't repeated."""
+    return name if name.endswith(suffix) and _NAME.fullmatch(name.removesuffix(suffix)) else "?"
+
+
 def error_origins(error: BaseException) -> str:
-    """For one line of a log: each kind with the place that raised it, the outermost first. Never an error's own text."""
+    """For one line of a log: each kind with the file, line and function that raised it, the outermost first.
+
+    Never an error's own text, and no folder: an app's folder can be called anything.
+    """
     told = []
     for item in _related(error):
         frames = traceback.extract_tb(item.__traceback__)
-        place = f" at {'/'.join(frames[-1].filename.split('/')[-2:])}:{frames[-1].lineno} in {frames[-1].name}" if frames else ""
-        told.append(type(item).__name__ + place)
-    return " < ".join(told)
+        place = (f" at {_plain(os.path.basename(frames[-1].filename), '.py')}:{frames[-1].lineno} in"
+                 f" {_plain(frames[-1].name.strip('<>'))}") if frames else ""
+        told.append(_plain(type(item).__name__) + place)
+    return " < ".join(told)[:_MAX_ORIGINS]
 
 
 def told_to_caller(error: BaseException, what: str) -> str:
