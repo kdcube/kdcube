@@ -123,6 +123,47 @@ def servers(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_widget_served_without_its_deployment_finds_the_other_versions_files(servers, monkeypatch, tmp_path) -> None:
+    await servers.deploy("old")
+    await servers.deploy("new")
+    spec = BundleSpec(id=APP, path=str(servers.source), module="entrypoint")
+    manifest = coordinator.discover_bundle_interface_manifest()
+
+    async def loaded(**_):
+        return None
+
+    async def applied(**_):
+        return servers.props
+
+    monkeypatch.setattr(integrations, "_load_bundle_workflow", loaded)
+    monkeypatch.setattr(integrations, "_unpack_loaded_bundle_workflow", lambda _: (object(), spec, T, P, None))
+    monkeypatch.setattr(integrations, "discover_bundle_interface_manifest", lambda *_, **__: manifest)
+    monkeypatch.setattr(integrations, "_authoritative_bundle_props", lambda **_: servers.props)
+    monkeypatch.setattr(integrations, "_apply_rest_bundle_props_to_workflow", applied)
+
+    async def ask(server: str, path: str):
+        return await integrations._serve_legacy_static_widget_app(
+            tenant=T, project=P, bundle_id=APP, widget_alias="list", widget_path=path, generation=server,
+            request=Request({"type": "http", "method": "GET", "path": "/", "headers": [], "query_string": b""}),
+            session=SimpleNamespace(roles=[], user_type="registered"))
+
+    for server in ("old", "new"):
+        assert f"list-{server}.js" in bytes((await ask(server, "index.html")).body).decode()
+        for other in ("old", "new"):
+            assert Path((await ask(server, f"assets/list-{other}.js")).path).read_text().strip() == f"list-{other}"
+    # a link or a name that leads out of the built folder is still refused, and no other version's page is a way around it
+    (tmp_path / "outside.js").write_text("outside")
+    for folder in servers.storage.rglob("assets"):
+        if (folder / "list-old.js").exists():
+            (folder / "leak.js").symlink_to(tmp_path / "outside.js")
+    for path in ("assets/leak.js", "assets/../../../../outside.js"):
+        with pytest.raises(HTTPException) as refused:
+            await ask("old", path)
+        assert refused.value.status_code == 400
+    assert "list-new.js" in bytes((await ask("new", "assets/leak.js")).body).decode()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("page", ["main", "list"])
 async def test_both_versions_serve_their_pages_and_each_others_files(servers, page) -> None:
     await servers.deploy("old")

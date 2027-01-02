@@ -5641,7 +5641,8 @@ async def _serve_legacy_static_widget_app(
         if not target.exists():
             raise HTTPException(status_code=404, detail="Not found")
 
-    _inside(ui_root, target, "Invalid widget path")
+    if other is None:   # a file of another version lies beside this build, and was looked up there without following a link
+        _inside(ui_root, target, "Invalid widget path")
     if target.name == "index.html":
         base_route = "public/widgets" if public else "widgets"
         base_href = f"/api/integrations/bundles/{tenant}/{project}/{bundle_id}/{base_route}/{widget_spec.alias}/"
